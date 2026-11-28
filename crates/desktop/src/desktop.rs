@@ -3,7 +3,7 @@
 mod composer;
 mod selecting;
 
-use crate::alerts::Alerts;
+use crate::alerts::{Alerts, AlertsEvent};
 use crate::format::{Clock, chat_time, log_time, one_line};
 use crate::info_panel;
 use crate::input::{InputEvent, TextInput};
@@ -107,8 +107,9 @@ fn search_query(content: &str) -> Option<&str> {
 pub struct Desktop {
     pub(crate) store: Entity<ChatStore>,
     pub(crate) player: Entity<Player>,
-    /// The Dock badge follows the store while the window lives and is cleared when it is dropped.
-    _alerts: Entity<Alerts>,
+    /// The Dock badge and the notifications follow the store while the window lives and are cleared
+    /// when it is dropped; a click on a notification comes back as its `AlertsEvent::Open`.
+    alerts: Entity<Alerts>,
     clock: Clock,
     pub(crate) search: Entity<TextInput>,
     search_input: SearchInput,
@@ -186,7 +187,7 @@ impl Desktop {
             cx.subscribe_in(
                 &store,
                 window,
-                |this, _, event: &StoreEvent, _, cx| match event {
+                |this, _, event: &StoreEvent, window, cx| match event {
                     StoreEvent::Timeline { chat, change } => {
                         this.apply_timeline_change(chat, change, cx);
                         this.stop_gone_voice(chat, change, cx);
@@ -207,7 +208,22 @@ impl Desktop {
                     StoreEvent::ChatCreated { chat, .. } => {
                         this.new_chat_created(chat.is_none(), cx)
                     }
+                    StoreEvent::Incoming { chat, preview } => {
+                        // `Alerts` holds no window: the state it needs comes with the call.
+                        let open = this.store.read(cx).selected().cloned();
+                        let key = window.is_window_active();
+                        this.alerts.update(cx, |alerts, cx| {
+                            alerts.incoming(chat.clone(), preview.clone(), key, open, cx)
+                        });
+                    }
                     _ => {}
+                },
+            ),
+            cx.subscribe_in(
+                &alerts,
+                window,
+                |this, _, event: &AlertsEvent, window, cx| match event {
+                    AlertsEvent::Open(chat) => this.open_from_notification(chat, window, cx),
                 },
             ),
             // Whether the window is active decides if the visible messages count as read.
@@ -247,7 +263,7 @@ impl Desktop {
             covered: false,
             focus,
             player,
-            _alerts: alerts,
+            alerts,
             _subscriptions: subscriptions,
         }
     }
@@ -708,6 +724,21 @@ impl Desktop {
 
     pub(crate) fn select(&mut self, chat: ChatId, cx: &mut Context<Self>) {
         self.store.update(cx, |store, cx| store.select(chat, cx));
+    }
+
+    /// A click on a notification (design D7): the ordinary open of the chat when the list holds it
+    /// (its one `OpenChat` is the only request a click causes), then the window to the front.
+    fn open_from_notification(
+        &mut self,
+        chat: &ChatId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.store.read(cx).chat(chat).is_some() {
+            self.select(chat.clone(), cx);
+        }
+        window.activate_window();
+        cx.activate(true);
     }
 
     /// Reacts to a change of the search field: a short or empty query cancels the server search at once,
