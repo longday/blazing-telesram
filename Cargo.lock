@@ -671,6 +671,7 @@ dependencies = [
  "async-channel 2.5.0",
  "block2",
  "bt-chat-core",
+ "bt-platform",
  "cookie",
  "futures",
  "gpui",

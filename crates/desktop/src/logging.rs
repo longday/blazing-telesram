@@ -4,9 +4,8 @@
 use crate::format::{Clock, utc_stamp};
 use std::collections::VecDeque;
 use std::fmt::Write as _;
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, IsTerminal};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tracing::field::{Field, Visit};
@@ -121,8 +120,8 @@ impl<S: Subscriber> Layer<S> for LogBuffer {
 /// files so that [`KEEP_FILES`] remain afterwards.
 pub fn open_log_file(runtime: &Path, now_us: i64) -> io::Result<(File, PathBuf)> {
     let dir = runtime.join(LOG_DIR);
-    DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    bt_platform::create_private_dir_all(&dir)?;
+    bt_platform::ensure_private_dir(&dir)?;
     let mut old: Vec<PathBuf> = fs::read_dir(&dir)?
         .filter_map(|entry| entry.ok().map(|e| e.path()))
         .filter(|p| p.extension().is_some_and(|e| e == LOG_EXT))
@@ -138,11 +137,7 @@ pub fn open_log_file(runtime: &Path, now_us: i64) -> io::Result<(File, PathBuf)>
         utc_stamp(now_us),
         std::process::id()
     ));
-    let file = OpenOptions::new()
-        .append(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)?;
+    let file = bt_platform::open_private_file(&path, bt_platform::OpenMode::CreateNewAppend)?;
     Ok((file, path))
 }
 
@@ -191,7 +186,6 @@ fn install(filter: EnvFilter, file: Option<File>, buffer: LogBuffer) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::MetadataExt;
 
     /// The only test that installs the global logger: the `log` bridge needs it. A real
     /// WebSocket handshake with tungstenite, which logs the whole request (`Cookie` included)
@@ -301,8 +295,8 @@ mod tests {
             .collect();
         left.sort();
         assert_eq!(left, paths[2..]);
-        assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o777, 0o700);
-        assert_eq!(fs::metadata(&left[0]).unwrap().mode() & 0o777, 0o600);
+        assert!(bt_platform::is_owner_only(&dir).unwrap());
+        assert!(bt_platform::is_owner_only(&left[0]).unwrap());
     }
 
     #[test]

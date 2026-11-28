@@ -8,6 +8,7 @@ license = "MIT AND Apache-2.0"
 async-channel = "=2.5.0"
 block2 = "=0.6.2"
 bt-chat-core = { path = "../chat-core" }
+bt-platform = { path = "../platform" }
 cookie = "=0.18.2"
 # Compile Metal shaders at runtime: building them ahead of time needs full Xcode.
 gpui = { version = "=0.2.2", features = ["runtime_shaders"] }
