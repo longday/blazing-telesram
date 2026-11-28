@@ -1,0 +1,434 @@
+//! The card of one person, read-only, as a modal over the chat.
+//!
+//! What it shows is a pure function of the store's `UserCardState` (`body`). The seed, the name and
+//! avatar the opening surface already knew, is drawn in every state, so the card is never anonymous.
+//! A line the server does not carry is not drawn at all: no label, no placeholder. There is no control
+//! that changes the person; the buttons copy, start a private chat, retry and close.
+
+use crate::desktop::Desktop;
+use crate::store::{ChatStore, UserCardState};
+use crate::theme::*;
+use crate::widgets::{avatar, button};
+use bt_chat_core::model::ConnectionState;
+use gpui::{prelude::*, *};
+
+/// What the view shows below the name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Body {
+    /// The request is on its way.
+    Loading,
+    /// The client could not ask the server, or was not online when the card arrived.
+    Offline,
+    /// The request failed; the text is the reason.
+    Failed(String),
+    /// The server has no record of the person.
+    NotFound,
+    /// The person as the server describes them. Every line is set only when the server sent a
+    /// non-blank text; a deleted account shows none of them.
+    Ready {
+        name: Option<String>,
+        position: Option<String>,
+        department: Option<String>,
+        email: Option<String>,
+        nickname: Option<String>,
+        deleted: bool,
+        me: bool,
+    },
+}
+
+impl Body {
+    /// «Написать» is offered for a loaded person who is somebody else and not deleted.
+    pub fn can_write(&self) -> bool {
+        matches!(
+            self,
+            Body::Ready {
+                me: false,
+                deleted: false,
+                ..
+            }
+        )
+    }
+}
+
+/// What the view shows for `state` while the client is in `connection`. A loaded card is shown only
+/// while the client is online: one on screen when the connection drops, or arriving after it dropped,
+/// gives way to the offline notice instead of being presented as current.
+pub fn body(state: &UserCardState, connection: ConnectionState) -> Body {
+    match state {
+        UserCardState::Loading => Body::Loading,
+        UserCardState::Failed { offline: true, .. } => Body::Offline,
+        UserCardState::Failed { reason, .. } => Body::Failed(reason.clone()),
+        UserCardState::Missing => Body::NotFound,
+        UserCardState::Ready(_) if connection != ConnectionState::Online => Body::Offline,
+        UserCardState::Ready(card) => {
+            let line = |text: &Option<String>| text.clone().filter(|_| !card.deleted);
+            Body::Ready {
+                name: card.name.clone(),
+                position: line(&card.position),
+                department: line(&card.department),
+                email: line(&card.email),
+                nickname: line(&card.nickname),
+                deleted: card.deleted,
+                me: card.me,
+            }
+        }
+    }
+}
+
+fn notice(selector: &'static str, text: impl Into<SharedString>) -> Div {
+    div()
+        .debug_selector(move || selector.into())
+        .text_color(rgb(MUTED))
+        .child(text.into())
+}
+
+fn retry(cx: &mut Context<Desktop>) -> Stateful<Div> {
+    button("user-card-retry", "Повторить")
+        .debug_selector(|| "user-card-retry".into())
+        .on_click(cx.listener(|this, _, _, cx| this.reload_user_card(cx)))
+}
+
+/// One labelled line. Debug selectors: `<selector>` on the value, `<selector>-label` on the label.
+fn line(selector: &'static str, label: &'static str, value: String) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(12.))
+        .child(
+            div()
+                .debug_selector(move || format!("{selector}-label"))
+                .w(px(88.))
+                .flex_none()
+                .text_color(rgb(MUTED))
+                .child(label),
+        )
+        .child(
+            div()
+                .debug_selector(move || selector.into())
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .child(value),
+        )
+}
+
+/// The modal. Debug selectors: `user-card`, `user-card-avatar`, `user-card-name`, `user-card-position`,
+/// `user-card-department`, `user-card-email`, `user-card-nickname` (each with a `-label`),
+/// `user-card-copy-email`, `user-card-copy-id`, `user-card-write`, `user-card-retry`, `user-card-close`,
+/// `user-card-loading`, `user-card-offline`, `user-card-error`, `user-card-error-reason`,
+/// `user-card-notfound`, `user-card-deleted`.
+pub fn render(store: &Entity<ChatStore>, cx: &mut Context<Desktop>) -> Div {
+    let state = store.read(cx);
+    let Some(view) = state.user_card_state() else {
+        return div();
+    };
+    let shown = body(&view.state, state.connection());
+    let (name, media) = match (&shown, &view.state) {
+        (Body::Ready { name, .. }, UserCardState::Ready(card)) => (
+            name.clone().or_else(|| view.seed.name.clone()),
+            card.avatar.as_ref().or(view.seed.avatar.as_ref()),
+        ),
+        _ => (view.seed.name.clone(), view.seed.avatar.as_ref()),
+    };
+    let name = name.unwrap_or_else(|| "Без имени".into());
+    let header = div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(10.))
+        .child(avatar(
+            state,
+            media,
+            &view.seed.user.0,
+            &name,
+            96.,
+            "user-card-avatar".into(),
+        ))
+        .child(
+            div()
+                .debug_selector(|| "user-card-name".into())
+                .max_w_full()
+                .truncate()
+                .text_size(px(20.))
+                .font_weight(FontWeight::MEDIUM)
+                .child(name),
+        );
+    let write = shown.can_write();
+    let content = match shown {
+        Body::Loading => notice("user-card-loading", "Загрузка…").into_any_element(),
+        Body::Offline => div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(10.))
+            .child(notice("user-card-offline", "Сведения недоступны без сети"))
+            .child(retry(cx))
+            .into_any_element(),
+        Body::Failed(reason) => div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(10.))
+            .child(notice("user-card-error", "Не удалось загрузить сведения"))
+            .child(
+                div()
+                    .debug_selector(|| "user-card-error-reason".into())
+                    .text_size(px(13.))
+                    .text_color(rgb(MUTED))
+                    .child(reason),
+            )
+            .child(retry(cx))
+            .into_any_element(),
+        Body::NotFound => div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(10.))
+            .child(notice("user-card-notfound", "Пользователь не найден"))
+            .child(retry(cx))
+            .into_any_element(),
+        Body::Ready {
+            position,
+            department,
+            email,
+            nickname,
+            deleted,
+            ..
+        } => div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(10.))
+            .when(deleted, |d| {
+                d.child(notice("user-card-deleted", "Аккаунт удалён"))
+            })
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .when_some(position, |d, v| {
+                        d.child(line("user-card-position", "Должность", v))
+                    })
+                    .when_some(department, |d, v| {
+                        d.child(line("user-card-department", "Отдел", v))
+                    })
+                    .when_some(email, |d, v| {
+                        d.child(line("user-card-email", "Почта", v)).child(
+                            button("user-card-copy-email", "Копировать почту")
+                                .debug_selector(|| "user-card-copy-email".into())
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.copy_user_card_email(cx)),
+                                ),
+                        )
+                    })
+                    .when_some(nickname, |d, v| {
+                        d.child(line("user-card-nickname", "Ник", v))
+                    }),
+            )
+            .into_any_element(),
+    };
+    div()
+        .debug_selector(|| "user-card".into())
+        .absolute()
+        .size_full()
+        .occlude()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgba(0x000000aa))
+        .child(
+            div()
+                .w(px(380.))
+                .p(px(20.))
+                .rounded(px(12.))
+                .bg(rgb(PANEL))
+                .flex()
+                .flex_col()
+                .gap(px(16.))
+                .child(header)
+                .child(div().flex().flex_col().child(content))
+                .child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            button("user-card-copy-id", "Копировать ID")
+                                .debug_selector(|| "user-card-copy-id".into())
+                                .on_click(cx.listener(|this, _, _, cx| this.copy_user_card_id(cx))),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(8.))
+                                .when(write, |d| {
+                                    d.child(
+                                        button("user-card-write", "Написать")
+                                            .debug_selector(|| "user-card-write".into())
+                                            .text_color(rgb(ACCENT))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.write_to_person(cx)
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    button("user-card-close", "Закрыть")
+                                        .debug_selector(|| "user-card-close".into())
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.close_user_card(cx)),
+                                        ),
+                                ),
+                        ),
+                ),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: it would bring gpui's `test` attribute macro over `#[test]`.
+    use super::{Body, UserCardState, body};
+    use bt_chat_core::model::{ConnectionState, MediaKind, MediaRef, UserCard, UserId};
+
+    fn card() -> UserCard {
+        UserCard {
+            user: UserId("00000000-0000-4000-8000-000000000001".into()),
+            name: Some("<name>".into()),
+            avatar: Some(MediaRef {
+                id: "<avatar>".into(),
+                kind: MediaKind::Avatar,
+            }),
+            position: Some("<position>".into()),
+            department: Some("<department>".into()),
+            email: Some("<email>".into()),
+            nickname: Some("<nickname>".into()),
+            deleted: false,
+            me: false,
+        }
+    }
+
+    fn ready(card: UserCard) -> Body {
+        body(&UserCardState::Ready(card), ConnectionState::Online)
+    }
+
+    #[test]
+    fn loading_failed_missing_and_a_record_each_have_their_body() {
+        let online = ConnectionState::Online;
+        assert_eq!(body(&UserCardState::Loading, online), Body::Loading);
+        assert_eq!(body(&UserCardState::Missing, online), Body::NotFound);
+        assert_eq!(
+            body(
+                &UserCardState::Failed {
+                    reason: "<reason>".into(),
+                    offline: false
+                },
+                online
+            ),
+            Body::Failed("<reason>".into())
+        );
+        assert_eq!(
+            body(
+                &UserCardState::Failed {
+                    reason: "<reason>".into(),
+                    offline: true
+                },
+                online
+            ),
+            Body::Offline,
+            "a refusal for lack of a connection is the offline notice, not an error"
+        );
+        assert_eq!(
+            ready(card()),
+            Body::Ready {
+                name: Some("<name>".into()),
+                position: Some("<position>".into()),
+                department: Some("<department>".into()),
+                email: Some("<email>".into()),
+                nickname: Some("<nickname>".into()),
+                deleted: false,
+                me: false,
+            }
+        );
+    }
+
+    #[test]
+    fn a_loaded_card_gives_way_to_the_offline_notice_while_not_online() {
+        for connection in [ConnectionState::Offline, ConnectionState::Connecting] {
+            assert_eq!(
+                body(&UserCardState::Ready(card()), connection),
+                Body::Offline,
+                "a late Ready is not shown as current"
+            );
+        }
+        assert_eq!(
+            body(&UserCardState::Loading, ConnectionState::Offline),
+            Body::Loading
+        );
+    }
+
+    #[test]
+    fn a_deleted_account_shows_no_lines_and_offers_no_write() {
+        let shown = ready(UserCard {
+            deleted: true,
+            ..card()
+        });
+        assert_eq!(
+            shown,
+            Body::Ready {
+                name: Some("<name>".into()),
+                position: None,
+                department: None,
+                email: None,
+                nickname: None,
+                deleted: true,
+                me: false,
+            }
+        );
+        assert!(!shown.can_write());
+    }
+
+    #[test]
+    fn an_absent_field_is_absent_not_a_placeholder() {
+        let shown = ready(UserCard {
+            position: None,
+            department: None,
+            email: None,
+            nickname: None,
+            avatar: None,
+            ..card()
+        });
+        assert_eq!(
+            shown,
+            Body::Ready {
+                name: Some("<name>".into()),
+                position: None,
+                department: None,
+                email: None,
+                nickname: None,
+                deleted: false,
+                me: false,
+            }
+        );
+        assert!(shown.can_write());
+        let nameless = ready(UserCard {
+            name: None,
+            ..card()
+        });
+        assert!(matches!(nameless, Body::Ready { name: None, .. }));
+    }
+
+    #[test]
+    fn only_a_loaded_other_person_who_is_not_deleted_can_be_written_to() {
+        assert!(ready(card()).can_write());
+        assert!(!ready(UserCard { me: true, ..card() }).can_write());
+        for body in [
+            Body::Loading,
+            Body::Offline,
+            Body::NotFound,
+            Body::Failed("<reason>".into()),
+        ] {
+            assert!(!body.can_write());
+        }
+    }
+}
