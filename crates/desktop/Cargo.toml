@@ -11,6 +11,7 @@ bt-platform = { path = "../platform" }
 cookie = "=0.18.2"
 # Compile Metal shaders at runtime: building them ahead of time needs full Xcode.
 gpui = { version = "=0.2.2", features = ["runtime_shaders"] }
+serde = { version = "=1.0.229", features = ["derive"] }
 tokio = { version = "=1.54.1", features = ["rt", "time", "sync"] }
 unicode-segmentation = "=1.13.3"
 tracing = "=0.1.44"

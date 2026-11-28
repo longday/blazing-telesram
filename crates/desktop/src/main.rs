@@ -9,6 +9,7 @@ mod input;
 mod keys;
 mod logging;
 mod login;
+mod login_cookies;
 mod new_chat;
 #[cfg(target_os = "macos")]
 mod notifier;
@@ -36,7 +37,8 @@ use desktop::{
 use format::Clock;
 use gpui::{prelude::*, *};
 use keys::Shortcut;
-use login::{LoginCookie, SignInWindow};
+use login::SignInWindow;
+use login_cookies::LoginCookie;
 use player::PlayerEvent;
 use store::{ChatStore, SessionState, StoreEvent};
 use yandex_backend::{YandexBackend, parse_write_only};
@@ -342,7 +344,8 @@ fn fit_in(preferred: Size<Pixels>, display: Bounds<Pixels>) -> Bounds<Pixels> {
 
 #[cfg(test)]
 mod session_tests {
-    use super::{LoginCookie, session_cookie};
+    use super::session_cookie;
+    use crate::login_cookies::LoginCookie;
 
     #[test]
     fn login_cookie_becomes_session_cookie_unchanged() {
