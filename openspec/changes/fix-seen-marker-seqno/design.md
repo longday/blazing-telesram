@@ -2,7 +2,7 @@
 
 ## Context
 
-See `proposal.md` (Why, Decisions) and `specs/` for what is promised. Evidence: `research-seen.md` of the change `add-notifications-and-badge` (live task LiveSeen, 2026-11-29): on branch `diag/seen` (`911b3f0`, `0d910d5`) at `openspec/changes/add-notifications-and-badge/research-seen.md`, and after the integrator merges it and archives NB at `openspec/changes/archive/2026-11-29-add-notifications-and-badge/research-seen.md`; the numbers below are quoted from it. The grounding in code is at `main` `9a2567e`.
+See `proposal.md` (Why, Decisions) and `specs/` for what is promised. Evidence: `research-seen.md` of the change `add-notifications-and-badge` (live task LiveSeen, 2026-11-29), archived at `openspec/changes/archive/2026-11-29-add-notifications-and-badge/research-seen.md`; the numbers below are quoted from it. The probe code that produced it stays on branch `diag/seen` (`911b3f0`) as the source for tasks 1.1 and 1.2. The grounding in code is at `main` `9a2567e`.
 
 **Observed (research-seen.md, live, numbers only)**
 - The app's marker `{ChatId, Timestamp}` is answered `status=8 DUPLICATE`; `LastSeenByMeSeqNo` stays (unread 1 stays 1). The same marker plus `SeqNo` (the message's own seq, `Timestamp` unchanged) is answered `status=1 FULLY_COMMITTED` with `seq_no` in the reply and moves `LastSeenByMeSeqNo` (unread 1 to 0). The web client sends `SeenMarker { ChatId, Timestamp, SeqNo, Version: 0 }` and a separate `ReadMarker { ChatId, Timestamps: [..] }`; `SeqNo` + `Timestamp` alone sufficed (no `Version`, no `ReadMarker`, `ClientSupportedFeatures` 0).
