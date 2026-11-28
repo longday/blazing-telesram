@@ -22,7 +22,7 @@ Work happens on integration branches; a unit reaches `main` only after the check
 
 ## 0. Research (evidence for the open points)
 
-- [ ] 0.1 gpui spike: the mechanisms of D3 (research.md "gpui 0.2.2", points (a)-(g))
+- [x] 0.1 gpui spike: the mechanisms of D3 (research.md "gpui 0.2.2", points (a)-(g))
   - Owns: new `openspec/changes/add-text-selection-and-quotes/research-gpui.md`; a **scratch crate in the VM** (`~/bt/spike-select/`, not committed, deleted at the end).
   - Depends on: nothing. No account, no live slot (the VM needs no session).
   - Do: a scratch gpui 0.2.2 app (the version of `Cargo.lock`) with a `gpui::list` of 60 rows of wrapped `StyledText` (some with several runs, one with `\n`), an `Entity` that holds a selection, and: (a) the drag whose pointer leaves the row, the list and the window — do `on_mouse_move`/`on_mouse_up` on the row still fire; do `window.on_mouse_event` handlers registered in a `canvas` paint fire; `on_mouse_up_out`; (b) a `canvas` before the list that clears a registry the rows fill while painting: the order and whether rows painted in the previous frame are still in it; (c) `with_highlights` background over a wrapped line and over a run boundary: seams, line-height clipping, emoji; (d) a selection change re-renders rows already measured, their heights unchanged; (e) `.cursor(CursorStyle::IBeam)`; (f) `click_count` 1/2/3 from a real double and triple click, and in the test context (`simulate_mouse_down` with a hand-built event); (g) 120 `cx.notify()` per second with 60 rows. Also `index_for_position` called on a layout from a row that was never painted (confirm the panic and that it is avoided by the registry).
@@ -36,7 +36,7 @@ Work happens on integration branches; a unit reaches `main` only after the check
   - Tests: none (research).
   - Done when: `research-bundle.md` answers unknowns (1) and (6), or states they cannot be read from the bundle (then 0.3-0.6 decide).
 
-- [ ] 0.3 [live] Read-only history scan for fragment quotes (unknown (5), (3))
+- [x] 0.3 [live] Read-only history scan for fragment quotes (unknown (5), (3))
   - Owns: new `research-wire.md`.
   - Depends on: a free live slot (rule 5). Reads only, no user.
   - Do: in the VM, per `docs/vm.md`, with `BT_LOG=yandex_proto::xiva=trace`: `bt-probe chats`, then `bt-probe history <chat>` over every chat to its start (as MP 0.1 did). A throwaway script in the VM (not committed) counts, over all replies, how many have a `Quote` equal to the beginning of the original (≤200 chars), a different substring (fragment), a non-substring, a quote above 200 characters, a quote with `\n`; and prints the **shapes only** of up to five fragment replies (every key of `ForwardedMessageStyles[0]`, of `Plain`, lengths; no names, no message text). Names, guids and text stay in the VM.
@@ -50,7 +50,7 @@ Work happens on integration branches; a unit reaches `main` only after the check
   - Tests: none (research).
   - Done when: unknowns (1), (3), (4), (6) are answered from observed shapes.
 
-- [ ] 0.5 `bt-probe send-reply`: a guarded send with a custom quote
+- [x] 0.5 `bt-probe send-reply`: a guarded send with a custom quote
   - Owns: `crates/yandex-proto/src/bin/bt-probe.rs`, `crates/yandex-proto/tests/probe_write_guard.rs`, `crates/yandex-proto/src/write.rs` (the encoder cuts every quote to `QUOTE_MAX_CHARS` = 200 in `quote()`/`add_reply`, so without this file the probe would measure the client's cut, not the server's limit). TS-probe merges before 2.3, which owns `write.rs` after it.
   - Depends on: nothing (the allow-listed send path and `ReplyRef` exist).
   - Do: `send-reply <chat> <text> --reply <micros> [--quote <text>]`: a text reply to message `<micros>` of `<chat>`; the quote is `--quote` or, without it, the whole original as the app does today. **Refused with exit code 2 unless `BT_WRITE_ONLY_CHAT` is set and equals `<chat>`** (the same `chat_write_guard` as `send-self` uses for its resolved chat; the chat is a required argument, never defaulted, and `create-*` rules are untouched). **Uncut quote path:** `write.rs` gets one explicit entry point that encodes a reply with the quote **not** cut (for example the frame builder taking the character limit as a parameter, `None` = no cut), used **only** by `send-reply --quote`; `ReplyRef`, every existing literal of it and the app's send and edit path stay byte-identical (the app keeps the 200 cut), so `yandex_backend.rs` and the later tasks need no change. `USAGE` and the module docs say it is a write guarded by `BT_WRITE_ONLY_CHAT`, that `--quote` is sent verbatim and may exceed 200 characters, and that only the private chat of the live check is meant.
@@ -73,56 +73,56 @@ Work happens on integration branches; a unit reaches `main` only after the check
 
 ## 1. Text selection (unit TS-A)
 
-- [ ] 1.1 Selection model (D1, D7)
+- [x] 1.1 Selection model (D1, D7)
   - Owns: new `crates/desktop/src/selection.rs`; `crates/desktop/src/main.rs` (the `mod selection;` line only).
   - Depends on: nothing.
   - Do: `selectable_text`, `Pos`, `Unit`, `TextSelection` (with the endpoint text snapshot `source`, D1) with `range_in`, `single`, `is_empty`, `validate`, `word_at`, `paragraph_at`, `select_all`, and `extract_text(messages, &TextSelection, header) -> String` (the D7 format). Offsets are bytes on grapheme boundaries (`unicode-segmentation`, already a dependency); `Pos` order is `(message index, offset)`. `validate` compares the endpoint's current text with the snapshot, not only the offsets. No gpui types.
   - Tests: word and paragraph at the start, middle, end, on a space, on punctuation, in Cyrillic, with an emoji and a combining mark, in an empty text; `range_in` for the first, middle, last and outside messages, for an anchor after the focus and equal ends; `single`; `validate` drops the selection when an endpoint's message is gone, when its text shrank, **and when it was edited to a text of the same length** (`hello world` selected at 6..11, edited to `hello there`: offsets in range, snapshot differs, so dropped), and keeps one whose message only moved or whose other messages changed; `extract_text` inside one message (bare), across three with a voice message between (skipped), a header per message, a blank line between, the ends cut at the offsets; `select_all` over a chat with only non-text messages is `None`.
   - Done when: these tests exist.
 
-- [ ] 1.2 Date and time label for the copy header (D7)
+- [x] 1.2 Date and time label for the copy header (D7)
   - Owns: `crates/desktop/src/format.rs`.
   - Depends on: nothing.
   - Do: `date_time(ts, clock) -> String` as `ДД.ММ.ГГГГ ЧЧ:ММ` in the app's clock (the helper the timeline's time uses decides the zone); `copy_header(author, ts, clock)` = `{author}, {date_time}`, «Неизвестный» without an author.
   - Tests: a fixed `ts` and clock; midnight and year boundaries; no author.
   - Done when: these tests exist.
 
-- [ ] 1.3 Selectable text in the timeline (D3)
-  - Owns: `crates/desktop/src/timeline.rs`, `crates/desktop/src/theme.rs`.
+- [x] 1.3 Selectable text in the timeline (D3)
+  - Owns: `crates/desktop/src/timeline.rs`, `crates/desktop/src/theme.rs`, new `crates/desktop/src/text_lines.rs` (the pure model of a shaped text: caret stops, glyph under a point, highlight rectangles).
   - Depends on: 1.1, 0.1.
-  - Do: replace `text_block` (body and captions of image and gallery) by `selectable_text`: `StyledText` with `with_highlights` from `range_in`, selector `msg-{ts}-text`, `CursorStyle::IBeam`; `TextLayouts` registry and `picking: Entity<PickState>` in `RowContext`; mouse down (Left) computes the caret from the layout (`Ok`/`Err` both, grapheme-snapped, never on an unmeasured layout) and calls `Desktop::text_down(chat, ts, offset, click_count, shift)`; the quote, author, time, chips and cards stay unselectable; a theme constant `SELECTION` for the highlight. The text div's width rules and the line height stay unchanged (the highlight changes no height).
+  - Do: replace `text_block` (body and captions of image and gallery) by `selectable_text`: an unchanged `StyledText` with the selection painted as rectangles behind it by a zero-size `canvas` (not `with_highlights`, see design D3), selector `msg-{ts}-text`, `CursorStyle::IBeam`; `TextLayouts` registry (`texts` and `rows`) and `picking: Entity<PickState>` in `RowContext`; mouse down (Left) computes the caret from the layout (`Ok`/`Err` both, grapheme-snapped, never on an unmeasured layout) for a click and the glyph under the pointer for a double or triple click, and calls `Desktop::text_down(chat, ts, offset, click_count, shift)`; the quote, author, time, chips and cards stay unselectable; a theme constant `SELECTION` for the highlight. The text div's width rules and the line height stay unchanged (the highlight changes no height).
   - Tests: in 1.8 (the timeline is exercised through the window test harness).
   - Done when: the code is in place and the existing timeline tests pass.
 
-- [ ] 1.4 The selection state machine (D2, D4, D5)
+- [x] 1.4 The selection state machine (D2, D4, D5)
   - Owns: new `crates/desktop/src/desktop/selecting.rs`.
   - Depends on: 1.1, 1.2.
   - Do: `PickState { text: Option<TextSelection>, drag: Option<Drag> }`; pure transitions over `&[Message]`: `down(ts, offset, clicks, shift)` (1 caret/clear, shift extends, 2 word, 3+ paragraph), `drag_to(pos)` extending by the click's unit, `drag_end`, `clear`, `validate`, `select_all`; the caret mapping `caret_at(point, registry) -> Option<Pos>` (D5: over a text, beside a bubble to the nearest row, above/below the painted rows); the autoscroll speed function (distance outside the viewport to pixels per tick, capped, 0 inside); `Desktop` methods `text_down`, `drag_to`, `drag_end`, `copy_selection(cx)` (writes `extract_text` to the clipboard, no-op when empty), `select_all_text(cx)`, `clear_selection(cx)`; focus handed to the root handle on `text_down`.
   - Tests: all transitions with synthetic messages (click, shift-click extends and keeps the anchor, double and triple click units, drag by word, drag backwards, drag across messages, `clear`, `validate` after a delete, a shortening edit and a same-length edit, the snapshot taken at each endpoint); `caret_at` over a layout stub (inside, beside, above the first, below the last, between two rows); the speed function (inside 0, increasing, capped); `copy_selection` with an empty selection writes nothing.
   - Done when: these tests exist.
 
-- [ ] 1.5 Wiring in `Desktop` (D2-D5, D8)
+- [x] 1.5 Wiring in `Desktop` (D2-D5, D8)
   - Owns: `crates/desktop/src/desktop.rs`.
   - Depends on: 1.3, 1.4.
-  - Do: `mod selecting;`, the `PickState` entity, `RowContext` fields; a `canvas` before the list that clears the registry, a `canvas` after it that, while a drag is active, registers the window-level mouse move and up handlers and runs the autoscroll task with `ListState::scroll_by`; actions `CopySelection` and `SelectAllText` and their handlers on the root div; `validate` each render; the selection is cleared on chat switch, sign-out, account switch and when an overlay (viewer, dialog) opens. Rows that take no part keep the existing `on_children_prepainted` bounds; this task never drains `RowBounds`.
+  - Do: `mod selecting;`, the `PickState` entity, `RowContext` fields; a `canvas` before the list that clears the registry (texts and row bounds), a `canvas` after it that registers the window-level mouse move and up handlers **on every frame** (permanent; the handlers check `drag` inside) and sets the I-beam while a drag is on; the autoscroll task (16 ms timer, a fixed step per tick, see design D5) scrolls through `max_offset_for_scrollbar`/`set_offset_from_scrollbar`, not `ListState::scroll_by`, which does not move a list pinned to its end; actions `CopySelection` and `SelectAllText` and their handlers on the root div; `validate` each render; the selection is cleared on chat switch, sign-out, account switch and when an overlay (viewer, dialog) opens. Rows that take no part keep the existing `on_children_prepainted` bounds; this task never drains `RowBounds`.
   - Tests: in 1.8.
   - Done when: the code is in place and the workspace builds on the integrated tree.
 
-- [ ] 1.6 Key bindings (D4)
+- [x] 1.6 Key bindings (D4)
   - Owns: `crates/desktop/src/main.rs`.
   - Depends on: 1.1, 1.5.
   - Do: `KeyBinding::new("secondary-c", CopySelection, Some("BlazingTelesram"))` and `"secondary-a"` with `SelectAllText` (`secondary` = Cmd on macOS, Ctrl on Linux and Windows, D4; the `TextInput` bindings are untouched).
   - Tests: in 1.8 (dispatch the actions with the composer focused and unfocused).
   - Done when: the bindings are registered next to the existing ones.
 
-- [ ] 1.7 Escape order, menu copy, right-click rule (D4, D6, D8)
+- [x] 1.7 Escape order, menu copy, right-click rule (D4, D6, D8)
   - Owns: `crates/desktop/src/desktop/composer.rs`.
   - Depends on: 1.5.
-  - Do: `dismiss` clears the text selection after the message menu and before the info panel and reply/edit cancel; `menu_actions` takes the selection: `Copy` reads «Скопировать выделенное» and copies `extract_text` when the selection touches the message; `open_menu` keeps the selection when it touches the clicked message and clears it otherwise; `start_edit` clears it. «Цитировать» and «Выбрать» are added by TS-Q and TS-M.
+  - Do: `dismiss` clears the text selection after the message menu and before the info panel and reply/edit cancel; `MenuAction::label(picked)` makes `Copy` read «Скопировать выделенное» when the live selection reaches the message (`selection_touches`: validity and a non-empty range in this message, no text built), and choosing it copies `extract_text` (`selection_copy`, built only then); `menu_actions(m)` keeps its signature, TS-Q gives it the selection when it adds `Quote` (design D6); `open_menu` keeps the selection when it touches the clicked message and clears it otherwise; `start_edit` clears it. «Цитировать» and «Выбрать» are added by TS-Q and TS-M.
   - Tests: Escape order (selection before info panel before reply cancel); the menu label and clipboard for a selection inside the message, across messages (the whole selection), and for a message outside it (the selection is cleared and the label is «Скопировать текст»); the existing menu tests pass unchanged.
   - Done when: these tests exist.
 
-- [ ] 1.8 Tests for the unit
+- [x] 1.8 Tests for the unit
   - Owns: `crates/desktop/src/tests.rs`.
   - Depends on: 1.3-1.7.
   - Do: a section `// ---- text selection (TS 1.8) ----`; build `MouseDownEvent { click_count }` by hand where `simulate_mouse_down` cannot set it (0.1 (f)).
@@ -181,51 +181,53 @@ Work happens on integration branches; a unit reaches `main` only after the check
   - Done when: these tests exist and pass.
 
 
-## 3. Message selection (unit TS-M; starts after TS-Q is on `main`)
+## 3. Message selection (unit TS-M; starts after TS-A is on `main`)
 
-- [ ] 3.1 `Pick` and the message set (D1, D11)
+Order swap, the main session's decision: TS-M runs before TS-Q because the quote research (0.7) stalls on `bt-probe.rs`; "Merge units" allows it (no task of TS-M reads a TS-Q result), and TS-Q then rebases onto TS-M.
+
+- [x] 3.1 `Pick` and the message set (D1, D11)
   - Owns: `crates/desktop/src/selection.rs`.
   - Depends on: TS-A merged.
   - Do: `MessageSet` (toggle, range from the last toggled, select all eligible, `eligible(&Message)`: sent and not deleted, `all_deletable(&[&Message])`: own and sent), `Pick` (None, Text, Messages), `extract_messages` (D7 for sets).
   - Tests: toggle on and off, range over a gap of ineligible messages, range in either direction, select all skipping pending and deleted, `all_deletable` with one foreign message, `extract_messages` for one message (bare), two (headers), a voice (skipped) and a file (its name).
   - Done when: these tests exist.
 
-- [ ] 3.2 Count label (D11)
+- [x] 3.2 Count label (D11)
   - Owns: `crates/desktop/src/format.rs`.
   - Depends on: nothing.
   - Do: `messages_count(n)` for «Удалить N сообщений?» with the Russian plural (1 сообщение, 2-4 сообщения, 5-20 сообщений, 21 сообщение, 111-114 сообщений).
   - Tests: those numbers.
   - Done when: these tests exist.
 
-- [ ] 3.3 Mode state and the bar (D11)
+- [x] 3.3 Mode state and the bar (D11)
   - Owns: `crates/desktop/src/desktop/selecting.rs`.
   - Depends on: 3.1, 3.2.
   - Do: `PickState` holds `Pick`; transitions `enter(ts)`, `toggle(ts, shift)`, `select_all`, `leave`, last-one-off leaves; entering clears the text selection and the drag; `Desktop` methods `enter_mode`, `toggle_message`, `copy_marked` (leaves the mode on), `request_delete_marked`; `selection_bar()` with selectors `selection-bar`, `selection-count`, `selection-copy`, `selection-delete`, `selection-cancel`, the disabled states of D11, no forward button.
   - Tests: transitions; entering clears a text selection; `copy_marked` text; `request_delete_marked` refuses when a foreign message is marked; the bar's enabled flags for the mixed and the all-own sets.
   - Done when: these tests exist.
 
-- [ ] 3.4 Rows in the mode (D11)
+- [x] 3.4 Rows in the mode (D11)
   - Owns: `crates/desktop/src/timeline.rs`, `crates/desktop/src/theme.rs`.
   - Depends on: 3.1.
   - Do: while the mode is on: a 28 px gutter with ○ / ✓ (text glyphs), a row tint, a transparent full-row layer that turns every left click into `toggle_message(ts, shift)` and starts no text drag; a primary-modifier click (`event.modifiers.secondary()`: Cmd on macOS, Ctrl on Linux and Windows) on an eligible bubble outside the mode calls `enter_mode`; selectors `msg-{ts}-check`, `msg-{ts}-marked`; new theme colours for the check and the tint; no change to a row's height or to rows outside the mode.
   - Tests: in 3.7.
   - Done when: the code is in place and existing timeline tests pass.
 
-- [ ] 3.5 Wiring and the delete state (D11)
+- [x] 3.5 Wiring and the delete state (D11)
   - Owns: `crates/desktop/src/desktop.rs`.
   - Depends on: 3.3, 3.4.
   - Do: `RowContext` gets the mode view; `SelectAllText` in the mode selects all eligible; the mode is left on chat switch; `delete_pending` becomes `Vec<(ChatId, MessageTs)>` (one entry for the single delete); the delete dialog text uses `messages_count`; the existing single-delete path stays the one-element case.
   - Tests: in 3.7.
   - Done when: the workspace builds on the integrated tree.
 
-- [ ] 3.6 Menu entry, composer swap, batch delete (D6, D11)
+- [x] 3.6 Menu entry, composer swap, batch delete (D6, D11)
   - Owns: `crates/desktop/src/desktop/composer.rs`.
   - Depends on: 3.3, 3.5.
   - Do: `MenuAction::Select` («Выбрать», selector `menu-select`, after `Copy`, offered for a sent, non-deleted message); `composer_view` returns the bar while the mode is on (the input and its draft untouched); `dismiss` leaves the mode after the message menu and before the text selection and info panel; a right click does nothing in the mode; `confirm_delete` sends one `Command::Delete` per entry through `Store::delete_message` in timeline order, closes the mode, reports failures through the existing deletion error path; the dialog is not opened for a set that is not all deletable.
   - Tests: «Выбрать» offered for sent, not for pending, failed and deleted; choosing it enters the mode with that message; the composer's draft is intact after the mode; Escape leaves the mode before closing the info panel; confirming deletion of three sends three deletes in order; one refused delete leaves that message and deletes the others; cancel keeps the marks.
   - Done when: these tests exist.
 
-- [ ] 3.7 Tests for the unit
+- [x] 3.7 Tests for the unit
   - Owns: `crates/desktop/src/tests.rs`.
   - Depends on: 3.3-3.6.
   - Do: a section `// ---- message selection (TS 3.7) ----`.

@@ -7,11 +7,16 @@
 //! request, never its query. `reactors` lists who reacted to one message (a read, covered by no
 //! write guard). `create-private` and `create-chat` are the commands that change the
 //! account outside the self chat, and they send nothing without `--confirm-create`.
-//! Every command that sends a write (`send-self`, `edit-self`, `delete-self`, `react-self`,
-//! `typing-self`, `seen`, `typing`, `create-private`, `create-chat`) obeys `BT_WRITE_ONLY_CHAT` like
-//! the desktop app: set, it limits writes to the chat it names, and it refuses every creation.
+//! Every command that sends a write (`send-self`, `send-reply`, `edit-self`, `delete-self`,
+//! `react-self`, `typing-self`, `seen`, `typing`, `create-private`, `create-chat`) obeys
+//! `BT_WRITE_ONLY_CHAT` like the desktop app: set, it limits writes to the chat it names, and it
+//! refuses every creation. `send-reply` is stricter: it refuses unless the variable is set and
+//! names its `<chat>`, and its `--quote` goes out verbatim, uncut, so it can exceed the 200
+//! characters the app sends; it exists for the live check of the quote limit, and only the private
+//! chat of that check is meant.
 //! Command output goes to stdout; diagnostics go through `tracing` to stderr (filter: `BT_LOG`).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, IsTerminal, Write};
 use std::path::Path;
@@ -31,14 +36,15 @@ use yandex_proto::runtime::RuntimeDir;
 use yandex_proto::search::SearchSet;
 use yandex_proto::session::Session;
 use yandex_proto::wire::{
-    Relation, WireBody, WireChat, WireFile, WireMessage, without_refusal_reason,
+    Relation, WireBody, WireChat, WireFile, WireMessage, check_status, without_refusal_reason,
 };
 use yandex_proto::write::{Committed, ReactionChange, ReplyRef, WriteRequest};
-use yandex_proto::xiva::{XivaEvent, XivaEvents};
+use yandex_proto::xiva::{XivaEvent, XivaEvents, without_overload_details};
 use yandex_proto::{Client, ClientConfig, MAX_CHAT_TITLE, ManageError, ProtoError};
 
-const USAGE: &str = "usage: bt-probe me | chats | history <chat> [--before <micros>] | listen [--watch <chat>]
+const USAGE: &str = "usage: bt-probe me | chats [--keys] | history <chat> [--before <micros>] | listen [--watch <chat>]
        bt-probe send-self <text> [--payload <id>] [--reply <micros>] [--chat <self chat>]
+       bt-probe send-reply <chat> <text> --reply <micros> [--quote <text>]
        bt-probe edit-self <micros> <text> [--reply <micros>] [--important] [--chat <self chat>]
        bt-probe delete-self <micros> [--chat <self chat>]
        bt-probe react-self <micros> <code|remove> [--chat <self chat>]
@@ -47,10 +53,12 @@ const USAGE: &str = "usage: bt-probe me | chats | history <chat> [--before <micr
        bt-probe search <query> [--entities messages,users,chats] [--limit <n>]
        bt-probe whoami | members <chat>
        bt-probe reactors <chat> <micros> [--before <micros>] [--limit <n>]
+       bt-probe user-keys <guid> | --partner <private chat id> [--whoami] [--unknown]
        bt-probe create-private <guid> --confirm-create
        bt-probe create-chat <title> <guid>... --confirm-create
 the *-self commands refuse any chat but the account's own self chat
 BT_WRITE_ONLY_CHAT limits every write command to the chat it names: a write to another chat, a set but empty value, and create-private / create-chat (a new chat is never the named one) are refused with exit code 2 before any connection or request
+send-reply sends a text reply to the message <micros> of <chat> and is a write guarded by BT_WRITE_ONLY_CHAT: it is refused with exit code 2 unless the variable is set and equals <chat> (the chat is required and never defaulted). The quote is --quote or, without it, the whole original as the app sends it (cut to 200 characters); --quote is sent verbatim, may exceed 200 characters and need not be a substring of the original, so only the private chat of the live check is meant for it
 download takes the file, voice message or the N-th (from 1) image of the message with that timestamp, saves it
 into <dir> (default: the current directory) and refuses to overwrite an existing file
 download --url is the playback research request: it asks for one URL variant (original: file_shortterm/{id}?attach=true, plain: file_shortterm/{id}), needs --to <dir> that already exists with mode 0700 (the sample directory: the bytes are message content, nothing else is saved under a name that shows them) and prints only status, landed host, content-type, content-length, accept-ranges, whether content-disposition is present, bytes received and sha256; a non-2xx answer reads no body, prints the same lines and exits 1
@@ -59,7 +67,9 @@ search is read-only: per entity it prints total/limit/page/pages and the raw ite
 react-self puts the reaction <code> (a positive integer, the web client's reaction type) on the self-chat message with that timestamp, or takes the account's reaction away with `remove`; it sends one write push and prints the same status line as the other *-self commands. history lists a row's reactions after its text: code x count, the version, the recent reactors (user:code)
 whoami, members and reactors are read-only and print the parsed reply (`{:#?}`) on stdout (guids and display names; the header line goes to stderr). members asks get_chat_members for the first page of 50 users and answers group chats only
 reactors is read-only (a socket list_reactions, so BT_WRITE_ONLY_CHAT does not apply): it prints one page of the users who reacted to the message with that timestamp in <chat>, in server order; --before <micros> asks for the page older than that cursor, --limit <n> (at least 1, default 30) sets the page size. It always sends Mode 0; there is no --mode
-chats prints `pinned=<micros>` after the unread count of a chat that has a pinned message (the message's timestamp); a chat without a pin prints nothing extra
+chats prints `muted` (after the unread count, before `pinned=`) for a muted chat and nothing for the others; it prints `pinned=<micros>` after that for a chat that has a pinned message (the message's timestamp); a chat without a pin prints nothing extra
+chats --keys prints, instead of the list, `entries=<n>` and then one `name<TAB>count<TAB>type=n,...` line per sorted top-level key of the raw chat entries, and the same under `ChatInfo entries=<n>` and `PrivateChatInfo entries=<n>` for the keys of those objects (count = entries that carry the key, type = the JSON value type); key names, counts and value types only, never a value, title or id, and no connection banner (stdout is only the report)
+user-keys is read-only (get_users_data over the registry and, with --whoami, a socket whoami; BT_WRITE_ONLY_CHAT does not apply) and prints shapes, never values: for the user <guid>, or for the partner named by a private chat id `<partner>_<own>` (--partner, so no guid is typed or printed; the own part must be the signed-in account), `get_users_data users=<n>`, then one `path<TAB>kinds` line per key path of the user records (kinds: string, number, bool, object, array[n], null; the elements of an array are merged under `path[]`, e.g. `contacts[].type`), the line `contacts[].type words: ...` (the only values printed: the type words of the contacts, sorted; a word that is not 1 to 32 characters of a-z, 0-9, _ or - prints as <other>), then `get_users_data envelope` and the key paths of the reply around the records. --whoami asks the socket whoami for that guid and prints `whoami`, `UserInfo.Guid == asked: true|false` and the key paths of the reply; a refusal prints `whoami refused: ...` and the run goes on. --unknown asks get_users_data for a random UUID (it needs no guid) and prints `unknown users=<n>` and the envelope paths in the same form; a refusal prints `unknown refused: ...`
 edit-self rewrites the whole message: --important adds `IsImportant: true` to it (off by default, so the default frame is the plain edit's) for a message that is marked important, to check whether an edit without the flag clears it; it never marks a message by itself
 create-private opens (creating it when missing) the private chat with the user <guid> on the real account, once and never retried; without --confirm-create it prints the target and exits with code 2 without any request. Exit codes: 0 created, 1 not sent or rejected (nothing was created), 3 outcome unknown (the chat may exist: check the web client before repeating)
 create-chat creates a group chat named <title> with the listed participants (guids, not your own) on the real account, once and never retried; the payload is the web client's own (description empty, not a channel, is_public true), not yet confirmed against the server. Without --confirm-create it prints the title and participants it would send and exits with code 2 without any request; the title must be non-blank and at most 250 characters, every guid distinct. Same exit codes as create-private; a created group whose reply lists participants the server could not add still exits 0 and names them";
@@ -90,7 +100,10 @@ fn main() -> ExitCode {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args.as_slice() {
         ["me"] => block_on(me()),
-        ["chats"] => block_on(chats()),
+        ["chats", flags @ ..] => match chats_mode(flags) {
+            Some(mode) => block_on(chats(mode)),
+            None => return usage(),
+        },
         ["history", chat] => block_on(history(chat, None)),
         ["history", chat, "--before", before] => match before.parse() {
             Ok(before) => block_on(history(chat, Some(before))),
@@ -100,6 +113,10 @@ fn main() -> ExitCode {
         ["listen", "--watch", chat] => block_on(listen(Some(chat))),
         ["send-self", text, flags @ ..] => match send_flags(flags) {
             Some(flags) => block_on(send_self(text, flags)),
+            None => return usage(),
+        },
+        ["send-reply", chat, text, flags @ ..] => match reply_args(flags) {
+            Some(flags) => block_on(send_reply(chat, text, flags)),
             None => return usage(),
         },
         ["edit-self", ts, text, flags @ ..] => match (ts.parse(), edit_flags(flags)) {
@@ -154,6 +171,10 @@ fn main() -> ExitCode {
             None => return usage(),
         },
         ["whoami"] => block_on(whoami()),
+        ["user-keys", rest @ ..] => match user_keys_args(rest) {
+            Some(args) => block_on(user_keys(args)),
+            None => return usage(),
+        },
         ["members", chat] => block_on(members(chat)),
         ["reactors", rest @ ..] => match reactors_args(rest) {
             Some(args) => block_on(reactors(args)),
@@ -198,14 +219,19 @@ fn block_on(future: impl Future<Output = Result<(), Failure>>) -> Result<(), Fai
 }
 
 /// A failure as `main` logs it and the commands print it. A refused status keeps its code and
-/// name but not the server's reason (`ErrorInfo.Message`); the raw reply is at
-/// `BT_LOG=yandex_proto::xiva=trace` for a developer who wants it.
+/// name but not the server's reason (`ErrorInfo.Message`), and an overload keeps its class but
+/// not the server's `Details`; the raw reply is at `BT_LOG=yandex_proto::xiva=trace` for a
+/// developer who wants it.
 fn fail(e: ProtoError) -> Failure {
     match e {
-        ProtoError::SessionExpired => (1, "session expired: sign in again via ./run.sh".to_owned()),
+        ProtoError::SessionExpired => (1, "session expired: sign in again in the app".to_owned()),
         ProtoError::Protocol(text) => (
             1,
             ProtoError::Protocol(without_refusal_reason(&text).into()).to_string(),
+        ),
+        ProtoError::Network(text) => (
+            1,
+            ProtoError::Network(without_overload_details(&text).into()).to_string(),
         ),
         other => (1, other.to_string()),
     }
@@ -215,12 +241,7 @@ fn load_session() -> Result<Session, Failure> {
     let dir = RuntimeDir::from_env().map_err(|e| (2, e.to_string()))?;
     Session::load(&dir)
         .map_err(|e| (1, e.to_string()))?
-        .ok_or_else(|| {
-            (
-                1,
-                "no stored session: sign in first via ./run.sh".to_owned(),
-            )
-        })
+        .ok_or_else(|| (1, "no stored session: sign in first in the app".to_owned()))
 }
 
 /// The account's chat with itself: `<guid>_<guid>`.
@@ -280,6 +301,29 @@ fn send_flags<'a>(mut flags: &[&'a str]) -> Option<SendFlags<'a>> {
         flags = rest;
     }
     flags.is_empty().then_some(parsed)
+}
+
+/// The flags of `send-reply`: the message to reply to (required) and a quote sent verbatim.
+#[derive(Debug, PartialEq, Eq)]
+struct ReplyArgs<'a> {
+    reply: i64,
+    quote: Option<&'a str>,
+}
+
+fn reply_args<'a>(mut flags: &[&'a str]) -> Option<ReplyArgs<'a>> {
+    let (mut reply, mut quote) = (None, None);
+    while let [name, value, rest @ ..] = flags {
+        match *name {
+            "--reply" if reply.is_none() => reply = Some(value.parse().ok()?),
+            "--quote" if quote.is_none() => quote = Some(*value),
+            _ => return None,
+        }
+        flags = rest;
+    }
+    match (flags.is_empty(), reply) {
+        (true, Some(reply)) => Some(ReplyArgs { reply, quote }),
+        _ => None,
+    }
 }
 
 /// The flags of `edit-self`: those of a send minus the payload id, and `--important`. Without
@@ -347,6 +391,41 @@ async fn send_self(text: &str, flags: SendFlags<'_>) -> Result<(), Failure> {
         payload_id,
         text: text.to_owned(),
         reply,
+    };
+    print_committed(&client.push(request).await.map_err(fail)?);
+    Ok(())
+}
+
+/// A reply in `chat`, a write that only goes out when `BT_WRITE_ONLY_CHAT` names exactly `chat`.
+/// Without `--quote` the quote is the whole original, cut like the app cuts it; with it the quote
+/// is encoded as given, through the one uncut entry point of `write.rs`.
+async fn send_reply(chat: &str, text: &str, flags: ReplyArgs<'_>) -> Result<(), Failure> {
+    let allowed = write_only()?;
+    reply_guard(allowed.as_deref(), chat).map_err(|e| (2, e))?;
+    let session = load_session()?;
+    let (client, _events) = connect(&session, ClientConfig::production()).await?;
+    let payload_id = uuid::Uuid::new_v4().to_string();
+    println!("payload: {payload_id}");
+    let (chat, text) = (chat.to_owned(), text.to_owned());
+    let request = match flags.quote {
+        None => WriteRequest::SendText {
+            chat: chat.clone(),
+            payload_id,
+            text,
+            reply: Some(reply_ref(&client, &chat, flags.reply).await?),
+        },
+        Some(quote) => {
+            find_message(&client, &chat, flags.reply).await?;
+            WriteRequest::SendTextUncutQuote {
+                chat,
+                payload_id,
+                text,
+                reply: ReplyRef {
+                    timestamp: flags.reply,
+                    quote: quote.to_owned(),
+                },
+            }
+        }
     };
     print_committed(&client.push(request).await.map_err(fail)?);
     Ok(())
@@ -506,6 +585,17 @@ fn chat_write_guard(allowed: Option<&str>, chat: &str) -> Result<(), String> {
     }
 }
 
+/// `send-reply` writes only when a limit is set and names its chat: unlike the other writes, an
+/// unset `BT_WRITE_ONLY_CHAT` does not lift the guard.
+fn reply_guard(allowed: Option<&str>, chat: &str) -> Result<(), String> {
+    match allowed {
+        None => Err(format!(
+            "refusing a write to {chat}: send-reply needs {WRITE_ONLY_VAR} set to that chat, and it is not set; nothing was sent"
+        )),
+        allowed => chat_write_guard(allowed, chat),
+    }
+}
+
 /// Creating a chat writes outside any one chat and a new chat cannot be the named one, so any
 /// limit refuses it, whatever the target.
 fn creation_guard(allowed: Option<&str>) -> Result<(), Failure> {
@@ -563,12 +653,146 @@ async fn connect_silent(
     Ok((client, events, subscription_id))
 }
 
-async fn chats() -> Result<(), Failure> {
-    let (client, _events) = connect(&load_session()?, ClientConfig::production()).await?;
-    for chat in client.chat_list().await.map_err(fail)? {
-        println!("{}", chat_line(&chat));
+async fn chats(mode: ChatsMode) -> Result<(), Failure> {
+    let (client, _events, subscription_id) =
+        connect_silent(&load_session()?, ClientConfig::production()).await?;
+    if mode.announces_connection() {
+        println!("connected, subscription-id: {subscription_id}");
+    }
+    let list = client.chat_list().await.map_err(fail)?;
+    match mode {
+        ChatsMode::List => {
+            for chat in &list {
+                println!("{}", chat_line(chat));
+            }
+        }
+        ChatsMode::Keys => {
+            for line in key_report(&key_counts(&list)) {
+                println!("{line}");
+            }
+        }
     }
     Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ChatsMode {
+    List,
+    Keys,
+}
+
+impl ChatsMode {
+    /// The list keeps the `connect` banner like the other commands; the key report is names and
+    /// counts only, so nothing else (a subscription id included) reaches stdout.
+    fn announces_connection(&self) -> bool {
+        matches!(self, ChatsMode::List)
+    }
+}
+
+/// The arguments after `chats`: none (the list) or the single flag `--keys`.
+fn chats_mode(flags: &[&str]) -> Option<ChatsMode> {
+    match flags {
+        [] => Some(ChatsMode::List),
+        ["--keys"] => Some(ChatsMode::Keys),
+        _ => None,
+    }
+}
+
+/// How many entries carry one key, and how many of them per JSON value type (`null`, `bool`,
+/// `number`, `string`, `array`, `object`). The values themselves are never kept.
+#[derive(Debug, Default)]
+struct KeyCount {
+    total: usize,
+    types: BTreeMap<&'static str, usize>,
+}
+
+/// The key counts of the objects found at one level.
+#[derive(Debug, Default)]
+struct LevelCounts {
+    entries: usize,
+    keys: BTreeMap<String, KeyCount>,
+}
+
+impl LevelCounts {
+    fn add(&mut self, object: &serde_json::Map<String, serde_json::Value>) {
+        self.entries += 1;
+        for (name, value) in object {
+            let count = self.keys.entry(name.clone()).or_default();
+            count.total += 1;
+            *count.types.entry(json_type(value)).or_default() += 1;
+        }
+    }
+}
+
+/// Key-name counts over the raw chat entries: the top level (`entries` counts every entry, `top`
+/// the keys of those that are objects) and the objects under `ChatInfo` and `PrivateChatInfo`
+/// (only entries that carry an object there).
+#[derive(Debug, Default)]
+struct ChatKeyCounts {
+    entries: usize,
+    top: LevelCounts,
+    chat_info: LevelCounts,
+    private_info: LevelCounts,
+}
+
+fn json_type(value: &serde_json::Value) -> &'static str {
+    use serde_json::Value;
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "bool",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+/// Counts the keys of `WireChat.raw` (the entry without `Messages`). An entry that is not an
+/// object counts as an entry with no keys.
+fn key_counts(chats: &[WireChat]) -> ChatKeyCounts {
+    let mut counts = ChatKeyCounts::default();
+    for chat in chats {
+        counts.entries += 1;
+        let Some(object) = chat.raw.as_object() else {
+            continue;
+        };
+        counts.top.add(object);
+        if let Some(info) = object
+            .get("ChatInfo")
+            .and_then(serde_json::Value::as_object)
+        {
+            counts.chat_info.add(info);
+        }
+        if let Some(info) = object
+            .get("PrivateChatInfo")
+            .and_then(serde_json::Value::as_object)
+        {
+            counts.private_info.add(info);
+        }
+    }
+    counts
+}
+
+fn key_lines(keys: &BTreeMap<String, KeyCount>) -> impl Iterator<Item = String> + '_ {
+    keys.iter().map(|(name, key)| {
+        let types: Vec<String> = key.types.iter().map(|(t, n)| format!("{t}={n}")).collect();
+        format!("{name}\t{}\t{}", key.total, types.join(","))
+    })
+}
+
+/// The `chats --keys` output: the entry count, then one `name<TAB>count<TAB>type=n,...` line per
+/// sorted key, for the top level and for the objects under `ChatInfo` and `PrivateChatInfo`.
+fn key_report(counts: &ChatKeyCounts) -> Vec<String> {
+    let mut lines = vec![format!("entries={}", counts.entries)];
+    lines.extend(key_lines(&counts.top.keys));
+    for (label, level) in [
+        ("ChatInfo", &counts.chat_info),
+        ("PrivateChatInfo", &counts.private_info),
+    ] {
+        lines.push(format!("{label} entries={}", level.entries));
+        lines.extend(key_lines(&level.keys));
+    }
+    lines
 }
 
 /// One `chats` row: id, kind, title, unread (with the muted flag and, for a chat that has one,
@@ -692,6 +916,290 @@ async fn search(query: &str, flags: SearchFlags) -> Result<(), Failure> {
 async fn whoami() -> Result<(), Failure> {
     let (client, _events) = connect(&load_session()?, ClientConfig::production()).await?;
     println!("{:#?}", client.whoami().await.map_err(fail)?);
+    Ok(())
+}
+
+/// Whom `user-keys` asks about.
+#[derive(Debug, PartialEq, Eq)]
+enum KeysSubject<'a> {
+    Guid(&'a str),
+    /// The two guids of a private chat id `<partner>_<own>`.
+    Partner {
+        partner: &'a str,
+        own: &'a str,
+    },
+}
+
+/// What `user-keys` asks for: a user, a random unknown guid, or both, and optionally the
+/// socket `whoami` for the user.
+#[derive(Debug, PartialEq, Eq)]
+struct UserKeys<'a> {
+    subject: Option<KeysSubject<'a>>,
+    whoami: bool,
+    unknown: bool,
+}
+
+/// The partner and own guid of a private chat id `<partner>_<own>`; `None` for anything else
+/// (no or several separators, an empty part, a `/` as in a group chat id, whitespace).
+fn private_chat_guids(chat: &str) -> Option<(&str, &str)> {
+    let plain = |guid: &str| {
+        !guid.is_empty() && !guid.contains(['_', '/']) && !guid.contains(char::is_whitespace)
+    };
+    let (partner, own) = chat.split_once('_')?;
+    (plain(partner) && plain(own)).then_some((partner, own))
+}
+
+/// The arguments after `user-keys`: a guid or `--partner <private chat id>` (not both), and
+/// `--whoami` (needs the user) and `--unknown`, each at most once, in any order. Nothing to
+/// ask, a blank or flag-looking guid, a malformed chat id or any other flag is a usage error.
+fn user_keys_args<'a>(args: &[&'a str]) -> Option<UserKeys<'a>> {
+    let mut parsed = UserKeys {
+        subject: None,
+        whoami: false,
+        unknown: false,
+    };
+    let mut args = args.iter().copied();
+    while let Some(arg) = args.next() {
+        match arg {
+            "--whoami" if !parsed.whoami => parsed.whoami = true,
+            "--unknown" if !parsed.unknown => parsed.unknown = true,
+            "--partner" if parsed.subject.is_none() => {
+                let (partner, own) = private_chat_guids(args.next()?)?;
+                parsed.subject = Some(KeysSubject::Partner { partner, own });
+            }
+            guid if parsed.subject.is_none()
+                && !guid.starts_with('-')
+                && !guid.trim().is_empty() =>
+            {
+                parsed.subject = Some(KeysSubject::Guid(guid));
+            }
+            _ => return None,
+        }
+    }
+    (parsed.subject.is_some() || (parsed.unknown && !parsed.whoami)).then_some(parsed)
+}
+
+/// The path whose string values are printed: the contact types are a closed vocabulary.
+const TYPE_WORDS_PATH: &str = "contacts[].type";
+const OTHER_WORD: &str = "<other>";
+
+/// The kind of a JSON value as `user-keys` prints it; an array carries its length.
+fn value_kind(value: &serde_json::Value) -> String {
+    use serde_json::Value;
+    match value {
+        Value::Array(items) => format!("array[{}]", items.len()),
+        other => json_type(other).to_owned(),
+    }
+}
+
+/// A contact type as printed: a short lowercase word, else `<other>`, so that a free-text value
+/// never reaches the output.
+fn type_word(word: &str) -> String {
+    let plain = (1..=32).contains(&word.len())
+        && word
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
+    let shown = if plain { word } else { OTHER_WORD };
+    shown.to_owned()
+}
+
+/// Key paths of JSON values with the kinds seen at each (array elements merged under `path[]`),
+/// and the `contacts[].type` words. Values are never stored, only their kind (and the words).
+#[derive(Debug, Default)]
+struct Shape {
+    kinds: BTreeMap<String, BTreeSet<String>>,
+    words: BTreeSet<String>,
+}
+
+impl Shape {
+    /// Records the kind of `value` at `path` without looking inside it.
+    fn note(&mut self, path: &str, value: &serde_json::Value) {
+        self.kinds
+            .entry(path.to_owned())
+            .or_default()
+            .insert(value_kind(value));
+    }
+
+    fn add(&mut self, path: &str, value: &serde_json::Value) {
+        use serde_json::Value;
+        self.note(path, value);
+        match value {
+            Value::Object(map) => {
+                for (key, child) in map {
+                    self.add(&format!("{path}.{key}"), child);
+                }
+            }
+            Value::Array(items) => {
+                let element = format!("{path}[]");
+                for item in items {
+                    self.add(&element, item);
+                }
+            }
+            Value::String(word) if path == TYPE_WORDS_PATH => {
+                self.words.insert(type_word(word));
+            }
+            _ => {}
+        }
+    }
+
+    /// Adds `value` as a root: an object contributes its keys, anything else `(root)`.
+    fn add_root(&mut self, value: &serde_json::Value) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, child) in map {
+                    self.add(key, child);
+                }
+            }
+            other => self.add("(root)", other),
+        }
+    }
+
+    /// One `path<TAB>kinds` line per path, sorted.
+    fn lines(&self) -> impl Iterator<Item = String> + '_ {
+        self.kinds.iter().map(|(path, kinds)| {
+            let kinds: Vec<&str> = kinds.iter().map(String::as_str).collect();
+            format!("{path}\t{}", kinds.join("|"))
+        })
+    }
+}
+
+/// The report of a `get_users_data` reply (`data` object `{users: [...]}`, or a bare array):
+/// `<label> users=<n>`, the key paths of the user records, the contact type words when the
+/// records carry `contacts[].type`, then `<label> envelope` and the key paths around the records.
+/// Only shapes, plus the type words.
+fn users_report(label: &str, data: &serde_json::Value) -> Vec<String> {
+    use serde_json::Value;
+    let mut envelope = Shape::default();
+    let users = match data {
+        Value::Array(users) => {
+            envelope.note("(root)", data);
+            Some(users)
+        }
+        Value::Object(map) => {
+            for (key, value) in map {
+                if key == "users" {
+                    envelope.note(key, value);
+                } else {
+                    envelope.add(key, value);
+                }
+            }
+            map.get("users").and_then(Value::as_array)
+        }
+        other => {
+            envelope.add("(root)", other);
+            None
+        }
+    };
+    let mut records = Shape::default();
+    for user in users.into_iter().flatten() {
+        records.add_root(user);
+    }
+    let count = users.map_or_else(|| "-".to_owned(), |users| users.len().to_string());
+    let mut lines = vec![format!("{label} users={count}")];
+    lines.extend(records.lines());
+    if records.kinds.contains_key(TYPE_WORDS_PATH) {
+        let words: Vec<&str> = records.words.iter().map(String::as_str).collect();
+        let words = if words.is_empty() {
+            "-".to_owned()
+        } else {
+            words.join(",")
+        };
+        lines.push(format!("{TYPE_WORDS_PATH} words: {words}"));
+    }
+    lines.push(format!("{label} envelope"));
+    lines.extend(envelope.lines());
+    lines
+}
+
+/// The report of a socket `whoami` reply for `asked`: `whoami`, whether `UserInfo.Guid` is the
+/// guid asked, and the key paths of the reply.
+fn whoami_report(reply: &serde_json::Value, asked: &str) -> Vec<String> {
+    let same = reply
+        .pointer("/UserInfo/Guid")
+        .and_then(serde_json::Value::as_str)
+        == Some(asked);
+    let mut shape = Shape::default();
+    shape.add_root(reply);
+    let mut lines = vec![
+        "whoami".to_owned(),
+        format!("UserInfo.Guid == asked: {same}"),
+    ];
+    lines.extend(shape.lines());
+    lines
+}
+
+/// Whether a protocol error is the server refusing the request: a refused status of a socket
+/// reply (`status 4 ENTITY_NOT_FOUND`) or the registry's error code (`get_users_data failed:
+/// <code>`). A mismatched `RequestId`, a transport error, a non-JSON body, a reply without
+/// `data` and a failed reply without an error code (the registry client then writes `unknown`)
+/// are broken exchanges, not answers.
+fn is_server_refusal(text: &str) -> bool {
+    let refused_status = text
+        .strip_prefix("status ")
+        .and_then(|rest| rest.split(' ').next())
+        .is_some_and(|status| status.parse::<i64>().is_ok());
+    let refused_code = text
+        .strip_prefix("get_users_data failed: ")
+        .is_some_and(|code| !code.is_empty() && code != "unknown");
+    refused_status || refused_code
+}
+
+/// A server refusal is an answer worth recording, so the run goes on with a line saying so;
+/// anything else (offline, expired session, a broken or unreadable reply) fails the run.
+fn refusal_line(label: &str, error: ProtoError) -> Result<String, Failure> {
+    if matches!(&error, ProtoError::Protocol(text) if is_server_refusal(text)) {
+        Ok(format!("{label} refused: {}", fail(error).1))
+    } else {
+        Err(fail(error))
+    }
+}
+
+/// Prints the shapes of the registry's user record (and the socket `whoami` for the same guid),
+/// and of the answer for a random unknown guid. Reads only; no guid and no value but the contact
+/// type words reaches stdout, stderr or the log.
+async fn user_keys(args: UserKeys<'_>) -> Result<(), Failure> {
+    let session = load_session()?;
+    let asked = match args.subject {
+        None => None,
+        Some(KeysSubject::Guid(guid)) => Some(guid),
+        Some(KeysSubject::Partner { partner, own }) => {
+            if own != session.identity.guid {
+                return Err((
+                    2,
+                    "refusing: the chat id is not a private chat of the signed-in account"
+                        .to_owned(),
+                ));
+            }
+            Some(partner)
+        }
+    };
+    let (client, _events) = if args.whoami {
+        let (client, events, _) = connect_silent(&session, ClientConfig::production()).await?;
+        (client, events)
+    } else {
+        Client::start(&session, ClientConfig::production()).map_err(fail)?
+    };
+    let print = |lines: Vec<String>| lines.iter().for_each(|line| println!("{line}"));
+    if let Some(guid) = asked {
+        let data = client.users_raw(&[guid.to_owned()]).await.map_err(fail)?;
+        print(users_report("get_users_data", &data));
+        if args.whoami {
+            match client.whoami_raw(guid).await {
+                Ok(reply) => match check_status(&reply) {
+                    Ok(()) => print(whoami_report(&reply, guid)),
+                    Err(e) => println!("{}", refusal_line("whoami", e)?),
+                },
+                Err(e) => println!("{}", refusal_line("whoami", e)?),
+            }
+        }
+    }
+    if args.unknown {
+        let random = uuid::Uuid::new_v4().to_string();
+        match client.users_raw(&[random]).await {
+            Ok(data) => print(users_report("unknown", &data)),
+            Err(e) => println!("{}", refusal_line("unknown", e)?),
+        }
+    }
     Ok(())
 }
 
@@ -1556,6 +2064,47 @@ mod tests {
     }
 
     #[test]
+    fn send_reply_takes_a_required_reply_and_an_optional_quote() {
+        assert_eq!(
+            reply_args(&["--reply", "17"]),
+            Some(ReplyArgs {
+                reply: 17,
+                quote: None
+            })
+        );
+        assert_eq!(
+            reply_args(&["--quote", " a\nb ", "--reply", "17"]),
+            Some(ReplyArgs {
+                reply: 17,
+                quote: Some(" a\nb ")
+            })
+        );
+        for bad in [
+            &[][..],
+            &["--quote", "q"],
+            &["--reply"],
+            &["--reply", "x"],
+            &["--reply", "1", "--quote"],
+            &["--reply", "1", "--reply", "2"],
+            &["--reply", "1", "--quote", "a", "--quote", "b"],
+            &["--reply", "1", "--chat", "c"],
+            &["--reply", "1", "stray"],
+        ] {
+            assert_eq!(reply_args(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn send_reply_is_listed_in_the_usage_as_a_guarded_write() {
+        assert!(
+            USAGE.contains("bt-probe send-reply <chat> <text> --reply <micros> [--quote <text>]")
+        );
+        assert!(USAGE.contains("send-reply sends a text reply"));
+        assert!(USAGE.contains("unless the variable is set and equals <chat>"));
+        assert!(USAGE.contains("may exceed 200 characters"));
+    }
+
+    #[test]
     fn react_self_takes_a_positive_code_or_remove() {
         assert_eq!(
             reaction_change("100101"),
@@ -1691,6 +2240,124 @@ mod tests {
         );
     }
 
+    fn chat_with_raw(raw: serde_json::Value) -> WireChat {
+        let mut chat = chat(None, None);
+        chat.raw = raw;
+        chat
+    }
+
+    #[test]
+    fn a_muted_chat_prints_muted_after_the_unread_count_and_a_plain_one_prints_nothing() {
+        let mut muted = chat(None, None);
+        muted.muted = true;
+        let list = [chat(None, None), muted];
+        let lines: Vec<String> = list.iter().map(chat_line).collect();
+        assert_eq!(lines[0], "c1\tGroup\tTeam\tunread=2\tts=500\t");
+        assert_eq!(lines[1], "c1\tGroup\tTeam\tunread=2 muted\tts=500\t");
+    }
+
+    #[test]
+    fn the_key_report_counts_names_and_value_types_over_both_levels() {
+        use serde_json::json;
+        let list = [
+            chat_with_raw(json!({
+                "ChatId": "x", "Muted": true, "ChatInfo": {"Name": "secret", "Flags": 1}
+            })),
+            chat_with_raw(json!({
+                "ChatId": "y", "Muted": 1, "LastTsMcs": 5,
+                "ChatInfo": {"Name": "other"}
+            })),
+            chat_with_raw(json!({
+                "ChatId": "z", "Muted": false, "PrivateChatInfo": {"Extra": null}
+            })),
+        ];
+        let counts = key_counts(&list);
+        assert_eq!(counts.entries, 3);
+        assert_eq!(counts.top.keys["ChatId"].total, 3);
+        assert_eq!(counts.top.keys["Muted"].total, 3);
+        assert_eq!(counts.top.keys["Muted"].types["bool"], 2);
+        assert_eq!(counts.top.keys["Muted"].types["number"], 1);
+        assert_eq!(counts.top.keys["LastTsMcs"].total, 1);
+        assert_eq!(counts.chat_info.entries, 2);
+        assert_eq!(counts.chat_info.keys["Name"].total, 2);
+        assert_eq!(counts.chat_info.keys["Flags"].total, 1);
+        assert_eq!(counts.private_info.entries, 1);
+        assert_eq!(counts.private_info.keys["Extra"].types["null"], 1);
+        let report = key_report(&counts);
+        assert_eq!(
+            report,
+            vec![
+                "entries=3",
+                "ChatId\t3\tstring=3",
+                "ChatInfo\t2\tobject=2",
+                "LastTsMcs\t1\tnumber=1",
+                "Muted\t3\tbool=2,number=1",
+                "PrivateChatInfo\t1\tobject=1",
+                "ChatInfo entries=2",
+                "Flags\t1\tnumber=1",
+                "Name\t2\tstring=2",
+                "PrivateChatInfo entries=1",
+                "Extra\t1\tnull=1",
+            ]
+        );
+        // Names and counts only: no value, title or id reaches the report.
+        let text = report.join("\n");
+        for value in ["secret", "other", "\"x\"", "x\t"] {
+            assert!(!text.contains(value), "{value}");
+        }
+    }
+
+    #[test]
+    fn a_chat_without_chat_info_or_with_a_non_object_entry_adds_no_info_keys() {
+        use serde_json::json;
+        let list = [
+            chat_with_raw(json!({"ChatId": "x"})),
+            chat_with_raw(json!({"ChatId": "y", "ChatInfo": null})),
+            chat_with_raw(serde_json::Value::Null),
+        ];
+        let counts = key_counts(&list);
+        assert_eq!(counts.entries, 3);
+        assert_eq!(counts.top.keys.len(), 2);
+        assert_eq!(counts.top.keys["ChatInfo"].types["null"], 1);
+        assert_eq!(counts.chat_info.entries, 0);
+        assert!(counts.chat_info.keys.is_empty());
+        assert_eq!(counts.private_info.entries, 0);
+        let report = key_report(&counts);
+        assert_eq!(
+            report.last().map(String::as_str),
+            Some("PrivateChatInfo entries=0")
+        );
+        assert_eq!(key_report(&key_counts(&[]))[0], "entries=0");
+    }
+
+    #[test]
+    fn the_usage_text_lists_the_chats_keys_mode() {
+        assert!(USAGE.contains("bt-probe me | chats [--keys]"));
+        assert!(USAGE.contains("chats --keys prints"));
+        assert!(USAGE.contains("chats prints `muted`"));
+    }
+
+    #[test]
+    fn the_key_report_mode_prints_no_connection_banner() {
+        assert!(ChatsMode::List.announces_connection());
+        assert!(!ChatsMode::Keys.announces_connection());
+        assert!(USAGE.contains("no connection banner"));
+    }
+
+    #[test]
+    fn only_the_bare_chats_command_and_chats_keys_are_chat_modes() {
+        assert_eq!(chats_mode(&[]), Some(ChatsMode::List));
+        assert_eq!(chats_mode(&["--keys"]), Some(ChatsMode::Keys));
+        for bad in [
+            &["--key"][..],
+            &["--keys", "--keys"],
+            &["x"],
+            &["--keys", "x"],
+        ] {
+            assert_eq!(chats_mode(bad), None, "{bad:?}");
+        }
+    }
+
     #[test]
     fn create_private_refuses_without_the_flag_and_names_the_target() {
         assert_eq!(
@@ -1772,6 +2439,21 @@ mod tests {
                 && error.contains("nothing was sent"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn send_reply_writes_only_to_the_chat_the_limit_names() {
+        let chat = "0/0/private-chat";
+        assert_eq!(reply_guard(Some(chat), chat), Ok(()));
+        for allowed in [Some("0/0/some-group"), Some(GUID), None] {
+            let error = reply_guard(allowed, chat).unwrap_err();
+            assert!(
+                error.contains("BT_WRITE_ONLY_CHAT")
+                    && error.contains(chat)
+                    && error.contains("nothing was sent"),
+                "{allowed:?}: {error}"
+            );
+        }
     }
 
     #[test]
@@ -2482,5 +3164,334 @@ mod reactors_tests {
         );
         assert!(USAGE.contains("reactors is read-only"));
         assert!(USAGE.contains("BT_WRITE_ONLY_CHAT does not apply"));
+    }
+}
+
+#[cfg(test)]
+mod user_keys_tests {
+    use super::*;
+    use serde_json::json;
+
+    const SENTINEL: &str = "SENTINEL-VALUE";
+
+    fn parsed<'a>(args: &[&'a str]) -> Option<UserKeys<'a>> {
+        user_keys_args(args)
+    }
+
+    fn record() -> serde_json::Value {
+        json!({
+            "guid": SENTINEL,
+            "display_name": SENTINEL,
+            "n": 3,
+            "flag": true,
+            "status": null,
+            "tags": [],
+            "contacts": [
+                { "type": "email", "value": SENTINEL, "default": true },
+                { "type": "phone", "value": null }
+            ],
+            "org": { "name": SENTINEL, "deep": { "x": [[1], [2, 3]] } }
+        })
+    }
+
+    #[test]
+    fn the_shape_lists_every_path_with_its_kinds_and_merges_array_elements() {
+        let lines = users_report("get_users_data", &json!({ "users": [record()] }));
+        let expected = [
+            "get_users_data users=1",
+            "contacts\tarray[2]",
+            "contacts[]\tobject",
+            "contacts[].default\tbool",
+            "contacts[].type\tstring",
+            "contacts[].value\tnull|string",
+            "display_name\tstring",
+            "flag\tbool",
+            "guid\tstring",
+            "n\tnumber",
+            "org\tobject",
+            "org.deep\tobject",
+            "org.deep.x\tarray[2]",
+            "org.deep.x[]\tarray[1]|array[2]",
+            "org.deep.x[][]\tnumber",
+            "org.name\tstring",
+            "status\tnull",
+            "tags\tarray[0]",
+            "contacts[].type words: email,phone",
+            "get_users_data envelope",
+            "users\tarray[1]",
+        ];
+        assert_eq!(lines, expected);
+    }
+
+    #[test]
+    fn records_are_merged_and_the_envelope_keeps_the_keys_around_them() {
+        let data = json!({
+            "users": [{ "guid": "a", "x": 1 }, { "guid": "b", "x": null, "y": [] }],
+            "next": "cursor",
+            "meta": { "total": 2 }
+        });
+        assert_eq!(
+            users_report("get_users_data", &data),
+            [
+                "get_users_data users=2",
+                "guid\tstring",
+                "x\tnull|number",
+                "y\tarray[0]",
+                "get_users_data envelope",
+                "meta\tobject",
+                "meta.total\tnumber",
+                "next\tstring",
+                "users\tarray[2]",
+            ]
+        );
+    }
+
+    #[test]
+    fn no_string_value_reaches_the_output_except_the_contact_type_words() {
+        let mut lines = users_report("get_users_data", &json!({ "users": [record()] }));
+        lines.extend(users_report("unknown", &json!([record()])));
+        lines.extend(whoami_report(
+            &json!({
+                "UserInfo": { "Guid": SENTINEL, "DisplayName": SENTINEL, "Email": SENTINEL },
+                "UserStatusInfo": { "UserStatus": { "CustomStatus": { "Text": SENTINEL } } }
+            }),
+            "another-guid",
+        ));
+        let text = lines.join("\n");
+        assert!(!text.contains(SENTINEL), "{text}");
+        assert!(!text.to_lowercase().contains("sentinel"), "{text}");
+        assert!(
+            text.contains("contacts[].type words: email,phone"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_contact_type_that_is_not_a_plain_word_prints_as_other() {
+        let data = json!({ "users": [{ "contacts": [
+            { "type": "email" },
+            { "type": "Free text SENTINEL" },
+            { "type": "" },
+            { "type": "x".repeat(33) },
+            { "type": 7 },
+        ] }] });
+        let text = users_report("get_users_data", &data).join("\n");
+        assert!(
+            text.contains("contacts[].type words: <other>,email"),
+            "{text}"
+        );
+        assert!(text.contains("contacts[].type\tnumber|string"), "{text}");
+        assert!(
+            !text.contains("SENTINEL") && !text.contains("xxxx"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn records_without_contact_types_print_no_words_line_and_untyped_ones_print_a_dash() {
+        let none = users_report("get_users_data", &json!({ "users": [{ "guid": "a" }] }));
+        assert!(!none.iter().any(|line| line.contains("words")));
+        let empty = users_report(
+            "get_users_data",
+            &json!({ "users": [{ "contacts": [{ "type": null }] }] }),
+        );
+        assert!(
+            empty.contains(&"contacts[].type words: -".to_owned()),
+            "{empty:?}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_guid_prints_the_envelope_and_the_users_length() {
+        assert_eq!(
+            users_report("unknown", &json!({ "users": [] })),
+            ["unknown users=0", "unknown envelope", "users\tarray[0]"]
+        );
+        assert_eq!(
+            users_report("unknown", &json!({ "users": null, "error": { "code": 1 } })),
+            [
+                "unknown users=-",
+                "unknown envelope",
+                "error\tobject",
+                "error.code\tnumber",
+                "users\tnull",
+            ]
+        );
+        assert_eq!(
+            users_report("unknown", &json!([])),
+            ["unknown users=0", "unknown envelope", "(root)\tarray[0]"]
+        );
+        assert_eq!(
+            users_report("unknown", &json!("text")),
+            ["unknown users=-", "unknown envelope", "(root)\tstring"]
+        );
+    }
+
+    #[test]
+    fn the_whoami_report_says_whether_the_reply_names_the_guid_asked() {
+        let reply = json!({ "UserInfo": { "Guid": "g-1", "Uid": 5 }, "CurrentTime": 1 });
+        assert_eq!(
+            whoami_report(&reply, "g-1"),
+            [
+                "whoami",
+                "UserInfo.Guid == asked: true",
+                "CurrentTime\tnumber",
+                "UserInfo\tobject",
+                "UserInfo.Guid\tstring",
+                "UserInfo.Uid\tnumber",
+            ]
+        );
+        assert_eq!(
+            whoami_report(&reply, "g-2")[1],
+            "UserInfo.Guid == asked: false"
+        );
+        let no_guid = json!({ "UserInfo": { "Guid": null } });
+        assert_eq!(
+            whoami_report(&no_guid, "g-1")[1],
+            "UserInfo.Guid == asked: false"
+        );
+        assert_eq!(
+            whoami_report(&json!({}), "g-1")[1],
+            "UserInfo.Guid == asked: false"
+        );
+    }
+
+    #[test]
+    fn a_server_refusal_is_a_line_and_any_other_error_fails_the_run() {
+        let refused = refusal_line(
+            "whoami",
+            ProtoError::Protocol("status 4 ENTITY_NOT_FOUND: SENTINEL reason".into()),
+        );
+        assert_eq!(
+            refused.unwrap(),
+            "whoami refused: unexpected server response: status 4 ENTITY_NOT_FOUND"
+        );
+        let refused = refusal_line(
+            "unknown",
+            ProtoError::Protocol("get_users_data failed: user_not_found".into()),
+        );
+        assert_eq!(
+            refused.unwrap(),
+            "unknown refused: unexpected server response: get_users_data failed: user_not_found"
+        );
+        assert_eq!(
+            refusal_line("whoami", ProtoError::Network("offline".into()))
+                .unwrap_err()
+                .0,
+            1
+        );
+        assert!(refusal_line("unknown", ProtoError::SessionExpired).is_err());
+    }
+
+    #[test]
+    fn a_broken_reply_fails_the_run_instead_of_reading_as_a_refusal() {
+        for broken in [
+            "RequestId of the reply does not match",
+            "get_users_data reply has no data",
+            "get_users_data returned HTTP 200 with a non-JSON body",
+            "transport error 1 unknown",
+            "csrf-token response has no token",
+            "get_users_data failed: unknown",
+            "get_users_data failed: ",
+            "status",
+            "status x NAME",
+        ] {
+            let result = refusal_line("whoami", ProtoError::Protocol(broken.into()));
+            assert_eq!(result.unwrap_err().0, 1, "{broken}");
+        }
+    }
+
+    #[test]
+    fn an_overloads_details_never_reach_the_failure_text() {
+        let overloaded = ProtoError::Network("server overloaded: SENTINEL-details".into());
+        let (code, text) = refusal_line("whoami", overloaded).unwrap_err();
+        assert_eq!(code, 1);
+        assert!(text.contains("server overloaded"), "{text}");
+        assert!(!text.contains("SENTINEL"), "{text}");
+        let (_, text) = fail(ProtoError::Network("server overloaded: SENTINEL".into()));
+        assert!(!text.contains("SENTINEL"), "{text}");
+        let (_, text) = fail(ProtoError::Network("connection refused".into()));
+        assert!(text.contains("connection refused"), "{text}");
+    }
+
+    #[test]
+    fn a_private_chat_id_gives_the_partner_and_own_guid() {
+        assert_eq!(private_chat_guids("p-1_o-2"), Some(("p-1", "o-2")));
+        for bad in [
+            "", "_", "p_", "_o", "p_o_x", "p-1", "0/0/chat", "p/1_o", "p _o", "p_ o",
+        ] {
+            assert_eq!(private_chat_guids(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn user_keys_arguments_parse_in_any_order() {
+        let guid = Some(KeysSubject::Guid("g-1"));
+        let partner = Some(KeysSubject::Partner {
+            partner: "p-1",
+            own: "o-2",
+        });
+        let case = |subject, whoami, unknown| {
+            Some(UserKeys {
+                subject,
+                whoami,
+                unknown,
+            })
+        };
+        assert_eq!(parsed(&["g-1"]), case(guid, false, false));
+        assert_eq!(parsed(&["--whoami", "g-1", "--unknown"]), {
+            case(Some(KeysSubject::Guid("g-1")), true, true)
+        });
+        assert_eq!(
+            parsed(&["--partner", "p-1_o-2"]),
+            case(partner, false, false)
+        );
+        assert_eq!(
+            parsed(&["--unknown", "--partner", "p-1_o-2", "--whoami"]),
+            case(
+                Some(KeysSubject::Partner {
+                    partner: "p-1",
+                    own: "o-2"
+                }),
+                true,
+                true
+            )
+        );
+        assert_eq!(parsed(&["--unknown"]), case(None, false, true));
+    }
+
+    #[test]
+    fn malformed_user_keys_arguments_are_usage_errors() {
+        for bad in [
+            &[][..],
+            &["--whoami"],
+            &["--whoami", "--unknown"],
+            &["--partner"],
+            &["--partner", "no-separator"],
+            &["--partner", "p_o_x"],
+            &["--partner", "0/0/group"],
+            &["--partner", "--whoami"],
+            &["--partner", "p_o", "g-1"],
+            &["g-1", "--partner", "p_o"],
+            &["g-1", "g-2"],
+            &["--partner", "p_o", "--partner", "q_o"],
+            &["g-1", "--whoami", "--whoami"],
+            &["g-1", "--unknown", "--unknown"],
+            &["g-1", "--confirm"],
+            &["--guid", "g-1"],
+            &["  "],
+            &[""],
+        ] {
+            assert_eq!(parsed(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_usage_text_lists_user_keys_as_a_shapes_only_read() {
+        assert!(USAGE.contains(
+            "bt-probe user-keys <guid> | --partner <private chat id> [--whoami] [--unknown]"
+        ));
+        assert!(USAGE.contains("user-keys is read-only"));
+        assert!(USAGE.contains("never values"));
     }
 }

@@ -27,13 +27,27 @@ const SUBSCRIBE_REFRESH: Duration = Duration::from_secs(30);
 const AUTH_CLOSE_REASONS: [&str; 3] = ["cookie auth failed", "no credentials", "bad sign"];
 
 /// An error as the log shows it: a refused status keeps its code and name but not the server's
-/// reason (the caller's error keeps it).
+/// reason, and an overload keeps its class but not the server's `Details` (the caller's error
+/// keeps both).
 fn logged_error(error: &ProtoError) -> String {
     match error {
         ProtoError::Protocol(text) => {
             ProtoError::Protocol(without_refusal_reason(text).into()).to_string()
         }
+        ProtoError::Network(text) => {
+            ProtoError::Network(without_overload_details(text).into()).to_string()
+        }
         other => other.to_string(),
+    }
+}
+
+/// The text of an overloaded status (`server overloaded: <Details>`) without the server's
+/// `Details`, for logs and for the probe's output; any other text is returned unchanged.
+pub fn without_overload_details(text: &str) -> &str {
+    const HEAD: &str = "server overloaded";
+    match text.strip_prefix(HEAD) {
+        Some(rest) if rest.starts_with(": ") => HEAD,
+        _ => text,
     }
 }
 
@@ -1604,6 +1618,47 @@ mod tests {
         assert!(text.contains("ENTITY_NOT_FOUND"), "{text}");
         assert!(text.contains("server overloaded"), "{text}");
         capture.assert_absent(&["reason-of-refusal", "reason-of-overload"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_overloads_details_are_not_logged_at_debug() {
+        let capture = Capture::default();
+        let _guard = capture.install_at(tracing::Level::DEBUG);
+        let connector = FakeConnector::default();
+        let mut server = connector.accept();
+        let (handle, mut events) = start(&connector);
+        next(&mut events).await;
+        server.subscribed("sub-1");
+        next(&mut events).await;
+        let h = handle.clone();
+        let task = tokio::spawn(async move { h.history("c1", None, 10).await });
+        let (req_id, _, body) = server.next_request().await;
+        server.reply(
+            req_id,
+            "history",
+            json!({ "RequestId": body["RequestId"], "Status": 5, "Details": "details-of-overload" }),
+        );
+        let error = task.await.unwrap().unwrap_err().to_string();
+        assert!(error.contains("server overloaded"), "{error}");
+
+        let text = capture.text();
+        assert!(text.contains("server overloaded"), "{text}");
+        capture.assert_absent(&["details-of-overload"]);
+    }
+
+    #[test]
+    fn only_the_details_of_an_overload_text_are_dropped() {
+        assert_eq!(
+            without_overload_details("server overloaded: busy"),
+            "server overloaded"
+        );
+        assert_eq!(
+            without_overload_details("server overloaded"),
+            "server overloaded"
+        );
+        for text in ["offline", "server overloadedx: y", "status 4 NAME: reason"] {
+            assert_eq!(without_overload_details(text), text);
+        }
     }
 
     #[tokio::test(start_paused = true)]

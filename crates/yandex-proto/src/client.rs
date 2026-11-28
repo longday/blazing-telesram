@@ -3,6 +3,8 @@
 
 use std::io::Write;
 
+use serde_json::Value as Json;
+
 use crate::bootstrap::RegistryEndpoints;
 use crate::error::ProtoError;
 use crate::manage::{CreatedChat, ManageError, ManageRequest, created_chat_id, parse_created_chat};
@@ -144,14 +146,28 @@ impl Client {
 
     /// The signed-in account's profile (socket `whoami`).
     pub async fn whoami(&self) -> Result<WireProfile, ProtoError> {
-        parse_profile(
-            &self
-                .xiva
-                .request(ReadRequest::Whoami {
-                    guid: self.guid.clone(),
-                })
-                .await?,
-        )
+        parse_profile(&self.whoami_raw(&self.guid).await?)
+    }
+
+    /// The unparsed socket `whoami` reply for `guid` (the account's own or another user's), for
+    /// the probe's shape research (`bt-probe user-keys`). Sent as `ReadRequest::Whoami`; the reply
+    /// is returned as received, a refusal included, and is never logged above `trace`.
+    pub async fn whoami_raw(&self, guid: &str) -> Result<Json, ProtoError> {
+        self.xiva
+            .request(ReadRequest::Whoami {
+                guid: guid.to_owned(),
+            })
+            .await
+    }
+
+    /// The unparsed `data` object of `get_users_data` for `guids`, for the probe's shape research
+    /// (`bt-probe user-keys`); never logged above `trace`.
+    pub async fn users_raw(&self, guids: &[String]) -> Result<Json, ProtoError> {
+        self.registry
+            .execute(&ReadRequest::GetUsersData {
+                guids: guids.to_vec(),
+            })
+            .await
     }
 
     /// One page of up to `limit` members of a **group** chat (`get_chat_members`): the first page
@@ -281,6 +297,7 @@ mod tests {
         assert_eq!(client.history_limit, 50);
         assert_eq!(client.guid, "g");
         assert!(client.whoami().await.is_err());
+        assert!(client.whoami_raw("other").await.is_err());
         assert!(client.reactors("0/0/c", 1, None, 30).await.is_err());
     }
 
@@ -298,6 +315,58 @@ mod tests {
         config.registry.api_url = format!("{base}/api/");
         config.registry.csrf_url = format!("{base}/csrf/");
         Client::start(&session, config).unwrap().0
+    }
+
+    #[tokio::test]
+    async fn users_raw_returns_the_data_object_unparsed_for_the_asked_guids() {
+        use crate::registry::stub::{json_response, serve};
+        let reply =
+            r#"{"status":"ok","data":{"users":[{"guid":"g-a","contacts":[{"type":"email"}]}]}}"#;
+        let (base, seen) = serve(vec![json_response("200 OK", reply)]);
+        let client = client_with_registry(&base).await;
+
+        let data = client.users_raw(&["g-a".to_owned()]).await.unwrap();
+        assert_eq!(data["users"][0]["contacts"][0]["type"], "email");
+        let request = seen.lock().unwrap()[0].clone();
+        assert!(request.contains("get_users_data") && request.contains(r#""guids":["g-a"]"#));
+        assert!(!request.to_lowercase().contains("x-csrf-token"));
+    }
+
+    /// `bt-probe user-keys` tells a server refusal from a broken reply by these texts
+    /// (`is_server_refusal`): a failed reply names its code, one without a code reads `unknown`.
+    #[tokio::test]
+    async fn users_raw_errors_name_the_code_and_a_codeless_failure_reads_unknown() {
+        use crate::registry::stub::{json_response, serve};
+        let (base, _) = serve(vec![
+            json_response(
+                "200 OK",
+                r#"{"status":"error","data":{"code":"user_not_found"}}"#,
+            ),
+            json_response("200 OK", "{}"),
+            json_response("200 OK", "null"),
+            json_response("200 OK", r#"{"status":"ok"}"#),
+        ]);
+        let client = client_with_registry(&base).await;
+        let mut errors = Vec::new();
+        for _ in 0..4 {
+            errors.push(client.users_raw(&["g".to_owned()]).await.unwrap_err());
+        }
+        let texts: Vec<String> = errors
+            .into_iter()
+            .map(|e| match e {
+                ProtoError::Protocol(text) => text,
+                other => panic!("not a protocol error: {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "get_users_data failed: user_not_found",
+                "get_users_data failed: unknown",
+                "get_users_data failed: unknown",
+                "get_users_data reply has no data",
+            ]
+        );
     }
 
     #[tokio::test]
