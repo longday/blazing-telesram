@@ -6,7 +6,7 @@ use crate::format::{
     fit_thumbnail, human_size,
 };
 use crate::player::{PlayFailure, Player, VoiceKey, VoicePhase, VoiceView, failure_label};
-use crate::selection::{Pos, eligible, fragment_quote};
+use crate::selection::{Pos, eligible, fragment_quote, snap};
 use crate::store::{ChatStore, DownloadState};
 use crate::text_lines::{caret_for, glyph_for, highlight_rects, paragraphs_of};
 use crate::theme::*;
@@ -24,6 +24,7 @@ use std::ffi::OsStr;
 use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
+use unicode_segmentation::UnicodeSegmentation;
 
 const GROUP_GAP_US: i64 = 5 * 60 * 1_000_000;
 const BUBBLE_MAX: f32 = 480.;
@@ -515,10 +516,11 @@ pub(crate) fn clamp_rows(
         line_start += line.len() + 1;
     }
     let padding = [' ', '\t'];
-    let mut shown = text[..end].trim_end_matches(padding);
+    // A glyph index can lie inside an emoji sequence: the cut and every step back are whole graphemes.
+    let mut shown = text[..snap(text, end)].trim_end_matches(padding);
     loop {
         let lines = shape(&format!("{shown}…"));
-        match shown.char_indices().next_back() {
+        match shown.grapheme_indices(true).next_back() {
             Some((last, _)) if row_count(&lines) > max => {
                 shown = shown[..last].trim_end_matches(padding);
             }

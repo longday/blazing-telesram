@@ -13875,4 +13875,17 @@ fn a_fragment_is_cut_by_its_wrapped_rows_and_the_cut_ends_with_an_ellipsis(
         "a blank row stays a row"
     );
     assert_eq!(clamped(cx, "a\n\n\nb", 290., 3), "a\n\n…");
+
+    // The ellipsis gives up whole graphemes: a skin-tone modifier and a ZWJ sequence are not split.
+    assert_eq!(clamped(cx, "a👍🏽\nx", 27., 1), "a…", "a modifier emoji");
+    assert_eq!(
+        clamped(cx, "a👨‍👩‍👧\nx", 54., 1),
+        "a…",
+        "a ZWJ sequence of three people"
+    );
+    assert_eq!(
+        clamped(cx, "a👍🏽 bcdef", 18., 1),
+        "a…",
+        "a wrap inside the modifier sequence"
+    );
 }
