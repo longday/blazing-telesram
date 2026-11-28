@@ -237,11 +237,12 @@ Order swap, the main session's decision: TS-M runs before TS-Q because the quote
 
 ## 4. Verification and close-out
 
-- [ ] 4.1 Final run per unit (VM)
+- [x] 4.1 Final run per unit (VM)
   - Owns: nothing (checks only).
   - Depends on: the unit under test.
   - Do: in `bt-vm`, `~/bt/src-select`, `--locked --offline`: `cargo fmt --all --check`; `cargo build --workspace --all-targets` zero warnings; `cargo test --workspace`; `cargo clippy --workspace --all-targets` (no new warning over the 10-warning baseline); `openspec validate add-text-selection-and-quotes --strict` and `--all --strict`. Record the counts in `DEPENDENCIES.md`.
   - Done when: green for TS-probe, TS-A, TS-Q, TS-M, and again on `main` after each merge.
+  - Result: green for TS-probe (integ `38ff100`), TS-A (integ `96f138a`), TS-M (integ `b49d705`), TS-Q (`82bb18b`), and again on `main` after each merge; the counts are recorded in `DEPENDENCIES.md`. The current `main` (UC-T `158813c`) passed the same gate with 923 + 358 + 238 + 66 + 7 + 24 tests, build 0 warnings, clippy 9 warnings.
 
 - [x] 4.2 [live] [approval] Hand check of the app in the VM
   - Owns: nothing (checks only); appends the result to `research-wire.md`.
@@ -250,7 +251,7 @@ Order swap, the main session's decision: TS-M runs before TS-Q because the quote
   - Done when: each behaviour has a recorded result; any defect becomes a task here, not a silent fix.
   - Result (run `ts/live42`, details in `research-wire.md`, «Live: hand check of the app in the VM»): every listed behaviour has a recorded result; no defect found. Limits recorded there: no voice message, no RTL/ligature/Retina check, the web client's jump for a re-emitted `**words**` quote untested, «Escape sends nothing» for the quote bar is an inference. Screenshots were deleted by assignment (no paths to report).
 
-- [ ] 4.3 Close-out
+- [x] 4.3 Close-out
   - Owns: `openspec/changes/DEPENDENCIES.md`, this change's artifacts.
   - Depends on: 4.1, 4.2.
   - Do: update `DEPENDENCIES.md` (units merged, files released); sync the delta specs into the main specs (new `text-selection`, `message-quotes`, `message-selection`; modified `message-editing`, `message-sending`, `message-history`), then `openspec archive add-text-selection-and-quotes`.
