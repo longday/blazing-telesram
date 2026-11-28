@@ -6,7 +6,7 @@ use crate::format::{
     fit_thumbnail, human_size,
 };
 use crate::player::{PlayFailure, Player, VoiceKey, VoicePhase, VoiceView, failure_label};
-use crate::selection::{Pos, eligible, fragment_quote, quote_lines};
+use crate::selection::{Pos, eligible, fragment_quote};
 use crate::store::{ChatStore, DownloadState};
 use crate::text_lines::{caret_for, glyph_for, highlight_rects, paragraphs_of};
 use crate::theme::*;
@@ -449,25 +449,164 @@ fn reaction_chips(ctx: &RowContext, m: &Message) -> Option<Div> {
     )
 }
 
-/// A quoted fragment as at most `max` lines (D10), line breaks kept. One line may wrap, cut at `max` lines
-/// with an ellipsis. Several lines are one ellipsised line each: gpui measures the ellipsis budget of a
-/// text over all its lines together, so the line breaks could not stay if `line_clamp` held them.
+/// A quoted fragment as at most `max` rows (D10), line breaks kept, cut with an ellipsis (`ClampedText`).
 pub(crate) fn fragment_lines(text: &str, max: usize) -> Div {
-    let mut lines = quote_lines(text, max);
-    if lines.len() == 1 {
-        return div()
-            .line_clamp(max)
-            .text_ellipsis()
-            .child(lines.swap_remove(0));
+    div().child(ClampedText {
+        text: text.to_owned().into(),
+        max,
+    })
+}
+
+fn row_count(lines: &[WrappedLine]) -> usize {
+    lines.iter().map(|l| l.wrap_boundaries.len() + 1).sum()
+}
+
+/// `text` shaped in `width` (`None`: no wrapping) and shown in at most `max` rows. A longer text is cut at
+/// the end of the last row and ends with `…`, which is shortened until the ellipsis fits that row. gpui's
+/// own `line_clamp` with an ellipsis cuts by the width of all the text together, not by its wrapped rows,
+/// so a text of whole words that needs one row more than `max` would be shown without the ellipsis.
+pub(crate) fn clamp_rows(
+    window: &Window,
+    text: &str,
+    style: &TextStyle,
+    width: Option<Pixels>,
+    max: usize,
+) -> Vec<WrappedLine> {
+    let font_size = style.font_size.to_pixels(window.rem_size());
+    let shape = |text: &str| -> Vec<WrappedLine> {
+        window
+            .text_system()
+            .shape_text(
+                text.to_owned().into(),
+                font_size,
+                &[style.to_run(text.len())],
+                width,
+                None,
+            )
+            .map(|lines| lines.into_iter().collect())
+            .unwrap_or_default()
+    };
+    let lines = shape(text);
+    if row_count(&lines) <= max {
+        return lines;
     }
-    div()
-        .flex()
-        .flex_col()
-        .children(lines.into_iter().map(|line| {
-            // An empty line would have no height.
-            let line = if line.is_empty() { " ".into() } else { line };
-            div().truncate().child(line)
-        }))
+    // The byte offset where row `max` (counted from 0) starts: what is shown ends before it.
+    let mut cut = text.len();
+    let (mut seen, mut line_start) = (0, 0);
+    'rows: for line in &lines {
+        let starts = std::iter::once(0).chain(
+            line.wrap_boundaries
+                .iter()
+                .map(|b| line.unwrapped_layout.runs[b.run_ix].glyphs[b.glyph_ix].index),
+        );
+        for start in starts {
+            if seen == max {
+                cut = line_start + start;
+                break 'rows;
+            }
+            seen += 1;
+        }
+        line_start += line.len() + 1;
+    }
+    let mut shown = text[..cut].trim_end();
+    loop {
+        let lines = shape(&format!("{shown}…"));
+        match shown.char_indices().next_back() {
+            Some((last, _)) if row_count(&lines) > max => shown = shown[..last].trim_end(),
+            _ => return lines,
+        }
+    }
+}
+
+/// Text of at most `max` rows with line breaks kept (D10), measured and painted with `clamp_rows`.
+struct ClampedText {
+    text: SharedString,
+    max: usize,
+}
+
+impl IntoElement for ClampedText {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for ClampedText {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        _cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let style = window.text_style();
+        let line_height = style.line_height_in_pixels(window.rem_size());
+        let (text, max) = (self.text.clone(), self.max);
+        let layout =
+            window.request_measured_layout(Style::default(), move |known, available, window, _| {
+                let width = known.width.or(match available.width {
+                    AvailableSpace::Definite(width) => Some(width),
+                    _ => None,
+                });
+                let lines = clamp_rows(window, &text, &style, width, max);
+                let widest = lines.iter().map(|l| l.width()).fold(px(0.), Pixels::max);
+                gpui::size(
+                    known.width.unwrap_or(widest),
+                    line_height * row_count(&lines) as f32,
+                )
+            });
+        (layout, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Self::PrepaintState {
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let style = window.text_style();
+        let line_height = style.line_height_in_pixels(window.rem_size());
+        let lines = clamp_rows(
+            window,
+            &self.text,
+            &style,
+            Some(bounds.size.width),
+            self.max,
+        );
+        let mut origin = bounds.origin;
+        for line in &lines {
+            line.paint(origin, line_height, TextAlign::Left, None, window, cx)
+                .ok();
+            origin.y += line.size(line_height).height;
+        }
+    }
 }
 
 /// The quote block of a reply (D10): a whole-message reply shows one truncated line; a fragment shows the

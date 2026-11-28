@@ -72,19 +72,6 @@ pub fn fragment_quote(selected: &str) -> Option<String> {
     (!quote.is_empty()).then(|| quote.into_owned())
 }
 
-/// The lines of a fragment as the quote block and the bar show them (D10): at most `max` of the text's
-/// `\n`-separated lines, with `…` after the last when more follow.
-pub fn quote_lines(text: &str, max: usize) -> Vec<String> {
-    let mut lines: Vec<String> = text.split('\n').take(max + 1).map(str::to_owned).collect();
-    if lines.len() > max {
-        lines.truncate(max);
-        if let Some(last) = lines.last_mut() {
-            last.push('…');
-        }
-    }
-    lines
-}
-
 /// The position of the message with timestamp `ts` in `messages` (sorted by timestamp).
 fn index_of(messages: &[Message], ts: MessageTs) -> Option<usize> {
     messages.binary_search_by_key(&ts, |m| m.timestamp).ok()
@@ -1353,16 +1340,6 @@ mod tests {
             !is_whole(&longer, &head),
             "the first 200 characters of a longer text are a fragment"
         );
-    }
-
-    #[test]
-    fn quote_lines_keeps_at_most_max_lines_and_marks_a_cut() {
-        assert_eq!(quote_lines("one", 3), ["one"]);
-        assert_eq!(quote_lines("a\nb\nc", 3), ["a", "b", "c"]);
-        assert_eq!(quote_lines("a\nb\nc\nd\ne", 3), ["a", "b", "c…"]);
-        assert_eq!(quote_lines("a\nb\nc", 2), ["a", "b…"]);
-        assert_eq!(quote_lines("a\n\n\nb", 2), ["a", "…"], "blank lines count");
-        assert_eq!(quote_lines("a\n\nb", 3), ["a", "", "b"]);
     }
 
     #[test]

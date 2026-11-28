@@ -14,7 +14,7 @@ use crate::store::{
     ChatFilter, ChatStore, DownloadState, MESSAGE_GONE, REACTORS_REFRESH_DELAY, ReactorsState,
     SEARCH_DEBOUNCE, SearchStatus, SessionState,
 };
-use crate::timeline::gallery_columns;
+use crate::timeline::{clamp_rows, gallery_columns};
 use async_channel::{Receiver, Sender};
 use bt_chat_core::model::*;
 use bt_chat_core::reactions::{KNOWN, ReactionCode, ReactionCount, Reactions};
@@ -13783,6 +13783,7 @@ fn long_lines_of_a_fragment_keep_their_line_breaks_in_the_block_and_the_bar(
     let three_long = format!("{}\n{}\n{}", line("a"), line("b"), line("c"));
     let five_long = format!("{three_long}\n{}\n{}", line("d"), line("e"));
     let wrapping = "слово ".repeat(80);
+    let words = ["a", "b", "c", "d"].map(|w| w.repeat(20)).join(" ");
     open_with(
         &h,
         cx,
@@ -13792,17 +13793,23 @@ fn long_lines_of_a_fragment_keep_their_line_breaks_in_the_block_and_the_bar(
             reply_with(3, "a\nb\nc", true),
             reply_with(4, &five_long, true),
             reply_with(5, &wrapping, true),
+            reply_with(6, &words, true),
         ],
     );
-    let (long, short, cut, wrapped) = (
+    let (long, short, cut, wrapped, by_words) = (
         quote_height(cx, msg!(2, "reply-fragment")),
         quote_height(cx, msg!(3, "reply-fragment")),
         quote_height(cx, msg!(4, "reply-fragment")),
         quote_height(cx, msg!(5, "reply-fragment")),
+        quote_height(cx, msg!(6, "reply-fragment")),
     );
     assert_eq!(long, short, "three lines that each fit are all shown");
     assert_eq!(cut, short, "more lines are cut at three");
     assert_eq!(wrapped, short, "one long line wraps and is cut at three");
+    assert_eq!(
+        by_words, short,
+        "four rows of whole words are cut at three, as gpui's width budget would not"
+    );
 
     // The bar: two lines of 60 characters are as tall as two short ones.
     let bar_height = |h: &Harness, cx: &mut VisualTestContext, quote: &str| {
@@ -13817,4 +13824,49 @@ fn long_lines_of_a_fragment_keep_their_line_breaks_in_the_block_and_the_bar(
     let cut_bar = bar_height(&h, cx, "a\nb\nc\nd");
     assert_eq!(long_bar, short_bar);
     assert_eq!(cut_bar, short_bar, "more lines are cut at two");
+}
+
+/// `clamp_rows` of `text` in `width` px at the test font (15 px, a glyph is 9 px), as the text it shows.
+fn clamped(cx: &mut VisualTestContext, text: &str, width: f32, max: usize) -> String {
+    cx.update(|window, _| {
+        let mut style = window.text_style();
+        style.font_size = px(15.).into();
+        clamp_rows(window, text, &style, Some(px(width)), max)
+            .iter()
+            .map(|line| line.text.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    })
+}
+
+#[gpui::test]
+fn a_fragment_is_cut_by_its_wrapped_rows_and_the_cut_ends_with_an_ellipsis(
+    cx: &mut TestAppContext,
+) {
+    let (_h, cx) = harness(cx);
+    // 290 px holds one 20-character word (180 px) a row, and four words need four rows, though together
+    // they are narrower than three times the width, the budget of gpui's own clamp.
+    let [a, b, c, d] = ["a", "b", "c", "d"].map(|w| w.repeat(20));
+    let four = format!("{a} {b} {c} {d}");
+    assert_eq!(clamped(cx, &four, 290., 3), format!("{a} {b} {c}…"));
+    assert_eq!(
+        clamped(cx, &format!("{a} {b} {c}"), 290., 3),
+        format!("{a} {b} {c}"),
+        "three rows fit: no ellipsis"
+    );
+    assert_eq!(clamped(cx, &four, 290., 2), format!("{a} {b}…"));
+    assert_eq!(clamped(cx, &four, 290., 4), four, "four rows fit");
+
+    // The ellipsis shares the last row: it gives up characters when it does not fit after them.
+    let full_row = "c".repeat(32);
+    let tight = format!("{a} {b} {full_row} {d}");
+    assert_eq!(
+        clamped(cx, &tight, 290., 3),
+        format!("{a} {b} {}…", "c".repeat(31))
+    );
+
+    // Line breaks count as rows; the ellipsis follows the last shown line.
+    assert_eq!(clamped(cx, "a\nb\nc\nd", 290., 3), "a\nb\nc…");
+    assert_eq!(clamped(cx, "a\n\nb", 290., 3), "a\n\nb");
+    assert_eq!(clamped(cx, "a\nb\nc", 290., 2), "a\nb…");
 }
