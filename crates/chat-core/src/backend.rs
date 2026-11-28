@@ -5,7 +5,7 @@
 
 use crate::model::{
     ChatId, ChatMembers, ChatSummary, HistoryChunk, MediaRef, Message, MessagePreview, MessageTs,
-    PayloadId, Profile, ReactorsPage, ReplyTarget, SearchHits, UserId,
+    PayloadId, Profile, ReactorsPage, ReplyTarget, SearchHits, UserCard, UserId,
 };
 use crate::reactions::{ReactionCode, ReactionsUpdate};
 use std::io::Write;
@@ -201,6 +201,14 @@ pub trait Backend: Send + Sync + 'static {
 
     /// The signed-in account's own profile. Read-only.
     fn profile(&self) -> impl Future<Output = Result<Profile, BackendError>> + Send;
+
+    /// The card of `user`: one read request for that person alone, `Ok(None)` when the server
+    /// has no record of them. `me` is set by the backend. Read-only; nothing is persisted and
+    /// no name or avatar of the card is remembered.
+    fn user_card(
+        &self,
+        user: &UserId,
+    ) -> impl Future<Output = Result<Option<UserCard>, BackendError>> + Send;
 
     /// One page of the people who reacted to the message `(chat, timestamp)`: up to `limit`
     /// entries, those older than `before` when set, otherwise the first page, in server order.

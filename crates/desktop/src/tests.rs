@@ -1,6 +1,7 @@
 //! Headless UI tests: the real `ChatStore` and `Desktop` driven through channels, inspected via debug bounds.
 
-use crate::alerts::fake as alerts_fake;
+use crate::alerts::fake::{self as alerts_fake, NotifierCall};
+use crate::alerts::{Notification, Permission};
 use crate::desktop::{
     AccountMenu, CopySelection, Desktop, Dismiss, Preview, Search, SelectAllText, ToggleLog,
     ViewerNext, ViewerPrev, chat_preview,
@@ -13,7 +14,7 @@ use crate::store::{
     ChatFilter, ChatStore, DownloadState, MESSAGE_GONE, REACTORS_REFRESH_DELAY, ReactorsState,
     SEARCH_DEBOUNCE, SearchStatus, SessionState,
 };
-use crate::timeline::gallery_columns;
+use crate::timeline::{clamp_rows, gallery_columns};
 use async_channel::{Receiver, Sender};
 use bt_chat_core::model::*;
 use bt_chat_core::reactions::{KNOWN, ReactionCode, ReactionCount, Reactions};
@@ -163,21 +164,33 @@ fn harness_with(
     events: Vec<ClientEvent>,
     setup: impl FnOnce(&mut Desktop, &mut Context<Desktop>) + 'static,
 ) -> (Harness, &mut VisualTestContext) {
-    build_harness(cx, events, setup, true)
+    build_harness(cx, events, setup, AlertsSetup::Full)
 }
 
-/// `alerts_registered` false leaves the app without an `AlertsFactory`.
+/// What the app registers as its `AlertsFactory`.
+#[derive(Clone, Copy)]
+enum AlertsSetup {
+    /// No factory: the app has no alerts.
+    None,
+    /// A badge and a notifier.
+    Full,
+    /// A badge only: a process that cannot show notifications.
+    BadgeOnly,
+}
+
 fn build_harness(
     cx: &mut TestAppContext,
     events: Vec<ClientEvent>,
     setup: impl FnOnce(&mut Desktop, &mut Context<Desktop>) + 'static,
-    alerts_registered: bool,
+    alerts_setup: AlertsSetup,
 ) -> (Harness, &mut VisualTestContext) {
     let fake = fake::reset();
     cx.update(fake::install);
     let alerts = alerts_fake::reset();
-    if alerts_registered {
-        cx.update(alerts_fake::install);
+    match alerts_setup {
+        AlertsSetup::None => {}
+        AlertsSetup::Full => cx.update(alerts_fake::install),
+        AlertsSetup::BadgeOnly => cx.update(alerts_fake::install_without_notifier),
     }
     cx.update(|cx| {
         if !cx.has_global::<KeysBound>() {
@@ -1243,6 +1256,7 @@ fn author_lines_avatars_and_bubble_sides(cx: &mut TestAppContext) {
         author: Some("BOB".into()),
         text: "исходное".into(),
         timestamp: Some(ts(0)),
+        partial: false,
     });
     reply.forwarded_from = Some("Новости".into());
     let mut edited = message("g", 3, "bob", false, MessageBody::Text("правка".into()));
@@ -1824,6 +1838,7 @@ fn reply_target_2() -> ReplyTarget {
         timestamp: ts(2),
         author: Some("ALICE".into()),
         text: "сообщение 2".into(),
+        partial: false,
     }
 }
 
@@ -2989,6 +3004,7 @@ fn a_refused_send_keeps_the_reply_target_chosen_since(cx: &mut TestAppContext) {
         timestamp: ts(1),
         author: Some("ALICE".into()),
         text: "сообщение 1".into(),
+        partial: false,
     };
     h.feed(cx, [refused("первое", Some(other))]);
     assert_eq!(composer_text(&h, cx), "первое\nвторое");
@@ -3280,6 +3296,7 @@ fn reply_without_id() -> Message {
         author: None,
         text: "цитата".into(),
         timestamp: None,
+        partial: false,
     });
     m
 }
@@ -3310,6 +3327,7 @@ fn a_reply_with_a_quoted_message_id_can_be_edited(cx: &mut TestAppContext) {
         author: None,
         text: "цитата".into(),
         timestamp: Some(ts(1)),
+        partial: false,
     });
     reply.timestamp = ts(2);
     open_with(&h, cx, vec![text("g", 1), reply]);
@@ -11671,7 +11689,7 @@ fn no_badge_change_sends_a_command(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn without_a_factory_nothing_is_called_and_the_window_renders(cx: &mut TestAppContext) {
-    let (h, cx) = build_harness(cx, vec![], |_, _| {}, false);
+    let (h, cx) = build_harness(cx, vec![], |_, _| {}, AlertsSetup::None);
     h.feed(
         cx,
         [badge_list(vec![
@@ -11699,6 +11717,372 @@ fn without_a_factory_nothing_is_called_and_the_window_renders(cx: &mut TestAppCo
         [],
         "closing the window calls nothing either"
     );
+}
+
+// ---- notifications (NB 6.2) ----
+
+fn note_row(id: &str, kind: ChatKind, title: &str, unread: u32, muted: bool) -> ChatSummary {
+    let mut row = chat(id, kind, title, None);
+    row.unread = unread;
+    row.muted = muted;
+    row
+}
+
+/// What the core sends after the row of an arrival.
+fn arrival_event(chat: &str, author: Option<&str>, body: &str, i: i64) -> ClientEvent {
+    ClientEvent::Incoming {
+        chat: ChatId(chat.into()),
+        preview: MessagePreview {
+            author: author.map(str::to_owned),
+            text: body.into(),
+            timestamp: ts(i),
+        },
+    }
+}
+
+/// An arrival as the core orders it: the updated row, then `Incoming`.
+fn arrive(
+    h: &Harness,
+    cx: &mut VisualTestContext,
+    row: ChatSummary,
+    author: Option<&str>,
+    body: &str,
+    i: i64,
+) {
+    let chat = row.id.0.clone();
+    h.feed(
+        cx,
+        [
+            ClientEvent::ChatUpdated(row),
+            arrival_event(&chat, author, body, i),
+        ],
+    );
+}
+
+/// The notifications shown since the last take; takes everything the notifier was asked.
+fn notes(h: &Harness) -> Vec<Notification> {
+    h.alerts
+        .take_notifier_calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            NotifierCall::Show(n) => Some(n),
+            _ => None,
+        })
+        .collect()
+}
+
+fn group_g(unread: u32) -> ChatSummary {
+    note_row("g", ChatKind::Group, "Команда", unread, false)
+}
+
+fn private_p(unread: u32) -> ChatSummary {
+    note_row("p", ChatKind::Private, "Аня", unread, false)
+}
+
+/// Chats g (group), p (private) and m (muted) with nothing unread, g open, window left as it is,
+/// the notifier's log and the commands emptied.
+fn notify_rig(cx: &mut TestAppContext) -> (Harness, &mut VisualTestContext) {
+    let (h, cx) = harness(cx);
+    h.feed(
+        cx,
+        [badge_list(vec![
+            group_g(0),
+            private_p(0),
+            note_row("m", ChatKind::Private, "Тихий", 0, true),
+        ])],
+    );
+    click(cx, row!("g"));
+    h.commands();
+    h.alerts.take_notifier_calls();
+    h.alerts.take_calls();
+    (h, cx)
+}
+
+#[gpui::test]
+fn the_matrix_of_the_policy_runs_through_the_real_desktop(cx: &mut TestAppContext) {
+    let (h, cx) = notify_rig(cx);
+
+    cx.deactivate_window();
+    arrive(&h, cx, group_g(1), None, "один", 1);
+    assert_eq!(notes(&h).len(), 1, "window in the background, chat open");
+
+    activate(cx);
+    arrive(&h, cx, group_g(2), None, "два", 2);
+    assert_eq!(notes(&h), [], "window active, chat open");
+
+    arrive(&h, cx, private_p(1), None, "три", 3);
+    assert_eq!(notes(&h).len(), 1, "window active, another chat");
+
+    arrive(
+        &h,
+        cx,
+        note_row("m", ChatKind::Private, "Тихий", 1, true),
+        None,
+        "тихо",
+        4,
+    );
+    assert_eq!(notes(&h), [], "muted");
+
+    arrive(&h, cx, private_p(0), None, "пять", 5);
+    assert_eq!(notes(&h), [], "the row says everything is read");
+}
+
+#[gpui::test]
+fn the_notification_carries_title_body_prefix_and_the_cut(cx: &mut TestAppContext) {
+    let (h, cx) = notify_rig(cx);
+    cx.deactivate_window();
+
+    arrive(&h, cx, group_g(1), Some("Аня"), "  привет\n\nмир  ", 5);
+    arrive(&h, cx, private_p(1), Some("Аня"), "личное", 6);
+    let long = "я".repeat(141);
+    arrive(&h, cx, private_p(2), None, &long, 7);
+    arrive(&h, cx, private_p(3), None, " \n ", 8);
+    assert_eq!(
+        notes(&h),
+        [
+            Notification {
+                chat: ChatId("g".into()),
+                id: "g:5".into(),
+                title: "Команда".into(),
+                body: "Аня: привет мир".into(),
+            },
+            Notification {
+                chat: ChatId("p".into()),
+                id: "p:6".into(),
+                title: "Аня".into(),
+                body: "личное".into(),
+            },
+            Notification {
+                chat: ChatId("p".into()),
+                id: "p:7".into(),
+                title: "Аня".into(),
+                body: format!("{}…", "я".repeat(140)),
+            },
+            Notification {
+                chat: ChatId("p".into()),
+                id: "p:8".into(),
+                title: "Аня".into(),
+                body: "Новое сообщение".into(),
+            },
+        ]
+    );
+}
+
+#[gpui::test]
+fn recovery_and_start_up_lists_show_nothing_while_the_badge_moves(cx: &mut TestAppContext) {
+    let (h, cx) = notify_rig(cx);
+    cx.deactivate_window();
+    h.feed(
+        cx,
+        [
+            ClientEvent::Connection(ConnectionState::Offline),
+            ClientEvent::Connection(ConnectionState::Online),
+            ClientEvent::ChatUpdated(group_g(3)),
+            ClientEvent::ChatUpdated(private_p(2)),
+            badge_list(vec![group_g(4), private_p(2)]),
+        ],
+    );
+    assert_eq!(notes(&h), [], "no Incoming, no notification");
+    assert_eq!(
+        h.alerts.take_calls(),
+        [badge_label("3"), badge_label("5"), badge_label("6")],
+        "while the badge moved"
+    );
+}
+
+#[gpui::test]
+fn a_start_up_list_shows_nothing(cx: &mut TestAppContext) {
+    let (h, _cx) = harness_with(
+        cx,
+        vec![badge_list(vec![group_g(2), private_p(5)])],
+        |_, _| {},
+    );
+    assert_eq!(
+        h.alerts.take_notifier_calls(),
+        [NotifierCall::RequestPermission],
+        "a start-up list shows nothing"
+    );
+}
+
+#[gpui::test]
+fn a_row_update_alone_or_anything_but_an_arrival_shows_nothing(cx: &mut TestAppContext) {
+    let (h, cx) = notify_rig(cx);
+    cx.deactivate_window();
+    let mut edited = text("p", 6);
+    edited.edited = true;
+    h.feed(
+        cx,
+        [
+            ClientEvent::ChatUpdated(private_p(1)),
+            ClientEvent::MessageUpserted(own("g", 5, "мой")),
+            ClientEvent::MessageUpserted(edited),
+            ClientEvent::MessageDeleted {
+                chat: ChatId("p".into()),
+                timestamp: ts(6),
+            },
+            ClientEvent::ReactionsChanged {
+                chat: ChatId("p".into()),
+                timestamp: ts(6),
+                reactions: Default::default(),
+            },
+            ClientEvent::Typing {
+                chat: ChatId("p".into()),
+                user: UserId("alice".into()),
+                name: Some("Alice".into()),
+                until: std::time::Instant::now() + Duration::from_secs(5),
+            },
+        ],
+    );
+    assert_eq!(notes(&h), []);
+}
+
+#[gpui::test]
+fn the_same_arrival_twice_shows_once(cx: &mut TestAppContext) {
+    let (h, cx) = notify_rig(cx);
+    cx.deactivate_window();
+    arrive(&h, cx, private_p(1), None, "раз", 7);
+    h.feed(cx, [arrival_event("p", None, "раз", 7)]);
+    assert_eq!(notes(&h).len(), 1);
+}
+
+#[gpui::test]
+fn an_arrival_in_an_unknown_chat_waits_for_its_row_and_not_across_a_connection_event(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = notify_rig(cx);
+    cx.deactivate_window();
+
+    h.feed(cx, [arrival_event("n", None, "новое", 9)]);
+    assert_eq!(notes(&h), [], "no row yet");
+    h.feed(
+        cx,
+        [ClientEvent::ChatUpdated(note_row(
+            "n",
+            ChatKind::Private,
+            "Новый",
+            1,
+            false,
+        ))],
+    );
+    let shown = notes(&h);
+    assert_eq!(
+        shown.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(),
+        ["n:9"]
+    );
+
+    h.feed(
+        cx,
+        [
+            arrival_event("q", None, "потом", 10),
+            ClientEvent::Connection(ConnectionState::Offline),
+            ClientEvent::ChatUpdated(note_row("q", ChatKind::Private, "Кью", 1, false)),
+        ],
+    );
+    assert_eq!(
+        notes(&h),
+        [],
+        "a connection event drops the waiting arrival"
+    );
+}
+
+#[gpui::test]
+fn a_click_opens_the_chat_and_activates_the_window_with_one_open_command(cx: &mut TestAppContext) {
+    let (h, cx) = notify_rig(cx);
+    cx.deactivate_window();
+    assert!(!cx.update(|window, _| window.is_window_active()));
+
+    h.alerts.click("p");
+    cx.run_until_parked();
+    assert_eq!(
+        h.store.read_with(cx, |s, _| s.selected().cloned()),
+        Some(ChatId("p".into()))
+    );
+    assert!(cx.update(|window, _| window.is_window_active()));
+    assert_eq!(h.commands(), [Command::OpenChat(ChatId("p".into()))]);
+
+    h.alerts.click("p");
+    cx.run_until_parked();
+    assert_eq!(h.commands(), [], "the chat is already open");
+
+    h.alerts.click("gone");
+    cx.run_until_parked();
+    assert_eq!(
+        h.store.read_with(cx, |s, _| s.selected().cloned()),
+        Some(ChatId("p".into())),
+        "a chat that left the list changes nothing"
+    );
+    assert_eq!(h.commands(), []);
+}
+
+#[gpui::test]
+fn reading_withdraws_the_chat_and_sign_out_withdraws_all(cx: &mut TestAppContext) {
+    let (h, cx) = notify_rig(cx);
+    cx.deactivate_window();
+    arrive(&h, cx, group_g(1), None, "раз", 1);
+    arrive(&h, cx, private_p(1), None, "два", 2);
+    h.alerts.take_notifier_calls();
+
+    h.feed(cx, [ClientEvent::ChatUpdated(group_g(0))]);
+    assert_eq!(
+        h.alerts.take_notifier_calls(),
+        [NotifierCall::Withdraw(ChatId("g".into()))]
+    );
+
+    h.feed(cx, [ClientEvent::SignedOut]);
+    assert_eq!(h.alerts.take_notifier_calls(), [NotifierCall::WithdrawAll]);
+}
+
+#[gpui::test]
+fn permission_is_asked_once_and_a_refusal_or_no_notifier_shows_nothing(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    assert_eq!(
+        h.alerts.take_notifier_calls(),
+        [NotifierCall::RequestPermission],
+        "once, at window open"
+    );
+    h.feed(cx, [badge_list(vec![group_g(0), private_p(0)])]);
+    h.alerts.take_calls();
+    cx.deactivate_window();
+
+    h.alerts.set_permission(Permission::Denied);
+    arrive(&h, cx, private_p(1), None, "отказ", 1);
+    h.alerts.set_permission(Permission::Undetermined);
+    arrive(&h, cx, private_p(2), None, "ждём", 2);
+    assert_eq!(h.alerts.take_notifier_calls(), []);
+    assert_eq!(
+        h.alerts.take_calls(),
+        [badge_label("1"), badge_label("2")],
+        "the badge count still moves"
+    );
+
+    h.alerts.set_permission(Permission::Granted);
+    arrive(&h, cx, private_p(3), None, "можно", 3);
+    h.feed(cx, [ClientEvent::SignedOut]);
+    let calls = h.alerts.take_notifier_calls();
+    assert!(!calls.contains(&NotifierCall::RequestPermission));
+    assert_eq!(calls.len(), 2, "one Show, then WithdrawAll");
+}
+
+#[gpui::test]
+fn without_a_notifier_the_badge_moves_and_nothing_is_shown(cx: &mut TestAppContext) {
+    let (h, cx) = build_harness(cx, vec![], |_, _| {}, AlertsSetup::BadgeOnly);
+    h.feed(cx, [badge_list(vec![private_p(0)])]);
+    cx.deactivate_window();
+    arrive(&h, cx, private_p(1), None, "x", 1);
+    assert_eq!(h.alerts.take_notifier_calls(), []);
+    assert_eq!(h.alerts.take_calls(), [badge_label("1")]);
+}
+
+#[gpui::test]
+fn showing_withdrawing_and_asking_send_no_command(cx: &mut TestAppContext) {
+    let (h, cx) = notify_rig(cx);
+    cx.deactivate_window();
+    arrive(&h, cx, group_g(1), Some("Аня"), "раз", 1);
+    arrive(&h, cx, private_p(1), None, "два", 2);
+    h.feed(cx, [ClientEvent::ChatUpdated(group_g(0))]);
+    h.feed(cx, [ClientEvent::SignedOut]);
+    assert!(!h.alerts.take_notifier_calls().is_empty());
+    assert_eq!(h.commands(), []);
 }
 
 // ---- text selection (TS 1.8) ----
@@ -12072,6 +12456,7 @@ fn the_quote_the_author_and_a_voice_card_are_not_selectable(cx: &mut TestAppCont
         author: Some("BOB".into()),
         text: "quoted words".into(),
         timestamp: Some(ts(0)),
+        partial: false,
     });
     open_with(&h, cx, vec![quoting, voice_note(2)]);
     for selector in [msg!(1, "reply"), msg!(1, "author"), msg!(2, "voice")] {
@@ -12082,6 +12467,8 @@ fn the_quote_the_author_and_a_voice_card_are_not_selectable(cx: &mut TestAppCont
         assert!(!dragging(&h, cx), "{selector} starts no selection");
         release(cx, at);
         assert!(!has_selection(&h, cx), "{selector}");
+        // The author's name opens the author's card (UC 5.2); put it away for the next press.
+        h.desktop.update(cx, |d, cx| d.close_user_card(cx));
     }
     assert!(
         !shown(cx, msg!(2, "text")),
@@ -12954,4 +13341,1354 @@ fn entering_the_mode_changes_neither_the_wrapping_nor_the_height_of_a_row(cx: &m
     primary_click(cx, msg!(1));
     assert!(in_mode(&h, cx));
     assert_eq!(sizes(cx), before, "the mode keeps every bubble's size");
+}
+
+// ---- quotes (TS 2.7) ----
+
+fn fragment_target(i: i64, text: &str) -> ReplyTarget {
+    ReplyTarget {
+        timestamp: ts(i),
+        author: Some("ALICE".into()),
+        text: text.into(),
+        partial: true,
+    }
+}
+
+fn whole_target(i: i64, text: &str) -> ReplyTarget {
+    ReplyTarget {
+        partial: false,
+        ..fragment_target(i, text)
+    }
+}
+
+/// An own reply to message 1 whose quote block holds `quote`.
+fn reply_with(i: i64, quote: &str, partial: bool) -> Message {
+    let mut m = own("g", i, "ответ");
+    m.reply_to = Some(ReplyQuote {
+        author: Some("ALICE".into()),
+        text: quote.into(),
+        timestamp: Some(ts(1)),
+        partial,
+    });
+    m
+}
+
+fn select_paragraph(cx: &mut VisualTestContext, selector: &'static str, glyph: f32, line: usize) {
+    let at = glyph_at(cx, selector, glyph, line);
+    press(cx, at, 3, Modifiers::none());
+    release(cx, at);
+}
+
+/// Right click on message `selector`, choose «Цитировать».
+fn choose_quote(cx: &mut VisualTestContext, selector: &'static str) {
+    right_click(cx, selector);
+    click(cx, "menu-quote");
+}
+
+fn quote_height(cx: &mut VisualTestContext, selector: &'static str) -> Pixels {
+    bounds(cx, selector)
+        .unwrap_or_else(|| panic!("{selector} is not on screen"))
+        .size
+        .height
+}
+
+// A debug selector is never forgotten by the window it was drawn in, so a test that asserts that an entry
+// or a bar is absent does so in a window of its own where it was never shown.
+
+#[gpui::test]
+fn quote_is_offered_before_reply_for_a_selection_inside_one_message(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_with(&h, cx, vec![plain(1, "hello brave world")]);
+    drag_in(cx, msg!(1, "text"), 2., 9.);
+    right_click(cx, msg!(1));
+    assert!(shown(cx, "menu-quote"));
+    assert!(y(cx, "menu-quote") < y(cx, "menu-reply"), "before Reply");
+}
+
+#[gpui::test]
+fn quote_is_not_offered_without_a_selection(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_with(&h, cx, vec![plain(1, "hello brave world")]);
+    right_click(cx, msg!(1));
+    assert!(shown(cx, "menu-reply") && !shown(cx, "menu-quote"));
+}
+
+#[gpui::test]
+fn quote_is_not_offered_for_a_blank_selection(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_with(&h, cx, vec![plain(1, "second   line")]);
+    drag_in(cx, msg!(1, "text"), 7., 8.);
+    assert_eq!(picked(&h, cx, 1), Some(7..8));
+    right_click(cx, msg!(1));
+    assert!(shown(cx, "menu-reply") && !shown(cx, "menu-quote"));
+}
+
+#[gpui::test]
+fn quote_is_not_offered_for_a_selection_over_two_messages(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_with(
+        &h,
+        cx,
+        vec![plain(1, "hello brave world"), plain(2, "second line")],
+    );
+    let from = glyph_at(cx, msg!(1, "text"), 6., 0);
+    let to = glyph_at(cx, msg!(2, "text"), 6., 0);
+    drag(cx, from, to);
+    right_click(cx, msg!(2));
+    assert!(shown(cx, "menu-reply") && !shown(cx, "menu-quote"));
+}
+
+#[gpui::test]
+fn quote_is_not_offered_for_a_message_that_cannot_be_replied_to(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_with(&h, cx, vec![failed("g", 1, "p-1", "unsent text", "нет")]);
+    drag_in(cx, msg!(1, "text"), 1., 4.);
+    right_click(cx, msg!(1));
+    assert!(shown(cx, "menu-copy"));
+    assert!(!shown(cx, "menu-reply") && !shown(cx, "menu-quote"));
+}
+
+#[gpui::test]
+fn choosing_quote_sets_the_fragment_target_and_sends_it_uncut(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_with(&h, cx, vec![plain(1, "hello brave world")]);
+    drag_in(cx, msg!(1, "text"), 2., 9.);
+    choose_quote(cx, msg!(1));
+    assert_eq!(composer_reply(&h, cx), Some(fragment_target(1, "llo bra")));
+    assert!(!has_selection(&h, cx), "the selection is cleared");
+    assert!(shown(cx, "reply-bar") && shown(cx, "reply-bar-quote"));
+    cx.simulate_input("ответ");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(
+        writes(&h),
+        [send_command("ответ", Some(fragment_target(1, "llo bra")))],
+        "one send, the focus was the composer's"
+    );
+}
+
+#[gpui::test]
+fn reply_is_a_whole_message_reply_with_no_fragment_bar(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_with(&h, cx, vec![plain(1, "hello brave world")]);
+    right_click(cx, msg!(1));
+    click(cx, "menu-reply");
+    assert_eq!(
+        composer_reply(&h, cx),
+        Some(whole_target(1, "hello brave world"))
+    );
+    assert!(shown(cx, "reply-bar") && !shown(cx, "reply-bar-quote"));
+    cx.simulate_input("просто");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(
+        writes(&h),
+        [send_command(
+            "просто",
+            Some(whole_target(1, "hello brave world"))
+        )]
+    );
+}
+
+#[gpui::test]
+fn a_whole_text_selection_is_a_whole_message_reply_also_above_200_characters(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = harness(cx);
+    let long = "x".repeat(250);
+    open_with(&h, cx, vec![plain(1, "hello brave world"), plain(2, &long)]);
+    select_paragraph(cx, msg!(1, "text"), 3., 0);
+    choose_quote(cx, msg!(1));
+    assert_eq!(
+        composer_reply(&h, cx),
+        Some(whole_target(1, "hello brave world"))
+    );
+    assert!(!shown(cx, "reply-bar-quote"));
+
+    select_paragraph(cx, msg!(2, "text"), 3., 0);
+    choose_quote(cx, msg!(2));
+    assert_eq!(
+        composer_reply(&h, cx),
+        Some(whole_target(2, &"x".repeat(200))),
+        "the display line is cut, nothing of it is sent"
+    );
+    cx.simulate_input("ответ");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(
+        writes(&h),
+        [send_command(
+            "ответ",
+            Some(whole_target(2, &"x".repeat(200)))
+        )]
+    );
+}
+
+#[gpui::test]
+fn a_long_fragment_is_kept_whole_and_the_first_200_characters_of_a_longer_text_are_a_fragment(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = harness(cx);
+    let first_200 = "a".repeat(200);
+    let first_300 = "b".repeat(300);
+    open_with(
+        &h,
+        cx,
+        vec![
+            plain(1, &format!("{first_200}\nхвост")),
+            plain(2, &format!("{first_300}\nхвост")),
+        ],
+    );
+    select_paragraph(cx, msg!(1, "text"), 3., 0);
+    choose_quote(cx, msg!(1));
+    assert_eq!(composer_reply(&h, cx), Some(fragment_target(1, &first_200)));
+
+    select_paragraph(cx, msg!(2, "text"), 3., 0);
+    choose_quote(cx, msg!(2));
+    assert_eq!(composer_reply(&h, cx), Some(fragment_target(2, &first_300)));
+    cx.simulate_input("ответ");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(
+        writes(&h),
+        [send_command("ответ", Some(fragment_target(2, &first_300)))],
+        "300 characters go out uncut"
+    );
+}
+
+#[gpui::test]
+fn a_quoted_selection_is_trimmed_and_keeps_its_inner_line_breaks(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_with(
+        &h,
+        cx,
+        vec![plain(1, "   padded   \nsecond"), plain(2, "one\ntwo words")],
+    );
+    select_paragraph(cx, msg!(1, "text"), 4., 0);
+    choose_quote(cx, msg!(1));
+    assert_eq!(composer_reply(&h, cx), Some(fragment_target(1, "padded")));
+
+    let from = glyph_at(cx, msg!(2, "text"), 1., 0);
+    let to = glyph_at(cx, msg!(2, "text"), 2., 1);
+    drag(cx, from, to);
+    choose_quote(cx, msg!(2));
+    assert_eq!(composer_reply(&h, cx), Some(fragment_target(2, "ne\ntw")));
+}
+
+#[gpui::test]
+fn a_quote_bar_with_an_empty_composer_sends_nothing_and_escape_cancels_it(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_with(&h, cx, vec![plain(1, "hello brave world")]);
+    drag_in(cx, msg!(1, "text"), 2., 9.);
+    choose_quote(cx, msg!(1));
+    cx.simulate_keystrokes("enter");
+    assert_eq!(writes(&h), [], "a send needs own text");
+    assert_eq!(composer_reply(&h, cx), Some(fragment_target(1, "llo bra")));
+    assert!(shown(cx, "reply-bar-quote"));
+
+    cx.simulate_keystrokes("escape");
+    assert_eq!(composer_reply(&h, cx), None);
+    assert!(!shown(cx, "reply-bar"));
+    assert_eq!(writes(&h), [], "cancelling sends nothing");
+}
+
+#[gpui::test]
+fn a_quote_cancels_edit_mode_like_a_reply_does(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_with(
+        &h,
+        cx,
+        vec![plain(1, "hello brave world"), own("g", 2, "старый")],
+    );
+    right_click(cx, msg!(2));
+    click(cx, "menu-edit");
+    assert_eq!(
+        h.desktop.read_with(cx, |d, _| d.composer_editing()),
+        Some(ts(2))
+    );
+    drag_in(cx, msg!(1, "text"), 2., 9.);
+    choose_quote(cx, msg!(1));
+    assert_eq!(h.desktop.read_with(cx, |d, _| d.composer_editing()), None);
+    assert_eq!(
+        composer_text(&h, cx),
+        "",
+        "the draft before the edit is back"
+    );
+    assert_eq!(composer_reply(&h, cx), Some(fragment_target(1, "llo bra")));
+}
+
+#[gpui::test]
+fn a_draft_keeps_the_fragment_across_a_chat_switch_and_a_restart(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_with(&h, cx, vec![plain(1, "hello brave world")]);
+    drag_in(cx, msg!(1, "text"), 2., 9.);
+    choose_quote(cx, msg!(1));
+    cx.simulate_input("черновик");
+    click(cx, row!("p"));
+    let saved = Draft {
+        chat: chat_g(),
+        text: "черновик".into(),
+        reply_to: Some(fragment_target(1, "llo bra")),
+    };
+    assert!(h.commands().contains(&Command::SaveDraft(saved.clone())));
+    assert_eq!(composer_reply(&h, cx), None);
+    click(cx, row!("g"));
+    assert_eq!(composer_text(&h, cx), "черновик");
+    assert_eq!(composer_reply(&h, cx), Some(fragment_target(1, "llo bra")));
+
+    // A restart: the stored draft comes back from the cache with its flag.
+    let events = vec![
+        ClientEvent::ChatsReplaced(vec![chat("g", ChatKind::Group, "Команда", Some(1))]),
+        ClientEvent::Drafts(vec![saved]),
+    ];
+    let (h, cx) = harness_with(cx, events, |_, _| {});
+    click(cx, row!("g"));
+    assert_eq!(composer_reply(&h, cx), Some(fragment_target(1, "llo bra")));
+    assert!(shown(cx, "reply-bar-quote"));
+}
+
+#[gpui::test]
+fn a_refused_send_puts_the_fragment_target_back_with_its_flag(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_with(&h, cx, vec![plain(1, "hello brave world")]);
+    h.feed(cx, [refused("ответ", Some(fragment_target(1, "llo bra")))]);
+    assert_eq!(composer_text(&h, cx), "ответ");
+    assert_eq!(composer_reply(&h, cx), Some(fragment_target(1, "llo bra")));
+    assert!(shown(cx, "reply-bar-quote"));
+}
+
+#[gpui::test]
+fn a_fragment_reply_shows_up_to_three_lines_and_a_whole_reply_one(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    cx.simulate_resize(size(px(850.), px(1400.)));
+    let long = "очень длинная цитата целого сообщения ".repeat(12);
+    open_with(
+        &h,
+        cx,
+        vec![
+            plain(1, "original"),
+            reply_with(2, "one\ntwo\nthree\nfour\nfive", true),
+            reply_with(3, "one\ntwo\nthree", true),
+            reply_with(4, "one", true),
+            reply_with(5, &long, false),
+            reply_with(6, "\n\n  one  \n", true),
+        ],
+    );
+    let block = |cx: &mut VisualTestContext, i: i64| -> Pixels {
+        let selector = match i {
+            2 => msg!(2, "reply"),
+            3 => msg!(3, "reply"),
+            4 => msg!(4, "reply"),
+            5 => msg!(5, "reply"),
+            _ => msg!(6, "reply"),
+        };
+        quote_height(cx, selector)
+    };
+    let (five_lines, three_lines, one_line, whole, padded) = (
+        block(cx, 2),
+        block(cx, 3),
+        block(cx, 4),
+        block(cx, 5),
+        block(cx, 6),
+    );
+    assert_eq!(five_lines, three_lines, "cut at three lines");
+    assert!(three_lines > one_line, "three lines are taller than one");
+    assert_eq!(whole, one_line, "a whole-message reply is one line");
+    assert_eq!(
+        padded, one_line,
+        "padding and blank lines are shown trimmed"
+    );
+    for selector in [
+        msg!(2, "reply-fragment"),
+        msg!(3, "reply-fragment"),
+        msg!(4, "reply-fragment"),
+        msg!(6, "reply-fragment"),
+    ] {
+        assert!(shown(cx, selector), "{selector}");
+    }
+    assert!(!shown(cx, msg!(5, "reply-fragment")));
+}
+
+#[gpui::test]
+fn re_emitted_marks_long_quotes_and_old_whole_quotes_show_by_their_flag(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    cx.simulate_resize(size(px(850.), px(1400.)));
+    let whole_300 = "w".repeat(300);
+    let old_cut = "w".repeat(200);
+    open_with(
+        &h,
+        cx,
+        vec![
+            plain(1, "bold words here"),
+            reply_with(2, "**words**", true),
+            reply_with(3, &"f".repeat(250), true),
+            reply_with(4, &whole_300, false),
+            reply_with(5, &old_cut, false),
+        ],
+    );
+    assert!(shown(cx, msg!(2, "reply-fragment")), "marks shown as text");
+    assert!(shown(cx, msg!(3, "reply-fragment")), "above 200 characters");
+    for selector in [msg!(4, "reply"), msg!(5, "reply")] {
+        assert!(shown(cx, selector), "{selector}");
+    }
+    assert!(
+        !shown(cx, msg!(4, "reply-fragment")) && !shown(cx, msg!(5, "reply-fragment")),
+        "a quote equal to the original and an old 200-cut quote are one line"
+    );
+}
+
+#[gpui::test]
+fn a_pending_fragment_message_shows_the_fragment(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_with(&h, cx, vec![plain(1, "original")]);
+    let mut pending = reply_with(2, "one\ntwo", true);
+    pending.delivery = Delivery::Pending(PayloadId("p-2".into()));
+    h.feed(cx, [ClientEvent::MessageUpserted(pending)]);
+    assert!(shown(cx, msg!(2, "reply-fragment")));
+}
+
+#[gpui::test]
+fn editing_a_reply_sends_only_the_new_text_for_a_fragment_and_a_whole_reply(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = harness(cx);
+    open_with(
+        &h,
+        cx,
+        vec![
+            plain(1, "original"),
+            reply_with(2, "orig", true),
+            reply_with(3, "original", false),
+        ],
+    );
+    for (i, selector) in [(2, msg!(2)), (3, msg!(3))] {
+        right_click(cx, selector);
+        click(cx, "menu-edit");
+        cx.simulate_keystrokes("cmd-a");
+        cx.simulate_input("новый");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(
+            h.commands(),
+            [Command::Edit {
+                chat: chat_g(),
+                timestamp: ts(i),
+                text: "новый".into()
+            }],
+            "the core repeats the quote by the flag of the stored reply"
+        );
+    }
+}
+
+#[gpui::test]
+fn long_lines_of_a_fragment_keep_their_line_breaks_in_the_block_and_the_bar(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = harness(cx);
+    cx.simulate_resize(size(px(850.), px(1400.)));
+    let line = |c: &str| c.repeat(20);
+    let three_long = format!("{}\n{}\n{}", line("a"), line("b"), line("c"));
+    let five_long = format!("{three_long}\n{}\n{}", line("d"), line("e"));
+    let wrapping = "слово ".repeat(80);
+    let words = ["a", "b", "c", "d"].map(|w| w.repeat(20)).join(" ");
+    open_with(
+        &h,
+        cx,
+        vec![
+            plain(1, "original"),
+            reply_with(2, &three_long, true),
+            reply_with(3, "a\nb\nc", true),
+            reply_with(4, &five_long, true),
+            reply_with(5, &wrapping, true),
+            reply_with(6, &words, true),
+        ],
+    );
+    let (long, short, cut, wrapped, by_words) = (
+        quote_height(cx, msg!(2, "reply-fragment")),
+        quote_height(cx, msg!(3, "reply-fragment")),
+        quote_height(cx, msg!(4, "reply-fragment")),
+        quote_height(cx, msg!(5, "reply-fragment")),
+        quote_height(cx, msg!(6, "reply-fragment")),
+    );
+    assert_eq!(long, short, "three lines that each fit are all shown");
+    assert_eq!(cut, short, "more lines are cut at three");
+    assert_eq!(wrapped, short, "one long line wraps and is cut at three");
+    assert_eq!(
+        by_words, short,
+        "four rows of whole words are cut at three, as gpui's width budget would not"
+    );
+
+    // The bar: two lines of 60 characters are as tall as two short ones.
+    let bar_height = |h: &Harness, cx: &mut VisualTestContext, quote: &str| {
+        h.feed(cx, [refused("ответ", Some(fragment_target(1, quote)))]);
+        let height = quote_height(cx, "reply-bar-quote");
+        cx.simulate_keystrokes("escape");
+        height
+    };
+    let two_long = format!("{}\n{}", "a".repeat(60), "b".repeat(60));
+    let long_bar = bar_height(&h, cx, &two_long);
+    let short_bar = bar_height(&h, cx, "a\nb");
+    let cut_bar = bar_height(&h, cx, "a\nb\nc\nd");
+    assert_eq!(long_bar, short_bar);
+    assert_eq!(cut_bar, short_bar, "more lines are cut at two");
+}
+
+/// `clamp_rows` of `text` in `width` px at the test font (15 px, a glyph is 9 px), as the text it shows.
+fn clamped(cx: &mut VisualTestContext, text: &str, width: f32, max: usize) -> String {
+    cx.update(|window, _| {
+        let mut style = window.text_style();
+        style.font_size = px(15.).into();
+        clamp_rows(window, text, &style, Some(px(width)), max)
+            .iter()
+            .map(|line| line.text.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    })
+}
+
+#[gpui::test]
+fn a_fragment_is_cut_by_its_wrapped_rows_and_the_cut_ends_with_an_ellipsis(
+    cx: &mut TestAppContext,
+) {
+    let (_h, cx) = harness(cx);
+    // 290 px holds one 20-character word (180 px) a row, and four words need four rows, though together
+    // they are narrower than three times the width, the budget of gpui's own clamp.
+    let [a, b, c, d] = ["a", "b", "c", "d"].map(|w| w.repeat(20));
+    let four = format!("{a} {b} {c} {d}");
+    assert_eq!(clamped(cx, &four, 290., 3), format!("{a} {b} {c}…"));
+    assert_eq!(
+        clamped(cx, &format!("{a} {b} {c}"), 290., 3),
+        format!("{a} {b} {c}"),
+        "three rows fit: no ellipsis"
+    );
+    assert_eq!(clamped(cx, &four, 290., 2), format!("{a} {b}…"));
+    assert_eq!(clamped(cx, &four, 290., 4), four, "four rows fit");
+
+    // The ellipsis shares the last row: it gives up characters when it does not fit after them.
+    let full_row = "c".repeat(32);
+    let tight = format!("{a} {b} {full_row} {d}");
+    assert_eq!(
+        clamped(cx, &tight, 290., 3),
+        format!("{a} {b} {}…", "c".repeat(31))
+    );
+
+    // Line breaks count as rows; the ellipsis follows the last shown line.
+    assert_eq!(clamped(cx, "a\nb\nc\nd", 290., 3), "a\nb\nc…");
+    assert_eq!(clamped(cx, "a\n\nb", 290., 3), "a\n\nb");
+    assert_eq!(clamped(cx, "a\nb\nc", 290., 2), "a\nb…");
+    assert_eq!(
+        clamped(cx, "a\n\nb", 290., 2),
+        "a\n…",
+        "a blank row stays a row"
+    );
+    assert_eq!(clamped(cx, "a\n\n\nb", 290., 3), "a\n\n…");
+
+    // The ellipsis gives up whole graphemes: a skin-tone modifier and a ZWJ sequence are not split.
+    assert_eq!(clamped(cx, "a👍🏽\nx", 27., 1), "a…", "a modifier emoji");
+    assert_eq!(
+        clamped(cx, "a👨‍👩‍👧\nx", 54., 1),
+        "a…",
+        "a ZWJ sequence of three people"
+    );
+    assert_eq!(
+        clamped(cx, "a👍🏽 bcdef", 18., 1),
+        "a…",
+        "a wrap inside the modifier sequence"
+    );
+}
+
+// ---- user card (UC 6.1) ----
+
+use crate::store::{UserCardSeed, UserCardState, UserCardView};
+
+fn card_seed(guid: &str, name: &str) -> UserCardSeed {
+    UserCardSeed {
+        user: UserId(guid.into()),
+        name: Some(name.into()),
+        avatar: None,
+    }
+}
+
+/// A record with a name and nothing else.
+fn card_of(guid: &str, name: &str) -> UserCard {
+    UserCard {
+        user: UserId(guid.into()),
+        name: Some(name.into()),
+        avatar: None,
+        position: None,
+        department: None,
+        email: None,
+        nickname: None,
+        deleted: false,
+        me: false,
+    }
+}
+
+/// A record with every line.
+fn full_card(guid: &str, name: &str) -> UserCard {
+    UserCard {
+        position: Some("<position>".into()),
+        department: Some("<department>".into()),
+        email: Some("<email>".into()),
+        nickname: Some("<nickname>".into()),
+        ..card_of(guid, name)
+    }
+}
+
+fn card_answer(request: u64, card: UserCard) -> ClientEvent {
+    ClientEvent::UserCard { request, card }
+}
+
+fn card_failed(guid: &str, request: u64, reason: &str, offline: bool) -> ClientEvent {
+    ClientEvent::UserCardFailed {
+        user: UserId(guid.into()),
+        request,
+        reason: reason.into(),
+        offline,
+    }
+}
+
+fn card_view(h: &Harness, cx: &mut VisualTestContext) -> Option<UserCardView> {
+    h.store.read_with(cx, |s, _| s.user_card_state().cloned())
+}
+
+fn card_state(h: &Harness, cx: &mut VisualTestContext) -> Option<UserCardState> {
+    card_view(h, cx).map(|view| view.state)
+}
+
+fn card_is_open(h: &Harness, cx: &mut VisualTestContext) -> bool {
+    h.desktop.read_with(cx, |d, _| d.user_card_is_open())
+}
+
+/// The token of the one `LoadUserCard` for `guid` that `commands` consist of.
+fn the_load(commands: Vec<Command>, guid: &str) -> u64 {
+    let [Command::LoadUserCard { user, request }] = commands.as_slice() else {
+        panic!("expected exactly one LoadUserCard, got {commands:?}");
+    };
+    assert_eq!(user.0, guid);
+    *request
+}
+
+/// Opens the card the way the timeline will (not through a member row); returns the token sent.
+fn open_card(h: &Harness, cx: &mut VisualTestContext, guid: &str, name: &str) -> u64 {
+    h.desktop
+        .update(cx, |d, cx| d.open_user_card(card_seed(guid, name), cx));
+    cx.run_until_parked();
+    the_load(h.commands(), guid)
+}
+
+/// The private chat "p" with Анна (partner `anna`) open and loaded; commands drained.
+fn open_private_p(h: &Harness, cx: &mut VisualTestContext) {
+    h.feed(
+        cx,
+        [
+            ClientEvent::ChatsReplaced(people_chats()),
+            ClientEvent::Connection(ConnectionState::Online),
+        ],
+    );
+    click(cx, row!("p"));
+    h.feed(cx, [history("p", vec![text("p", 1)], true)]);
+    h.commands();
+}
+
+#[gpui::test]
+fn a_member_rows_name_opens_the_card_with_the_seed_before_the_answer(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_people_panel(&h, cx);
+    assert!(!card_is_open(&h, cx));
+    click(cx, "member-alice-name");
+    cx.run_until_parked();
+    the_load(h.commands(), "alice");
+    assert!(card_is_open(&h, cx));
+    assert!(shown(cx, "user-card"));
+    assert!(shown(cx, "user-card-loading"));
+    assert!(shown(cx, "user-card-name"), "the seed name is on the card");
+    assert!(
+        shown(cx, "user-card-avatar-initials"),
+        "and the seed avatar, initials for a person without one"
+    );
+    assert_eq!(
+        card_view(&h, cx).map(|view| (view.seed, view.state)),
+        Some((card_seed("alice", "Алиса"), UserCardState::Loading))
+    );
+}
+
+#[gpui::test]
+fn a_member_rows_avatar_opens_the_card_too(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_people_panel(&h, cx);
+    click(cx, "member-boris-avatar");
+    cx.run_until_parked();
+    the_load(h.commands(), "boris");
+    assert!(card_is_open(&h, cx));
+}
+
+#[gpui::test]
+fn write_in_a_member_row_starts_the_write_flow_and_opens_no_card(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_people_panel(&h, cx);
+    click(cx, "member-alice-write");
+    cx.run_until_parked();
+    assert!(dialog_open(&h, cx), "one click, the write flow");
+    assert!(!card_is_open(&h, cx), "and not the card");
+    assert_eq!(
+        h.commands(),
+        [Command::LoadProfile],
+        "no LoadUserCard, nothing created"
+    );
+}
+
+#[gpui::test]
+fn the_current_users_row_opens_a_card_without_write(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_people_panel(&h, cx);
+    assert!(!shown(cx, "member-me-write"));
+    click(cx, "member-me-name");
+    cx.run_until_parked();
+    let request = the_load(h.commands(), "me");
+    let mut me = full_card("me", "Я");
+    me.me = true;
+    h.feed(cx, [card_answer(request, me)]);
+    assert!(shown(cx, "user-card-position"));
+    assert!(shown(cx, "user-card-copy-id"));
+    assert!(!shown(cx, "user-card-write"), "no \"Написать\" to oneself");
+}
+
+#[gpui::test]
+fn the_header_avatar_of_a_private_chat_opens_the_card_and_the_title_the_panel(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = harness(cx);
+    open_private_p(&h, cx);
+    click(cx, "header-avatar");
+    cx.run_until_parked();
+    the_load(h.commands(), "anna");
+    assert!(card_is_open(&h, cx));
+    assert!(!info_open(&h, cx), "the avatar does not toggle the panel");
+    assert_eq!(
+        card_view(&h, cx).map(|view| view.seed),
+        Some(card_seed("anna", "Анна")),
+        "the seed is the chat's title"
+    );
+
+    click(cx, "user-card-close");
+    assert!(!card_is_open(&h, cx));
+    click(cx, "header-title");
+    cx.run_until_parked();
+    assert!(info_open(&h, cx), "the title still toggles the panel");
+    assert!(!card_is_open(&h, cx), "and opens no card");
+    assert_eq!(h.commands(), [Command::LoadMembers(ChatId("p".into()))]);
+}
+
+#[gpui::test]
+fn the_header_avatar_of_a_private_chat_without_a_partner_opens_no_card(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    h.feed(
+        cx,
+        [
+            ClientEvent::ChatsReplaced(vec![chat("x", ChatKind::Private, "Икс", Some(1))]),
+            ClientEvent::Connection(ConnectionState::Online),
+        ],
+    );
+    click(cx, row!("x"));
+    h.feed(cx, [history("x", vec![text("x", 1)], true)]);
+    h.commands();
+    click(cx, "header-avatar");
+    cx.run_until_parked();
+    assert!(!card_is_open(&h, cx));
+    assert!(info_open(&h, cx), "the header toggles the panel as before");
+    assert_eq!(h.commands(), [Command::LoadMembers(ChatId("x".into()))]);
+}
+
+#[gpui::test]
+fn the_header_avatar_of_a_group_opens_no_card(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_people(&h, cx);
+    click(cx, "header-avatar");
+    cx.run_until_parked();
+    assert!(!card_is_open(&h, cx));
+    assert!(info_open(&h, cx));
+    assert_eq!(h.commands(), [Command::LoadMembers(chat_g())]);
+}
+
+#[gpui::test]
+fn a_record_shows_exactly_its_lines(cx: &mut TestAppContext) {
+    let (h, cx) = online_with_people(cx);
+    let request = open_card(&h, cx, "anna", "Анна");
+    h.feed(cx, [card_answer(request, full_card("anna", "Анна"))]);
+    for selector in [
+        "user-card-position",
+        "user-card-position-label",
+        "user-card-department",
+        "user-card-department-label",
+        "user-card-email",
+        "user-card-email-label",
+        "user-card-nickname",
+        "user-card-nickname-label",
+        "user-card-copy-email",
+        "user-card-copy-id",
+        "user-card-write",
+        "user-card-close",
+    ] {
+        assert!(shown(cx, selector), "{selector}");
+    }
+    assert!(!shown(cx, "user-card-deleted"));
+    assert!(h.commands().is_empty());
+}
+
+#[gpui::test]
+fn a_record_with_only_a_name_has_no_label_no_placeholder_no_empty_line(cx: &mut TestAppContext) {
+    let (h, cx) = online_with_people(cx);
+    let request = open_card(&h, cx, "anna", "Анна");
+    h.feed(cx, [card_answer(request, card_of("anna", "Анна"))]);
+    assert!(shown(cx, "user-card-name"));
+    assert!(shown(cx, "user-card-write"));
+    assert!(shown(cx, "user-card-copy-id"));
+    for selector in [
+        "user-card-position",
+        "user-card-position-label",
+        "user-card-department",
+        "user-card-department-label",
+        "user-card-email",
+        "user-card-email-label",
+        "user-card-nickname",
+        "user-card-nickname-label",
+        "user-card-copy-email",
+        "user-card-deleted",
+    ] {
+        assert!(!shown(cx, selector), "{selector}");
+    }
+}
+
+#[gpui::test]
+fn a_deleted_record_shows_the_notice_and_neither_lines_nor_write_nor_copy_email(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = online_with_people(cx);
+    let request = open_card(&h, cx, "anna", "Анна");
+    let deleted = UserCard {
+        deleted: true,
+        ..full_card("anna", "Анна")
+    };
+    h.feed(cx, [card_answer(request, deleted)]);
+    assert!(shown(cx, "user-card-deleted"));
+    assert!(shown(cx, "user-card-copy-id"));
+    for selector in [
+        "user-card-position",
+        "user-card-department",
+        "user-card-email",
+        "user-card-nickname",
+        "user-card-copy-email",
+        "user-card-write",
+    ] {
+        assert!(!shown(cx, selector), "{selector}");
+    }
+}
+
+#[gpui::test]
+fn a_failure_shows_the_reason_and_retry_asks_again_with_a_new_token(cx: &mut TestAppContext) {
+    let (h, cx) = online_with_people(cx);
+    let first = open_card(&h, cx, "anna", "Анна");
+    h.feed(cx, [card_failed("anna", first, "<reason>", false)]);
+    assert!(shown(cx, "user-card-error"));
+    assert!(shown(cx, "user-card-error-reason"));
+    assert!(shown(cx, "user-card-retry"));
+    assert!(shown(cx, "user-card-name"), "the seed stays on the card");
+    assert!(!shown(cx, "user-card-write"), "nobody to write to yet");
+
+    click(cx, "user-card-retry");
+    cx.run_until_parked();
+    let second = the_load(h.commands(), "anna");
+    assert!(second > first);
+    assert_eq!(card_state(&h, cx), Some(UserCardState::Loading));
+    h.feed(cx, [card_answer(second, full_card("anna", "Анна"))]);
+    assert!(shown(cx, "user-card-position"), "the new answer is shown");
+    assert!(h.commands().is_empty());
+}
+
+#[gpui::test]
+fn an_offline_refusal_shows_its_notice_and_sends_nothing_more(cx: &mut TestAppContext) {
+    let (h, cx) = online_with_people(cx);
+    h.feed(cx, [ClientEvent::Connection(ConnectionState::Offline)]);
+    let request = open_card(&h, cx, "anna", "Анна");
+    h.feed(cx, [card_failed("anna", request, "<offline>", true)]);
+    assert!(shown(cx, "user-card-offline"));
+    assert!(shown(cx, "user-card-retry"));
+    assert!(shown(cx, "user-card-name"));
+    assert!(!shown(cx, "user-card-error"), "not an error");
+    assert!(h.commands().is_empty());
+}
+
+#[gpui::test]
+fn no_record_shows_the_not_found_notice(cx: &mut TestAppContext) {
+    let (h, cx) = online_with_people(cx);
+    let request = open_card(&h, cx, "anna", "Анна");
+    h.feed(
+        cx,
+        [ClientEvent::UserCardMissing {
+            user: UserId("anna".into()),
+            request,
+        }],
+    );
+    assert!(shown(cx, "user-card-notfound"));
+    assert!(shown(cx, "user-card-name"));
+    assert!(!shown(cx, "user-card-write"));
+    assert!(!shown(cx, "user-card-position"));
+}
+
+#[gpui::test]
+fn a_connection_drop_turns_a_shown_card_into_the_offline_notice(cx: &mut TestAppContext) {
+    let (h, cx) = online_with_people(cx);
+    let request = open_card(&h, cx, "anna", "Анна");
+    h.feed(cx, [card_answer(request, full_card("anna", "Анна"))]);
+    assert!(shown(cx, "user-card-position"));
+    assert!(!shown(cx, "user-card-offline"));
+    h.feed(cx, [ClientEvent::Connection(ConnectionState::Offline)]);
+    assert!(shown(cx, "user-card-offline"));
+    h.store.read_with(cx, |s, _| {
+        let state = s.user_card_state().map(|view| &view.state).unwrap();
+        assert_eq!(
+            crate::user_card::body(state, s.connection()),
+            crate::user_card::Body::Offline
+        );
+    });
+    assert!(h.commands().is_empty(), "going offline sends nothing");
+}
+
+#[gpui::test]
+fn a_card_that_arrives_while_offline_is_not_shown(cx: &mut TestAppContext) {
+    let (h, cx) = online_with_people(cx);
+    let request = open_card(&h, cx, "anna", "Анна");
+    h.feed(cx, [ClientEvent::Connection(ConnectionState::Offline)]);
+    h.feed(cx, [card_answer(request, full_card("anna", "Анна"))]);
+    assert!(shown(cx, "user-card-offline"));
+    assert!(!shown(cx, "user-card-position"));
+    assert!(!shown(cx, "user-card-email"));
+    assert!(!shown(cx, "user-card-write"));
+    assert!(h.commands().is_empty());
+}
+
+/// Online with a card in the state `answer` leaves (none: still loading), then offline, then online:
+/// the card asks once more, with a new token.
+fn reconnect_asks_again(cx: &mut TestAppContext, answer: Option<fn(u64) -> ClientEvent>) {
+    let (h, cx) = online_with_people(cx);
+    let first = open_card(&h, cx, "anna", "Анна");
+    if let Some(answer) = answer {
+        h.feed(cx, [answer(first)]);
+    }
+    h.feed(cx, [ClientEvent::Connection(ConnectionState::Offline)]);
+    assert!(h.commands().is_empty());
+    h.feed(cx, [ClientEvent::Connection(ConnectionState::Online)]);
+    let second = the_load(h.commands(), "anna");
+    assert!(second > first, "a new token");
+    assert_eq!(card_state(&h, cx), Some(UserCardState::Loading));
+}
+
+#[gpui::test]
+fn a_ready_card_asks_again_when_the_connection_returns(cx: &mut TestAppContext) {
+    reconnect_asks_again(
+        cx,
+        Some(|request| card_answer(request, full_card("anna", "Анна"))),
+    );
+}
+
+#[gpui::test]
+fn an_offline_failed_card_asks_again_when_the_connection_returns(cx: &mut TestAppContext) {
+    reconnect_asks_again(
+        cx,
+        Some(|request| card_failed("anna", request, "<offline>", true)),
+    );
+}
+
+#[gpui::test]
+fn a_loading_card_asks_again_when_the_connection_returns(cx: &mut TestAppContext) {
+    reconnect_asks_again(cx, None);
+}
+
+#[gpui::test]
+fn a_reopened_card_shows_the_second_answer_even_when_the_first_arrives_after_it(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = online_with_people(cx);
+    let first = open_card(&h, cx, "anna", "Анна");
+    click(cx, "user-card-close");
+    assert!(!card_is_open(&h, cx));
+    let second = open_card(&h, cx, "anna", "Анна");
+    assert!(second > first, "two commands, two tokens");
+
+    let old = UserCard {
+        position: Some("<old>".into()),
+        ..card_of("anna", "Анна")
+    };
+    let new = UserCard {
+        position: Some("<new>".into()),
+        ..card_of("anna", "Анна")
+    };
+    h.feed(cx, [card_answer(first, old.clone())]);
+    assert_eq!(card_state(&h, cx), Some(UserCardState::Loading));
+    assert!(
+        !shown(cx, "user-card-position"),
+        "the first answer is not shown"
+    );
+    h.feed(cx, [card_answer(second, new.clone())]);
+    assert_eq!(card_state(&h, cx), Some(UserCardState::Ready(new.clone())));
+    assert!(shown(cx, "user-card-position"));
+    h.feed(cx, [card_answer(first, old)]);
+    assert_eq!(
+        card_state(&h, cx),
+        Some(UserCardState::Ready(new)),
+        "and the first one arriving last changes nothing"
+    );
+    assert!(h.commands().is_empty());
+}
+
+#[gpui::test]
+fn an_answer_for_another_person_or_after_a_retry_is_not_shown(cx: &mut TestAppContext) {
+    let (h, cx) = online_with_people(cx);
+    // Open A, close, open B: A's answer, even under B's token, is not B's card.
+    let first = open_card(&h, cx, "anna", "Анна");
+    click(cx, "user-card-close");
+    let second = open_card(&h, cx, "boris", "Борис");
+    h.feed(cx, [card_answer(first, full_card("anna", "Анна"))]);
+    h.feed(cx, [card_answer(second, full_card("anna", "Анна"))]);
+    assert_eq!(card_state(&h, cx), Some(UserCardState::Loading));
+    assert!(!shown(cx, "user-card-position"));
+    h.feed(cx, [card_answer(second, card_of("boris", "Борис"))]);
+    assert_eq!(
+        card_state(&h, cx),
+        Some(UserCardState::Ready(card_of("boris", "Борис")))
+    );
+
+    // A stale token after a retry.
+    click(cx, "user-card-close");
+    let third = open_card(&h, cx, "anna", "Анна");
+    h.feed(cx, [card_failed("anna", third, "<reason>", false)]);
+    click(cx, "user-card-retry");
+    cx.run_until_parked();
+    let fourth = the_load(h.commands(), "anna");
+    assert!(fourth > third);
+    h.feed(cx, [card_answer(third, full_card("anna", "Анна"))]);
+    assert_eq!(card_state(&h, cx), Some(UserCardState::Loading));
+    h.feed(cx, [card_answer(fourth, card_of("anna", "Анна"))]);
+    assert_eq!(
+        card_state(&h, cx),
+        Some(UserCardState::Ready(card_of("anna", "Анна")))
+    );
+}
+
+#[gpui::test]
+fn the_copy_buttons_put_the_email_and_the_guid_on_the_clipboard(cx: &mut TestAppContext) {
+    let (h, cx) = online_with_people(cx);
+    let request = open_card(&h, cx, "anna", "Анна");
+    h.feed(cx, [card_answer(request, full_card("anna", "Анна"))]);
+    click(cx, "user-card-copy-email");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("<email>".to_string())
+    );
+    click(cx, "user-card-copy-id");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("anna".to_string())
+    );
+    h.store.read_with(cx, |s, _| {
+        let state = s.user_card_state().map(|view| &view.state).unwrap();
+        let shown = crate::user_card::body(state, s.connection());
+        assert!(
+            !format!("{shown:?}").contains("anna"),
+            "the guid is on no line of the card"
+        );
+    });
+    assert!(card_is_open(&h, cx), "copying keeps the card");
+    assert!(h.commands().is_empty());
+}
+
+#[gpui::test]
+fn write_on_a_person_with_a_private_chat_selects_it_and_closes_the_card(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_people_panel(&h, cx);
+    click(cx, "member-anna-name");
+    cx.run_until_parked();
+    let request = the_load(h.commands(), "anna");
+    h.feed(cx, [card_answer(request, card_of("anna", "Анна"))]);
+    click(cx, "user-card-write");
+    cx.run_until_parked();
+    assert!(!card_is_open(&h, cx));
+    assert!(!dialog_open(&h, cx));
+    assert_eq!(selected_chat(&h, cx), Some(ChatId("p".into())));
+    assert_eq!(
+        h.commands(),
+        [Command::OpenChat(ChatId("p".into()))],
+        "no creation, no dialog"
+    );
+}
+
+#[gpui::test]
+fn write_on_a_person_without_a_chat_opens_the_dialog_with_them_chosen_and_creates_nothing(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = harness(cx);
+    open_people(&h, cx);
+    assert!(!info_open(&h, cx), "the group's panel is closed");
+    let request = open_card(&h, cx, "zoya", "Зоя");
+    h.feed(cx, [card_answer(request, card_of("zoya", "Зоя Иванова"))]);
+    click(cx, "user-card-write");
+    cx.run_until_parked();
+    assert!(!card_is_open(&h, cx));
+    assert!(dialog_open(&h, cx));
+    assert_eq!(
+        h.desktop.read_with(cx, |d, _| d.new_chat_choice().cloned()),
+        Some(person("zoya", "Зоя Иванова")),
+        "chosen and named as the loaded card says"
+    );
+    assert!(shown(cx, "new-chat-participant"));
+    assert_eq!(creations(&h.commands()), 0, "nothing is created");
+}
+
+#[gpui::test]
+fn write_from_a_card_that_never_loaded_names_the_person_by_the_seed(cx: &mut TestAppContext) {
+    let (h, cx) = online_with_people(cx);
+    open_card(&h, cx, "zoya", "Зоя");
+    h.desktop.update(cx, |d, cx| d.write_to_person(cx));
+    cx.run_until_parked();
+    assert!(!card_is_open(&h, cx));
+    assert_eq!(
+        h.desktop.read_with(cx, |d, _| d.new_chat_choice().cloned()),
+        Some(person("zoya", "Зоя"))
+    );
+}
+
+#[gpui::test]
+fn escape_and_close_close_the_card(cx: &mut TestAppContext) {
+    let (h, cx) = online_with_people(cx);
+    open_card(&h, cx, "anna", "Анна");
+    cx.simulate_keystrokes("escape");
+    assert!(!card_is_open(&h, cx));
+    assert_eq!(card_view(&h, cx), None, "the store dropped it too");
+    open_card(&h, cx, "anna", "Анна");
+    click(cx, "user-card-close");
+    assert!(!card_is_open(&h, cx));
+    assert_eq!(card_view(&h, cx), None);
+    assert!(h.commands().is_empty());
+}
+
+#[gpui::test]
+fn the_end_of_the_session_closes_the_card(cx: &mut TestAppContext) {
+    let (h, cx) = online_with_people(cx);
+    open_card(&h, cx, "anna", "Анна");
+    h.feed(cx, [ClientEvent::SessionExpired]);
+    assert!(!card_is_open(&h, cx));
+    assert_eq!(card_view(&h, cx), None);
+    assert!(shown(cx, "session-expired"));
+}
+
+#[gpui::test]
+fn nothing_behind_the_card_reacts_and_nothing_opens_over_it(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_people(&h, cx);
+    open_card(&h, cx, "anna", "Анна");
+    click(cx, "chat-header");
+    assert!(!info_open(&h, cx), "a click on the header reaches nothing");
+    click(cx, "menu-button");
+    assert_eq!(h.desktop.read_with(cx, |d, _| d.menu), AccountMenu::Closed);
+    click(cx, "new-chat-button");
+    assert!(!dialog_open(&h, cx));
+    click(cx, row!("p"));
+    assert_eq!(selected_chat(&h, cx), Some(chat_g()));
+    h.desktop.update(cx, |d, cx| {
+        d.open_profile(cx);
+        d.open_new_chat(None, cx);
+        d.toggle_info(cx);
+    });
+    assert!(!profile_open(&h, cx));
+    assert!(!dialog_open(&h, cx));
+    assert!(!info_open(&h, cx));
+    assert!(card_is_open(&h, cx), "the card stays");
+    assert!(h.commands().is_empty(), "nothing was asked");
+}
+
+#[gpui::test]
+fn the_account_menu_still_opens_the_profile(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_profile(&h, cx);
+    assert!(profile_open(&h, cx));
+    assert!(shown(cx, "profile-view"));
+    assert!(!card_is_open(&h, cx));
+}
+
+// ---- user card from the timeline (UC 6.2) ----
+//
+// The group chat "g" of `open_with`: incoming messages by `alice` (`plain`) or by another author
+// (`message`), each author in a group of their own, so every message has its avatar and its name.
+
+/// The one `LoadUserCard` in `commands`, for `guid`; the seed on the open card is the message's.
+fn assert_card_of_the_author(h: &Harness, cx: &mut VisualTestContext, guid: &str, name: &str) {
+    the_load(h.commands(), guid);
+    assert!(card_is_open(h, cx));
+    let view = card_view(h, cx).expect("the store holds the card");
+    assert_eq!(view.seed.user.0, guid);
+    assert_eq!(view.seed.name.as_deref(), Some(name));
+    assert!(!in_mode(h, cx), "a plain click does not enter the mode");
+    assert!(!has_selection(h, cx));
+}
+
+fn assert_nothing_happened(h: &Harness, cx: &mut VisualTestContext) {
+    assert!(!card_is_open(h, cx), "no card");
+    assert!(!in_mode(h, cx), "no selection mode");
+    assert!(!has_selection(h, cx));
+    assert!(!menu_is_open(h, cx));
+    assert!(h.commands().is_empty(), "nothing was asked");
+}
+
+#[gpui::test]
+fn the_avatar_and_the_name_of_a_message_open_the_authors_card(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_with(&h, cx, vec![plain(1, "hello")]);
+    assert!(!in_mode(&h, cx), "selection mode is off");
+
+    click(cx, msg!(1, "avatar"));
+    assert_card_of_the_author(&h, cx, "alice", "ALICE");
+    assert!(shown(cx, "user-card"));
+    h.desktop.update(cx, |d, cx| d.close_user_card(cx));
+    h.commands();
+
+    click(cx, msg!(1, "author"));
+    assert_card_of_the_author(&h, cx, "alice", "ALICE");
+    assert!(
+        !menu_is_open(&h, cx),
+        "a click on the name does not act on the message"
+    );
+}
+
+#[gpui::test]
+fn a_primary_click_on_the_avatar_or_the_name_enters_the_mode_once_and_opens_no_card(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = harness(cx);
+    open_with(&h, cx, vec![plain(1, "hello")]);
+
+    let entries = || crate::timeline::MODE_ENTRIES.with(|n| n.get());
+    let before = entries();
+    primary_click(cx, msg!(1, "avatar"));
+    assert_eq!(entries() - before, 1, "the avatar asks for the mode once");
+    assert_eq!(marked(&h, cx), Some(vec![1]));
+    assert!(!card_is_open(&h, cx));
+    assert!(h.commands().is_empty());
+    assert!(!has_selection(&h, cx));
+
+    cx.simulate_keystrokes("escape");
+    assert!(!in_mode(&h, cx));
+
+    // `PickState::enter` ignores a message that is already marked, so a second entry from the bubble
+    // changes no state; the count of asks is what shows that the press stops at the name.
+    let before = entries();
+    primary_click(cx, msg!(1, "author"));
+    assert_eq!(
+        entries() - before,
+        1,
+        "the name asks for the mode once: the press does not reach the bubble's entry"
+    );
+    assert_eq!(marked(&h, cx), Some(vec![1]));
+    assert!(!card_is_open(&h, cx));
+    assert!(h.commands().is_empty());
+}
+
+#[gpui::test]
+fn a_primary_click_on_an_author_of_a_message_that_cannot_be_marked_does_nothing(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = harness(cx);
+    let mut queued = message("g", 1, "alice", false, MessageBody::Text("queued".into()));
+    queued.delivery = Delivery::Pending(PayloadId("p1".into()));
+    let mut refused = message("g", 2, "bob", false, MessageBody::Text("refused".into()));
+    refused.delivery = Delivery::Failed {
+        payload: PayloadId("p2".into()),
+        reason: "no".into(),
+    };
+    let gone = message("g", 3, "carol", false, MessageBody::Deleted);
+    open_with(&h, cx, vec![queued, refused, gone]);
+    for selector in [
+        msg!(1, "avatar"),
+        msg!(1, "author"),
+        msg!(2, "avatar"),
+        msg!(2, "author"),
+        msg!(3, "avatar"),
+        msg!(3, "author"),
+    ] {
+        primary_click(cx, selector);
+        assert_nothing_happened(&h, cx);
+    }
+}
+
+#[gpui::test]
+fn with_the_mode_on_a_click_on_the_avatar_or_the_name_toggles_the_message(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_with(
+        &h,
+        cx,
+        vec![
+            plain(1, "one"),
+            message("g", 2, "bob", false, MessageBody::Text("two".into())),
+            message("g", 3, "carol", false, MessageBody::Text("three".into())),
+        ],
+    );
+    primary_click(cx, msg!(1));
+    assert_eq!(marked(&h, cx), Some(vec![1]));
+
+    click(cx, msg!(2, "avatar"));
+    assert_eq!(marked(&h, cx), Some(vec![1, 2]));
+    click(cx, msg!(3, "author"));
+    assert_eq!(marked(&h, cx), Some(vec![1, 2, 3]));
+    click(cx, msg!(3, "avatar"));
+    assert_eq!(marked(&h, cx), Some(vec![1, 2]));
+    click(cx, msg!(2, "author"));
+    assert_eq!(marked(&h, cx), Some(vec![1]));
+    assert!(!card_is_open(&h, cx), "no card opened in the mode");
+    assert!(h.commands().is_empty());
+}
+
+#[gpui::test]
+fn an_outgoing_message_and_one_without_an_author_have_no_click_target(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_with(
+        &h,
+        cx,
+        vec![
+            own("g", 1, "mine"),
+            message("g", 2, "", false, MessageBody::Text("anonymous".into())),
+        ],
+    );
+    assert!(!shown(cx, msg!(1, "avatar")) && !shown(cx, msg!(1, "author")));
+    assert!(shown(cx, msg!(2, "avatar")), "the avatar is drawn");
+    click(cx, msg!(2, "avatar"));
+    assert_nothing_happened(&h, cx);
+    if shown(cx, msg!(2, "author")) {
+        click(cx, msg!(2, "author"));
+        assert_nothing_happened(&h, cx);
+    }
+    primary_click(cx, msg!(2, "avatar"));
+    assert_nothing_happened(&h, cx);
+}
+
+#[gpui::test]
+fn a_private_chat_and_a_channel_timeline_have_no_author_target(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_group(&h, cx);
+    for id in ["p", "ch"] {
+        match id {
+            "p" => click(cx, row!("p")),
+            _ => click(cx, row!("ch")),
+        }
+        h.feed(cx, [history(id, vec![text(id, 1)], true)]);
+        h.commands();
+        assert!(shown(cx, msg!(1)), "the message is drawn in {id}");
+        assert!(!shown(cx, msg!(1, "avatar")), "{id} draws no avatar");
+        assert!(!shown(cx, msg!(1, "author")), "{id} draws no name");
+        click(cx, msg!(1));
+        assert_nothing_happened(&h, cx);
+    }
+}
+
+#[gpui::test]
+fn the_right_click_menu_of_the_bubble_is_unchanged(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_with(&h, cx, vec![plain(1, "hello")]);
+    right_click(cx, msg!(1));
+    assert!(menu_is_open(&h, cx));
+    assert!(!card_is_open(&h, cx));
 }

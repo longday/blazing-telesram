@@ -3,7 +3,7 @@
 mod composer;
 mod selecting;
 
-use crate::alerts::Alerts;
+use crate::alerts::{Alerts, AlertsEvent};
 use crate::format::{Clock, chat_time, log_time, one_line};
 use crate::info_panel;
 use crate::input::{InputEvent, TextInput};
@@ -15,10 +15,12 @@ use crate::reactors;
 use crate::search_results::{self, SearchView, StatusLine};
 use crate::store::{
     ChatFilter, ChatStore, CreationState, MembersState, ProfileState, SEARCH_DEBOUNCE,
-    SEARCH_MIN_CHARS, SearchStatus, SessionState, StoreEvent, TimelineChange,
+    SEARCH_MIN_CHARS, SearchStatus, SessionState, StoreEvent, TimelineChange, UserCardSeed,
+    UserCardState,
 };
 use crate::theme::*;
 use crate::timeline::{self, RowBounds, RowContext, TextLayouts};
+use crate::user_card;
 use crate::viewer::{self, Viewer};
 use crate::widgets::{avatar, button};
 use bt_chat_core::model::{
@@ -107,8 +109,9 @@ fn search_query(content: &str) -> Option<&str> {
 pub struct Desktop {
     pub(crate) store: Entity<ChatStore>,
     pub(crate) player: Entity<Player>,
-    /// The Dock badge follows the store while the window lives and is cleared when it is dropped.
-    _alerts: Entity<Alerts>,
+    /// The Dock badge and the notifications follow the store while the window lives and are cleared
+    /// when it is dropped; a click on a notification comes back as its `AlertsEvent::Open`.
+    alerts: Entity<Alerts>,
     clock: Clock,
     pub(crate) search: Entity<TextInput>,
     search_input: SearchInput,
@@ -118,6 +121,8 @@ pub struct Desktop {
     info: Option<ChatId>,
     /// Whether the read-only profile modal is open.
     profile: bool,
+    /// Whether the user card modal is open; the card itself is the store's.
+    user_card: bool,
     /// The new chat dialog, when open.
     new_chat: Option<NewChat>,
     pub(crate) menu: AccountMenu,
@@ -179,6 +184,7 @@ impl Desktop {
                 this.sync_viewer(cx);
                 this.sync_info();
                 this.sync_profile(cx);
+                this.sync_user_card(cx);
                 this.sync_new_chat(cx);
                 this.sync_reactors(cx);
                 cx.notify();
@@ -186,7 +192,7 @@ impl Desktop {
             cx.subscribe_in(
                 &store,
                 window,
-                |this, _, event: &StoreEvent, _, cx| match event {
+                |this, _, event: &StoreEvent, window, cx| match event {
                     StoreEvent::Timeline { chat, change } => {
                         this.apply_timeline_change(chat, change, cx);
                         this.stop_gone_voice(chat, change, cx);
@@ -207,7 +213,22 @@ impl Desktop {
                     StoreEvent::ChatCreated { chat, .. } => {
                         this.new_chat_created(chat.is_none(), cx)
                     }
+                    StoreEvent::Incoming { chat, preview } => {
+                        // `Alerts` holds no window: the state it needs comes with the call.
+                        let open = this.store.read(cx).selected().cloned();
+                        let key = window.is_window_active();
+                        this.alerts.update(cx, |alerts, cx| {
+                            alerts.incoming(chat.clone(), preview.clone(), key, open, cx)
+                        });
+                    }
                     _ => {}
+                },
+            ),
+            cx.subscribe_in(
+                &alerts,
+                window,
+                |this, _, event: &AlertsEvent, window, cx| match event {
+                    AlertsEvent::Open(chat) => this.open_from_notification(chat, window, cx),
                 },
             ),
             // Whether the window is active decides if the visible messages count as read.
@@ -231,6 +252,7 @@ impl Desktop {
             open: None,
             info: None,
             profile: false,
+            user_card: false,
             new_chat: None,
             menu: AccountMenu::Closed,
             compose,
@@ -247,7 +269,7 @@ impl Desktop {
             covered: false,
             focus,
             player,
-            _alerts: alerts,
+            alerts,
             _subscriptions: subscriptions,
         }
     }
@@ -264,6 +286,7 @@ impl Desktop {
             || self.viewer.is_some()
             || self.menu == AccountMenu::ConfirmSignOut
             || self.profile
+            || self.user_card
             || self.new_chat.is_some()
             || self.store.read(cx).session() != SessionState::Active
     }
@@ -461,6 +484,98 @@ impl Desktop {
     fn sync_profile(&mut self, cx: &App) {
         if self.store.read(cx).session() != SessionState::Active {
             self.profile = false;
+        }
+    }
+
+    /// Opens the card of `seed.user` as a modal over the chat; the store sends the one read. Ignored
+    /// while something else covers the chat (a card already open included).
+    pub(crate) fn open_user_card(&mut self, seed: UserCardSeed, cx: &mut Context<Self>) {
+        self.menu = AccountMenu::Closed;
+        if self.blocked(cx) {
+            cx.notify();
+            return;
+        }
+        // The message menu and the list are drawn above the modal; they must not outlive the
+        // cover's start.
+        self.message_menu = None;
+        self.close_reactors(cx);
+        self.user_card = true;
+        self.store
+            .update(cx, |store, cx| store.open_user_card(seed, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn close_user_card(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.user_card) {
+            self.store.update(cx, |store, cx| store.close_user_card(cx));
+            cx.notify();
+        }
+    }
+
+    /// The retry of a card that did not load: the store reads again with a new token.
+    pub(crate) fn reload_user_card(&mut self, cx: &mut Context<Self>) {
+        if self.user_card {
+            self.store
+                .update(cx, |store, cx| store.reload_user_card(cx));
+        }
+    }
+
+    /// The modal has nothing to show once the session is no longer active or the store dropped the
+    /// card (an account switch).
+    fn sync_user_card(&mut self, cx: &mut Context<Self>) {
+        if !self.user_card {
+            return;
+        }
+        let store = self.store.read(cx);
+        if store.session() != SessionState::Active || store.user_card_state().is_none() {
+            self.close_user_card(cx);
+        }
+    }
+
+    /// «Написать» on the card: the card closes, then the write flow starts with the person as the
+    /// card knows them (the loaded name and avatar, else the seed's, else «Без имени»).
+    pub(crate) fn write_to_person(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = self.store.read(cx).user_card_state().cloned() else {
+            return;
+        };
+        let (name, avatar) = match view.state {
+            UserCardState::Ready(card) => (
+                card.name.or(view.seed.name),
+                card.avatar.or(view.seed.avatar),
+            ),
+            _ => (view.seed.name, view.seed.avatar),
+        };
+        self.close_user_card(cx);
+        self.open_new_chat(
+            Some(Candidate {
+                user: view.seed.user,
+                name: name.unwrap_or_else(|| "Без имени".into()),
+                avatar,
+            }),
+            cx,
+        );
+    }
+
+    /// «Копировать почту»: the loaded card's address goes to the clipboard.
+    pub(crate) fn copy_user_card_email(&mut self, cx: &mut Context<Self>) {
+        let email = match self.store.read(cx).user_card_state().map(|v| &v.state) {
+            Some(UserCardState::Ready(card)) => card.email.clone(),
+            _ => None,
+        };
+        if let Some(email) = email {
+            cx.write_to_clipboard(ClipboardItem::new_string(email));
+        }
+    }
+
+    /// «Копировать ID»: the guid of the person, which is not shown anywhere.
+    pub(crate) fn copy_user_card_id(&mut self, cx: &mut Context<Self>) {
+        let guid = self
+            .store
+            .read(cx)
+            .user_card_state()
+            .map(|v| v.seed.user.0.clone());
+        if let Some(guid) = guid {
+            cx.write_to_clipboard(ClipboardItem::new_string(guid));
         }
     }
 
@@ -706,8 +821,28 @@ impl Desktop {
         self.profile
     }
 
+    #[cfg(test)]
+    pub(crate) fn user_card_is_open(&self) -> bool {
+        self.user_card
+    }
+
     pub(crate) fn select(&mut self, chat: ChatId, cx: &mut Context<Self>) {
         self.store.update(cx, |store, cx| store.select(chat, cx));
+    }
+
+    /// A click on a notification (design D7): the ordinary open of the chat when the list holds it
+    /// (its one `OpenChat` is the only request a click causes), then the window to the front.
+    fn open_from_notification(
+        &mut self,
+        chat: &ChatId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.store.read(cx).chat(chat).is_some() {
+            self.select(chat.clone(), cx);
+        }
+        window.activate_window();
+        cx.activate(true);
     }
 
     /// Reacts to a change of the search field: a short or empty query cancels the server search at once,
@@ -781,12 +916,25 @@ impl Desktop {
                 store.profile_state(),
                 Some(ProfileState::Ready(_) | ProfileState::Failed { offline: true, .. })
             );
+        let card = self.user_card
+            && matches!(
+                store.user_card_state().map(|v| &v.state),
+                Some(
+                    UserCardState::Loading
+                        | UserCardState::Ready(_)
+                        | UserCardState::Failed { offline: true, .. }
+                )
+            );
         if let Some(chat) = members {
             self.store
                 .update(cx, |store, cx| store.load_members(chat, cx));
         }
         if profile {
             self.store.update(cx, |store, cx| store.load_profile(cx));
+        }
+        if card {
+            self.store
+                .update(cx, |store, cx| store.reload_user_card(cx));
         }
     }
 
@@ -1512,6 +1660,29 @@ impl Desktop {
             40.,
             "header-avatar".into(),
         );
+        // Only the avatar of a private chat with a known partner opens the card; the partner's
+        // name and avatar are the chat's own.
+        let card_seed = summary
+            .filter(|c| matches!(c.kind, ChatKind::Private))
+            .and_then(|c| {
+                Some(UserCardSeed {
+                    user: c.partner.clone()?,
+                    name: Some(c.title.clone()),
+                    avatar: c.avatar.clone(),
+                })
+            });
+        let header_avatar = match card_seed {
+            Some(seed) => div()
+                .id("header-avatar-open")
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.open_user_card(seed.clone(), cx)
+                }))
+                .child(header_avatar)
+                .into_any_element(),
+            None => header_avatar.into_any_element(),
+        };
         let timeline = store.timeline(&selected);
         let loaded = timeline.is_some_and(|t| t.loaded);
         let empty = timeline.is_some_and(|t| t.loaded && t.messages.is_empty());
@@ -1731,7 +1902,12 @@ impl Desktop {
                         div()
                             .flex()
                             .flex_col()
-                            .child(div().font_weight(FontWeight::MEDIUM).child(title))
+                            .child(
+                                div()
+                                    .debug_selector(|| "header-title".into())
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(title),
+                            )
                             .child(match typing {
                                 Some(text) => div()
                                     .debug_selector(|| "header-typing".into())
@@ -1897,6 +2073,7 @@ impl Render for Desktop {
             .info_chat()
             .map(|chat| info_panel::render(&chat, &self.store, cx));
         let profile = self.profile.then(|| profile::render(&self.store, cx));
+        let user_card = self.user_card.then(|| user_card::render(&self.store, cx));
         let new_chat = self
             .new_chat
             .as_ref()
@@ -1936,6 +2113,7 @@ impl Render for Desktop {
             .child(pane)
             .children(info)
             .children(profile)
+            .children(user_card)
             .children(new_chat)
             .children(viewer)
             .children(log)

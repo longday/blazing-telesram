@@ -169,19 +169,45 @@ pub struct Profile {
     pub status_text: Option<String>,
 }
 
+/// Another person (or the account itself) as the server describes them, for the user card.
+/// Every line but `user` is optional: a line the server does not carry is `None`. `me` is set by
+/// the backend, which knows the account's own guid. Held in memory only, never cached.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UserCard {
+    pub user: UserId,
+    pub name: Option<String>,
+    pub avatar: Option<MediaRef>,
+    pub position: Option<String>,
+    pub department: Option<String>,
+    pub email: Option<String>,
+    pub nickname: Option<String>,
+    /// The server marks the account deleted; the other lines may still be present.
+    pub deleted: bool,
+    pub me: bool,
+}
+
+/// The quote block of a reply. `partial` is set when the reply carries a fragment `Quote`
+/// (not the whole original); it is derived by the adapter, never on the wire, and a row
+/// stored without it loads as a whole-message quote.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ReplyQuote {
     pub author: Option<String>,
     pub text: String,
     pub timestamp: Option<MessageTs>,
+    #[serde(default)]
+    pub partial: bool,
 }
 
-/// The message a draft or send answers: a loaded message of the same chat.
+/// The message a draft or send answers: a loaded message of the same chat. `partial` means
+/// `text` is a fragment of it that goes out as the `Quote`; otherwise `text` is only the
+/// display line and nothing of it is sent.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ReplyTarget {
     pub timestamp: MessageTs,
     pub author: Option<String>,
     pub text: String,
+    #[serde(default)]
+    pub partial: bool,
 }
 
 /// Client-generated id of one send, fixed before the first attempt; the server answers a
@@ -432,6 +458,15 @@ pub enum ClientEvent {
     ChatUpdated(ChatSummary),
     History(HistoryChunk),
     MessageUpserted(Message),
+    /// A message of someone else arrived live in `chat` (not an edit, an own echo, a message the
+    /// cache already held, or one seen while the chat list was being reloaded after a
+    /// reconnect). Sent after the `MessageUpserted` and the `ChatUpdated` of the same message; it
+    /// carries the row's wording of the message and nothing else, so the UI decides what to do
+    /// with it from the chat row it already holds.
+    Incoming {
+        chat: ChatId,
+        preview: MessagePreview,
+    },
     /// The pinned message of `chat` changed (a pin push, or the preview of the pin was
     /// resolved or rebuilt). Carries nothing else on purpose: the row, its preview, unread
     /// counter and position are untouched, and so is the timeline.
@@ -549,6 +584,26 @@ pub enum ClientEvent {
         reason: String,
         offline: bool,
     },
+    /// The card of a person, as loaded for a `LoadUserCard`; `request` is the command's token,
+    /// echoed unchanged. Never cached.
+    UserCard {
+        request: u64,
+        card: UserCard,
+    },
+    /// `LoadUserCard` for `user`: the server has no record of that person; `request` as above.
+    UserCardMissing {
+        user: UserId,
+        request: u64,
+    },
+    /// `LoadUserCard` for `user` produced no card; `request` as above. `offline` is set when the
+    /// client could not reach the server (it was not online and sent nothing, or the request
+    /// failed with a network error); otherwise `reason` is the server's, to show with a retry.
+    UserCardFailed {
+        user: UserId,
+        request: u64,
+        reason: String,
+        offline: bool,
+    },
     /// The chat the user asked for with `CreatePrivateChat` or `CreateGroupChat`. `existing` is set when no request was
     /// needed (the account already had the chat, or the refreshed list showed it after an unknown
     /// result); otherwise the server created it. The chat list was refreshed before this event, so
@@ -647,6 +702,13 @@ pub enum Command {
     /// Read the signed-in account's own profile (read-only). The reply is `Profile` or
     /// `ProfileFailed`; a request while a load is running is dropped.
     LoadProfile,
+    /// Read the card of `user` (read-only). The reply is `UserCard`, `UserCardMissing` or
+    /// `UserCardFailed`, each carrying `request`, a token chosen by the store and never
+    /// interpreted by the core. Not deduplicated, not cached: every command is answered.
+    LoadUserCard {
+        user: UserId,
+        request: u64,
+    },
     /// Start a private chat with `user`; the reply is `ChatCreated` or `CreationFailed`. One
     /// creation runs at a time (a command meanwhile is dropped), it is never queued or retried.
     CreatePrivateChat {
@@ -939,6 +1001,40 @@ mod tests {
         important.important = true;
         let json = serde_json::to_string(&important).unwrap();
         assert_eq!(serde_json::from_str::<Message>(&json).unwrap(), important);
+    }
+
+    /// D9: a message or draft stored before `partial` existed loads as a whole-message quote.
+    #[test]
+    fn a_quote_stored_without_partial_loads_as_whole() {
+        let mut quoted = crate::fixtures::msg("0/0/c", 1, "hi");
+        quoted.reply_to = Some(ReplyQuote {
+            author: Some("Ann".into()),
+            text: "q".into(),
+            timestamp: Some(1),
+            partial: true,
+        });
+        let mut json = serde_json::to_value(&quoted).unwrap();
+        let removed = json["reply_to"].as_object_mut().unwrap().remove("partial");
+        assert_eq!(removed, Some(serde_json::Value::Bool(true)));
+        let message: Message = serde_json::from_value(json).unwrap();
+        assert!(!message.reply_to.unwrap().partial);
+
+        let draft = Draft {
+            chat: ChatId("0/0/c".into()),
+            text: "x".into(),
+            reply_to: Some(ReplyTarget {
+                timestamp: 1,
+                author: None,
+                text: "q".into(),
+                partial: true,
+            }),
+        };
+        let json = serde_json::to_string(&draft).unwrap();
+        assert_eq!(serde_json::from_str::<Draft>(&json).unwrap(), draft);
+        let old = json.replace(",\"partial\":true", "");
+        assert_ne!(old, json);
+        let loaded: Draft = serde_json::from_str(&old).unwrap();
+        assert!(!loaded.reply_to.unwrap().partial);
     }
 
     #[test]

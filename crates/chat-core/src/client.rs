@@ -205,7 +205,11 @@ enum Input {
         event: LiveEvent,
     },
     LiveClosed(u64),
-    Chats(Result<Vec<ChatSummary>, BackendError>),
+    /// The answer to the chat-list reload that the `Reconnected` numbered `token` started.
+    Chats {
+        token: u64,
+        result: Result<Vec<ChatSummary>, BackendError>,
+    },
     /// The answer to a pinned-message preview read for `(chat, timestamp)`.
     PinPreview {
         chat: ChatId,
@@ -261,6 +265,13 @@ enum Input {
     },
     /// The answer to a `LoadProfile`.
     Profile(Result<Profile, BackendError>),
+    /// The answer to a `LoadUserCard` for `user`; `request` is the command's token, echoed
+    /// unchanged.
+    UserCard {
+        user: UserId,
+        request: u64,
+        result: Result<Option<UserCard>, BackendError>,
+    },
     /// The answer to a creation; `chats` is the list read right after it (only when the chat may
     /// have been created).
     Created {
@@ -336,6 +347,12 @@ struct Engine<B> {
     live_log: HashMap<ChatId, VecDeque<(u64, LiveChange)>>,
     /// The count of the last change to each chat's cache, replayable or not.
     touched: HashMap<ChatId, u64>,
+    /// Numbers the chat-list reloads that a reconnect starts; only the answer to the latest one
+    /// ends the hold of `incoming_hold`.
+    reload_token: u64,
+    /// Set from a reconnect until its chat-list reload has answered: the pushes of that gap
+    /// (seen markers, state refreshes, messages of the offline period) are not arrivals.
+    incoming_hold: bool,
     /// History requests started and not yet answered: each holds a snapshot that may be older
     /// than what the cache accepts meanwhile.
     history_out: usize,
@@ -510,6 +527,20 @@ fn message_preview_of(message: &Message) -> MessagePreview {
         text: message.body.preview_text(),
         timestamp: message.timestamp,
     }
+}
+
+/// Whether a live message is an arrival the user should hear about (design D4): someone else's,
+/// not deleted, not an edit push (`edited`; also a flag-only change), not already in the message
+/// cache (`cached`), not older than the chat row's last message (`row_last`, read before this
+/// message replaced it; equal is allowed, a list refresh may have brought the row up to date
+/// first), and not inside the recovery hold after a reconnect (`hold`).
+fn is_arrival(message: &Message, cached: bool, row_last: Option<MessageTs>, hold: bool) -> bool {
+    !hold
+        && !cached
+        && !message.outgoing
+        && !message.edited
+        && !matches!(message.body, MessageBody::Deleted)
+        && row_last.is_none_or(|last| last <= message.timestamp)
 }
 
 /// Applies the pin of a chat-list entry (`incoming`) over the cached summary of the same chat
@@ -838,6 +869,8 @@ impl<B: Backend> Engine<B> {
             live_seq: 0,
             live_log: HashMap::new(),
             touched: HashMap::new(),
+            reload_token: 0,
+            incoming_hold: false,
             history_out: 0,
             reaction_ledger: HashMap::new(),
             media_inflight: HashSet::new(),
@@ -934,7 +967,7 @@ impl<B: Backend> Engine<B> {
             }
             Input::Live { epoch, event } if epoch == self.epoch => self.handle_live(event),
             Input::LiveClosed(epoch) if epoch == self.epoch => self.connection_lost(),
-            Input::Chats(result) => self.handle_chats(result),
+            Input::Chats { token, result } => self.handle_reload(token, result),
             Input::PinPreview {
                 chat,
                 timestamp,
@@ -974,6 +1007,11 @@ impl<B: Backend> Engine<B> {
                 result,
             } => self.handle_reactors(chat, timestamp, request, result),
             Input::Profile(result) => self.handle_profile(result),
+            Input::UserCard {
+                user,
+                request,
+                result,
+            } => self.handle_user_card(user, request, result),
             Input::Created {
                 creation,
                 result,
@@ -1062,6 +1100,7 @@ impl<B: Backend> Engine<B> {
                 request,
             } => self.load_reactors(chat, timestamp, before, request),
             Command::LoadProfile => self.load_profile(),
+            Command::LoadUserCard { user, request } => self.load_user_card(user, request),
             Command::CreatePrivateChat { user } => self.create(Creation::Private(user)),
             Command::CreateGroupChat { title, users } => {
                 self.create(Creation::Group { title, users })
@@ -1137,8 +1176,16 @@ impl<B: Backend> Engine<B> {
             self.resolve_pin_preview(&chat, true);
         }
         if refresh_chats {
-            let (backend, inputs) = (self.backend.clone(), self.inputs.clone());
-            tokio::spawn(async move { post(&inputs, Input::Chats(backend.chat_list().await)) });
+            // The list that is read now settles what the gap held: until it has been applied,
+            // no push is an arrival, and an answer of an earlier reload no longer counts.
+            self.reload_token += 1;
+            self.incoming_hold = true;
+            let (backend, inputs, token) =
+                (self.backend.clone(), self.inputs.clone(), self.reload_token);
+            tokio::spawn(async move {
+                let result = backend.chat_list().await;
+                post(&inputs, Input::Chats { token, result })
+            });
         }
         self.spawn_catch_up();
         for media in std::mem::take(&mut self.media_deferred) {
@@ -1157,6 +1204,7 @@ impl<B: Backend> Engine<B> {
         if self.phase == Phase::Expired {
             return;
         }
+        self.end_incoming_hold();
         if let Some(pump) = self.live_pump.take() {
             pump.abort();
         }
@@ -1200,6 +1248,7 @@ impl<B: Backend> Engine<B> {
         remove_playback_dir(&self.config.runtime_dir, &account);
         self.cache = open_cache(&self.config.runtime_dir, &account);
         self.account = account;
+        self.end_incoming_hold();
         self.open_chat = None;
         self.live_log.clear();
         self.touched.clear();
@@ -1251,10 +1300,16 @@ impl<B: Backend> Engine<B> {
                 // what the ledger kept of it. The log keeps what the copy said, apart from the
                 // merged copy it replays, which is only the fallback for an absent row.
                 let supplied = message.reactions.clone();
-                match self
+                let cached = self
                     .db(self.cache.message(&message.chat, message.timestamp))
+                    .flatten();
+                let was_cached = cached.is_some();
+                // Before `update_preview` replaces it.
+                let row_last = self
+                    .db(self.cache.chat(&message.chat))
                     .flatten()
-                {
+                    .and_then(|row| row.last_message.map(|p| p.timestamp));
+                match cached {
                     Some(cached) => {
                         message.inherit_reactions(&cached);
                         // The server stamps `LastEditTimestamp` on a flag-only change too (a mark
@@ -1283,6 +1338,12 @@ impl<B: Backend> Engine<B> {
                 self.emit(ClientEvent::MessageUpserted(message.clone()));
                 self.update_preview(&message);
                 self.follow_pin(&message);
+                if is_arrival(&message, was_cached, row_last, self.incoming_hold) {
+                    self.emit(ClientEvent::Incoming {
+                        chat: message.chat.clone(),
+                        preview: message_preview_of(&message),
+                    });
+                }
             }
             LiveEvent::ReactionsChanged {
                 chat,
@@ -1765,6 +1826,21 @@ impl<B: Backend> Engine<B> {
         }
     }
 
+    /// The answer to a reload that a reconnect started: applied like any list, and it ends the
+    /// hold only when it answers the latest reload (a late answer of an earlier one leaves it on).
+    fn handle_reload(&mut self, token: u64, result: Result<Vec<ChatSummary>, BackendError>) {
+        self.handle_chats(result);
+        if token == self.reload_token {
+            self.incoming_hold = false;
+        }
+    }
+
+    /// Ends the hold and voids the reload in flight: its answer must not release a later hold.
+    fn end_incoming_hold(&mut self) {
+        self.incoming_hold = false;
+        self.reload_token += 1;
+    }
+
     fn handle_chats(&mut self, result: Result<Vec<ChatSummary>, BackendError>) {
         match result {
             Ok(mut chats) => {
@@ -1857,6 +1933,7 @@ impl<B: Backend> Engine<B> {
                 author: target.author.clone(),
                 text: target.text.clone(),
                 timestamp: Some(target.timestamp),
+                partial: target.partial,
             }),
             forwarded_from: None,
             delivery,
@@ -2063,6 +2140,7 @@ impl<B: Backend> Engine<B> {
                         timestamp: original,
                         author: quote.author,
                         text: quote.text,
+                        partial: quote.partial,
                     })),
                     None => Err(()),
                 },
@@ -2440,6 +2518,64 @@ impl<B: Backend> Engine<B> {
                 self.emit(ClientEvent::ProfileFailed {
                     reason: read_failure_reason(error),
                     offline: false,
+                });
+            }
+        }
+    }
+
+    /// Reads the card of `user`. A plain read: never queued, never cached, never deduplicated
+    /// (there is no in-flight set: the store tells answers apart by `request`, which is echoed
+    /// on every outcome, refusals included, and never interpreted). Offline answers at once with
+    /// nothing sent.
+    fn load_user_card(&mut self, user: UserId, request: u64) {
+        if !self.is_online() {
+            return self.emit(ClientEvent::UserCardFailed {
+                user,
+                request,
+                reason: OFFLINE_REASON.into(),
+                offline: true,
+            });
+        }
+        let (backend, inputs) = (self.backend.clone(), self.inputs.clone());
+        tokio::spawn(async move {
+            let result = backend.user_card(&user).await;
+            post(
+                &inputs,
+                Input::UserCard {
+                    user,
+                    request,
+                    result,
+                },
+            );
+        });
+    }
+
+    /// A network failure of a sent request is `offline` (the view offers the connection retry);
+    /// anything else carries the read-failure reason. Logs the outcome only, never a field.
+    fn handle_user_card(
+        &mut self,
+        user: UserId,
+        request: u64,
+        result: Result<Option<UserCard>, BackendError>,
+    ) {
+        match result {
+            Ok(Some(card)) => {
+                tracing::debug!("user card loaded");
+                self.emit(ClientEvent::UserCard { request, card });
+            }
+            Ok(None) => {
+                tracing::debug!("user card not found");
+                self.emit(ClientEvent::UserCardMissing { user, request });
+            }
+            Err(BackendError::SessionExpired) => self.expire(),
+            Err(error) => {
+                tracing::warn!(kind = error_kind(&error), "user card load failed");
+                let offline = matches!(error, BackendError::Network(_));
+                self.emit(ClientEvent::UserCardFailed {
+                    user,
+                    request,
+                    reason: read_failure_reason(error),
+                    offline,
                 });
             }
         }
@@ -3245,7 +3381,7 @@ impl<B: Backend> Engine<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixtures::{chat, id, msg, reactor};
+    use crate::fixtures::{chat, id, msg, reactor, user_card};
     use crate::reactions::ReactionCount;
     use std::collections::VecDeque;
     use std::sync::Mutex;
@@ -3328,6 +3464,10 @@ mod tests {
         profile_calls: usize,
         /// When set, `profile` records its call, then waits here before answering.
         profile_gate: Option<Arc<tokio::sync::Notify>>,
+        /// Answers of `user_card` per guid; a card with that guid's name when unset.
+        user_card_results: HashMap<String, Result<Option<UserCard>, BackendError>>,
+        /// Every `user_card` call: the guid.
+        user_card_calls: Vec<UserId>,
         /// Answers of `create_private_chat` and `create_group_chat`, then `Ok(None)` (created, the
         /// reply names no chat).
         create_results: VecDeque<Result<Option<ChatId>, CreateError>>,
@@ -3339,6 +3479,11 @@ mod tests {
         create_gate: Option<Arc<tokio::sync::Notify>>,
         /// Failures of the next `chat_list` calls, one per call, then the list again.
         chat_list_errors: VecDeque<BackendError>,
+        /// One gate per upcoming `chat_list` call, taken in call order: the call takes its answer
+        /// (the list as it is then), counts itself in `chat_list_waiting` and waits on its gate.
+        chat_list_gates: VecDeque<Arc<tokio::sync::Notify>>,
+        /// `chat_list` calls that took a gate (they may still be waiting on it).
+        chat_list_waiting: usize,
         /// Answers of `message_preview` per message, repeated on every call; `Ok(None)` when unset.
         preview_results: HashMap<(ChatId, MessageTs), Result<Option<MessagePreview>, BackendError>>,
         /// Every `message_preview` call: chat and message.
@@ -3405,11 +3550,22 @@ mod tests {
             }
         }
         async fn chat_list(&self) -> Result<Vec<ChatSummary>, BackendError> {
-            let mut s = self.state();
-            match s.chat_list_errors.pop_front() {
-                Some(error) => Err(error),
-                None => Ok(s.chats.clone()),
+            let (answer, gate) = {
+                let mut s = self.state();
+                let answer = match s.chat_list_errors.pop_front() {
+                    Some(error) => Err(error),
+                    None => Ok(s.chats.clone()),
+                };
+                let gate = s.chat_list_gates.pop_front();
+                if gate.is_some() {
+                    s.chat_list_waiting += 1;
+                }
+                (answer, gate)
+            };
+            if let Some(gate) = gate {
+                gate.notified().await;
             }
+            answer
         }
         async fn history(
             &self,
@@ -3640,6 +3796,14 @@ mod tests {
                 gate.notified().await;
             }
             result
+        }
+        async fn user_card(&self, user: &UserId) -> Result<Option<UserCard>, BackendError> {
+            let mut s = self.state();
+            s.user_card_calls.push(user.clone());
+            s.user_card_results
+                .get(&user.0)
+                .cloned()
+                .unwrap_or_else(|| Ok(Some(user_card(&user.0, &format!("name {}", user.0)))))
         }
         async fn create_private_chat(&self, user: &UserId) -> Result<Option<ChatId>, CreateError> {
             let (result, gate) = {
@@ -4241,6 +4405,7 @@ mod tests {
             author: Some("x".into()),
             text: "old".into(),
             timestamp: Some(3),
+            partial: false,
         });
         h.fake.push(LiveEvent::MessageUpserted(quoted.clone()));
         h.upserted("quoted copy");
@@ -4249,6 +4414,7 @@ mod tests {
             author: Some("x".into()),
             text: "new".into(),
             timestamp: Some(4),
+            partial: false,
         });
         h.fake.push(LiveEvent::MessageUpserted(requoted));
         let shown = h.upserted("requoted with flag");
@@ -4970,6 +5136,7 @@ mod tests {
             timestamp: 7,
             author: Some("Ann".into()),
             text: "question".into(),
+            partial: false,
         };
         h.client.send(Command::Send {
             chat: id("a"),
@@ -4982,7 +5149,43 @@ mod tests {
             Some(ReplyQuote {
                 author: Some("Ann".into()),
                 text: "question".into(),
-                timestamp: Some(7)
+                timestamp: Some(7),
+                partial: false,
+            })
+        );
+        h.wait_for("the send request", |s| !s.calls.is_empty());
+        let Call::Send { reply, .. } = h.fake.calls().remove(0) else {
+            panic!("not a send")
+        };
+        assert_eq!(reply, Some(target));
+    }
+
+    /// D9: a fragment target (`partial`) is quoted in the pending message with the flag and
+    /// reaches the backend unchanged, the fragment text uncut.
+    #[test]
+    fn a_fragment_target_keeps_partial_in_the_pending_message_and_the_backend() {
+        let h = start(|s, _| s.chats = vec![chat("a", Some(5), None)], 50);
+        h.online();
+        let fragment = "x".repeat(300);
+        let target = ReplyTarget {
+            timestamp: 7,
+            author: Some("Ann".into()),
+            text: fragment.clone(),
+            partial: true,
+        };
+        h.client.send(Command::Send {
+            chat: id("a"),
+            text: "answer".into(),
+            reply_to: Some(target.clone()),
+        });
+        let pending = h.upserted("pending fragment reply");
+        assert_eq!(
+            pending.reply_to,
+            Some(ReplyQuote {
+                author: Some("Ann".into()),
+                text: fragment,
+                timestamp: Some(7),
+                partial: true,
             })
         );
         h.wait_for("the send request", |s| !s.calls.is_empty());
@@ -5210,6 +5413,7 @@ mod tests {
             timestamp: 3,
             author: Some("Ann".into()),
             text: "quoted".into(),
+            partial: true,
         };
         h.client.send(Command::Send {
             chat: id("a"),
@@ -5772,6 +5976,7 @@ mod tests {
             author: Some("Ann".into()),
             text: "quoted".into(),
             timestamp,
+            partial: false,
         }
     }
 
@@ -5790,6 +5995,7 @@ mod tests {
             timestamp: 2,
             author: Some("Ann".into()),
             text: "quoted".into(),
+            partial: false,
         };
         assert_eq!(
             h.fake.calls(),
@@ -5800,6 +6006,41 @@ mod tests {
             cached.reply_to,
             Some(quote(Some(2))),
             "the quote survives the local edit"
+        );
+    }
+
+    /// D9: the edit target of a fragment reply carries the quote's `partial`; of a whole-message
+    /// reply it does not.
+    #[test]
+    fn the_edit_target_of_a_fragment_reply_is_partial() {
+        let h = start_with_own_message(|m| {
+            m.reply_to = Some(ReplyQuote {
+                partial: true,
+                ..quote(Some(2))
+            });
+        });
+        h.online();
+        h.history("catch-up");
+        h.client.send(Command::Edit {
+            chat: id("a"),
+            timestamp: 3,
+            text: "new".into(),
+        });
+        h.upserted("edited message");
+        let target = ReplyTarget {
+            timestamp: 2,
+            author: Some("Ann".into()),
+            text: "quoted".into(),
+            partial: true,
+        };
+        assert_eq!(
+            h.fake.calls(),
+            [Call::Edit(id("a"), 3, "new".into(), Some(target), false)]
+        );
+        let cached = h.cache().message(&id("a"), 3).unwrap().unwrap();
+        assert!(
+            cached.reply_to.unwrap().partial,
+            "the flag survives the local edit"
         );
     }
 
@@ -5842,6 +6083,7 @@ mod tests {
             timestamp: 2,
             author: Some("Ann".into()),
             text: "quoted".into(),
+            partial: false,
         };
         assert_eq!(
             h.fake.calls(),
@@ -7125,6 +7367,7 @@ mod tests {
             timestamp: 4,
             author: Some("Ann".into()),
             text: "hi".into(),
+            partial: true,
         };
         let stored = vec![
             Draft {
@@ -7178,6 +7421,7 @@ mod tests {
             timestamp: 4,
             author: None,
             text: "q".into(),
+            partial: false,
         };
         save("", Some(target.clone()));
         let drafts = wait_drafts(&h, "the reply-only draft", |d| d.len() == 1);
@@ -9426,6 +9670,214 @@ mod tests {
         );
     }
 
+    // -- user card ------------------------------------------------------------------------
+
+    fn card_of(guid: &str) -> Command {
+        card_with(guid, 1)
+    }
+
+    fn card_with(guid: &str, request: u64) -> Command {
+        Command::LoadUserCard {
+            user: UserId(guid.into()),
+            request,
+        }
+    }
+
+    fn is_card_outcome(event: &ClientEvent) -> bool {
+        matches!(
+            event,
+            ClientEvent::UserCard { .. }
+                | ClientEvent::UserCardMissing { .. }
+                | ClientEvent::UserCardFailed { .. }
+        )
+    }
+
+    #[test]
+    fn an_online_card_read_answers_with_the_card_and_the_commands_token() {
+        let mut full = user_card("g1", "Имя");
+        full.email = Some("e".into());
+        let expected = full.clone();
+        let h = start(
+            move |s, _| {
+                s.user_card_results.insert("g1".into(), Ok(Some(full)));
+            },
+            50,
+        );
+        h.online();
+        h.client.send(card_with("g1", 41));
+        assert_eq!(
+            h.next("card", is_card_outcome),
+            ClientEvent::UserCard {
+                request: 41,
+                card: expected
+            }
+        );
+        assert_eq!(h.fake.state().user_card_calls, [UserId("g1".into())]);
+        assert!(h.fake.calls().is_empty(), "a read, not a write");
+    }
+
+    #[test]
+    fn no_record_is_missing_with_the_user_and_the_token() {
+        let h = start(
+            |s, _| {
+                s.user_card_results.insert("g1".into(), Ok(None));
+            },
+            50,
+        );
+        h.online();
+        h.client.send(card_with("g1", 7));
+        assert_eq!(
+            h.next("missing", is_card_outcome),
+            ClientEvent::UserCardMissing {
+                user: UserId("g1".into()),
+                request: 7
+            }
+        );
+    }
+
+    #[test]
+    fn a_rejected_read_carries_the_reason_a_network_failure_is_offline() {
+        let h = start(
+            |s, _| {
+                s.user_card_results
+                    .insert("g1".into(), Err(rejected("нет доступа", true)));
+                s.user_card_results
+                    .insert("g2".into(), Err(BackendError::Network("reset".into())));
+                s.user_card_results
+                    .insert("g3".into(), Err(BackendError::Protocol("bad".into())));
+            },
+            50,
+        );
+        h.online();
+        let failure =
+            |guid: &str, request: u64, reason: &str, offline: bool| ClientEvent::UserCardFailed {
+                user: UserId(guid.into()),
+                request,
+                reason: reason.into(),
+                offline,
+            };
+        h.client.send(card_with("g1", 3));
+        assert_eq!(
+            h.next("rejected", is_card_outcome),
+            failure("g1", 3, "нет доступа", false)
+        );
+        h.client.send(card_with("g2", 4));
+        assert_eq!(
+            h.next("network", is_card_outcome),
+            failure("g2", 4, OFFLINE_REASON, true)
+        );
+        h.client.send(card_with("g3", 5));
+        assert_eq!(
+            h.next("protocol", is_card_outcome),
+            failure("g3", 5, "protocol error: bad", false)
+        );
+    }
+
+    #[test]
+    fn offline_the_card_read_is_refused_at_once_with_the_token_and_asks_nothing() {
+        let h = start(
+            |s, _| {
+                s.bootstrap_errors =
+                    std::iter::repeat_n(BackendError::Network("down".into()), 1000).collect()
+            },
+            50,
+        );
+        h.next("offline", |e| {
+            *e == ClientEvent::Connection(ConnectionState::Offline)
+        });
+        h.client.send(card_with("g1", 9));
+        assert_eq!(
+            h.next("refusal", is_card_outcome),
+            ClientEvent::UserCardFailed {
+                user: UserId("g1".into()),
+                request: 9,
+                reason: OFFLINE_REASON.into(),
+                offline: true
+            }
+        );
+        h.quiet();
+        assert!(h.fake.state().user_card_calls.is_empty());
+    }
+
+    #[test]
+    fn session_expiry_during_a_card_read_ends_the_session_and_emits_no_card_event() {
+        let h = start(
+            |s, _| {
+                s.user_card_results
+                    .insert("g1".into(), Err(BackendError::SessionExpired));
+            },
+            50,
+        );
+        h.online();
+        h.client.send(card_of("g1"));
+        h.next("expired", |e| *e == ClientEvent::SessionExpired);
+        h.quiet();
+        let events = h.drain();
+        assert!(
+            !events.iter().any(is_card_outcome),
+            "expiry is not a card failure: {events:?}"
+        );
+    }
+
+    #[test]
+    fn two_commands_for_one_person_both_reach_the_backend_with_their_own_tokens() {
+        let h = start(|_, _| {}, 50);
+        h.online();
+        h.client.send(card_with("g1", 7));
+        h.client.send(card_with("g1", 8));
+        let mut tokens = Vec::new();
+        for _ in 0..2 {
+            match h.next("card", is_card_outcome) {
+                ClientEvent::UserCard { request, card } => {
+                    assert_eq!(card.user, UserId("g1".into()));
+                    tokens.push(request);
+                }
+                other => panic!("not a card: {other:?}"),
+            }
+        }
+        tokens.sort_unstable();
+        assert_eq!(tokens, [7, 8]);
+        assert_eq!(
+            h.fake.state().user_card_calls.len(),
+            2,
+            "never deduplicated"
+        );
+    }
+
+    #[test]
+    fn two_different_people_run_together_each_answered_with_its_own_card() {
+        let h = start(|_, _| {}, 50);
+        h.online();
+        h.client.send(card_with("g1", 1));
+        h.client.send(card_with("g2", 2));
+        let mut answers = Vec::new();
+        for _ in 0..2 {
+            match h.next("card", is_card_outcome) {
+                ClientEvent::UserCard { request, card } => answers.push((request, card.user.0)),
+                other => panic!("not a card: {other:?}"),
+            }
+        }
+        answers.sort();
+        assert_eq!(answers, [(1, "g1".to_owned()), (2, "g2".to_owned())]);
+        assert_eq!(h.fake.state().user_card_calls.len(), 2);
+    }
+
+    #[test]
+    fn a_loaded_card_leaves_the_cache_as_it_was() {
+        let h = start_reacting_online(reacted(), |_| {});
+        let rows = |h: &Harness| {
+            (
+                h.cache().chats().unwrap(),
+                h.cache().message(&id("a"), 3).unwrap(),
+            )
+        };
+        let before = rows(&h);
+        h.client.send(card_of("g1"));
+        h.next("card", is_card_outcome);
+        h.quiet();
+        assert_eq!(rows(&h), before, "the cache rows are as they were");
+    }
+
     // -- chat creation --------------------------------------------------------------------
 
     fn private(tag: &str, partner: &str) -> ChatSummary {
@@ -10242,6 +10694,7 @@ mod tests {
         }
     }
 
+    mod incoming;
     mod pins;
     mod reaction_model;
 }

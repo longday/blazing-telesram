@@ -46,6 +46,8 @@ BT_RUNTIME_DIR="$PWD/.runtime" cargo run --locked --release -p blazing-telesram
 cargo test --locked --workspace
 ```
 
+On macOS `./run-mac.sh` starts the app from an ad-hoc-signed application bundle (`scripts/bundle.sh`), which is what lets it show notifications of incoming messages; a plain `cargo run` shows the Dock badge only.
+
 ## Sign-in
 
 On first start a window with the Yandex sign-in page opens. Sign in as on `telemost.yandex.ru`; the window closes once the session is verified. The session (cookies, account ids) is stored in `.runtime/session.json` with mode 0600, not in the Keychain. Sign out from the app deletes the session, the account cache and previews, but keeps the files you saved.

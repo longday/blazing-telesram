@@ -1,0 +1,220 @@
+{
+  "users": [
+    {
+      "account_category": 2,
+      "avatar_id": "user_avatar/yapic/1/placeholder",
+      "contacts": [
+        {
+          "default": true,
+          "is_legal": true,
+          "organization_id": 1,
+          "type": "email",
+          "value": "<email>"
+        }
+      ],
+      "display_name": "<name>",
+      "employee_info": {
+        "department": {
+          "id": "1",
+          "name": "<department>"
+        },
+        "display_name": "<name>",
+        "organization_id": 1,
+        "position": "<position>"
+      },
+      "employees_info": [
+        {
+          "department": {
+            "id": "1",
+            "name": "<department>"
+          },
+          "display_name": "<name>",
+          "organization_id": 1,
+          "organization_name": "<organization>",
+          "position": "<position>"
+        }
+      ],
+      "gender": "male",
+      "guid": "00000000-0000-4000-8000-000000000001",
+      "is_connect": true,
+      "phone_id": "<phone-id>",
+      "public_name": "<name>",
+      "registration_status": "U",
+      "version": 1700000000000000
+    },
+    {
+      "account_category": 2,
+      "contacts": [],
+      "display_name": "<name>",
+      "guid": "00000000-0000-4000-8000-000000000002",
+      "is_connect": true,
+      "public_name": "<name>",
+      "registration_status": "U",
+      "version": 1700000000000000
+    },
+    {
+      "account_category": 2,
+      "account_deleted": true,
+      "avatar_id": "user_avatar/yapic/1/placeholder",
+      "contacts": [
+        {
+          "default": true,
+          "is_legal": true,
+          "organization_id": 1,
+          "type": "email",
+          "value": "<email>"
+        }
+      ],
+      "display_name": "<name>",
+      "employee_info": {
+        "deleted": true,
+        "department": {
+          "id": "1",
+          "name": "<department>"
+        },
+        "display_name": "<name>",
+        "organization_id": 1,
+        "position": "<position>"
+      },
+      "employees_info": [
+        {
+          "deleted": true,
+          "department": {
+            "id": "1",
+            "name": "<department>"
+          },
+          "display_name": "<name>",
+          "organization_id": 1,
+          "organization_name": "<organization>",
+          "position": "<position>"
+        }
+      ],
+      "guid": "00000000-0000-4000-8000-000000000003",
+      "public_name": "",
+      "registration_status": "U",
+      "version": 1700000000000000
+    },
+    {
+      "account_category": 2,
+      "avatar_id": "user_avatar/yapic/1/placeholder",
+      "contacts": [
+        {
+          "default": true,
+          "is_legal": true,
+          "organization_id": 1,
+          "type": "email",
+          "value": "<email>"
+        }
+      ],
+      "display_name": "<name>",
+      "employee_info": {
+        "deleted": true,
+        "department": {
+          "id": "1",
+          "name": "<department>"
+        },
+        "display_name": "<name>",
+        "organization_id": 1,
+        "position": ""
+      },
+      "employees_info": [
+        {
+          "deleted": true,
+          "department": {
+            "id": "1",
+            "name": "<department>"
+          },
+          "display_name": "<name>",
+          "organization_id": 1,
+          "organization_name": "<organization>",
+          "position": ""
+        }
+      ],
+      "gender": "female",
+      "guid": "00000000-0000-4000-8000-000000000004",
+      "is_connect": true,
+      "public_name": "<name>",
+      "registration_status": "U",
+      "version": 1700000000000000
+    },
+    {
+      "account_category": 2,
+      "contacts": [],
+      "display_name": "<name>",
+      "guid": "00000000-0000-4000-8000-000000000005",
+      "is_connect": true,
+      "is_robot": true,
+      "nickname": "<nickname>",
+      "public_name": "<name>",
+      "registration_status": "U",
+      "service": 1,
+      "status": [
+        "is_robot"
+      ],
+      "version": 1700000000000000
+    },
+    {
+      "account_category": 2,
+      "account_type": {
+        "found": true,
+        "value": "<account-type>"
+      },
+      "avatar_id": "user_avatar/yapic/1/placeholder",
+      "contacts": [
+        {
+          "default": true,
+          "is_legal": true,
+          "organization_id": 1,
+          "type": "email",
+          "value": "<email>"
+        }
+      ],
+      "display_name": "<name>",
+      "email": "<email>",
+      "employee_info": {
+        "department": {
+          "id": "1",
+          "name": "<department>"
+        },
+        "display_name": "<name>",
+        "is_admin": true,
+        "organization_id": 1,
+        "position": "<position>"
+      },
+      "employees_info": [
+        {
+          "department": {
+            "id": "1",
+            "name": "<department>"
+          },
+          "display_name": "<name>",
+          "is_admin": true,
+          "organization_id": 1,
+          "organization_name": "<organization>",
+          "position": "<position>"
+        }
+      ],
+      "gender": "male",
+      "guid": "00000000-0000-4000-8000-000000000006",
+      "is_connect": true,
+      "is_onboarded": true,
+      "mcrm_registration_ts": 1700000000000000,
+      "nickname": "<nickname>",
+      "organizations": [
+        {
+          "avatar_id": "",
+          "is_guest": false,
+          "organization_id": 1,
+          "organization_name": "<organization>",
+          "public": false,
+          "registration_status": "U",
+          "rights": []
+        }
+      ],
+      "public_name": "<name>",
+      "registration_status": "U",
+      "uid": 1000000006,
+      "version": 1700000000000000
+    }
+  ]
+}

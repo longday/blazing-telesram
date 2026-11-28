@@ -3,8 +3,11 @@
 use super::{AccountMenu, Desktop, OpenTimeline, SIDEBAR_WIDTH, overlay};
 use crate::format::{messages_count, one_line};
 use crate::input::{InputEvent, TextInput};
-use crate::selection::{copy_text, eligible};
+use crate::selection::{
+    LEGACY_QUOTE_CHARS, copy_text, eligible, fragment_quote, is_whole, selectable_text, text_of,
+};
 use crate::theme::*;
+use crate::timeline::fragment_lines;
 use crate::widgets::{Icon, button, icon};
 use bt_chat_core::model::{ChatId, Delivery, Draft, Message, MessageBody, MessageTs, ReplyTarget};
 use bt_chat_core::reactions::{KNOWN, ReactionCode};
@@ -16,8 +19,6 @@ use std::time::Duration;
 /// Quiet time after the last keystroke before the draft is handed to the core.
 const DRAFT_DELAY: Duration = Duration::from_secs(1);
 const TOAST_TIME: Duration = Duration::from_secs(5);
-/// A quoted text is cut here; the server shows only the start of it anyway.
-const QUOTE_CHARS: usize = 200;
 const SEND_SIZE: f32 = 36.;
 
 /// What the composer held before an edit began; Escape or Enter puts it back.
@@ -72,6 +73,7 @@ pub(super) struct Toast {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MenuAction {
     Reactors,
+    Quote,
     Reply,
     Copy,
     Select,
@@ -83,6 +85,7 @@ impl MenuAction {
     fn selector(self) -> &'static str {
         match self {
             Self::Reactors => "menu-reactors",
+            Self::Quote => "menu-quote",
             Self::Reply => "menu-reply",
             Self::Copy => "menu-copy",
             Self::Select => "menu-select",
@@ -94,7 +97,7 @@ impl MenuAction {
     /// The line icon of the entry; «Кто отреагировал» has none (the entry keeps the icon's room).
     fn icon(self) -> Option<Icon> {
         match self {
-            Self::Reactors => None,
+            Self::Reactors | Self::Quote => None,
             Self::Reply => Some(Icon::Reply),
             Self::Copy => Some(Icon::Copy),
             Self::Select => None,
@@ -107,6 +110,7 @@ impl MenuAction {
     fn label(self, picked: bool) -> &'static str {
         match self {
             Self::Reactors => "Кто отреагировал",
+            Self::Quote => "Цитировать",
             Self::Reply => "Ответить",
             Self::Copy if picked => "Скопировать выделенное",
             Self::Copy => "Скопировать текст",
@@ -116,13 +120,15 @@ impl MenuAction {
         }
     }
 
-    /// Reactors, Reply and Copy apply to any message; Edit and Delete only to the user's own.
+    /// Reactors, Quote, Reply and Copy apply to any message; Edit and Delete only to the user's own.
     fn is_own_only(self) -> bool {
         matches!(self, Self::Edit | Self::Delete)
     }
 }
 
-fn menu_actions(m: &Message) -> Vec<MenuAction> {
+/// The entries of a message's menu; `quotable` is whether the text selection lies inside this one message
+/// and is not blank (D6), which adds «Цитировать» in front of «Ответить».
+fn menu_actions(m: &Message, quotable: bool) -> Vec<MenuAction> {
     let sent = m.delivery == Delivery::Sent;
     let own = m.outgoing && sent;
     let content = !matches!(m.body, MessageBody::Deleted | MessageBody::Unsupported(_));
@@ -131,6 +137,9 @@ fn menu_actions(m: &Message) -> Vec<MenuAction> {
         actions.push(MenuAction::Reactors);
     }
     if sent && content {
+        if quotable {
+            actions.push(MenuAction::Quote);
+        }
         actions.push(MenuAction::Reply);
     }
     if copy_text(m).is_some() {
@@ -162,6 +171,7 @@ fn reactable(m: &Message) -> bool {
     !KNOWN.is_empty() && m.delivery == Delivery::Sent && !matches!(m.body, MessageBody::Deleted)
 }
 
+/// The display line of a whole-message reply target; nothing of it is sent.
 fn quote_text(m: &Message) -> String {
     let text = match &m.body {
         MessageBody::Text(text) => Cow::Borrowed(text.as_str()),
@@ -172,7 +182,7 @@ fn quote_text(m: &Message) -> String {
         MessageBody::Voice { .. } | MessageBody::Video { .. } => Cow::Owned(m.body.preview_text()),
         MessageBody::Deleted | MessageBody::Unsupported(_) => Cow::Borrowed(""),
     };
-    text.chars().take(QUOTE_CHARS).collect()
+    text.chars().take(LEGACY_QUOTE_CHARS).collect()
 }
 
 /// Only messages the server lets the user edit: an edit has to repeat the forward and reply
@@ -475,7 +485,52 @@ impl Desktop {
         Some(MenuAction::Copy.label(self.selection_touches(menu.timestamp, cx)))
     }
 
+    /// Runs `f` on the text selected inside message `ts` when the selection is live and lies inside this
+    /// one message; `None` for no selection, a stale one, or one that spans messages (D6). Builds nothing.
+    fn with_selected_in<R>(&self, ts: MessageTs, cx: &App, f: impl FnOnce(&str) -> R) -> Option<R> {
+        let chat = &self.open.as_ref()?.chat;
+        let messages = &self.store.read(cx).timeline(chat)?.messages;
+        let picking = self.picking.read(cx);
+        let selection = picking.text()?;
+        if selection.single() != Some(ts) || !selection.validate(messages) {
+            return None;
+        }
+        let range = selection.range_in(messages, ts)?;
+        Some(f(text_of(messages, ts)?.get(range)?))
+    }
+
+    /// Whether «Цитировать» is offered for `ts`: the selection lies inside this message and is not blank.
+    fn quotable(&self, ts: MessageTs, cx: &App) -> bool {
+        self.with_selected_in(ts, cx, |selected| !selected.trim().is_empty())
+            .unwrap_or(false)
+    }
+
     fn start_reply(&mut self, timestamp: MessageTs, window: &mut Window, cx: &mut Context<Self>) {
+        self.begin_reply(timestamp, None, window, cx);
+    }
+
+    /// «Цитировать»: answers message `timestamp` quoting `selected` (D6, D10). The fragment is trimmed and
+    /// normalised, never cut; selecting the whole text is the same as «Ответить». The selection is
+    /// cleared.
+    fn start_quote(
+        &mut self,
+        timestamp: MessageTs,
+        selected: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(fragment) = fragment_quote(selected) {
+            self.begin_reply(timestamp, Some(fragment), window, cx);
+        }
+    }
+
+    fn begin_reply(
+        &mut self,
+        timestamp: MessageTs,
+        fragment: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(message) = self
             .find_message(timestamp, cx)
             .filter(|m| m.delivery == Delivery::Sent && !self.blocked(cx))
@@ -483,11 +538,18 @@ impl Desktop {
             return;
         };
         self.cancel_edit(cx);
+        let quoted = fragment.is_some();
+        let fragment =
+            fragment.filter(|f| !is_whole(selectable_text(&message).unwrap_or_default(), f));
         self.compose.reply = Some(ReplyTarget {
             timestamp,
             author: message.author_name.clone(),
-            text: quote_text(&message),
+            partial: fragment.is_some(),
+            text: fragment.unwrap_or_else(|| quote_text(&message)),
         });
+        if quoted {
+            self.clear_selection(cx);
+        }
         self.schedule_draft_save(cx);
         window.focus(&self.compose.input.focus_handle(cx));
         cx.notify();
@@ -589,6 +651,8 @@ impl Desktop {
             self.close_viewer(cx);
         } else if self.profile {
             self.close_profile(cx);
+        } else if self.user_card {
+            self.close_user_card(cx);
         } else if self.new_chat.is_some() {
             self.close_new_chat(cx);
         } else if self.blocked(cx) {
@@ -626,7 +690,7 @@ impl Desktop {
         if !self.selection_touches(timestamp, cx) {
             self.clear_selection(cx);
         }
-        if menu_actions(&message).is_empty() && !reactable(&message) {
+        if menu_actions(&message, self.quotable(timestamp, cx)).is_empty() && !reactable(&message) {
             return;
         }
         self.message_menu = Some(MessageMenu {
@@ -671,6 +735,11 @@ impl Desktop {
         match action {
             MenuAction::Reactors => {
                 self.open_reactors(menu.chat, menu.timestamp, menu.position, cx)
+            }
+            MenuAction::Quote => {
+                if let Some(selected) = self.with_selected_in(menu.timestamp, cx, str::to_owned) {
+                    self.start_quote(menu.timestamp, &selected, window, cx);
+                }
             }
             MenuAction::Reply => self.start_reply(menu.timestamp, window, cx),
             MenuAction::Copy => {
@@ -794,22 +863,29 @@ impl Desktop {
         }
         let blank = self.compose.input.read(cx).content.trim().is_empty();
         let bar = match (&self.compose.editing, &self.compose.reply) {
-            (Some(edit), _) => Some(self.quote_bar(
+            (Some(edit), _) => Some(Self::quote_bar(
                 "edit-bar",
                 "edit-bar-close",
                 Icon::Edit,
                 "Редактирование".into(),
                 &edit.original,
+                false,
                 cx,
             )),
             (None, Some(reply)) => {
-                let title = reply.author.clone().unwrap_or_else(|| "Сообщение".into());
-                Some(self.quote_bar(
+                let author = reply.author.as_deref();
+                let title = match (reply.partial, author) {
+                    (true, Some(author)) => format!("Цитата · {author}"),
+                    (true, None) => "Цитата".to_string(),
+                    (false, author) => author.map_or_else(|| "Сообщение".into(), str::to_owned),
+                };
+                Some(Self::quote_bar(
                     "reply-bar",
                     "reply-bar-close",
                     Icon::Reply,
                     title,
                     &reply.text,
+                    reply.partial,
                     cx,
                 ))
             }
@@ -868,12 +944,12 @@ impl Desktop {
     }
 
     fn quote_bar(
-        &self,
         selector: &'static str,
         close: &'static str,
         glyph: Icon,
         title: String,
         text: &str,
+        fragment: bool,
         cx: &mut Context<Self>,
     ) -> Div {
         div()
@@ -901,13 +977,19 @@ impl Desktop {
                             .text_color(rgb(ACCENT))
                             .child(title),
                     )
-                    .child(
+                    .child(if fragment {
+                        // A fragment shows up to two lines, line breaks kept (D10).
+                        fragment_lines(text, 2)
+                            .debug_selector(|| "reply-bar-quote".into())
+                            .text_size(px(12.))
+                            .text_color(rgb(MUTED))
+                    } else {
                         div()
                             .truncate()
                             .text_size(px(12.))
                             .text_color(rgb(MUTED))
-                            .child(one_line(text)),
-                    ),
+                            .child(one_line(text))
+                    }),
             )
             .child(
                 div()
@@ -933,7 +1015,7 @@ impl Desktop {
     pub(super) fn message_menu_view(&self, cx: &mut Context<Self>) -> Option<Div> {
         let menu = self.message_menu.as_ref()?;
         let message = self.find_message(menu.timestamp, cx)?;
-        let actions = menu_actions(&message);
+        let actions = menu_actions(&message, self.quotable(menu.timestamp, cx));
         let picked = self.selection_touches(menu.timestamp, cx);
         let reactions = reactable(&message);
         if actions.is_empty() && !reactions {
@@ -1158,14 +1240,14 @@ mod tests {
     fn a_voice_message_can_be_replied_to_and_quotes_its_preview_text() {
         let m = voice();
         assert_eq!(quote_text(&m), "Голосовое сообщение");
-        assert!(menu_actions(&m).contains(&MenuAction::Reply));
+        assert!(menu_actions(&m, false).contains(&MenuAction::Reply));
     }
 
     #[test]
     fn a_voice_message_has_no_text_to_copy_and_cannot_be_edited() {
         let m = voice();
         assert_eq!(copy_text(&m), None);
-        assert!(!menu_actions(&m).contains(&MenuAction::Copy));
+        assert!(!menu_actions(&m, false).contains(&MenuAction::Copy));
         assert!(!editable(&m));
     }
 
@@ -1185,7 +1267,7 @@ mod tests {
         };
         assert_eq!(quote_text(&m), "Видео");
         assert_eq!(copy_text(&m), Some("clip.mp4"));
-        assert!(menu_actions(&m).contains(&MenuAction::Reply));
+        assert!(menu_actions(&m, false).contains(&MenuAction::Reply));
         assert!(!editable(&m));
     }
 
@@ -1193,7 +1275,7 @@ mod tests {
     fn select_follows_copy_for_a_sent_message_and_is_not_offered_otherwise() {
         let mut m = voice();
         m.body = MessageBody::Text("hi".into());
-        let actions = menu_actions(&m);
+        let actions = menu_actions(&m, false);
         let copy = actions.iter().position(|a| *a == MenuAction::Copy).unwrap();
         assert_eq!(actions[copy + 1], MenuAction::Select, "after Copy");
         assert!(!MenuAction::Select.is_own_only());
@@ -1203,21 +1285,21 @@ mod tests {
 
         let mut own = m.clone();
         own.outgoing = true;
-        assert!(menu_actions(&own).contains(&MenuAction::Select));
-        assert!(menu_actions(&voice()).contains(&MenuAction::Select));
+        assert!(menu_actions(&own, false).contains(&MenuAction::Select));
+        assert!(menu_actions(&voice(), false).contains(&MenuAction::Select));
 
         let mut pending = own.clone();
         pending.delivery = Delivery::Pending(PayloadId("p".into()));
-        assert!(!menu_actions(&pending).contains(&MenuAction::Select));
+        assert!(!menu_actions(&pending, false).contains(&MenuAction::Select));
         let mut failed = own.clone();
         failed.delivery = Delivery::Failed {
             payload: PayloadId("p".into()),
             reason: "no".into(),
         };
-        assert!(!menu_actions(&failed).contains(&MenuAction::Select));
+        assert!(!menu_actions(&failed, false).contains(&MenuAction::Select));
         let mut deleted = own;
         deleted.body = MessageBody::Deleted;
-        assert!(!menu_actions(&deleted).contains(&MenuAction::Select));
+        assert!(!menu_actions(&deleted, false).contains(&MenuAction::Select));
     }
 
     #[test]
@@ -1227,6 +1309,7 @@ mod tests {
         // Only Copy changes with the selection; every other entry reads the same.
         for action in [
             MenuAction::Reactors,
+            MenuAction::Quote,
             MenuAction::Reply,
             MenuAction::Select,
             MenuAction::Edit,
@@ -1234,5 +1317,29 @@ mod tests {
         ] {
             assert_eq!(action.label(true), action.label(false));
         }
+    }
+
+    #[test]
+    fn quote_comes_before_reply_only_for_a_quotable_message() {
+        let mut m = voice();
+        m.body = MessageBody::Text("hello world".into());
+        let actions = menu_actions(&m, true);
+        let quote = actions
+            .iter()
+            .position(|a| *a == MenuAction::Quote)
+            .unwrap();
+        assert_eq!(actions[quote + 1], MenuAction::Reply, "before Reply");
+        assert!(!menu_actions(&m, false).contains(&MenuAction::Quote));
+        assert!(!MenuAction::Quote.is_own_only());
+        assert_eq!(MenuAction::Quote.selector(), "menu-quote");
+        assert_eq!(MenuAction::Quote.label(false), "Цитировать");
+
+        // A message that cannot be replied to is never quoted, whatever is selected.
+        let mut pending = m.clone();
+        pending.delivery = Delivery::Pending(PayloadId("p".into()));
+        assert!(!menu_actions(&pending, true).contains(&MenuAction::Quote));
+        let mut deleted = m;
+        deleted.body = MessageBody::Deleted;
+        assert!(!menu_actions(&deleted, true).contains(&MenuAction::Quote));
     }
 }

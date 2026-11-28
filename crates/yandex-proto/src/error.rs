@@ -9,7 +9,8 @@ pub enum ProtoError {
     Network(String),
     #[error("unexpected server response: {0}")]
     Protocol(String),
-    /// HTTP 404 for media: the server has no such file.
+    /// The server has no such file (HTTP 404 for media) or no such person (HTTP 404 with an empty
+    /// body for `get_users_data`).
     #[error("not found")]
     NotFound,
     /// A write to the caller's destination failed while downloading; carries the

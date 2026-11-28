@@ -6,7 +6,7 @@
 
 use crate::desktop::Desktop;
 use crate::new_chat::Candidate;
-use crate::store::{ChatStore, MembersState};
+use crate::store::{ChatStore, MembersState, UserCardSeed};
 use crate::theme::*;
 use crate::widgets::{avatar, button};
 use bt_chat_core::model::{ChatId, ChatKind, ConnectionState, Member, MemberRole};
@@ -70,9 +70,11 @@ fn retry(cx: &mut Context<Desktop>) -> Stateful<Div> {
         .on_click(cx.listener(|this, _, _, cx| this.reload_info(cx)))
 }
 
-/// One person: avatar (or initials), name, the administrator marker for the admin role only and "Написать"
-/// (which starts the private chat flow) on every row but the current user's.
-/// Debug selectors: `member-<guid>`, `member-<guid>-avatar`, `member-<guid>-admin`, `member-<guid>-write`.
+/// One person: avatar (or initials) and name, which together open the person's card, the administrator
+/// marker for the admin role only and "Написать" (which starts the private chat flow) on every row but
+/// the current user's. A click on "Написать" does only that: it does not reach the card.
+/// Debug selectors: `member-<guid>`, `member-<guid>-avatar`, `member-<guid>-name`, `member-<guid>-admin`,
+/// `member-<guid>-write`.
 fn member_row(store: &ChatStore, member: &Member, cx: &Context<Desktop>) -> Div {
     let tag = format!("member-{}", member.user.0);
     let name = member.name.clone().unwrap_or_else(|| "Без имени".into());
@@ -80,9 +82,16 @@ fn member_row(store: &ChatStore, member: &Member, cx: &Context<Desktop>) -> Div 
     let admin_tag = format!("{tag}-admin");
     let write_tag = format!("{tag}-write");
     let row_tag = tag.clone();
+    let name_tag = format!("{tag}-name");
+    let open_tag = format!("{tag}-open");
     let person = Candidate {
         user: member.user.clone(),
         name: name.clone(),
+        avatar: member.avatar.clone(),
+    };
+    let seed = UserCardSeed {
+        user: member.user.clone(),
+        name: member.name.clone(),
         avatar: member.avatar.clone(),
     };
     div()
@@ -93,15 +102,34 @@ fn member_row(store: &ChatStore, member: &Member, cx: &Context<Desktop>) -> Div 
         .flex()
         .items_center()
         .gap(px(12.))
-        .child(avatar(
-            store,
-            member.avatar.as_ref(),
-            &member.user.0,
-            &name,
-            36.,
-            format!("{tag}-avatar"),
-        ))
-        .child(div().flex_1().min_w_0().truncate().child(name))
+        .child(
+            div()
+                .id(SharedString::from(open_tag))
+                .h_full()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| this.open_user_card(seed.clone(), cx)))
+                .child(avatar(
+                    store,
+                    member.avatar.as_ref(),
+                    &member.user.0,
+                    &name,
+                    36.,
+                    format!("{tag}-avatar"),
+                ))
+                .child(
+                    div()
+                        .debug_selector(move || name_tag)
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(name),
+                ),
+        )
         .when(admin, |row| {
             row.child(
                 div()
@@ -126,6 +154,7 @@ fn member_row(store: &ChatStore, member: &Member, cx: &Context<Desktop>) -> Div 
                     .text_size(px(12.))
                     .text_color(rgb(ACCENT))
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
                         this.open_new_chat(Some(person.clone()), cx)
                     })),
             )

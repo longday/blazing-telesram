@@ -4,9 +4,9 @@ use async_channel::{Receiver, Sender};
 use bt_chat_core::client::REACTORS_PAGE;
 use bt_chat_core::model::{
     ChatId, ChatKind, ChatMembers, ChatSummary, ClientEvent, Command, ConnectionState, Delivery,
-    DownloadFailure, Draft, HistoryChunk, MediaKind, MediaRef, Message, MessageBody, MessageTs,
-    PayloadId, PinnedMessage, Profile, Reactor, ReactorsPage, ReplyTarget, SearchFailure,
-    SearchHits, SearchId, UserId,
+    DownloadFailure, Draft, HistoryChunk, MediaKind, MediaRef, Message, MessageBody,
+    MessagePreview, MessageTs, PayloadId, PinnedMessage, Profile, Reactor, ReactorsPage,
+    ReplyTarget, SearchFailure, SearchHits, SearchId, UserCard, UserId,
 };
 use bt_chat_core::reactions::{ReactionCode, Reactions};
 use gpui::{Context, EventEmitter, Task};
@@ -180,6 +180,41 @@ pub enum ReactorsState {
     },
 }
 
+/// What the surface that opened a user card already knew of the person: drawn in every state, so
+/// the card is never anonymous while it loads or fails. Memory only.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UserCardSeed {
+    pub user: UserId,
+    pub name: Option<String>,
+    pub avatar: Option<MediaRef>,
+}
+
+/// Where the open user card stands. A request always starts at `Loading`, so a card of an earlier
+/// request is never shown as current.
+#[derive(Clone, Debug, PartialEq)]
+pub enum UserCardState {
+    Loading,
+    Ready(UserCard),
+    /// The server has no record of the person.
+    Missing,
+    /// No card was produced; `offline` is set when the server could not be asked.
+    Failed {
+        reason: String,
+        offline: bool,
+    },
+}
+
+/// The one open user card, held in memory only and dropped on close. `generation` is the token of
+/// the request it last sent; an outcome is applied only when it names the same person, carries that
+/// token and the card is `Loading`, so an answer to a closed card, an earlier opening of the same
+/// person or a superseded read is dropped.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UserCardView {
+    pub seed: UserCardSeed,
+    pub state: UserCardState,
+    pub generation: u64,
+}
+
 /// The debounce of the open list's refresh as pure state, so tests drive it without a clock. Each
 /// `schedule` hands out a ticket and disarms every earlier one; the timer holding the latest ticket
 /// fires once, unless the schedule was cancelled meanwhile.
@@ -274,6 +309,8 @@ pub enum StoreEvent {
     Profile,
     /// The open reactor list changed (opened, answered, failed, requested again or closed).
     Reactors,
+    /// The open user card changed (opened, answered, failed, read again or closed).
+    UserCard,
     /// The creation state changed (started, failed, ended or dismissed).
     Creation,
     /// A creation ended in a chat: `existing` when none had to be created, `chat` is `None` when it
@@ -282,6 +319,13 @@ pub enum StoreEvent {
     ChatCreated {
         chat: Option<ChatId>,
         existing: bool,
+    },
+    /// A message of someone else arrived live in `chat` (the core's `ClientEvent::Incoming`),
+    /// emitted after the `Chats` of the same message. It changes nothing in the store: `Alerts`
+    /// reads the chat's row for what to do with it.
+    Incoming {
+        chat: ChatId,
+        preview: MessagePreview,
     },
 }
 
@@ -324,8 +368,10 @@ pub struct ChatStore {
     pending_open: Option<PendingOpen>,
     /// The open reactor list.
     reactors: Option<ReactorsView>,
-    /// The last `LoadReactors` token handed out; only grows, so it is never reset by close, reopen
-    /// or sign-out.
+    /// The open user card.
+    user_card: Option<UserCardView>,
+    /// The last `LoadReactors` or `LoadUserCard` token handed out; only grows, so it is never reset
+    /// by close, reopen or sign-out.
     next_request: u64,
     /// When the open list is read again after a change of its message's reactions.
     refresh: RefreshSchedule,
@@ -373,6 +419,7 @@ impl ChatStore {
             creating: None,
             pending_open: None,
             reactors: None,
+            user_card: None,
             next_request: 0,
             refresh: RefreshSchedule::default(),
             refresh_timer: None,
@@ -395,6 +442,7 @@ impl ChatStore {
         self.profile = None;
         self.profile_stale = false;
         self.reactors = None;
+        self.user_card = None;
         self.cancel_refresh();
         self.creation = None;
         self.creating = None;
@@ -433,6 +481,11 @@ impl ChatStore {
                 if !self.set_pinned(&chat, pinned) {
                     return;
                 }
+            }
+            ClientEvent::Incoming { chat, preview } => {
+                // Only the arrival is announced: no row, counter or timeline changes, so no redraw.
+                cx.emit(StoreEvent::Incoming { chat, preview });
+                return;
             }
             ClientEvent::MessageUpserted(message) => self.upsert(message, cx),
             ClientEvent::ReactionsChanged {
@@ -545,6 +598,23 @@ impl ChatStore {
                 reason,
                 offline,
             } => self.fail_reactors(&chat, timestamp, request, reason, offline, cx),
+            ClientEvent::UserCard { request, card } => {
+                self.finish_user_card(&card.user.clone(), request, UserCardState::Ready(card), cx)
+            }
+            ClientEvent::UserCardMissing { user, request } => {
+                self.finish_user_card(&user, request, UserCardState::Missing, cx)
+            }
+            ClientEvent::UserCardFailed {
+                user,
+                request,
+                reason,
+                offline,
+            } => self.finish_user_card(
+                &user,
+                request,
+                UserCardState::Failed { reason, offline },
+                cx,
+            ),
             ClientEvent::ChatCreated { chat, existing } => self.chat_created(chat, existing, cx),
             ClientEvent::CreationFailed { reason, unknown } => {
                 self.creation_failed(CreationState::Failed { reason, unknown }, cx);
@@ -997,6 +1067,81 @@ impl ChatStore {
         self.profile = Some(outcome);
         cx.emit(StoreEvent::Profile);
         cx.notify();
+    }
+
+    /// Opens the card of `seed.user`, replacing any card open: `Loading`, one `LoadUserCard` with a
+    /// fresh token (a request still out for an earlier card, or an earlier opening of this person, is
+    /// superseded by it) and a request for the seed's avatar.
+    pub fn open_user_card(&mut self, seed: UserCardSeed, cx: &mut Context<Self>) {
+        self.want_media(seed.avatar.as_ref());
+        self.user_card = Some(UserCardView {
+            seed,
+            state: UserCardState::Loading,
+            generation: 0,
+        });
+        self.request_user_card(cx);
+    }
+
+    /// Reads the open card again (the retry, and the read after the connection came back): back to
+    /// `Loading` with a fresh token, so nothing of the earlier state stays and a read still out is
+    /// superseded. Nothing happens without an open card.
+    pub fn reload_user_card(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = self.user_card.as_mut() else {
+            return;
+        };
+        view.state = UserCardState::Loading;
+        self.request_user_card(cx);
+    }
+
+    /// Closes the card and forgets it; answers still on the way are dropped when they arrive.
+    pub fn close_user_card(&mut self, cx: &mut Context<Self>) {
+        if self.user_card.take().is_some() {
+            cx.emit(StoreEvent::UserCard);
+            cx.notify();
+        }
+    }
+
+    pub fn user_card_state(&self) -> Option<&UserCardView> {
+        self.user_card.as_ref()
+    }
+
+    /// Sends a `LoadUserCard` for the open card with a fresh token.
+    fn request_user_card(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = self.user_card.as_mut() else {
+            return;
+        };
+        self.next_request += 1;
+        view.generation = self.next_request;
+        let command = Command::LoadUserCard {
+            user: view.seed.user.clone(),
+            request: view.generation,
+        };
+        self.send(command);
+        cx.emit(StoreEvent::UserCard);
+        cx.notify();
+    }
+
+    /// Applies an outcome when it is the one the open card waits for: the same person, the same
+    /// token and a `Loading` card. Anything else is dropped.
+    fn finish_user_card(
+        &mut self,
+        user: &UserId,
+        request: u64,
+        outcome: UserCardState,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(view) = self.user_card.as_mut().filter(|v| {
+            v.seed.user == *user && v.generation == request && v.state == UserCardState::Loading
+        }) else {
+            return;
+        };
+        let avatar = match &outcome {
+            UserCardState::Ready(card) => card.avatar.clone(),
+            _ => None,
+        };
+        view.state = outcome;
+        self.want_media(avatar.as_ref());
+        cx.emit(StoreEvent::UserCard);
     }
 
     /// Opens the list of the people who reacted to `(chat, timestamp)` and asks for its first page.
@@ -4924,6 +5069,490 @@ mod tests {
             );
             apply(&store, cx, ClientEvent::AccountSwitched);
             assert_eq!(count(&store, cx), 0);
+        }
+    }
+
+    mod incoming {
+        use super::*;
+        use gpui::{AppContext, Entity, Subscription, TestAppContext};
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+
+        fn row(tag: &str, unread: u32) -> ChatSummary {
+            ChatSummary {
+                id: ChatId(tag.into()),
+                kind: ChatKind::Private,
+                title: format!("chat {tag}"),
+                avatar: None,
+                last_message: None,
+                unread,
+                muted: false,
+                pinned_rank: None,
+                partner: None,
+                pinned_message: None,
+                pin_action_ts: None,
+            }
+        }
+
+        fn preview(text: &str, timestamp: i64) -> MessagePreview {
+            MessagePreview {
+                author: Some("Анна".into()),
+                text: text.into(),
+                timestamp,
+            }
+        }
+
+        struct Rig {
+            store: Entity<ChatStore>,
+            events: Rc<RefCell<Vec<StoreEvent>>>,
+            redraws: Rc<Cell<usize>>,
+            _client: Sender<ClientEvent>,
+            _subscriptions: [Subscription; 2],
+        }
+
+        impl Rig {
+            fn new(cx: &mut TestAppContext) -> Self {
+                let (client, event_rx) = async_channel::unbounded();
+                let (command_tx, _commands) = async_channel::unbounded();
+                let store = cx.new(|cx| ChatStore::new(event_rx, command_tx, cx));
+                let events = Rc::new(RefCell::new(Vec::new()));
+                let redraws = Rc::new(Cell::new(0));
+                let (log, count) = (events.clone(), redraws.clone());
+                let subscriptions = cx.update(|cx| {
+                    [
+                        cx.subscribe(&store, move |_, event: &StoreEvent, _| {
+                            log.borrow_mut().push(event.clone())
+                        }),
+                        cx.observe(&store, move |_, _| count.set(count.get() + 1)),
+                    ]
+                });
+                Self {
+                    store,
+                    events,
+                    redraws,
+                    _client: client,
+                    _subscriptions: subscriptions,
+                }
+            }
+
+            fn apply(&self, cx: &mut TestAppContext, event: ClientEvent) {
+                self.store.update(cx, |s, cx| s.apply(event, cx));
+            }
+
+            fn events(&self) -> Vec<StoreEvent> {
+                std::mem::take(&mut *self.events.borrow_mut())
+            }
+        }
+
+        #[gpui::test]
+        fn an_arrival_becomes_one_store_event_and_changes_nothing_else(cx: &mut TestAppContext) {
+            let rig = Rig::new(cx);
+            rig.apply(cx, ClientEvent::ChatsReplaced(vec![row("a", 2)]));
+            rig.events();
+            rig.redraws.set(0);
+            let before = rig.store.read_with(cx, |s, _| {
+                (s.chat(&ChatId("a".into())).cloned(), s.badge_count())
+            });
+
+            rig.apply(
+                cx,
+                ClientEvent::Incoming {
+                    chat: ChatId("a".into()),
+                    preview: preview("привет", 5),
+                },
+            );
+            assert_eq!(
+                rig.events(),
+                [StoreEvent::Incoming {
+                    chat: ChatId("a".into()),
+                    preview: preview("привет", 5),
+                }]
+            );
+            assert_eq!(rig.redraws.get(), 0, "no redraw");
+            let after = rig.store.read_with(cx, |s, _| {
+                (s.chat(&ChatId("a".into())).cloned(), s.badge_count())
+            });
+            assert_eq!(after, before, "no row, no unread counter");
+        }
+
+        #[gpui::test]
+        fn an_arrival_for_a_chat_the_list_lacks_is_forwarded_and_adds_no_row(
+            cx: &mut TestAppContext,
+        ) {
+            let rig = Rig::new(cx);
+            rig.apply(
+                cx,
+                ClientEvent::Incoming {
+                    chat: ChatId("new".into()),
+                    preview: preview("hi", 1),
+                },
+            );
+            assert_eq!(rig.events().len(), 1);
+            rig.store
+                .read_with(cx, |s, _| assert!(s.chat(&ChatId("new".into())).is_none()));
+        }
+
+        #[gpui::test]
+        fn the_list_and_its_updates_never_emit_it(cx: &mut TestAppContext) {
+            let rig = Rig::new(cx);
+            rig.apply(cx, ClientEvent::ChatsReplaced(vec![row("a", 1)]));
+            rig.apply(cx, ClientEvent::ChatUpdated(row("a", 2)));
+            rig.apply(cx, ClientEvent::SignedOut);
+            let events = rig.events();
+            assert!(!events.is_empty());
+            assert!(
+                events
+                    .iter()
+                    .all(|e| !matches!(e, StoreEvent::Incoming { .. }))
+            );
+        }
+    }
+
+    mod user_card {
+        use super::*;
+        use gpui::{AppContext, Entity, Subscription, TestAppContext};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        struct Rig {
+            store: Entity<ChatStore>,
+            commands: Receiver<Command>,
+            events: Rc<RefCell<Vec<StoreEvent>>>,
+            _client: Sender<ClientEvent>,
+            _subscription: Subscription,
+        }
+
+        impl Rig {
+            fn new(cx: &mut TestAppContext) -> Self {
+                let (client, event_rx) = async_channel::unbounded();
+                let (command_tx, commands) = async_channel::unbounded();
+                let store = cx.new(|cx| ChatStore::new(event_rx, command_tx, cx));
+                let events = Rc::new(RefCell::new(Vec::new()));
+                let log = events.clone();
+                let subscription = cx.update(|cx| {
+                    cx.subscribe(&store, move |_, event: &StoreEvent, _| {
+                        log.borrow_mut().push(event.clone())
+                    })
+                });
+                Self {
+                    store,
+                    commands,
+                    events,
+                    _client: client,
+                    _subscription: subscription,
+                }
+            }
+
+            fn open(&self, cx: &mut TestAppContext, guid: &str) {
+                let seed = seed(guid);
+                self.store.update(cx, |s, cx| s.open_user_card(seed, cx));
+            }
+
+            fn reload(&self, cx: &mut TestAppContext) {
+                self.store.update(cx, |s, cx| s.reload_user_card(cx));
+            }
+
+            fn close(&self, cx: &mut TestAppContext) {
+                self.store.update(cx, |s, cx| s.close_user_card(cx));
+            }
+
+            fn apply(&self, cx: &mut TestAppContext, event: ClientEvent) {
+                self.store.update(cx, |s, cx| s.apply(event, cx));
+            }
+
+            fn view(&self, cx: &mut TestAppContext) -> Option<UserCardView> {
+                self.store
+                    .read_with(cx, |s, _| s.user_card_state().cloned())
+            }
+
+            fn state(&self, cx: &mut TestAppContext) -> Option<UserCardState> {
+                self.view(cx).map(|v| v.state)
+            }
+
+            /// The `LoadUserCard` commands sent since the last call, as `(guid, token)`.
+            fn loads(&self) -> Vec<(String, u64)> {
+                std::iter::from_fn(|| self.commands.try_recv().ok())
+                    .filter_map(|c| match c {
+                        Command::LoadUserCard { user, request } => Some((user.0, request)),
+                        _ => None,
+                    })
+                    .collect()
+            }
+
+            fn commands(&self) -> Vec<Command> {
+                std::iter::from_fn(|| self.commands.try_recv().ok()).collect()
+            }
+
+            fn take_events(&self) -> Vec<StoreEvent> {
+                std::mem::take(&mut *self.events.borrow_mut())
+            }
+        }
+
+        fn avatar(id: &str) -> Option<MediaRef> {
+            Some(MediaRef {
+                id: id.into(),
+                kind: MediaKind::Avatar,
+            })
+        }
+
+        fn seed(guid: &str) -> UserCardSeed {
+            UserCardSeed {
+                user: UserId(guid.into()),
+                name: Some(format!("<name {guid}>")),
+                avatar: avatar(&format!("seed-{guid}")),
+            }
+        }
+
+        fn card(guid: &str) -> UserCard {
+            UserCard {
+                user: UserId(guid.into()),
+                name: Some(format!("<server name {guid}>")),
+                avatar: avatar(&format!("server-{guid}")),
+                position: Some("<position>".into()),
+                department: None,
+                email: Some("<email>".into()),
+                nickname: None,
+                deleted: false,
+                me: false,
+            }
+        }
+
+        fn answer(guid: &str, request: u64) -> ClientEvent {
+            ClientEvent::UserCard {
+                request,
+                card: card(guid),
+            }
+        }
+
+        fn missing(guid: &str, request: u64) -> ClientEvent {
+            ClientEvent::UserCardMissing {
+                user: UserId(guid.into()),
+                request,
+            }
+        }
+
+        fn failed(guid: &str, request: u64, offline: bool) -> ClientEvent {
+            ClientEvent::UserCardFailed {
+                user: UserId(guid.into()),
+                request,
+                reason: "<reason>".into(),
+                offline,
+            }
+        }
+
+        #[gpui::test]
+        fn opening_sends_one_command_with_a_new_token_and_loads(cx: &mut TestAppContext) {
+            let rig = Rig::new(cx);
+            assert_eq!(rig.view(cx), None);
+            rig.open(cx, "a");
+            assert_eq!(
+                rig.view(cx),
+                Some(UserCardView {
+                    seed: seed("a"),
+                    state: UserCardState::Loading,
+                    generation: 1
+                })
+            );
+            assert_eq!(rig.loads(), [("a".to_owned(), 1)]);
+            assert_eq!(rig.take_events(), [StoreEvent::UserCard]);
+        }
+
+        #[gpui::test]
+        fn the_awaited_answer_makes_the_card_ready_and_asks_for_the_servers_avatar(
+            cx: &mut TestAppContext,
+        ) {
+            let rig = Rig::new(cx);
+            rig.open(cx, "a");
+            rig.commands();
+            rig.take_events();
+            rig.apply(cx, answer("a", 1));
+            assert_eq!(rig.state(cx), Some(UserCardState::Ready(card("a"))));
+            assert_eq!(rig.take_events(), [StoreEvent::UserCard]);
+            assert_eq!(
+                rig.commands(),
+                [Command::FetchMedia(avatar("server-a").unwrap())]
+            );
+        }
+
+        #[gpui::test]
+        fn the_seeds_avatar_is_asked_for_once(cx: &mut TestAppContext) {
+            let rig = Rig::new(cx);
+            rig.open(cx, "a");
+            rig.open(cx, "a");
+            rig.reload(cx);
+            let fetched = rig
+                .commands()
+                .into_iter()
+                .filter(|c| matches!(c, Command::FetchMedia(_)))
+                .collect::<Vec<_>>();
+            assert_eq!(fetched, [Command::FetchMedia(avatar("seed-a").unwrap())]);
+        }
+
+        #[gpui::test]
+        fn an_answer_for_another_person_another_token_or_a_settled_card_is_ignored(
+            cx: &mut TestAppContext,
+        ) {
+            let rig = Rig::new(cx);
+            rig.apply(cx, answer("a", 1));
+            assert_eq!(rig.view(cx), None, "nothing is open");
+
+            rig.open(cx, "a");
+            rig.take_events();
+            rig.apply(cx, answer("b", 1));
+            rig.apply(cx, answer("a", 2));
+            rig.apply(cx, missing("b", 1));
+            rig.apply(cx, failed("a", 9, false));
+            assert_eq!(rig.state(cx), Some(UserCardState::Loading));
+            assert!(rig.take_events().is_empty());
+
+            rig.apply(cx, answer("a", 1));
+            rig.apply(cx, missing("a", 1));
+            rig.apply(cx, failed("a", 1, true));
+            assert_eq!(
+                rig.state(cx),
+                Some(UserCardState::Ready(card("a"))),
+                "a second answer does not overwrite"
+            );
+        }
+
+        #[gpui::test]
+        fn open_close_reopen_sends_a_second_command_and_only_the_second_answer_counts(
+            cx: &mut TestAppContext,
+        ) {
+            for first_arrives_last in [false, true] {
+                let rig = Rig::new(cx);
+                rig.open(cx, "a");
+                rig.close(cx);
+                rig.open(cx, "a");
+                assert_eq!(rig.loads(), [("a".to_owned(), 1), ("a".to_owned(), 2)]);
+
+                let (first, second) = (answer("a", 1), answer("a", 2));
+                if first_arrives_last {
+                    rig.apply(cx, second);
+                    rig.apply(cx, first);
+                } else {
+                    rig.apply(cx, first);
+                    assert_eq!(rig.state(cx), Some(UserCardState::Loading));
+                    rig.apply(cx, second);
+                }
+                let view = rig.view(cx).unwrap();
+                assert_eq!(view.state, UserCardState::Ready(card("a")));
+                assert_eq!(view.generation, 2);
+            }
+        }
+
+        #[gpui::test]
+        fn missing_and_failed_are_states_and_a_retry_asks_again_with_a_new_token(
+            cx: &mut TestAppContext,
+        ) {
+            let rig = Rig::new(cx);
+            rig.open(cx, "a");
+            rig.apply(cx, missing("a", 1));
+            assert_eq!(rig.state(cx), Some(UserCardState::Missing));
+
+            rig.reload(cx);
+            assert_eq!(rig.state(cx), Some(UserCardState::Loading));
+            rig.apply(cx, failed("a", 2, true));
+            assert_eq!(
+                rig.state(cx),
+                Some(UserCardState::Failed {
+                    reason: "<reason>".into(),
+                    offline: true
+                })
+            );
+
+            rig.loads();
+            rig.reload(cx);
+            assert_eq!(rig.loads(), [("a".to_owned(), 3)]);
+            assert_eq!(
+                rig.state(cx),
+                Some(UserCardState::Loading),
+                "nothing of the failure stays"
+            );
+            rig.apply(cx, failed("a", 2, true));
+            assert_eq!(
+                rig.state(cx),
+                Some(UserCardState::Loading),
+                "the answer to the earlier read is dropped"
+            );
+            rig.apply(cx, answer("a", 3));
+            assert_eq!(rig.state(cx), Some(UserCardState::Ready(card("a"))));
+        }
+
+        #[gpui::test]
+        fn a_reload_while_loading_supersedes_the_first_read(cx: &mut TestAppContext) {
+            let rig = Rig::new(cx);
+            rig.open(cx, "a");
+            rig.reload(cx);
+            assert_eq!(rig.loads(), [("a".to_owned(), 1), ("a".to_owned(), 2)]);
+            rig.apply(cx, answer("a", 1));
+            assert_eq!(rig.state(cx), Some(UserCardState::Loading));
+            rig.apply(cx, answer("a", 2));
+            assert_eq!(rig.state(cx), Some(UserCardState::Ready(card("a"))));
+        }
+
+        #[gpui::test]
+        fn a_reload_without_a_card_sends_nothing(cx: &mut TestAppContext) {
+            let rig = Rig::new(cx);
+            rig.reload(cx);
+            assert!(rig.commands().is_empty());
+            assert!(rig.take_events().is_empty());
+        }
+
+        #[gpui::test]
+        fn closing_drops_the_view_and_a_late_outcome_is_ignored(cx: &mut TestAppContext) {
+            let rig = Rig::new(cx);
+            rig.open(cx, "a");
+            rig.take_events();
+            rig.close(cx);
+            assert_eq!(rig.view(cx), None);
+            assert_eq!(rig.take_events(), [StoreEvent::UserCard]);
+            rig.apply(cx, answer("a", 1));
+            assert_eq!(rig.view(cx), None);
+            rig.close(cx);
+            assert!(rig.take_events().is_empty(), "closing nothing is no change");
+        }
+
+        #[gpui::test]
+        fn reopening_the_same_person_goes_loading_and_keeps_nothing_of_the_earlier_card(
+            cx: &mut TestAppContext,
+        ) {
+            let rig = Rig::new(cx);
+            rig.open(cx, "a");
+            rig.apply(cx, answer("a", 1));
+            rig.open(cx, "a");
+            let view = rig.view(cx).unwrap();
+            assert_eq!(view.state, UserCardState::Loading);
+            assert_eq!(view.generation, 2);
+        }
+
+        #[gpui::test]
+        fn another_card_replaces_the_one_loading_and_the_old_answer_is_dropped(
+            cx: &mut TestAppContext,
+        ) {
+            let rig = Rig::new(cx);
+            rig.open(cx, "a");
+            rig.open(cx, "b");
+            rig.apply(cx, answer("a", 1));
+            assert_eq!(rig.state(cx), Some(UserCardState::Loading));
+            rig.apply(cx, answer("b", 2));
+            assert_eq!(rig.state(cx), Some(UserCardState::Ready(card("b"))));
+        }
+
+        #[gpui::test]
+        fn signing_out_and_switching_accounts_clear_the_card_and_tokens_keep_growing(
+            cx: &mut TestAppContext,
+        ) {
+            let rig = Rig::new(cx);
+            for event in [ClientEvent::SignedOut, ClientEvent::AccountSwitched] {
+                rig.open(cx, "a");
+                let token = rig.view(cx).unwrap().generation;
+                rig.apply(cx, answer("a", token));
+                rig.apply(cx, event);
+                assert_eq!(rig.view(cx), None);
+            }
+            rig.open(cx, "a");
+            assert_eq!(rig.view(cx).unwrap().generation, 3);
         }
     }
 }

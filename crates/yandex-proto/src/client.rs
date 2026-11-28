@@ -16,7 +16,7 @@ use crate::search::SearchReply;
 use crate::session::Session;
 use crate::wire::{
     DEFAULT_EXCLUDED_NAMESPACES, WireChat, WireHistory, WireMembers, WireProfile, WireReactors,
-    WireUser, parse_members, parse_profile, parse_reactors,
+    WireUser, WireUserCard, parse_members, parse_profile, parse_reactors, parse_user_card,
 };
 use crate::write::{Committed, WriteRequest};
 use crate::ws::TungsteniteConnector;
@@ -120,6 +120,19 @@ impl Client {
         self.registry.users(guids).await
     }
 
+    /// The card of one person: a single `get_users_data` for `guid` alone, the entry of that
+    /// guid. `None` when the server has no such person (an empty `users` array or the HTTP 404
+    /// with an empty body it sends for an unknown guid, `ProtoError::NotFound`). Nothing else is
+    /// asked: no `whoami`, which the server refuses for another person.
+    pub async fn user_card(&self, guid: &str) -> Result<Option<WireUserCard>, ProtoError> {
+        let data = match self.users_raw(&[guid.to_owned()]).await {
+            Ok(data) => data,
+            Err(ProtoError::NotFound) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        parse_user_card(&data, guid)
+    }
+
     /// The app's search: first page of messages, users and chats matching `query`.
     pub async fn search(&self, query: &str) -> Result<SearchReply, ProtoError> {
         self.search_with(
@@ -160,8 +173,8 @@ impl Client {
             .await
     }
 
-    /// The unparsed `data` object of `get_users_data` for `guids`, for the probe's shape research
-    /// (`bt-probe user-keys`); never logged above `trace`.
+    /// The unparsed `data` object of `get_users_data` for `guids`, for `user_card` and for the
+    /// probe's shape research (`bt-probe user-keys`); never logged above `trace`.
     pub async fn users_raw(&self, guids: &[String]) -> Result<Json, ProtoError> {
         self.registry
             .execute(&ReadRequest::GetUsersData {
@@ -367,6 +380,49 @@ mod tests {
                 "get_users_data reply has no data",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn user_card_sends_one_get_users_data_for_the_guid_and_nothing_else() {
+        use crate::registry::stub::{json_response, serve};
+        let reply = r#"{"status":"ok","data":{"users":[{"guid":"g-a","display_name":"<name>","contacts":[{"type":"email","value":"<email>","default":true}]}]}}"#;
+        let (base, seen) = serve(vec![json_response("200 OK", reply)]);
+        let client = client_with_registry(&base).await;
+
+        let card = client.user_card("g-a").await.unwrap().unwrap();
+        assert_eq!(card.guid, "g-a");
+        assert_eq!(card.display_name.as_deref(), Some("<name>"));
+        assert_eq!(card.email.as_deref(), Some("<email>"));
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "one request in all");
+        let request = &seen[0];
+        assert!(request.contains("get_users_data") && request.contains(r#""guids":["g-a"]"#));
+        assert!(!request.to_lowercase().contains("x-csrf-token"));
+        assert!(!request.to_lowercase().contains("whoami"));
+    }
+
+    #[tokio::test]
+    async fn user_card_reads_an_empty_404_and_an_empty_users_array_as_no_record() {
+        use crate::registry::stub::{json_response, serve};
+        let (base, _) = serve(vec![
+            json_response("404 Not Found", ""),
+            json_response("200 OK", r#"{"status":"ok","data":{"users":[]}}"#),
+            json_response("404 Not Found", r#"{"detail":"moved"}"#),
+            json_response("200 OK", r#"{"status":"ok","data":{}}"#),
+            json_response("401 Unauthorized", "{}"),
+        ]);
+        let client = client_with_registry(&base).await;
+        assert_eq!(client.user_card("g").await, Ok(None));
+        assert_eq!(client.user_card("g").await, Ok(None));
+        assert!(matches!(
+            client.user_card("g").await,
+            Err(ProtoError::Protocol(_))
+        ));
+        assert!(matches!(
+            client.user_card("g").await,
+            Err(ProtoError::Protocol(m)) if m.contains("no users")
+        ));
+        assert_eq!(client.user_card("g").await, Err(ProtoError::SessionExpired));
     }
 
     #[tokio::test]

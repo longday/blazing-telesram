@@ -43,6 +43,8 @@ tart exec bt-vm sh -c "$VM cargo test --workspace --locked"
 tart exec bt-vm sh -c "$VM cargo clippy --workspace --all-targets --locked"
 tart exec bt-vm sh -c "$VM cargo build --locked --release -p yandex-proto --bin bt-probe"
 tart exec bt-vm sh -c "$VM cargo build --locked --release -p blazing-telesram"
+# the application bundle (notifications need it; signs ad-hoc, prints the executable's path)
+tart exec bt-vm sh -c "$VM scripts/bundle.sh"
 
 # bt-probe; the VM session lives in ~/bt/.runtime
 tart exec bt-vm sh -c "$VM BT_RUNTIME_DIR=\$HOME/bt/.runtime ./target/release/bt-probe me"
@@ -60,6 +62,9 @@ timeout 15 tart exec bt-vm sh -c "cd ~/bt/src-$N && BT_LOG=debug BT_WRITE_ONLY_C
 sleep 15; .runtime/vm/shot.sh NAME        # screencapture in the VM -> .runtime/vm/NAME.png
 tart exec bt-vm sh -c 'f=$(ls -t ~/bt/.runtime/logs/* | head -1); tail -5 $f'
 tart exec bt-vm sh -c 'pkill -f target/release/blazing-telesram'
+# the same from the bundle (target/release/Blazing\ Telesram.app), with notifications; run it after scripts/bundle.sh
+timeout 15 tart exec bt-vm sh -c "cd ~/bt/src-$N && BT_LOG=debug BT_WRITE_ONLY_CHAT=$C BT_RUNTIME_DIR=\$HOME/bt/.runtime nohup \"target/release/Blazing Telesram.app/Contents/MacOS/blazing-telesram\" > ~/bt/app-$N.out 2>&1 < /dev/null &"
+tart exec bt-vm sh -c 'pkill -f Contents/MacOS/blazing-telesram'
 ```
 
 Run the binary built in your own `~/bt/src-$N`. Do not use `.runtime/vm/launch.sh`: it deploys a host-built binary.

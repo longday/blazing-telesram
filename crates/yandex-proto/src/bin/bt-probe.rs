@@ -11,9 +11,9 @@
 //! `react-self`, `typing-self`, `seen`, `typing`, `create-private`, `create-chat`) obeys
 //! `BT_WRITE_ONLY_CHAT` like the desktop app: set, it limits writes to the chat it names, and it
 //! refuses every creation. `send-reply` is stricter: it refuses unless the variable is set and
-//! names its `<chat>`, and its `--quote` goes out verbatim, uncut, so it can exceed the 200
-//! characters the app sends; it exists for the live check of the quote limit, and only the private
-//! chat of that check is meant.
+//! names its `<chat>`; without `--quote` its reply carries no quote (a whole-message reply), and
+//! `--quote` goes out verbatim, uncut, so it can exceed the 200 characters the old app sent; it
+//! exists for the live check of the quote limit, and only the private chat of that check is meant.
 //! Command output goes to stdout; diagnostics go through `tracing` to stderr (filter: `BT_LOG`).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -58,7 +58,7 @@ const USAGE: &str = "usage: bt-probe me | chats [--keys] | history <chat> [--bef
        bt-probe create-chat <title> <guid>... --confirm-create
 the *-self commands refuse any chat but the account's own self chat
 BT_WRITE_ONLY_CHAT limits every write command to the chat it names: a write to another chat, a set but empty value, and create-private / create-chat (a new chat is never the named one) are refused with exit code 2 before any connection or request
-send-reply sends a text reply to the message <micros> of <chat> and is a write guarded by BT_WRITE_ONLY_CHAT: it is refused with exit code 2 unless the variable is set and equals <chat> (the chat is required and never defaulted). The quote is --quote or, without it, the whole original as the app sends it (cut to 200 characters); --quote is sent verbatim, may exceed 200 characters and need not be a substring of the original, so only the private chat of the live check is meant for it
+send-reply sends a text reply to the message <micros> of <chat> and is a write guarded by BT_WRITE_ONLY_CHAT: it is refused with exit code 2 unless the variable is set and equals <chat> (the chat is required and never defaulted). Without --quote the reply carries no quote (a whole-message reply: the reply refs only, no ForwardedMessageStyles key); the same holds for the --reply of send-self and edit-self. --quote is sent verbatim, uncut, may exceed 200 characters and need not be a substring of the original, so only the private chat of the live check is meant for it
 download takes the file, voice message or the N-th (from 1) image of the message with that timestamp, saves it
 into <dir> (default: the current directory) and refuses to overwrite an existing file
 download --url is the playback research request: it asks for one URL variant (original: file_shortterm/{id}?attach=true, plain: file_shortterm/{id}), needs --to <dir> that already exists and is owner only (the sample directory: the bytes are message content, nothing else is saved under a name that shows them) and prints only status, landed host, content-type, content-length, accept-ranges, whether content-disposition is present, bytes received and sha256; a non-2xx answer reads no body, prints the same lines and exits 1
@@ -397,8 +397,8 @@ async fn send_self(text: &str, flags: SendFlags<'_>) -> Result<(), Failure> {
 }
 
 /// A reply in `chat`, a write that only goes out when `BT_WRITE_ONLY_CHAT` names exactly `chat`.
-/// Without `--quote` the quote is the whole original, cut like the app cuts it; with it the quote
-/// is encoded as given, through the one uncut entry point of `write.rs`.
+/// Without `--quote` the reply is a whole-message one and carries no quote; with it the quote is
+/// encoded as given, uncut.
 async fn send_reply(chat: &str, text: &str, flags: ReplyArgs<'_>) -> Result<(), Failure> {
     let allowed = write_only()?;
     reply_guard(allowed.as_deref(), chat).map_err(|e| (2, e))?;
@@ -406,26 +406,21 @@ async fn send_reply(chat: &str, text: &str, flags: ReplyArgs<'_>) -> Result<(), 
     let (client, _events) = connect(&session, ClientConfig::production()).await?;
     let payload_id = uuid::Uuid::new_v4().to_string();
     println!("payload: {payload_id}");
-    let (chat, text) = (chat.to_owned(), text.to_owned());
-    let request = match flags.quote {
-        None => WriteRequest::SendText {
-            chat: chat.clone(),
-            payload_id,
-            text,
-            reply: Some(reply_ref(&client, &chat, flags.reply).await?),
-        },
+    let reply = match flags.quote {
+        None => reply_ref(&client, chat, flags.reply).await?,
         Some(quote) => {
-            find_message(&client, &chat, flags.reply).await?;
-            WriteRequest::SendTextUncutQuote {
-                chat,
-                payload_id,
-                text,
-                reply: ReplyRef {
-                    timestamp: flags.reply,
-                    quote: quote.to_owned(),
-                },
+            find_message(&client, chat, flags.reply).await?;
+            ReplyRef {
+                timestamp: flags.reply,
+                quote: Some(quote.to_owned()),
             }
         }
+    };
+    let request = WriteRequest::SendText {
+        chat: chat.to_owned(),
+        payload_id,
+        text: text.to_owned(),
+        reply: Some(reply),
     };
     print_committed(&client.push(request).await.map_err(fail)?);
     Ok(())
@@ -443,13 +438,14 @@ async fn find_message(client: &Client, chat: &str, timestamp: i64) -> Result<Wir
         .ok_or_else(|| (1, format!("no message {timestamp} in {chat}")))
 }
 
-/// A new reply's target as the composer would hold it: its timestamp and its current text.
+/// A new reply's target as the composer holds it for a whole-message reply: the timestamp of an
+/// existing message and no quote (nothing of the original's text is sent).
 async fn reply_ref(client: &Client, chat: &str, timestamp: i64) -> Result<ReplyRef, Failure> {
-    let original = find_message(client, chat, timestamp).await?;
-    let WireBody::Text(quote) = original.body else {
-        return Err((1, format!("message {timestamp} has no text to quote")));
-    };
-    Ok(ReplyRef { timestamp, quote })
+    find_message(client, chat, timestamp).await?;
+    Ok(ReplyRef {
+        timestamp,
+        quote: None,
+    })
 }
 
 /// The reply an edited message already has, quote included as displayed. The original may have
@@ -470,14 +466,13 @@ fn stored_reply(message: &WireMessage) -> Result<Option<ReplyRef>, String> {
                 .as_ref()
                 .and_then(|r| r.timestamp)
                 .or_else(|| original.as_ref()?.timestamp);
-            let quote = quote.clone().or_else(|| match &original.as_ref()?.body {
-                WireBody::Text(text) => Some(text.clone()),
-                _ => None,
-            });
-            match (target, quote) {
-                (Some(timestamp), Some(quote)) => Ok(Some(ReplyRef { timestamp, quote })),
-                _ => Err(format!(
-                    "the reply of message {timestamp} has no known target or quote; pass --reply"
+            match target {
+                Some(timestamp) => Ok(Some(ReplyRef {
+                    timestamp,
+                    quote: quote.clone(),
+                })),
+                None => Err(format!(
+                    "the reply of message {timestamp} has no known target; pass --reply"
                 )),
             }
         }
@@ -1902,7 +1897,7 @@ mod tests {
             stored_reply(&message(edited_since)),
             Ok(Some(ReplyRef {
                 timestamp: 10,
-                quote: "old text".into()
+                quote: Some("old text".into())
             }))
         );
         // The original was deleted: no original body, the quote and target still come from the reply.
@@ -1915,7 +1910,7 @@ mod tests {
             stored_reply(&message(deleted)),
             Ok(Some(ReplyRef {
                 timestamp: 10,
-                quote: "old text".into()
+                quote: Some("old text".into())
             }))
         );
         // A reference on the message wins over the snapshot for the target.
@@ -1931,13 +1926,13 @@ mod tests {
             stored_reply(&message(referenced)),
             Ok(Some(ReplyRef {
                 timestamp: 7,
-                quote: "q".into()
+                quote: Some("q".into())
             }))
         );
     }
 
     #[test]
-    fn stored_reply_falls_back_to_the_snapshot_text_and_refuses_what_it_cannot_keep() {
+    fn stored_reply_keeps_no_quote_and_refuses_what_it_cannot_keep() {
         let no_quote = Relation::Reply {
             quote: None,
             reference: None,
@@ -1947,7 +1942,7 @@ mod tests {
             stored_reply(&message(no_quote)),
             Ok(Some(ReplyRef {
                 timestamp: 10,
-                quote: "orig".into()
+                quote: None
             }))
         );
         assert_eq!(stored_reply(&message(Relation::None)), Ok(None));
@@ -1961,12 +1956,19 @@ mod tests {
                 .unwrap_err()
                 .contains("--reply")
         );
-        let nothing_to_quote = Relation::Reply {
+        // A reply without a quote on the wire stays a whole-message reply: no quote is invented.
+        let whole = Relation::Reply {
             quote: None,
             reference: None,
             original: Some(original(Some(10), WireBody::Empty)),
         };
-        assert!(stored_reply(&message(nothing_to_quote)).is_err());
+        assert_eq!(
+            stored_reply(&message(whole)),
+            Ok(Some(ReplyRef {
+                timestamp: 10,
+                quote: None
+            }))
+        );
         assert!(
             stored_reply(&message(Relation::Forward { originals: vec![] }))
                 .unwrap_err()

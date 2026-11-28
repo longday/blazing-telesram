@@ -1,5 +1,6 @@
 //! `Backend` over the Yandex web protocol: maps wire types to the domain model.
 
+use crate::selection::{body_text, is_fragment};
 use bt_chat_core::model::*;
 use bt_chat_core::reactions::{ReactionCode, ReactionCount, Reactions, ReactionsUpdate};
 use bt_chat_core::{Backend, BackendError, CreateError, LiveEvent};
@@ -17,7 +18,7 @@ use yandex_proto::session::Session;
 use yandex_proto::wire::{
     PushEvent, ReactionAction, Relation, WireBody, WireChat, WireChatKind, WireFile, WireMember,
     WireMemberRole, WireMembers, WireMessage, WireProfile, WireReactions, WireReactorEntry,
-    WireReactors, WireSender, WireUser, refusal_reason, without_refusal_reason,
+    WireReactors, WireSender, WireUser, WireUserCard, refusal_reason, without_refusal_reason,
 };
 use yandex_proto::write::{Committed, ReactionChange, ReplyRef, WriteRequest};
 use yandex_proto::xiva::{XivaEvent, XivaEvents};
@@ -451,12 +452,7 @@ impl Backend for YandexBackend {
         text: &str,
         reply_to: Option<&ReplyTarget>,
     ) -> Result<Option<MessageTs>, BackendError> {
-        let request = WriteRequest::SendText {
-            chat: chat.0.clone(),
-            payload_id: payload.0.clone(),
-            text: text.to_owned(),
-            reply: reply_to.map(reply_ref),
-        };
+        let request = send_request(chat, payload, text, reply_to);
         Ok(self
             .push(chat, request)
             .await?
@@ -618,6 +614,20 @@ impl Backend for YandexBackend {
         let (client, me) = self.client()?;
         let wire = client.whoami().await.map_err(backend_error)?;
         Ok(profile_of(wire, &me))
+    }
+
+    async fn user_card(&self, user: &UserId) -> Result<Option<UserCard>, BackendError> {
+        let (client, me) = self.client()?;
+        // The card is not put into `users`: that map outlives it, and a card is memory-only.
+        let wire = client.user_card(&user.0).await.map_err(backend_error)?;
+        let card = wire.map(|wire| card_of(wire, &me));
+        // The outcome and a count only: no guid, name or any other line reaches the log.
+        tracing::debug!(
+            found = card.is_some(),
+            fields = card.as_ref().map_or(0, card_fields),
+            "user card mapped"
+        );
+        Ok(card)
     }
 
     async fn reactors(
@@ -944,11 +954,60 @@ fn profile_of(wire: WireProfile, me: &str) -> Profile {
     }
 }
 
-/// The quote is cut to the protocol's bound when the request is encoded.
+/// One person's card; `me` is the session's own guid, which the server does not mark. Nothing is
+/// derived: a line the record lacks stays `None`.
+fn card_of(wire: WireUserCard, me: &str) -> UserCard {
+    UserCard {
+        me: wire.guid == me,
+        user: UserId(wire.guid),
+        name: wire.display_name,
+        avatar: wire.avatar_id.map(|id| MediaRef {
+            id,
+            kind: MediaKind::Avatar,
+        }),
+        position: wire.position,
+        department: wire.department,
+        email: wire.email,
+        nickname: wire.nickname,
+        deleted: wire.deleted,
+    }
+}
+
+/// How many of a card's lines are present, for the log.
+fn card_fields(card: &UserCard) -> usize {
+    [
+        card.name.is_some(),
+        card.avatar.is_some(),
+        card.position.is_some(),
+        card.department.is_some(),
+        card.email.is_some(),
+        card.nickname.is_some(),
+    ]
+    .into_iter()
+    .filter(|present| *present)
+    .count()
+}
+
+/// A fragment goes out as the `Quote` exactly as the user chose it; a whole-message reply names only
+/// the original, so the server and the web client show a plain reply.
 fn reply_ref(target: &ReplyTarget) -> ReplyRef {
     ReplyRef {
         timestamp: target.timestamp,
-        quote: target.text.clone(),
+        quote: target.partial.then(|| target.text.clone()),
+    }
+}
+
+fn send_request(
+    chat: &ChatId,
+    payload: &PayloadId,
+    text: &str,
+    reply_to: Option<&ReplyTarget>,
+) -> WriteRequest {
+    WriteRequest::SendText {
+        chat: chat.0.clone(),
+        payload_id: payload.0.clone(),
+        text: text.to_owned(),
+        reply: reply_to.map(reply_ref),
     }
 }
 
@@ -1451,7 +1510,7 @@ fn message(wire: &WireMessage, me: &str, users: &HashMap<String, WireUser>) -> M
             reference,
             original,
         } => {
-            let original_text = original.as_ref().map(|o| body(&o.body).preview_text());
+            let original_body = original.as_ref().map(|o| body(&o.body));
             // A forward with a comment parses as a reply to its original, which lives in another
             // chat. An edit would rebuild the reference with this chat's id, so such a quote gets
             // no target timestamp: it stays visible, and core refuses to edit the message.
@@ -1464,12 +1523,31 @@ fn message(wire: &WireMessage, me: &str, users: &HashMap<String, WireUser>) -> M
                 .as_ref()
                 .and_then(|r| r.timestamp)
                 .or(original.as_ref().and_then(|o| o.timestamp));
+            // No quote, an empty one or a blank one is a whole-message reply: the original's preview
+            // is shown. Any other quote is shown as it came and is a fragment unless it is the
+            // original (D9); a quote whose original is unknown stays a fragment so an edit repeats it.
+            let (text, partial) = match quote.as_deref().filter(|q| !q.trim().is_empty()) {
+                None => (
+                    original_body
+                        .as_ref()
+                        .map(MessageBody::preview_text)
+                        .unwrap_or_default(),
+                    false,
+                ),
+                Some(quote) => (
+                    quote.to_owned(),
+                    original_body
+                        .as_ref()
+                        .is_none_or(|b| is_fragment(body_text(b).unwrap_or_default(), quote)),
+                ),
+            };
             message.reply_to = Some(ReplyQuote {
                 author: original
                     .as_ref()
                     .and_then(|o| sender_name(o.from.as_ref(), users)),
-                text: quote.clone().or(original_text).unwrap_or_default(),
+                text,
                 timestamp: timestamp.filter(|_| !cross_chat),
+                partial,
             });
         }
         Relation::Forward { originals } => {
@@ -1738,6 +1816,218 @@ mod tests {
         assert_eq!((reply.text.as_str(), reply.timestamp), ("orig", Some(5)));
     }
 
+    /// The reply of `quote` to an original with `original_body` (`None`: the original is unknown).
+    fn reply_of(quote: Option<&str>, original_body: Option<WireBody>) -> ReplyQuote {
+        let relation = Relation::Reply {
+            quote: quote.map(Into::into),
+            reference: None,
+            original: original_body.map(|body| WireForwarded {
+                chat: None,
+                timestamp: Some(5),
+                from: None,
+                body,
+            }),
+        };
+        message(
+            &wire(WireBody::Text("a".into()), relation, "u1"),
+            "me",
+            &HashMap::new(),
+        )
+        .reply_to
+        .unwrap()
+    }
+
+    fn text_of(text: &str) -> Option<WireBody> {
+        Some(WireBody::Text(text.into()))
+    }
+
+    fn long_text(chars: usize) -> String {
+        (0..chars)
+            .map(|i| char::from(b'a' + (i % 26) as u8))
+            .collect()
+    }
+
+    fn target_of(reply: &ReplyQuote) -> ReplyTarget {
+        ReplyTarget {
+            timestamp: 5,
+            author: reply.author.clone(),
+            text: reply.text.clone(),
+            partial: reply.partial,
+        }
+    }
+
+    /// Neither an edit nor a send of this reply writes a style key.
+    fn assert_no_quote_written(reply: &ReplyQuote) {
+        let target = target_of(reply);
+        let chat = ChatId("0/0/a".into());
+        let WriteRequest::Edit { reply: edit, .. } =
+            edit_request(&chat, 9, "new", Some(&target), false)
+        else {
+            panic!("not an edit")
+        };
+        assert_eq!(edit.unwrap().quote, None);
+        let WriteRequest::SendText { reply: send, .. } =
+            send_request(&chat, &PayloadId("p".into()), "new", Some(&target))
+        else {
+            panic!("not a send")
+        };
+        assert_eq!(send.unwrap().quote, None);
+    }
+
+    #[test]
+    fn a_quote_equal_to_its_original_is_a_whole_message_reply() {
+        let reply = reply_of(Some("plain text"), text_of("plain text"));
+        assert_eq!((reply.text.as_str(), reply.partial), ("plain text", false));
+        let whole = long_text(299);
+        let reply = reply_of(Some(&whole), text_of(&whole));
+        assert!(!reply.partial, "the whole 299-character original");
+        assert_no_quote_written(&reply);
+    }
+
+    #[test]
+    fn a_blank_quote_shows_the_original_and_is_whole() {
+        for quote in [None, Some(""), Some("   "), Some("\n")] {
+            let reply = reply_of(quote, text_of("orig"));
+            assert_eq!(
+                (reply.text.as_str(), reply.partial),
+                ("orig", false),
+                "{quote:?}"
+            );
+            assert_no_quote_written(&reply);
+        }
+    }
+
+    #[test]
+    fn a_fragment_quote_is_partial_and_keeps_its_text_as_received() {
+        let original = long_text(300);
+        let most: String = original.chars().take(250).collect();
+        let fragments = [
+            ("a middle word", "hello brave world", "brave"),
+            ("a shorter beginning", "hello world", "hello"),
+            ("a multi-line quote", "one\ntwo\nthree", "one\ntwo"),
+            ("a padded quote", "hello world", "  world \n"),
+            ("re-emitted marks", "**bold words**", "**words**"),
+            ("250 of 300 characters", original.as_str(), most.as_str()),
+        ];
+        for (what, original, quote) in fragments {
+            let reply = reply_of(Some(quote), text_of(original));
+            assert_eq!(
+                (reply.text.as_str(), reply.partial),
+                (quote, true),
+                "{what}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_old_200_cut_reply_is_whole() {
+        let original = long_text(300);
+        let cut: String = original.chars().take(200).collect();
+        let reply = reply_of(Some(&cut), text_of(&original));
+        assert!(!reply.partial);
+        assert_eq!(reply.text, cut);
+    }
+
+    #[test]
+    fn a_quote_of_a_gallery_is_judged_against_its_caption() {
+        let gallery = |caption: &str| {
+            let image = |id: &str| yandex_proto::wire::WireImage {
+                file: WireFile {
+                    id: id.into(),
+                    name: None,
+                    size: None,
+                },
+                width: 4,
+                height: 3,
+                animated: false,
+            };
+            Some(WireBody::Gallery {
+                items: vec![image("b/1"), image("b/2")],
+                text: Some(caption.into()),
+            })
+        };
+        assert!(!reply_of(Some("caption"), gallery("caption")).partial);
+        assert!(reply_of(Some("cap"), gallery("caption")).partial);
+    }
+
+    #[test]
+    fn a_quote_with_a_deleted_or_missing_original_is_partial_and_an_edit_repeats_it() {
+        for original in [None, Some(WireBody::Deleted), Some(WireBody::Empty)] {
+            let reply = reply_of(Some("kept words"), original);
+            assert!(reply.partial);
+            let chat = ChatId("0/0/a".into());
+            let WriteRequest::Edit { reply: edit, .. } =
+                edit_request(&chat, 9, "new", Some(&target_of(&reply)), false)
+            else {
+                panic!("not an edit")
+            };
+            assert_eq!(edit.unwrap().quote.as_deref(), Some("kept words"));
+        }
+    }
+
+    #[test]
+    fn a_reply_with_no_quote_is_whole_and_writes_none() {
+        let reply = reply_of(None, text_of("orig"));
+        assert!(!reply.partial);
+        assert_no_quote_written(&reply);
+    }
+
+    #[test]
+    fn a_send_writes_a_quote_only_for_a_partial_target_and_never_cuts_it() {
+        let chat = ChatId("0/0/a".into());
+        let payload = PayloadId("p-1".into());
+        let long_quote = long_text(300);
+        let target = |partial: bool| ReplyTarget {
+            timestamp: 7,
+            author: None,
+            text: long_quote.clone(),
+            partial,
+        };
+        assert_eq!(
+            send_request(&chat, &payload, "answer", Some(&target(false))),
+            WriteRequest::SendText {
+                chat: "0/0/a".into(),
+                payload_id: "p-1".into(),
+                text: "answer".into(),
+                reply: Some(ReplyRef {
+                    timestamp: 7,
+                    quote: None
+                }),
+            }
+        );
+        assert_eq!(
+            send_request(&chat, &payload, "answer", Some(&target(true))),
+            WriteRequest::SendText {
+                chat: "0/0/a".into(),
+                payload_id: "p-1".into(),
+                text: "answer".into(),
+                reply: Some(ReplyRef {
+                    timestamp: 7,
+                    quote: Some(long_quote.clone())
+                }),
+            }
+        );
+    }
+
+    #[test]
+    fn an_edit_of_a_fragment_reply_repeats_the_quote_byte_for_byte() {
+        let reply = reply_of(
+            Some("\n  padded \r\nfragment "),
+            text_of("a padded fragment"),
+        );
+        assert!(reply.partial);
+        let chat = ChatId("0/0/a".into());
+        let WriteRequest::Edit { reply: edit, .. } =
+            edit_request(&chat, 9, "new", Some(&target_of(&reply)), false)
+        else {
+            panic!("not an edit")
+        };
+        assert_eq!(
+            edit.unwrap().quote.as_deref(),
+            Some("\n  padded \r\nfragment ")
+        );
+    }
+
     #[test]
     fn a_reply_keeps_its_timestamp_only_when_the_original_is_in_the_same_chat() {
         let users = HashMap::new();
@@ -1852,6 +2142,7 @@ mod tests {
             timestamp: 7,
             author: Some("Ann".into()),
             text: "orig".into(),
+            partial: true,
         };
         assert_eq!(
             edit_request(&chat, 9, "new", Some(&target), false),
@@ -1861,7 +2152,7 @@ mod tests {
                 text: "new".into(),
                 reply: Some(ReplyRef {
                     timestamp: 7,
-                    quote: "orig".into()
+                    quote: Some("orig".into())
                 }),
                 important: false,
             }
@@ -3737,6 +4028,15 @@ mod tests {
         replies: Vec<serde_json::Value>,
         cache: HashMap<String, WireUser>,
     ) -> (YandexBackend, Arc<Mutex<Vec<(String, serde_json::Value)>>>) {
+        backend_with_config(ClientConfig::production(), write_only, replies, cache).await
+    }
+
+    async fn backend_with_config(
+        config: ClientConfig,
+        write_only: Option<ChatId>,
+        replies: Vec<serde_json::Value>,
+        cache: HashMap<String, WireUser>,
+    ) -> (YandexBackend, Arc<Mutex<Vec<(String, serde_json::Value)>>>) {
         let (echo, incoming) = tokio::sync::mpsc::unbounded_channel();
         echo.send(SocketEvent::Text(
             serde_json::json!({ "operation": "subscribed", "subscription-id": "s1" }).to_string(),
@@ -3754,7 +4054,7 @@ mod tests {
         let (client, mut events) = Client::start_with(
             ScriptedConnector(Mutex::new(Some(socket))),
             &test_session(),
-            ClientConfig::production(),
+            config,
         )
         .unwrap();
         while !matches!(events.recv().await, Some(XivaEvent::Connected { .. })) {}
@@ -4023,31 +4323,43 @@ mod tests {
         );
     }
 
-    /// A refusal's reason belongs to the reactor list alone: every other read fails with the
-    /// status code and name, so the engine's `%error` log lines and the failure text carry no
-    /// server text.
-    #[tokio::test(start_paused = true)]
-    async fn a_refusal_outside_the_reactor_list_carries_no_server_reason() {
-        use std::io::Write;
-        #[derive(Clone, Default)]
-        struct Sink(Arc<Mutex<Vec<u8>>>);
-        impl Write for Sink {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
+    /// Collects what the tracing macros print at `debug` and above on this thread, until the
+    /// returned guards drop.
+    #[derive(Clone, Default)]
+    struct LogSink(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogSink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
         }
-        impl tracing_subscriber::fmt::MakeWriter<'_> for Sink {
-            type Writer = Self;
-            fn make_writer(&self) -> Self {
-                self.clone()
-            }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
         }
-        let sink = Sink::default();
-        let _guard = tracing::subscriber::set_default(
+    }
+
+    impl tracing_subscriber::fmt::MakeWriter<'_> for LogSink {
+        type Writer = Self;
+        fn make_writer(&self) -> Self {
+            self.clone()
+        }
+    }
+
+    impl LogSink {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+    }
+
+    fn capture_debug_log() -> (
+        LogSink,
+        (
+            tracing::subscriber::DefaultGuard,
+            tracing::dispatcher::Dispatch,
+        ),
+    ) {
+        let sink = LogSink::default();
+        let guard = tracing::subscriber::set_default(
             tracing_subscriber::fmt()
                 .with_writer(sink.clone())
                 .with_max_level(tracing::Level::DEBUG)
@@ -4058,7 +4370,16 @@ mod tests {
         // thread's default, which `set_default` has not installed yet, so a callsite that another
         // test already hit stays disabled for this capture. A second registered dispatcher makes
         // it consider all of them.
-        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        (sink, (guard, second))
+    }
+
+    /// A refusal's reason belongs to the reactor list alone: every other read fails with the
+    /// status code and name, so the engine's `%error` log lines and the failure text carry no
+    /// server text.
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_outside_the_reactor_list_carries_no_server_reason() {
+        let (sink, _guards) = capture_debug_log();
         let refusal = || serde_json::json!({ "ErrorInfo": { "Message": "server-secret-reason", "WorkerId": 1 }, "Status": 4 });
         let (backend, _) =
             backend_with_replies(None, vec![refusal(), refusal()], HashMap::new()).await;
@@ -4075,7 +4396,7 @@ mod tests {
                 "protocol error: status 4 ENTITY_NOT_FOUND"
             );
         }
-        let logged = String::from_utf8_lossy(&sink.0.lock().unwrap()).into_owned();
+        let logged = sink.text();
         assert!(logged.contains("ENTITY_NOT_FOUND"), "{logged}");
         assert!(!logged.contains("server-secret-reason"), "{logged}");
     }
@@ -4096,5 +4417,228 @@ mod tests {
             backend_error(ProtoError::Protocol("push url: a: b".into())),
             BackendError::Protocol("push url: a: b".into())
         );
+    }
+
+    // ---- user card (UC 3.1) ----
+
+    const OWN: &str = "me";
+    const OTHER: &str = "00000000-0000-4000-8000-0000000000a1";
+
+    fn wire_card(guid: &str) -> WireUserCard {
+        WireUserCard {
+            guid: guid.into(),
+            display_name: Some("<name>".into()),
+            avatar_id: Some("av-1".into()),
+            position: Some("<position>".into()),
+            department: Some("<department>".into()),
+            email: Some("<email>".into()),
+            nickname: Some("<nickname>".into()),
+            deleted: false,
+        }
+    }
+
+    #[test]
+    fn the_card_maps_every_line_and_the_avatar_is_an_avatar_ref() {
+        let card = card_of(wire_card(OTHER), OWN);
+        assert_eq!(
+            card,
+            UserCard {
+                user: UserId(OTHER.into()),
+                name: Some("<name>".into()),
+                avatar: Some(MediaRef {
+                    id: "av-1".into(),
+                    kind: MediaKind::Avatar
+                }),
+                position: Some("<position>".into()),
+                department: Some("<department>".into()),
+                email: Some("<email>".into()),
+                nickname: Some("<nickname>".into()),
+                deleted: false,
+                me: false,
+            }
+        );
+        assert_eq!(card_fields(&card), 6);
+    }
+
+    #[test]
+    fn only_the_own_guid_is_me_and_a_missing_line_stays_none() {
+        assert!(card_of(wire_card(OWN), OWN).me);
+        let sparse = card_of(
+            WireUserCard {
+                display_name: None,
+                avatar_id: None,
+                position: None,
+                department: None,
+                email: None,
+                nickname: None,
+                deleted: true,
+                ..wire_card(OTHER)
+            },
+            OWN,
+        );
+        assert_eq!(
+            sparse,
+            UserCard {
+                user: UserId(OTHER.into()),
+                name: None,
+                avatar: None,
+                position: None,
+                department: None,
+                email: None,
+                nickname: None,
+                deleted: true,
+                me: false,
+            }
+        );
+        assert_eq!(card_fields(&sparse), 0);
+    }
+
+    /// Serves one plain-HTTP reply per request, in order; returns the registry config for it and
+    /// the raw requests seen.
+    fn registry_stub(
+        replies: Vec<(&'static str, String)>,
+    ) -> (ClientConfig, Arc<Mutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for (status, body) in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = vec![0u8; 16384];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                log.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let response = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        let mut config = ClientConfig::production();
+        config.registry.api_url = format!("{base}/api/");
+        config.registry.csrf_url = format!("{base}/csrf/");
+        (config, seen)
+    }
+
+    fn users_reply(records: serde_json::Value) -> String {
+        serde_json::json!({ "status": "ok", "data": { "users": records } }).to_string()
+    }
+
+    fn record(guid: &str) -> serde_json::Value {
+        serde_json::json!({
+            "guid": guid, "display_name": "SENTINEL-NAME", "avatar_id": "sentinel-avatar",
+            "nickname": "SENTINEL-NICK",
+            "employee_info": { "position": "SENTINEL-POSITION",
+                               "department": { "name": "SENTINEL-DEPARTMENT" } },
+            "contacts": [{ "type": "email", "value": "sentinel@example.invalid", "default": true }],
+        })
+    }
+
+    #[tokio::test]
+    async fn a_card_read_asks_for_that_person_alone_and_leaves_the_users_map_as_it_was() {
+        let (config, seen) = registry_stub(vec![(
+            "200 OK",
+            users_reply(serde_json::json!([record(OTHER)])),
+        )]);
+        let cache = HashMap::from([user("a", "A")]);
+        let (backend, sent) = backend_with_config(config, None, Vec::new(), cache.clone()).await;
+
+        let card = backend
+            .user_card(&UserId(OTHER.into()))
+            .await
+            .unwrap()
+            .expect("a card");
+        assert_eq!(card.user, UserId(OTHER.into()));
+        assert_eq!(card.name.as_deref(), Some("SENTINEL-NAME"));
+        assert_eq!(card.email.as_deref(), Some("sentinel@example.invalid"));
+        assert!(!card.me);
+        assert_eq!(
+            *backend.users.lock().unwrap(),
+            cache,
+            "no card line enters the users map"
+        );
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "one request");
+        assert!(
+            seen[0].contains("get_users_data")
+                && seen[0].contains(&format!(r#""guids":["{OTHER}"]"#)),
+            "{}",
+            seen[0]
+        );
+        assert!(
+            sent.lock().unwrap().is_empty(),
+            "nothing went over the socket"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_own_guid_is_me_and_no_record_is_no_card() {
+        let (config, _) = registry_stub(vec![
+            ("200 OK", users_reply(serde_json::json!([record(OWN)]))),
+            ("200 OK", users_reply(serde_json::json!([]))),
+            ("404 Not Found", String::new()),
+        ]);
+        let (backend, _) = backend_with_config(config, None, Vec::new(), HashMap::new()).await;
+        let own = backend.user_card(&UserId(OWN.into())).await.unwrap();
+        assert!(own.is_some_and(|card| card.me));
+        assert_eq!(backend.user_card(&UserId(OTHER.into())).await, Ok(None));
+        assert_eq!(backend.user_card(&UserId(OTHER.into())).await, Ok(None));
+    }
+
+    #[tokio::test]
+    async fn a_failed_card_read_is_an_error_mapped_like_the_other_reads() {
+        let (config, _) = registry_stub(vec![
+            ("401 Unauthorized", String::new()),
+            ("500 Internal Server Error", "oops".into()),
+        ]);
+        let (backend, _) = backend_with_config(config, None, Vec::new(), HashMap::new()).await;
+        let who = UserId(OTHER.into());
+        assert_eq!(
+            backend.user_card(&who).await,
+            Err(BackendError::SessionExpired)
+        );
+        assert!(matches!(
+            backend.user_card(&who).await,
+            Err(BackendError::Protocol(_))
+        ));
+        let unbootstrapped = YandexBackend::new(test_session(), None);
+        assert_eq!(
+            unbootstrapped.user_card(&who).await,
+            Err(BackendError::Protocol("not bootstrapped".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_card_read_logs_no_line_of_the_card_at_debug_and_above() {
+        let (sink, _guards) = capture_debug_log();
+        let (config, _) = registry_stub(vec![
+            ("200 OK", users_reply(serde_json::json!([record(OTHER)]))),
+            ("500 Internal Server Error", "SENTINEL-BODY".into()),
+        ]);
+        let (backend, _) = backend_with_config(config, None, Vec::new(), HashMap::new()).await;
+        let who = UserId(OTHER.into());
+        assert!(backend.user_card(&who).await.unwrap().is_some());
+        assert!(backend.user_card(&who).await.is_err());
+        let logged = sink.text();
+        assert!(logged.contains("user card mapped"), "{logged}");
+        for sentinel in [
+            "SENTINEL-NAME",
+            "SENTINEL-NICK",
+            "SENTINEL-POSITION",
+            "SENTINEL-DEPARTMENT",
+            "SENTINEL-BODY",
+            "sentinel@example.invalid",
+            "sentinel-avatar",
+            OTHER,
+        ] {
+            assert!(
+                !logged.contains(sentinel),
+                "{sentinel} in the log: {logged}"
+            );
+        }
     }
 }
