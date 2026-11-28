@@ -63,3 +63,90 @@ Whole-message replies from the web client carry **no `Quote` at all** (1 314 row
 2. **0.6 stays needed** for unknown (2): every one of the 54 real fragment quotes is an exact substring, so the history cannot say whether the server validates; and for the app-sent forms (whole, trimmed, padded, 250 characters).
 3. **For 0.7 / D9:** (a) `is_fragment` ("the quote differs from the first 200 characters of the original") classifies all 54 as fragments and the one app-sent whole reply as whole; no real row is the app's 200-cut, so the rule's old-reply branch is not exercised by the real data. For a Gallery original the "original text" the rule compares with is the **caption** (`Gallery.Text`): 5 of the 54 fragments, so the adapter's text of a gallery original (2.4) must be its caption, not `preview_text`. (b) A fragment that begins at the first character of a short original is a prefix, not a whole quote, **5 of 54**: the rule handles them (quote shorter than `original[..200]`). (c) The wire has **no key for a fragment but `Quote`**, confirmed on 55 rows; nothing else needs a decoder in `wire.rs` (2.3 has no work from this scan). (d) The app's writer sends `[{Quote}]` for every reply while the web client's plain reply leaves **no trace** in the history: whether an app whole-message reply should stop sending `Quote` is still 0.6's question (the web reader shows any `Quote` as a fragment block, research-bundle.md); in the real history the one app-sent row is shown by the app as a whole.
 4. **Reading side:** `ForwardedMessageRefs` never arrives in history rows (item 1), so `Relation::Reply.reference` is `None` there and everything keyed on it (the quote's link to the original) must use `original.timestamp`; check that the fragment code does not need the reference.
+
+# Live: replies in forms (i)–(v) and web-client selections (tasks 0.6 and 0.4)
+
+Date 2026-11-28, one live session, branch `ts/live`. Only the private test chat with the admin account was written to (`BT_WRITE_ONLY_CHAT` = that chat). **No names, no guids and no text beyond our own `TSL-…` strings and generated filler words are recorded**; every disposable message was deleted afterwards (checked: `history` shows 0 live rows of ours; the web client shows the 14 web-sent ones as "Deleted 14 messages").
+
+## Method
+
+- **Originals** were created through the app's own composer (release build, VM `bt-vm`), not by replying to existing messages: **A** = 299 characters, 4 lines (line 4 contains `**bold words here**`, line 4 and 5 are filler); **B** = 55 characters, one line with `**bold**`. A second copy of A (A2) was created later for the highlight checks.
+- **0.6:** the app account sent replies with `bt-probe send-reply <chat> <text> --reply <micros> --quote <string>`; each reply's own text is `TSL-<form>`. Each was read back with `bt-probe history` (all `FULLY_COMMITTED`, `Meta.Origin` of an app-sent row, no `CustomPayload`).
+- **0.4:** the admin account's web client (Orca browser tab, messenger signed in as admin) selected fragments with a **real mouse drag**, opened the context menu with a right click and chose «Цитировать» (the menu offers «Цитировать» and «Скопировать выделенный текст»; no popup appeared on mouse-up in this automation). Raw shapes were read from `bt-probe history` and from `listen --watch` (`BT_LOG=yandex_proto::xiva=trace`); the two agree.
+- Tools: `bt-probe` and the app only in the VM; the VM tree, the helper scripts, the listen output and every screenshot were deleted afterwards.
+
+## 0.6 — what the server does with the app-sent forms (unknown (2))
+
+Every reply came back as `ForwardedMessageStyles=[{Quote}]` (one entry, one key) and `ForwardedMessages[0].Type=3`, except the empty one. "Quote sent" and "stored" are lengths in characters.
+
+| Form | Quote sent | Stored | Note |
+|---|---|---|---|
+| (i) fragment: one word | 4 | 4 | verbatim |
+| (i) fragment: three lines | 169 | 169 | `\n` kept |
+| (i) 250 characters, an exact substring of A | 250 | 250 | `\n` kept, not cut |
+| (ii) not a substring of the original | 42 | 42 | **accepted, not validated against the original** |
+| (iii) padded `"   kilo   "` | 10 | 10 | **not trimmed** |
+| (iii) `"\nkilo\n"` | 6 | 6 | **not trimmed** |
+| (iv) empty `""` (key present, value empty) | `[{"Quote":""}]` | `ForwardedMessageStyles` key **absent** | stored as a plain reply, `Type=1` |
+| 1000 characters | 1000 | 1000 | no cut |
+| 5000 characters | 5000 | 5000 | no limit hit (not probed higher) |
+| (v) whole, uncut, = A | 299 | 299 | equals the original |
+| bold fragment `**bold words here**` | 19 | 19 | marks kept |
+| partial mark `words here** and filler` | 23 | 23 | unbalanced marks kept |
+| the app's default, long original (200-cut) | 200 | 200 | the cut ends with whitespace |
+| the app's default, short original B | 55 | 55 | equals the original |
+| 10 / 8 / 7 lines, blank lines | 80 / 63 / 55 / 22 | same | `\n` kept |
+
+**Verdict for unknown (2):** the server stores a `Quote` **verbatim**. It does not validate against the original, does not trim, does not cut (up to 5000 characters tried), and keeps newlines; **only an empty `Quote` is dropped** (the whole style list disappears). History rows and push rows carry no `ForwardedMessageRefs` (`refs=None`); the `ForwardedMessages` entry keys are `Payload`, `ServerMessageInfo`, `Type`; `ServerMessage` keys `ClientMessage`, `ForwardedMessages`, `ReadsCount`, `ReadsVersion`, `SeenByPartnerMcs`, `ServerMessageInfo`, `ShowReadsCount`; a push row carries `ClientMessage`, `ForwardedMessages`, `ServerMessageInfo` only; `ServerMessageInfo` keys `From`, `PrevTimestamp`, `SeqNo`, `Timestamp`, `Version`; app-sent `Plain` keys `ChatId`, `ForwardedMessageStyles`, `PayloadId`, `Text`.
+
+## 0.6 — how the web client shows them (display and link)
+
+- Every `Quote` is shown as a quote block with the original author's name as title and a quote icon, **also the whole-message one the app sends** (so a whole-message app reply looks like a fragment reply in the web client) and the 200-cut (shown cut, with the unbalanced `**` visible).
+- The quote is rendered as **markdown** (`**bold**` is shown bold; a quote of `**bold words here**` is shown as bold text without the marks). Newlines and blank lines are kept; padding spaces and a leading newline are shown; the 5000-character quote is shown whole.
+- **A quote of 7 lines or fewer is shown whole; 8 or more lines are cut after 7 lines and end with `...`** (checked with 8 and 10 lines; 7 is whole).
+- The empty quote (key dropped by the server) is a plain one-line reply preview with an ellipsis.
+- **Link to the original** (a click on the quote block): the web client scrolls to the original and highlights the quote in green; the highlight stays for more than 2 s. Measured with the original in view and out of view:
+  - single-word exact substring (`kilo`): **highlighted** (first occurrence only, where it occurs once in the line);
+  - three-line exact substring: **not highlighted**; 250-character exact substring (multi-line): **not highlighted**;
+  - exact substring with padding (`"   kilo   "`): **not highlighted**;
+  - non-substring: **not highlighted**; bold-marked `**bold words here**` (a string that is not in the rendered text): **not highlighted**.
+  - So the highlight works only for a quote without newline, padding or marks; in all cases the click scrolls or stays on the original. [INFERENCE: the web client searches the rendered text for the quote; a quote with `\n`, outer spaces or markup marks does not match. Only the single-line case and the highlight were observed; the scroll itself without highlight was not told apart from "already in view".]
+
+## 0.4 — what the web client sends for selections (D9)
+
+All web-sent rows (history and push) have `CustomPayload` decoding to `{"service": {"serviceName": "WEB"}}`, `ForwardedMessageStyles=[{Quote}]`, `ForwardedMessages[0].Type=3` and **no `ForwardedMessageRefs`**. Selections in A and B:
+
+| Selection | Stored `Quote` | Note |
+|---|---|---|
+| word pair inside line 2 | 9 characters | substring |
+| three lines, from the middle of line 1 to the end of line 3 | 163 | **`\n` kept**, substring |
+| from the first word to the end (over 200) | 293 | **uncut**; 289 characters of the original plus 4 `**` the converter re-emitted; `\n` kept; substring of the raw original |
+| the whole text of A | 299 | **equal to the raw original** including the `**` marks |
+| the whole bold span `bold words here` | `**bold words here**` (19) | marks re-emitted |
+| part of the bold span, `words` | `**words**` (9) | **not a substring of the raw original** |
+| from outside the bold span into it, `with bold words` | `with **bold words**` (19) | **not a substring** |
+| across a line break, `yankee zulu` + `fourth line` | 23 | `\n` kept |
+| a repeated word pair that occurs several times in A | 13 | stored once; **the wire has no offset**, the occurrence is not identifiable |
+| a selection with spaces around it | trimmed (`alpha`, 5) | **the web client trims before sending** |
+| B: `plain message with a bold` | `plain message with a **bold**` (29) | not a substring |
+| B: `bold` | `**bold**` (8) | not a substring |
+| B whole | 55 | equal to B's raw text |
+| plain «Ответить» (no selection) | **no `ForwardedMessageStyles` key**, no `Refs` | `Type=1` |
+
+Findings:
+
+1. **Newlines and blank lines are sent verbatim** inside a `Quote` (unknown (3) for newlines is answered: the web client sends `\n`, the server stores it).
+2. **No length cap in the web client** (293 characters over the 200 of the app, 299 whole) and none in the server (see 0.6).
+3. **Inside a markup span the web converter re-emits the marks** around the selection (`**words**`), so a web quote can be **a non-substring of the raw original** (unknown (4)): the real history had 0 such rows only because few selections touched a mark. A reader that looks the quote up in the original by exact match fails on those.
+4. **A plain web reply is stored and pushed with no style key at all** — `[{}]` (research-bundle.md) is not visible in the push, in `history` or anywhere else; the server normalises it away [INFERENCE]. The same happens to an empty `Quote` from the app (0.6).
+5. **A selection that occurs several times** is stored as the bare string; no offset or occurrence index exists on the wire.
+6. A whole-text selection yields **a quote equal to the original**, i.e. the web client itself sends the "whole" shape in that case; the quote is therefore indistinguishable from the app's whole-message reply.
+7. The push of a web quote carries no `ReadsCount` / `SeenByPartnerMcs` (history rows have them).
+
+## Outcome for D9 and 0.7
+
+- **Server:** stores any `Quote` verbatim; the only thing it changes is dropping an empty one. It cannot be relied on to validate or to tell a fragment from a whole quote.
+- **Web client (the reader on the other side):** shows any `Quote` as a markdown fragment block with a 7-line cap; links and highlights only for single-line quotes without marks or padding.
+- **For the app's whole-message reply** (0.7's decision): a `Quote` equal to the original (or its 200-cut) is displayed as a **fragment block** in the web client (confirmed live), and the 200-cut is shown cut with its partial `**`. If the app wants the web client to show a plain reply preview, it must **omit `Quote`** (as the web client does for a plain reply); `Type=3` accompanies any `Quote`, `Type=1` its absence.
+- **For the reader in the app** (is_fragment / original lookup): a quote can be a non-substring of the original (marks re-emitted), can contain `\n`, can equal the original exactly, can be a 200-cut, and can occur more than once; none of that needs a validity check on the server side.
+- The live session is closed: 0.6 and 0.4 ran in one session and the live slot is released with this commit.

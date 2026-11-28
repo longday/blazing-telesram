@@ -43,7 +43,7 @@ Work happens on integration branches; a unit reaches `main` only after the check
   - Tests: none (research).
   - Done when: `research-wire.md` has the counts and the shapes, or states that no fragment quote exists in the history (then 0.4 runs).
 
-- [ ] 0.4 [live] [approval] Fragment quotes from the other party's web client (only if 0.3 found fewer than three distinct fragment shapes, or none with a newline or over 200 characters)
+- [x] 0.4 [live] [approval] Fragment quotes from the other party's web client (only if 0.3 found fewer than three distinct fragment shapes, or none with a newline or over 200 characters)
   - Owns: `research-wire.md` (after 0.3).
   - Depends on: 0.3, the user's approval of the target, a free live slot. **Target proposed:** the private chat between the admin account and the app account.
   - Do: the admin web client (`WebLive`, the other party; **a write by another account, nothing is written from the app account**) selects a fragment in an existing message of the app account and sends «Цитировать» replies: (i) a word from the middle, (ii) a three-line fragment, (iii) a fragment over 200 characters, (iv) the whole text. `bt-probe history <chat>` (reads) and `listen --watch <chat>` on the app account capture the raw shapes. Record the style entry's keys, the stored lengths, newline handling, and how the web client displays the quote.
@@ -57,7 +57,7 @@ Work happens on integration branches; a unit reaches `main` only after the check
   - Tests: argument parsing in the file's style (missing chat, missing `--reply`, bad number, unknown flag are usage errors); `probe_write_guard.rs`: unset variable refuses, another chat refuses, the named chat passes the guard; `write.rs`: **the encoded wire frame** (the JSON body that goes out, through the real encoder, not the built request) of an uncut 250-character quote contains all 250 characters in `ForwardedMessageStyles[0].Quote`, while the ordinary encoder path still cuts the same text to 200 (the existing `quote_is_cut_to_200_characters_not_bytes` and every other existing test pass unchanged).
   - Done when: these tests exist and the command is in the write set tested by `probe_write_guard.rs`.
 
-- [ ] 0.6 [live] [approval] Send checks from the app account (unknowns (2), (3), (4))
+- [x] 0.6 [live] [approval] Send checks from the app account (unknowns (2), (3), (4))
   - Owns: `research-wire.md` (after 0.3, 0.4).
   - Depends on: 0.5 merged, the user's approval of the target, a free live slot. **Target proposed:** the private chat between the admin account and the app account, `BT_WRITE_ONLY_CHAT` set to it; no other chat.
   - Do: in the VM, with `BT_WRITE_ONLY_CHAT=<that chat>`: `send-reply <chat> <text> --reply <micros> --quote <fragment>` for (i) a word from the middle of an own test message, (ii) a three-line fragment, (iii) a quote that is **not** a substring of the original, (iv) a 250-character quote, (v) a quote with leading and trailing spaces. `history <chat>` reads each back; the admin web client (the other party) shows how each is displayed and whether the link to the original works. Each test message is created by the probe for this check (disposable; deleting them is the user's call). Record whether the server keeps, trims, cuts or rejects each form, and which `Quote` string comes back.
