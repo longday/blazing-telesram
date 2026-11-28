@@ -24,6 +24,11 @@ When the client reports a message as read, the report SHALL carry the message's 
 - **WHEN** the user sends a message and it is confirmed
 - **THEN** no read report is required for it (sending moves the read position), and the report for a later incoming message names that message's own numbers
 
+#### Scenario: A repeated or older report is accepted and changes nothing
+- **GIVEN** a chat whose read position the server holds at the message with sequence number S
+- **WHEN** the client reports that same message again, or reports an older message of the chat (its own timestamp and sequence number)
+- **THEN** the server answers that the report is a duplicate, the read position stays at S, and the client treats the answer as success: no failure is logged and the report is not retried
+
 ### Requirement: A read chat stays read after a reload
 The unread counter of a chat the user read in the client SHALL still be zero after the chat list is reloaded from the server, after a reconnect and after a restart, because the server holds the read position the client reported. The counter SHALL NOT come back to the number of messages that were unread before the user read the chat.
 
