@@ -14,9 +14,8 @@ use crate::paths::{
 use crate::reactions::{ReactionCode, Reactions, ReactionsUpdate};
 use async_channel::{Receiver, Sender};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -584,25 +583,20 @@ fn require_plain_playback_path(dir: &Path) -> io::Result<()> {
         .try_for_each(require_plain_dir)
 }
 
-/// The playback folder, created `0700` when missing; refused, before anything below the runtime
-/// directory is created, when `media`, the account folder or it is a symlink or not a folder, and
-/// brought to `0700` when it exists with another mode.
+/// The playback folder, created owner-only when missing; refused, before anything below the
+/// runtime directory is created, when `media`, the account folder or it is a symlink or not a
+/// folder, and brought to owner-only when it exists with wider access.
 fn prepare_playback_dir(runtime_dir: &Path, account: &UserId) -> io::Result<PathBuf> {
     let dir = playback_dir(runtime_dir, account);
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(runtime_dir)?;
+    bt_platform::create_private_dir_all(runtime_dir)?;
     for part in playback_components(&dir) {
-        match DirBuilder::new().mode(0o700).create(part) {
+        match bt_platform::create_private_dir_all(part) {
             Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
             _ => {}
         }
         require_plain_dir(part)?;
     }
-    if fs::symlink_metadata(&dir)?.permissions().mode() & 0o777 != 0o700 {
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
-    }
+    bt_platform::ensure_private_dir(&dir)?;
     Ok(dir)
 }
 
@@ -3050,15 +3044,11 @@ impl<B: Backend> Engine<B> {
 
     fn store_media(&self, media: &MediaRef, bytes: &[u8]) -> io::Result<PathBuf> {
         let dir = media_dir(&self.config.runtime_dir, &self.account);
-        DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+        bt_platform::create_private_dir_all(&dir)?;
         let name = media_file_name(media);
         let partial = dir.join(format!("{name}.part"));
-        let mut file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&partial)?;
+        let mut file =
+            bt_platform::open_private_file(&partial, bt_platform::OpenMode::CreateTruncate)?;
         file.write_all(bytes)?;
         drop(file);
         let path = dir.join(&name);
@@ -8104,8 +8094,27 @@ mod tests {
         original(id).playback()
     }
 
-    fn mode_of(path: &Path) -> u32 {
-        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    /// Puts at `link` something that is not a plain folder, for the tests that the app refuses
+    /// and never follows it: a symlink to `target` on Unix; on Windows, where creating a symlink
+    /// needs a privilege, a regular file, which `require_plain_dir` rejects the same way.
+    fn plant_not_a_folder(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        {
+            let _ = target;
+            fs::write(link, "not a folder").unwrap();
+        }
+    }
+
+    /// Whether `path` is what [`plant_not_a_folder`] put there.
+    fn is_planted(path: &Path) -> bool {
+        let kind = fs::symlink_metadata(path).unwrap().file_type();
+        if cfg!(windows) {
+            kind.is_file()
+        } else {
+            kind.is_symlink()
+        }
     }
 
     impl Harness {
@@ -8139,8 +8148,8 @@ mod tests {
         assert_eq!(*media, playback("b/1"));
         assert_eq!(*path, h.playback_dir().join("playback-b%2F1.mp4"));
         assert_eq!(fs::read(path).unwrap(), b"voice bytes");
-        assert_eq!(mode_of(&h.playback_dir()), 0o700);
-        assert_eq!(mode_of(path), 0o600);
+        assert!(bt_platform::is_owner_only(&h.playback_dir()).unwrap());
+        assert!(bt_platform::is_owner_only(path).unwrap());
         assert!(h.listing().is_empty(), "nothing reaches Downloads");
         assert_eq!(
             h.playback_listing(),
@@ -8469,13 +8478,11 @@ mod tests {
         let h = start(
             |s, dir| {
                 fs::create_dir_all(dir.join("media/other")).unwrap();
-                std::os::unix::fs::symlink(outside_account.path(), dir.join("media").join(UID))
-                    .unwrap();
-                std::os::unix::fs::symlink(
+                plant_not_a_folder(outside_account.path(), &dir.join("media").join(UID));
+                plant_not_a_folder(
                     outside_folder.path(),
-                    dir.join("media/other").join(PLAYBACK_DIR),
-                )
-                .unwrap();
+                    &dir.join("media/other").join(PLAYBACK_DIR),
+                );
                 s.account = "other".into();
             },
             50,
@@ -8489,7 +8496,7 @@ mod tests {
             fs::read(outside_folder.path().join("keep.mp4")).unwrap(),
             b"mine"
         );
-        let link = |path: PathBuf| fs::symlink_metadata(path).unwrap().file_type().is_symlink();
+        let link = |path: PathBuf| is_planted(&path);
         assert!(link(h.dir.path().join("media").join(UID)));
         assert!(link(h.dir.path().join("media/other").join(PLAYBACK_DIR)));
     }
@@ -8508,10 +8515,10 @@ mod tests {
             let account_dir = media_dir(h.dir.path(), &account());
             if account_link {
                 fs::create_dir_all(account_dir.parent().unwrap()).unwrap();
-                std::os::unix::fs::symlink(outside.path(), &account_dir).unwrap();
+                plant_not_a_folder(outside.path(), &account_dir);
             } else {
                 fs::create_dir_all(&account_dir).unwrap();
-                std::os::unix::fs::symlink(outside.path(), h.playback_dir()).unwrap();
+                plant_not_a_folder(outside.path(), &h.playback_dir());
             }
             h.download(&playback("b/1"), "a.mp4");
             h.next("refusal", |e| {
@@ -8542,7 +8549,7 @@ mod tests {
         // the switch to the account the server names, and the download all stop at the symlink.
         let h = start(
             |s, dir| {
-                std::os::unix::fs::symlink(outside.path(), dir.join("media")).unwrap();
+                plant_not_a_folder(outside.path(), &dir.join("media"));
                 s.account = "other".into();
                 s.files.insert("b/1".into(), b"voice".to_vec());
             },
@@ -8573,16 +8580,13 @@ mod tests {
             1,
             "nothing may land outside"
         );
-        assert!(
-            fs::symlink_metadata(h.dir.path().join("media"))
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
+        assert!(is_planted(&h.dir.path().join("media")));
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_existing_playback_folder_with_a_wider_mode_is_brought_to_0700() {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
         let h = start(
             |s, _| {
                 s.files.insert("b/1".into(), b"voice".to_vec());
@@ -8590,7 +8594,7 @@ mod tests {
             50,
         );
         h.online();
-        DirBuilder::new()
+        fs::DirBuilder::new()
             .recursive(true)
             .mode(0o755)
             .create(h.playback_dir())
@@ -8598,7 +8602,27 @@ mod tests {
         fs::set_permissions(h.playback_dir(), fs::Permissions::from_mode(0o755)).unwrap();
         h.download(&playback("b/1"), "a.mp4");
         h.downloaded();
-        assert_eq!(mode_of(&h.playback_dir()), 0o700);
+        let mode = fs::metadata(h.playback_dir()).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+
+    /// The Windows counterpart of the widened-folder test: a folder with the access it inherits
+    /// is made owner-only.
+    #[cfg(windows)]
+    #[test]
+    fn an_existing_playback_folder_with_inherited_access_is_made_owner_only() {
+        let h = start(
+            |s, _| {
+                s.files.insert("b/1".into(), b"voice".to_vec());
+            },
+            50,
+        );
+        h.online();
+        fs::create_dir_all(h.playback_dir()).unwrap();
+        assert!(!bt_platform::is_owner_only(&h.playback_dir()).unwrap());
+        h.download(&playback("b/1"), "a.mp4");
+        h.downloaded();
+        assert!(bt_platform::is_owner_only(&h.playback_dir()).unwrap());
     }
 
     #[test]
@@ -8611,12 +8635,14 @@ mod tests {
         h.download(&playback("b/1"), "a.mp4");
         h.wait_for("the transfer", |s| s.download_calls.len() == 1);
         assert_eq!(h.playback_listing(), ["playback-b%2F1.mp4.part"]);
-        assert_eq!(
-            mode_of(&h.playback_dir().join("playback-b%2F1.mp4.part")),
-            0o600
+        assert!(
+            bt_platform::is_owner_only(&h.playback_dir().join("playback-b%2F1.mp4.part")).unwrap()
         );
     }
 
+    // Unix only: a folder that holds an open partial cannot be renamed on Windows, so the swap
+    // cannot be staged there; the regular-file refusal above covers the same check.
+    #[cfg(unix)]
     #[test]
     fn a_playback_folder_swapped_for_a_symlink_during_the_transfer_is_not_finalised_into() {
         let outside = tempfile::tempdir().unwrap();
@@ -8648,6 +8674,7 @@ mod tests {
         assert!(!moved.join("playback-b%2F1.mp4").exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn cancelling_after_the_playback_folder_was_swapped_removes_nothing_outside() {
         let outside = tempfile::tempdir().unwrap();
