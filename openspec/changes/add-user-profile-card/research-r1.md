@@ -27,7 +27,7 @@ Top level: `account_category` number 44, `display_name` string 44, `guid` string
 
 ## What this means for 0.4 (notes, not decisions)
 
-- Q1/(a): every line the card shows is carried by an observed record **except the nickname**, which only the account itself and bots have: no person has one. Position (41/44), department (43/44), email (41/44) and a name exist; an absent line is common (an external person has no position, department or email; a bot has no email).
+- Q1/(a): every line the card shows is carried by an observed record, the nickname included: a non-blank `nickname` is on 3 of 44 records (the account itself and the 2 bots). It was **not observed on any other person** (0 of the 41 other records: 35 colleagues, 4 deleted accounts, 1 employment-removed, 1 external). Whether that is enough to keep or to drop the nickname line is 0.4's decision under its own gate ("a line that no observed record carries"); this file does not apply the gate. Position (41/44), department (43/44), email (41/44) and a name exist; an absent line is common (an external person has no position, department or email; a bot has no email).
 - Q2/(b): `whoami` answers only for the own guid; for others it is refused (error 2 after 10.8 s), so D2b (a status line) has no source: drop it, with `Client::user_status`, `status_text` and the status requirement. Not delaying the card by a 10.8 s read is also a reason.
 - Q6/(d): the `Missing` form is HTTP 404 with an empty body, not `users: []`.
 - Q7/(d): a deleted account is an ordinary record with `account_deleted: true` and a blank `public_name`; D3 already ignores `employee_info.deleted` for the flag, which agrees with the one person whose employment alone was removed.
