@@ -14556,13 +14556,16 @@ fn the_avatar_and_the_name_of_a_message_open_the_authors_card(cx: &mut TestAppCo
 }
 
 #[gpui::test]
-fn a_primary_click_on_the_avatar_or_the_name_enters_the_mode_with_the_message_and_opens_no_card(
+fn a_primary_click_on_the_avatar_or_the_name_enters_the_mode_once_and_opens_no_card(
     cx: &mut TestAppContext,
 ) {
     let (h, cx) = harness(cx);
     open_with(&h, cx, vec![plain(1, "hello")]);
 
+    let entries = || crate::timeline::MODE_ENTRIES.with(|n| n.get());
+    let before = entries();
     primary_click(cx, msg!(1, "avatar"));
+    assert_eq!(entries() - before, 1, "the avatar asks for the mode once");
     assert_eq!(marked(&h, cx), Some(vec![1]));
     assert!(!card_is_open(&h, cx));
     assert!(h.commands().is_empty());
@@ -14571,9 +14574,15 @@ fn a_primary_click_on_the_avatar_or_the_name_enters_the_mode_with_the_message_an
     cx.simulate_keystrokes("escape");
     assert!(!in_mode(&h, cx));
 
+    // `PickState::enter` ignores a message that is already marked, so a second entry from the bubble
+    // changes no state; the count of asks is what shows that the press stops at the name.
+    let before = entries();
     primary_click(cx, msg!(1, "author"));
-    // `enter` ignores a message that is already marked, so a second entry from the bubble would be
-    // invisible here: that the press stops at the name is by the code, not asserted by this test.
+    assert_eq!(
+        entries() - before,
+        1,
+        "the name asks for the mode once: the press does not reach the bubble's entry"
+    );
     assert_eq!(marked(&h, cx), Some(vec![1]));
     assert!(!card_is_open(&h, cx));
     assert!(h.commands().is_empty());

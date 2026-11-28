@@ -249,6 +249,31 @@ fn mark_layer(ctx: &RowContext, ts: MessageTs) -> Div {
         })
 }
 
+// How many times a press asked `Desktop::enter_mode` to enter message mode; the tests read it to see
+// that one press asks once (a press on the name, inside the bubble, must not reach the bubble's entry).
+#[cfg(test)]
+thread_local! {
+    pub(crate) static MODE_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A primary-modifier press on a message asks the desktop to enter message mode with it (D11); the
+/// bubble and the author's avatar and name are the callers.
+fn enter_message_mode(
+    desktop: &WeakEntity<Desktop>,
+    chat: &ChatId,
+    ts: MessageTs,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    #[cfg(test)]
+    MODE_ENTRIES.with(|entries| entries.set(entries.get() + 1));
+    desktop
+        .update(cx, |desktop, cx| {
+            desktop.enter_mode(chat.clone(), ts, window, cx)
+        })
+        .ok();
+}
+
 /// The avatar or the author name of a message as the click target for the author's card (UC D7);
 /// `None` for a message without an author. Three cases, by the selection mode (TS): a plain left
 /// click with the mode off opens the card and goes no further; with the mode on nothing happens here,
@@ -281,11 +306,7 @@ fn author_target(ctx: &RowContext, m: &Message, suffix: &str) -> Option<Stateful
                     return;
                 };
                 cx.stop_propagation();
-                press_desktop
-                    .update(cx, |desktop, cx| {
-                        desktop.enter_mode(press_chat.clone(), ts, window, cx)
-                    })
-                    .ok();
+                enter_message_mode(&press_desktop, &press_chat, ts, window, cx);
             })
             .on_click(move |event, _, cx| {
                 let pressed_with_modifier = match event {
@@ -325,11 +346,7 @@ fn bubble(ctx: &RowContext, store: &ChatStore, cx: &App, m: &Message, show_name:
             d.on_mouse_down(MouseButton::Left, move |event, window, cx| {
                 if event.modifiers.secondary() {
                     cx.stop_propagation();
-                    desktop
-                        .update(cx, |desktop, cx| {
-                            desktop.enter_mode(chat.clone(), ts, window, cx)
-                        })
-                        .ok();
+                    enter_message_mode(&desktop, &chat, ts, window, cx);
                 }
             })
         })
