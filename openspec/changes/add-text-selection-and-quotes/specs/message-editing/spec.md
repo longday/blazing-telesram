@@ -46,7 +46,7 @@ Right-clicking a message SHALL open a menu with Reply for a sent message with co
 - **THEN** the menu offers Copy text only
 
 ### Requirement: Edit own message
-Choosing Edit, or pressing Up in an empty composer, SHALL load the user's message into the composer under an edit bar; Enter SHALL save the new text, and Escape SHALL cancel without changes. Saving SHALL update the message in place with the edited marker and SHALL keep the quote of a reply, including a quoted fragment (message-quotes). Entering Edit mode SHALL clear a text selection.
+Choosing Edit, or pressing Up in an empty composer, SHALL load the user's message into the composer under an edit bar; Enter SHALL save the new text, and Escape SHALL cancel without changes. Saving SHALL update the message in place with the edited marker and SHALL keep a reply a reply to the same message, with its quote when the quote is a fragment (message-quotes); a whole-message reply stays a reply without a quote text. Entering Edit mode SHALL clear a text selection.
 
 #### Scenario: Save an edit
 - **WHEN** the user edits their message and presses Enter
@@ -54,7 +54,7 @@ Choosing Edit, or pressing Up in an empty composer, SHALL load the user's messag
 
 #### Scenario: Edit a reply
 - **WHEN** the user edits their reply to another message
-- **THEN** the reply keeps its quote, here and in other clients
+- **THEN** the reply still answers that message, here and in other clients
 
 #### Scenario: Edit a fragment reply
 - **WHEN** the user edits their reply that quotes a fragment of another message

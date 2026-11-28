@@ -3,11 +3,15 @@
 ## MODIFIED Requirements
 
 ### Requirement: Reply
-The user SHALL be able to reply to a message of the open chat. A reply bar above the composer SHALL show the quoted author and text until the message is sent or the user cancels with Escape or the bar's close button. A reply to a selected fragment («Цитировать», message-quotes) SHALL show the fragment in the bar and send it as the quote.
+The user SHALL be able to reply to a message of the open chat. A reply bar above the composer SHALL show the quoted author and text until the message is sent or the user cancels with Escape or the bar's close button. A reply to a selected fragment («Цитировать», message-quotes) SHALL show the fragment in the bar and send it as the quote; a reply to the whole message SHALL send no quote text, so other clients show it as a plain reply.
 
 #### Scenario: Reply to a message
 - **WHEN** the user chooses Reply on a message and sends text
 - **THEN** the sent message shows a quote of that message
+
+#### Scenario: Whole-message reply on the wire
+- **WHEN** the user chooses Reply on a message and sends text
+- **THEN** the request names the original and carries no quote text
 
 #### Scenario: Reply to a fragment
 - **WHEN** the user chooses «Цитировать» on a selected fragment and sends text
