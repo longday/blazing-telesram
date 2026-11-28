@@ -7,6 +7,7 @@ use crate::alerts::{Alerts, AlertsEvent};
 use crate::format::{Clock, chat_time, log_time, one_line};
 use crate::info_panel;
 use crate::input::{InputEvent, TextInput};
+use crate::keys::{CURRENT, Family};
 use crate::logging::{LogBuffer, LogLine};
 use crate::new_chat::{self, Candidate, Mode, NewChat};
 use crate::player::Player;
@@ -2228,7 +2229,13 @@ impl Desktop {
                             .p(px(8.))
                             .rounded(px(8.))
                             .bg(rgb(BG))
-                            .font_family("Menlo")
+                            .font_family(log_font_for(CURRENT).0)
+                            .map(|mut view| {
+                                view.text_style()
+                                    .get_or_insert_with(Default::default)
+                                    .font_fallbacks = log_font_fallbacks();
+                                view
+                            })
                             .text_size(px(12.))
                             .child(
                                 uniform_list(
@@ -2308,4 +2315,52 @@ fn overlay(
                 .child(div().text_color(rgb(MUTED)).child(text.into()))
                 .child(div().flex().justify_end().gap(px(8.)).children(actions)),
         )
+}
+
+/// The monospace family of the log view and the fonts to try when it is missing, per platform
+/// family (design D6): the system's own coding font first.
+fn log_font_for(family: Family) -> (&'static str, &'static [&'static str]) {
+    match family {
+        Family::Mac => ("Menlo", &[]),
+        Family::Windows => ("Consolas", &["Courier New"]),
+        Family::Linux => ("DejaVu Sans Mono", &["Liberation Mono", "monospace"]),
+    }
+}
+
+fn log_font_fallbacks() -> Option<FontFallbacks> {
+    let fallbacks = log_font_for(CURRENT).1;
+    (!fallbacks.is_empty())
+        .then(|| FontFallbacks::from_fonts(fallbacks.iter().map(|f| f.to_string()).collect()))
+}
+
+#[cfg(test)]
+mod log_font_tests {
+    use super::{log_font_fallbacks, log_font_for};
+    use crate::keys::{CURRENT, Family};
+
+    #[test]
+    fn each_family_has_its_coding_font_and_macos_keeps_menlo_alone() {
+        assert_eq!(log_font_for(Family::Mac), ("Menlo", &[][..]));
+        assert_eq!(
+            log_font_for(Family::Windows),
+            ("Consolas", &["Courier New"][..])
+        );
+        assert_eq!(
+            log_font_for(Family::Linux),
+            ("DejaVu Sans Mono", &["Liberation Mono", "monospace"][..])
+        );
+    }
+
+    #[test]
+    fn the_log_view_uses_the_current_platforms_family() {
+        let expected = if cfg!(target_os = "macos") {
+            "Menlo"
+        } else if cfg!(windows) {
+            "Consolas"
+        } else {
+            "DejaVu Sans Mono"
+        };
+        assert_eq!(log_font_for(CURRENT).0, expected);
+        assert_eq!(log_font_fallbacks().is_none(), cfg!(target_os = "macos"));
+    }
 }
