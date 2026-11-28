@@ -332,6 +332,43 @@ mod tests {
         assert!(!request.to_lowercase().contains("x-csrf-token"));
     }
 
+    /// `bt-probe user-keys` tells a server refusal from a broken reply by these texts
+    /// (`is_server_refusal`): a failed reply names its code, one without a code reads `unknown`.
+    #[tokio::test]
+    async fn users_raw_errors_name_the_code_and_a_codeless_failure_reads_unknown() {
+        use crate::registry::stub::{json_response, serve};
+        let (base, _) = serve(vec![
+            json_response(
+                "200 OK",
+                r#"{"status":"error","data":{"code":"user_not_found"}}"#,
+            ),
+            json_response("200 OK", "{}"),
+            json_response("200 OK", "null"),
+            json_response("200 OK", r#"{"status":"ok"}"#),
+        ]);
+        let client = client_with_registry(&base).await;
+        let mut errors = Vec::new();
+        for _ in 0..4 {
+            errors.push(client.users_raw(&["g".to_owned()]).await.unwrap_err());
+        }
+        let texts: Vec<String> = errors
+            .into_iter()
+            .map(|e| match e {
+                ProtoError::Protocol(text) => text,
+                other => panic!("not a protocol error: {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "get_users_data failed: user_not_found",
+                "get_users_data failed: unknown",
+                "get_users_data failed: unknown",
+                "get_users_data reply has no data",
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn members_sends_the_paged_body_and_parses_the_live_group_page() {
         use crate::registry::stub::{json_response, serve};

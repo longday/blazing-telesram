@@ -39,7 +39,7 @@ use yandex_proto::wire::{
     Relation, WireBody, WireChat, WireFile, WireMessage, check_status, without_refusal_reason,
 };
 use yandex_proto::write::{Committed, ReactionChange, ReplyRef, WriteRequest};
-use yandex_proto::xiva::{XivaEvent, XivaEvents};
+use yandex_proto::xiva::{XivaEvent, XivaEvents, without_overload_details};
 use yandex_proto::{Client, ClientConfig, MAX_CHAT_TITLE, ManageError, ProtoError};
 
 const USAGE: &str = "usage: bt-probe me | chats [--keys] | history <chat> [--before <micros>] | listen [--watch <chat>]
@@ -219,14 +219,19 @@ fn block_on(future: impl Future<Output = Result<(), Failure>>) -> Result<(), Fai
 }
 
 /// A failure as `main` logs it and the commands print it. A refused status keeps its code and
-/// name but not the server's reason (`ErrorInfo.Message`); the raw reply is at
-/// `BT_LOG=yandex_proto::xiva=trace` for a developer who wants it.
+/// name but not the server's reason (`ErrorInfo.Message`), and an overload keeps its class but
+/// not the server's `Details`; the raw reply is at `BT_LOG=yandex_proto::xiva=trace` for a
+/// developer who wants it.
 fn fail(e: ProtoError) -> Failure {
     match e {
         ProtoError::SessionExpired => (1, "session expired: sign in again in the app".to_owned()),
         ProtoError::Protocol(text) => (
             1,
             ProtoError::Protocol(without_refusal_reason(&text).into()).to_string(),
+        ),
+        ProtoError::Network(text) => (
+            1,
+            ProtoError::Network(without_overload_details(&text).into()).to_string(),
         ),
         other => (1, other.to_string()),
     }
@@ -1125,14 +1130,18 @@ fn whoami_report(reply: &serde_json::Value, asked: &str) -> Vec<String> {
 
 /// Whether a protocol error is the server refusing the request: a refused status of a socket
 /// reply (`status 4 ENTITY_NOT_FOUND`) or the registry's error code (`get_users_data failed:
-/// <code>`). A mismatched `RequestId`, a transport error, a non-JSON body or a reply without
-/// `data` is a broken exchange, not an answer.
+/// <code>`). A mismatched `RequestId`, a transport error, a non-JSON body, a reply without
+/// `data` and a failed reply without an error code (the registry client then writes `unknown`)
+/// are broken exchanges, not answers.
 fn is_server_refusal(text: &str) -> bool {
     let refused_status = text
         .strip_prefix("status ")
         .and_then(|rest| rest.split(' ').next())
         .is_some_and(|status| status.parse::<i64>().is_ok());
-    refused_status || text.starts_with("get_users_data failed: ")
+    let refused_code = text
+        .strip_prefix("get_users_data failed: ")
+        .is_some_and(|code| !code.is_empty() && code != "unknown");
+    refused_status || refused_code
 }
 
 /// A server refusal is an answer worth recording, so the run goes on with a line saying so;
@@ -3382,12 +3391,27 @@ mod user_keys_tests {
             "get_users_data returned HTTP 200 with a non-JSON body",
             "transport error 1 unknown",
             "csrf-token response has no token",
+            "get_users_data failed: unknown",
+            "get_users_data failed: ",
             "status",
             "status x NAME",
         ] {
             let result = refusal_line("whoami", ProtoError::Protocol(broken.into()));
             assert_eq!(result.unwrap_err().0, 1, "{broken}");
         }
+    }
+
+    #[test]
+    fn an_overloads_details_never_reach_the_failure_text() {
+        let overloaded = ProtoError::Network("server overloaded: SENTINEL-details".into());
+        let (code, text) = refusal_line("whoami", overloaded).unwrap_err();
+        assert_eq!(code, 1);
+        assert!(text.contains("server overloaded"), "{text}");
+        assert!(!text.contains("SENTINEL"), "{text}");
+        let (_, text) = fail(ProtoError::Network("server overloaded: SENTINEL".into()));
+        assert!(!text.contains("SENTINEL"), "{text}");
+        let (_, text) = fail(ProtoError::Network("connection refused".into()));
+        assert!(text.contains("connection refused"), "{text}");
     }
 
     #[test]
