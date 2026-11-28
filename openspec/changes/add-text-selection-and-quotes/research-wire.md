@@ -105,12 +105,20 @@ Every reply came back as `ForwardedMessageStyles=[{Quote}]` (one entry, one key)
 - The quote is rendered as **markdown** (`**bold**` is shown bold; a quote of `**bold words here**` is shown as bold text without the marks). Newlines and blank lines are kept; padding spaces and a leading newline are shown; the 5000-character quote is shown whole.
 - **A quote of 7 lines or fewer is shown whole; 8 or more lines are cut after 7 lines and end with `...`** (checked with 8 and 10 lines; 7 is whole).
 - The empty quote (key dropped by the server) is a plain one-line reply preview with an ellipsis.
-- **Link to the original** (a click on the quote block): the web client highlights the quote in green in the original (stays more than 2 s). The single-word quote was measured with the original off-screen (the click scrolled to it and highlighted) and in view (highlighted); every other form only with the original in view:
-  - single-word exact substring (`kilo`): **highlighted** (first occurrence only, where it occurs once in the line);
-  - three-line exact substring: **not highlighted**; 250-character exact substring (multi-line): **not highlighted**;
-  - exact substring with padding (`"   kilo   "`): **not highlighted**;
-  - non-substring: **not highlighted**; bold-marked `**bold words here**` (a string that is not in the rendered text): **not highlighted**.
-  - So the **highlight** appears only for a quote without newline, padding or marks. **The jump itself is verified only for the single-word case** (original off-screen, the click scrolled to it); for the other forms the original was already in view, so "no highlight" says nothing about the jump [unverified]. [INFERENCE: the web client searches the rendered text for the quote; a quote with `\n`, outer spaces or markup marks does not match.]
+- **Link to the original** (a click on the quote block). **Re-run 2026-11-28 (second live session, branch `ts/live2`)**: a fresh original A (299 characters, the same text) was followed by six filler replies (`TSL-fill1..6`, 299-character whole quotes, about 900 px of chat) and then the forms below, all sent from the app account with `send-reply --quote`. The admin web chat was scrolled to the bottom, so **the original was off-screen (above the six fillers) at every click**; each quote block was clicked once, a screenshot taken about 0.4 s and again about 1.2 s after the click, then the chat returned to the bottom.
+
+| Form (quote) | Jumped to the original | Text highlighted in the original (green, at ≈0.4 s) |
+|---|---|---|
+| single word `kilo` (control) | **yes** | **yes**, the word |
+| three lines (169, exact substring, `\n`) | **yes** | **yes**, the three lines |
+| 250 characters, multi-line, starts mid-line (exact substring) | **yes** | **yes**, the whole 250-character span |
+| padded `"   kilo   "` (10) | **yes** | **yes**, the word `kilo` only (the padding is ignored) |
+| non-substring (42) | **yes** | **no**; only the whole row gets the green background |
+| complete marked span `**bold words here**` (19; an exact substring of the raw original, marks included; the rendered text has `bold words here`) | **yes** | **yes**, the bold words `bold words here` (marks ignored) |
+
+  - **Not tested here:** a re-emitted partial span such as `**words**` or `with **bold words**` (the 0.4 web-sent quotes that are **not** substrings of the raw original); the jump and highlight for those stay unknown and must be kept apart from the complete marked span above for D9. The "non-substring" row is a plain unrelated string, not a re-emitted span.
+  - The row of the original always gets a green background on the jump (also for the non-substring); the text highlight is **short**: visible at ≈0.4 s, **gone at ≈1.2 s**.
+  - **This corrects the first session's table** (and the text above it): there the original was in view and the screenshots were taken ≥ 0.7 s after the click plus screenshot latency, so a highlight that fades within about a second was missed; "not highlighted" for multi-line, padded and bold-marked quotes in that session was a **timing artefact**, not behaviour. In the first session the single-word highlight was still visible at ≈2.4 s; that single observation is not reproduced here (the highlight was gone at ≈1.2 s), so its lifetime is only known to be a second or two. [INFERENCE: the web client looks the quote up in the rendered text of the original after trimming and ignoring markup; a string that is not in the text (non-substring) gets the row highlight only.]
 
 ## 0.4 — what the web client sends for selections (D9)
 
@@ -146,7 +154,7 @@ Findings:
 ## Outcome for D9 and 0.7
 
 - **Server:** stores any `Quote` verbatim; the only thing it changes is dropping an empty one. It cannot be relied on to validate or to tell a fragment from a whole quote.
-- **Web client (the reader on the other side):** shows any `Quote` as a markdown fragment block with a 7-line cap; **highlights** the quote in the original only for a single-line quote without marks or padding. **Whether the click jumps to the original for the other forms is unverified**: those checks were made with the original already in view (the original was deleted before this was noticed), only the single-word case was seen to scroll to an off-screen original.
+- **Web client (the reader on the other side):** shows any `Quote` as a markdown fragment block with a 7-line cap; clicking it **jumps to the original for every form tested** (also with the original off-screen), highlights the matching text (multi-line, trimmed, a complete marked span with its marks ignored) for ~1 s, and only the row background for an unrelated string. Re-emitted partial spans (`**words**`, not a raw substring) were **not** tested for jump or highlight.
 - **For the app's whole-message reply** (0.7's decision): a `Quote` equal to the original (or its 200-cut) is displayed as a **fragment block** in the web client (confirmed live), and the 200-cut is shown cut with its partial `**`. If the app wants the web client to show a plain reply preview, it must **omit `Quote`** (as the web client does for a plain reply); `Type=3` accompanies any `Quote`, `Type=1` its absence.
 - **For the reader in the app** (is_fragment / original lookup): a quote can be a non-substring of the original (marks re-emitted), can contain `\n`, can equal the original exactly, can be a 200-cut, and can occur more than once; none of that needs a validity check on the server side.
-- The live session is closed: 0.6 and 0.4 ran in one session and the live slot is released with this commit.
+- Live sessions: 0.6 and 0.4 ran in the first session (`ts/live`); the link check was repeated in a second (`ts/live2`) with the original off-screen. Both slots are released; every disposable message of both sessions was deleted.
