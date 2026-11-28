@@ -92,6 +92,10 @@ A reply SHALL show its quote as a fragment (the author and up to three lines of 
 - **WHEN** a reply has no quote text, as the web client's plain reply and this app's reply now are
 - **THEN** the block shows one truncated line with the original's preview
 
+#### Scenario: Blank quote
+- **WHEN** a reply carries an empty or whitespace-only quote
+- **THEN** the block shows one truncated line with the original's preview, not an empty quote, and an edit of the reply sends no quote
+
 #### Scenario: Old whole-message quote
 - **WHEN** a reply quotes the whole text of its original, or its first 200 characters, as earlier versions of this app sent it
 - **THEN** the block shows one truncated line
