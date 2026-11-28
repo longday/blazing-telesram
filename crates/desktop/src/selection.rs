@@ -72,6 +72,21 @@ pub fn fragment_quote(selected: &str) -> Option<String> {
     (!quote.is_empty()).then(|| quote.into_owned())
 }
 
+/// A fragment as the quote block and the bar show it (D10): at most `max` (>= 1) lines separated by `\n`,
+/// with `…` after the last when more follow, and the number of wrapped lines `line_clamp` may allow
+/// (gpui's clamp counts wraps only and leaves hard line breaks alone).
+pub fn clamp_lines(text: &str, max: usize) -> (Cow<'_, str>, usize) {
+    let breaks = text.matches('\n').count();
+    if breaks < max {
+        return (Cow::Borrowed(text), max - breaks);
+    }
+    let end = text
+        .match_indices('\n')
+        .nth(max - 1)
+        .map_or(text.len(), |(at, _)| at);
+    (Cow::Owned(format!("{}…", &text[..end])), 1)
+}
+
 /// The position of the message with timestamp `ts` in `messages` (sorted by timestamp).
 fn index_of(messages: &[Message], ts: MessageTs) -> Option<usize> {
     messages.binary_search_by_key(&ts, |m| m.timestamp).ok()
@@ -1339,6 +1354,20 @@ mod tests {
         assert!(
             !is_whole(&longer, &head),
             "the first 200 characters of a longer text are a fragment"
+        );
+    }
+
+    #[test]
+    fn clamp_lines_cuts_hard_line_breaks_and_leaves_the_wraps_the_rest() {
+        assert_eq!(clamp_lines("one", 3), ("one".into(), 3));
+        assert_eq!(clamp_lines("a\nb\nc", 3), ("a\nb\nc".into(), 1));
+        assert_eq!(clamp_lines("a\nb", 3), ("a\nb".into(), 2));
+        assert_eq!(clamp_lines("a\nb\nc\nd\ne", 3), ("a\nb\nc…".into(), 1));
+        assert_eq!(clamp_lines("a\nb\nc", 2), ("a\nb…".into(), 1));
+        assert_eq!(
+            clamp_lines("a\n\n\nb", 2),
+            ("a\n…".into(), 1),
+            "blank lines count"
         );
     }
 
