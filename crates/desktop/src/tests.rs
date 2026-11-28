@@ -1256,6 +1256,7 @@ fn author_lines_avatars_and_bubble_sides(cx: &mut TestAppContext) {
         author: Some("BOB".into()),
         text: "исходное".into(),
         timestamp: Some(ts(0)),
+        partial: false,
     });
     reply.forwarded_from = Some("Новости".into());
     let mut edited = message("g", 3, "bob", false, MessageBody::Text("правка".into()));
@@ -1837,6 +1838,7 @@ fn reply_target_2() -> ReplyTarget {
         timestamp: ts(2),
         author: Some("ALICE".into()),
         text: "сообщение 2".into(),
+        partial: false,
     }
 }
 
@@ -3002,6 +3004,7 @@ fn a_refused_send_keeps_the_reply_target_chosen_since(cx: &mut TestAppContext) {
         timestamp: ts(1),
         author: Some("ALICE".into()),
         text: "сообщение 1".into(),
+        partial: false,
     };
     h.feed(cx, [refused("первое", Some(other))]);
     assert_eq!(composer_text(&h, cx), "первое\nвторое");
@@ -3293,6 +3296,7 @@ fn reply_without_id() -> Message {
         author: None,
         text: "цитата".into(),
         timestamp: None,
+        partial: false,
     });
     m
 }
@@ -3323,6 +3327,7 @@ fn a_reply_with_a_quoted_message_id_can_be_edited(cx: &mut TestAppContext) {
         author: None,
         text: "цитата".into(),
         timestamp: Some(ts(1)),
+        partial: false,
     });
     reply.timestamp = ts(2);
     open_with(&h, cx, vec![text("g", 1), reply]);
@@ -12451,6 +12456,7 @@ fn the_quote_the_author_and_a_voice_card_are_not_selectable(cx: &mut TestAppCont
         author: Some("BOB".into()),
         text: "quoted words".into(),
         timestamp: Some(ts(0)),
+        partial: false,
     });
     open_with(&h, cx, vec![quoting, voice_note(2)]);
     for selector in [msg!(1, "reply"), msg!(1, "author"), msg!(2, "voice")] {
@@ -13333,4 +13339,436 @@ fn entering_the_mode_changes_neither_the_wrapping_nor_the_height_of_a_row(cx: &m
     primary_click(cx, msg!(1));
     assert!(in_mode(&h, cx));
     assert_eq!(sizes(cx), before, "the mode keeps every bubble's size");
+}
+
+// ---- quotes (TS 2.7) ----
+
+fn fragment_target(i: i64, text: &str) -> ReplyTarget {
+    ReplyTarget {
+        timestamp: ts(i),
+        author: Some("ALICE".into()),
+        text: text.into(),
+        partial: true,
+    }
+}
+
+fn whole_target(i: i64, text: &str) -> ReplyTarget {
+    ReplyTarget {
+        partial: false,
+        ..fragment_target(i, text)
+    }
+}
+
+/// An own reply to message 1 whose quote block holds `quote`.
+fn reply_with(i: i64, quote: &str, partial: bool) -> Message {
+    let mut m = own("g", i, "ответ");
+    m.reply_to = Some(ReplyQuote {
+        author: Some("ALICE".into()),
+        text: quote.into(),
+        timestamp: Some(ts(1)),
+        partial,
+    });
+    m
+}
+
+fn select_paragraph(cx: &mut VisualTestContext, selector: &'static str, glyph: f32, line: usize) {
+    let at = glyph_at(cx, selector, glyph, line);
+    press(cx, at, 3, Modifiers::none());
+    release(cx, at);
+}
+
+/// Right click on message `selector`, choose «Цитировать».
+fn choose_quote(cx: &mut VisualTestContext, selector: &'static str) {
+    right_click(cx, selector);
+    click(cx, "menu-quote");
+}
+
+fn quote_height(cx: &mut VisualTestContext, selector: &'static str) -> Pixels {
+    bounds(cx, selector)
+        .unwrap_or_else(|| panic!("{selector} is not on screen"))
+        .size
+        .height
+}
+
+// A debug selector is never forgotten by the window it was drawn in, so a test that asserts that an entry
+// or a bar is absent does so in a window of its own where it was never shown.
+
+#[gpui::test]
+fn quote_is_offered_before_reply_for_a_selection_inside_one_message(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_with(&h, cx, vec![plain(1, "hello brave world")]);
+    drag_in(cx, msg!(1, "text"), 2., 9.);
+    right_click(cx, msg!(1));
+    assert!(shown(cx, "menu-quote"));
+    assert!(y(cx, "menu-quote") < y(cx, "menu-reply"), "before Reply");
+}
+
+#[gpui::test]
+fn quote_is_not_offered_without_a_selection(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_with(&h, cx, vec![plain(1, "hello brave world")]);
+    right_click(cx, msg!(1));
+    assert!(shown(cx, "menu-reply") && !shown(cx, "menu-quote"));
+}
+
+#[gpui::test]
+fn quote_is_not_offered_for_a_blank_selection(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_with(&h, cx, vec![plain(1, "second   line")]);
+    drag_in(cx, msg!(1, "text"), 7., 8.);
+    assert_eq!(picked(&h, cx, 1), Some(7..8));
+    right_click(cx, msg!(1));
+    assert!(shown(cx, "menu-reply") && !shown(cx, "menu-quote"));
+}
+
+#[gpui::test]
+fn quote_is_not_offered_for_a_selection_over_two_messages(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_with(
+        &h,
+        cx,
+        vec![plain(1, "hello brave world"), plain(2, "second line")],
+    );
+    let from = glyph_at(cx, msg!(1, "text"), 6., 0);
+    let to = glyph_at(cx, msg!(2, "text"), 6., 0);
+    drag(cx, from, to);
+    right_click(cx, msg!(2));
+    assert!(shown(cx, "menu-reply") && !shown(cx, "menu-quote"));
+}
+
+#[gpui::test]
+fn quote_is_not_offered_for_a_message_that_cannot_be_replied_to(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_with(&h, cx, vec![failed("g", 1, "p-1", "unsent text", "нет")]);
+    drag_in(cx, msg!(1, "text"), 1., 4.);
+    right_click(cx, msg!(1));
+    assert!(shown(cx, "menu-copy"));
+    assert!(!shown(cx, "menu-reply") && !shown(cx, "menu-quote"));
+}
+
+#[gpui::test]
+fn choosing_quote_sets_the_fragment_target_and_sends_it_uncut(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_with(&h, cx, vec![plain(1, "hello brave world")]);
+    drag_in(cx, msg!(1, "text"), 2., 9.);
+    choose_quote(cx, msg!(1));
+    assert_eq!(composer_reply(&h, cx), Some(fragment_target(1, "llo bra")));
+    assert!(!has_selection(&h, cx), "the selection is cleared");
+    assert!(shown(cx, "reply-bar") && shown(cx, "reply-bar-quote"));
+    cx.simulate_input("ответ");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(
+        writes(&h),
+        [send_command("ответ", Some(fragment_target(1, "llo bra")))],
+        "one send, the focus was the composer's"
+    );
+}
+
+#[gpui::test]
+fn reply_is_a_whole_message_reply_with_no_fragment_bar(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_with(&h, cx, vec![plain(1, "hello brave world")]);
+    right_click(cx, msg!(1));
+    click(cx, "menu-reply");
+    assert_eq!(
+        composer_reply(&h, cx),
+        Some(whole_target(1, "hello brave world"))
+    );
+    assert!(shown(cx, "reply-bar") && !shown(cx, "reply-bar-quote"));
+    cx.simulate_input("просто");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(
+        writes(&h),
+        [send_command(
+            "просто",
+            Some(whole_target(1, "hello brave world"))
+        )]
+    );
+}
+
+#[gpui::test]
+fn a_whole_text_selection_is_a_whole_message_reply_also_above_200_characters(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = harness(cx);
+    let long = "x".repeat(250);
+    open_with(&h, cx, vec![plain(1, "hello brave world"), plain(2, &long)]);
+    select_paragraph(cx, msg!(1, "text"), 3., 0);
+    choose_quote(cx, msg!(1));
+    assert_eq!(
+        composer_reply(&h, cx),
+        Some(whole_target(1, "hello brave world"))
+    );
+    assert!(!shown(cx, "reply-bar-quote"));
+
+    select_paragraph(cx, msg!(2, "text"), 3., 0);
+    choose_quote(cx, msg!(2));
+    assert_eq!(
+        composer_reply(&h, cx),
+        Some(whole_target(2, &"x".repeat(200))),
+        "the display line is cut, nothing of it is sent"
+    );
+    cx.simulate_input("ответ");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(
+        writes(&h),
+        [send_command(
+            "ответ",
+            Some(whole_target(2, &"x".repeat(200)))
+        )]
+    );
+}
+
+#[gpui::test]
+fn a_long_fragment_is_kept_whole_and_the_first_200_characters_of_a_longer_text_are_a_fragment(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = harness(cx);
+    let first_200 = "a".repeat(200);
+    let first_300 = "b".repeat(300);
+    open_with(
+        &h,
+        cx,
+        vec![
+            plain(1, &format!("{first_200}\nхвост")),
+            plain(2, &format!("{first_300}\nхвост")),
+        ],
+    );
+    select_paragraph(cx, msg!(1, "text"), 3., 0);
+    choose_quote(cx, msg!(1));
+    assert_eq!(composer_reply(&h, cx), Some(fragment_target(1, &first_200)));
+
+    select_paragraph(cx, msg!(2, "text"), 3., 0);
+    choose_quote(cx, msg!(2));
+    assert_eq!(composer_reply(&h, cx), Some(fragment_target(2, &first_300)));
+    cx.simulate_input("ответ");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(
+        writes(&h),
+        [send_command("ответ", Some(fragment_target(2, &first_300)))],
+        "300 characters go out uncut"
+    );
+}
+
+#[gpui::test]
+fn a_quoted_selection_is_trimmed_and_keeps_its_inner_line_breaks(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_with(
+        &h,
+        cx,
+        vec![plain(1, "   padded   \nsecond"), plain(2, "one\ntwo words")],
+    );
+    select_paragraph(cx, msg!(1, "text"), 4., 0);
+    choose_quote(cx, msg!(1));
+    assert_eq!(composer_reply(&h, cx), Some(fragment_target(1, "padded")));
+
+    let from = glyph_at(cx, msg!(2, "text"), 1., 0);
+    let to = glyph_at(cx, msg!(2, "text"), 2., 1);
+    drag(cx, from, to);
+    choose_quote(cx, msg!(2));
+    assert_eq!(composer_reply(&h, cx), Some(fragment_target(2, "ne\ntw")));
+}
+
+#[gpui::test]
+fn a_quote_bar_with_an_empty_composer_sends_nothing_and_escape_cancels_it(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_with(&h, cx, vec![plain(1, "hello brave world")]);
+    drag_in(cx, msg!(1, "text"), 2., 9.);
+    choose_quote(cx, msg!(1));
+    cx.simulate_keystrokes("enter");
+    assert_eq!(writes(&h), [], "a send needs own text");
+    assert_eq!(composer_reply(&h, cx), Some(fragment_target(1, "llo bra")));
+    assert!(shown(cx, "reply-bar-quote"));
+
+    cx.simulate_keystrokes("escape");
+    assert_eq!(composer_reply(&h, cx), None);
+    assert!(!shown(cx, "reply-bar"));
+    assert_eq!(writes(&h), [], "cancelling sends nothing");
+}
+
+#[gpui::test]
+fn a_quote_cancels_edit_mode_like_a_reply_does(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_with(
+        &h,
+        cx,
+        vec![plain(1, "hello brave world"), own("g", 2, "старый")],
+    );
+    right_click(cx, msg!(2));
+    click(cx, "menu-edit");
+    assert_eq!(
+        h.desktop.read_with(cx, |d, _| d.composer_editing()),
+        Some(ts(2))
+    );
+    drag_in(cx, msg!(1, "text"), 2., 9.);
+    choose_quote(cx, msg!(1));
+    assert_eq!(h.desktop.read_with(cx, |d, _| d.composer_editing()), None);
+    assert_eq!(
+        composer_text(&h, cx),
+        "",
+        "the draft before the edit is back"
+    );
+    assert_eq!(composer_reply(&h, cx), Some(fragment_target(1, "llo bra")));
+}
+
+#[gpui::test]
+fn a_draft_keeps_the_fragment_across_a_chat_switch_and_a_restart(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_with(&h, cx, vec![plain(1, "hello brave world")]);
+    drag_in(cx, msg!(1, "text"), 2., 9.);
+    choose_quote(cx, msg!(1));
+    cx.simulate_input("черновик");
+    click(cx, row!("p"));
+    let saved = Draft {
+        chat: chat_g(),
+        text: "черновик".into(),
+        reply_to: Some(fragment_target(1, "llo bra")),
+    };
+    assert!(h.commands().contains(&Command::SaveDraft(saved.clone())));
+    assert_eq!(composer_reply(&h, cx), None);
+    click(cx, row!("g"));
+    assert_eq!(composer_text(&h, cx), "черновик");
+    assert_eq!(composer_reply(&h, cx), Some(fragment_target(1, "llo bra")));
+
+    // A restart: the stored draft comes back from the cache with its flag.
+    let events = vec![
+        ClientEvent::ChatsReplaced(vec![chat("g", ChatKind::Group, "Команда", Some(1))]),
+        ClientEvent::Drafts(vec![saved]),
+    ];
+    let (h, cx) = harness_with(cx, events, |_, _| {});
+    click(cx, row!("g"));
+    assert_eq!(composer_reply(&h, cx), Some(fragment_target(1, "llo bra")));
+    assert!(shown(cx, "reply-bar-quote"));
+}
+
+#[gpui::test]
+fn a_refused_send_puts_the_fragment_target_back_with_its_flag(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_with(&h, cx, vec![plain(1, "hello brave world")]);
+    h.feed(cx, [refused("ответ", Some(fragment_target(1, "llo bra")))]);
+    assert_eq!(composer_text(&h, cx), "ответ");
+    assert_eq!(composer_reply(&h, cx), Some(fragment_target(1, "llo bra")));
+    assert!(shown(cx, "reply-bar-quote"));
+}
+
+#[gpui::test]
+fn a_fragment_reply_shows_up_to_three_lines_and_a_whole_reply_one(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    cx.simulate_resize(size(px(850.), px(1400.)));
+    let long = "очень длинная цитата целого сообщения ".repeat(12);
+    open_with(
+        &h,
+        cx,
+        vec![
+            plain(1, "original"),
+            reply_with(2, "one\ntwo\nthree\nfour\nfive", true),
+            reply_with(3, "one\ntwo\nthree", true),
+            reply_with(4, "one", true),
+            reply_with(5, &long, false),
+            reply_with(6, "\n\n  one  \n", true),
+        ],
+    );
+    let block = |cx: &mut VisualTestContext, i: i64| -> Pixels {
+        let selector = match i {
+            2 => msg!(2, "reply"),
+            3 => msg!(3, "reply"),
+            4 => msg!(4, "reply"),
+            5 => msg!(5, "reply"),
+            _ => msg!(6, "reply"),
+        };
+        quote_height(cx, selector)
+    };
+    let (five_lines, three_lines, one_line, whole, padded) = (
+        block(cx, 2),
+        block(cx, 3),
+        block(cx, 4),
+        block(cx, 5),
+        block(cx, 6),
+    );
+    assert_eq!(five_lines, three_lines, "cut at three lines");
+    assert!(three_lines > one_line, "three lines are taller than one");
+    assert_eq!(whole, one_line, "a whole-message reply is one line");
+    assert_eq!(
+        padded, one_line,
+        "padding and blank lines are shown trimmed"
+    );
+    for selector in [
+        msg!(2, "reply-fragment"),
+        msg!(3, "reply-fragment"),
+        msg!(4, "reply-fragment"),
+        msg!(6, "reply-fragment"),
+    ] {
+        assert!(shown(cx, selector), "{selector}");
+    }
+    assert!(!shown(cx, msg!(5, "reply-fragment")));
+}
+
+#[gpui::test]
+fn re_emitted_marks_long_quotes_and_old_whole_quotes_show_by_their_flag(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    cx.simulate_resize(size(px(850.), px(1400.)));
+    let whole_300 = "w".repeat(300);
+    let old_cut = "w".repeat(200);
+    open_with(
+        &h,
+        cx,
+        vec![
+            plain(1, "bold words here"),
+            reply_with(2, "**words**", true),
+            reply_with(3, &"f".repeat(250), true),
+            reply_with(4, &whole_300, false),
+            reply_with(5, &old_cut, false),
+        ],
+    );
+    assert!(shown(cx, msg!(2, "reply-fragment")), "marks shown as text");
+    assert!(shown(cx, msg!(3, "reply-fragment")), "above 200 characters");
+    for selector in [msg!(4, "reply"), msg!(5, "reply")] {
+        assert!(shown(cx, selector), "{selector}");
+    }
+    assert!(
+        !shown(cx, msg!(4, "reply-fragment")) && !shown(cx, msg!(5, "reply-fragment")),
+        "a quote equal to the original and an old 200-cut quote are one line"
+    );
+}
+
+#[gpui::test]
+fn a_pending_fragment_message_shows_the_fragment(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_with(&h, cx, vec![plain(1, "original")]);
+    let mut pending = reply_with(2, "one\ntwo", true);
+    pending.delivery = Delivery::Pending(PayloadId("p-2".into()));
+    h.feed(cx, [ClientEvent::MessageUpserted(pending)]);
+    assert!(shown(cx, msg!(2, "reply-fragment")));
+}
+
+#[gpui::test]
+fn editing_a_reply_sends_only_the_new_text_for_a_fragment_and_a_whole_reply(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = harness(cx);
+    open_with(
+        &h,
+        cx,
+        vec![
+            plain(1, "original"),
+            reply_with(2, "orig", true),
+            reply_with(3, "original", false),
+        ],
+    );
+    for (i, selector) in [(2, msg!(2)), (3, msg!(3))] {
+        right_click(cx, selector);
+        click(cx, "menu-edit");
+        cx.simulate_keystrokes("cmd-a");
+        cx.simulate_input("новый");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(
+            h.commands(),
+            [Command::Edit {
+                chat: chat_g(),
+                timestamp: ts(i),
+                text: "новый".into()
+            }],
+            "the core repeats the quote by the flag of the stored reply"
+        );
+    }
 }
