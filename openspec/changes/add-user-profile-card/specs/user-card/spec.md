@@ -212,7 +212,7 @@ The card SHALL close with its «Закрыть» action and with Escape, SHALL c
 - **THEN** a click behind it reaches nothing, and no second card, profile view or dialog opens over it
 
 ### Requirement: Privacy of the card
-The client SHALL keep a person's card details in memory only, for the card on screen: not in the offline cache, not in any table that outlives the card, and forgotten when the card closes, the session ends or the account is switched. No name, email, id, nickname, position, department or clipboard text SHALL be written to the log at `debug` level or above, only counts and outcomes.
+The client SHALL keep a person's card details in memory only, for the card on screen: not in the offline cache, not in any table that outlives the card, and forgotten when the card closes, the session ends or the account is switched. No name, email, id, nickname, position, department or clipboard text SHALL be written to the log at `debug` level or above by the card, only counts and outcomes.
 
 #### Scenario: Nothing is stored
 - **WHEN** a card has been opened and closed
@@ -221,6 +221,10 @@ The client SHALL keep a person's card details in memory only, for the card on sc
 #### Scenario: Log content
 - **WHEN** a card loads, fails or is copied from with `debug` logging on
 - **THEN** the log lines carry at most a result and a count, never a person's data
+
+#### Scenario: Other subsystems' lines are not covered
+- **GIVEN** a private chat is opened and the read marker is reported or refused
+- **THEN** the read-marker lines name the chat by its id, which contains the partner's id, as they did before the card, and this capability changes nothing about them
 
 #### Scenario: Trace level is not covered
 - **GIVEN** the developer enabled the request layer's `trace` level, which records raw reply bodies of every read
