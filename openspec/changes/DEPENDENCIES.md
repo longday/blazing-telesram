@@ -166,7 +166,7 @@ Proposal merged into `main` from branch `propose/usercard` (2026-11-28, docs onl
 
 | ID | Status | Needs | Files / notes |
 |----|--------|-------|---------------|
-| 0.1 | open: `bt-probe user-keys` (key paths and value kinds only, never a value) | NB 0.2 merged (done, `503f8e3`) and TS 0.5 merged (done, `05887c7`); the file is free, UC 0.1 goes before XP 1.3 | `yandex-proto/src/bin/bt-probe.rs` |
+| 0.1 | **done**, on `main` as `486081a` (`--no-ff` from the integration branch `integ/add-user-profile-card` `35b9a00`; `uc/0.1` `8a0bafd`, 3 commits, based on `main` `fc01cae`; review `ReviewUc01` approved; `git diff 35b9a00 486081a` is empty; 4 files, +763/-15: `bin/bt-probe.rs` `user-keys` (key paths and value kinds only, never a value), yandex-proto `client.rs` (`users_raw`, `whoami_raw`), `xiva.rs` (an overload's details kept out of the debug log), the tick in `tasks.md`). Gate on integ `35b9a00` (Integrator, VM `~/bt/src-IntegrateRev`, `--locked --offline`): fmt OK; build 0 warnings; tests **786 + 327 + 226 + 66 + 7 + 23** (desktop, chat-core, yandex-proto lib 222 -> 226, bt-probe 52 -> 66, `probe_write_guard`, `wire_fixtures`), 0 failed; clippy **9 warnings, the same places** (`xiva.rs` now at line 127); validate 23/23. `uc/0.1` and `bt-uc-0.1` are removed. **`bin/bt-probe.rs` passes to XP 1.3** (XP-A is still blocked by the user, so the file is free for whoever asks next); UC 0.2 (live) can start on a free live slot | NB 0.2 merged (done, `503f8e3`) and TS 0.5 merged (done, `05887c7`) | `yandex-proto/src/bin/bt-probe.rs`, yandex-proto `client.rs`, `xiva.rs` |
 | 0.2 | open, **[live]** reads only: Q1-Q3, Q5-Q9 (shapes of another user's record, `whoami { Guid: other }`, unknown guid) | 0.1, a free live slot | `research-r1.md` (new) |
 | 0.3 | open, **[static]**: Q4 (what the web client calls to open a person's card; any method outside the allowlist?) | none | `research-r2.md` (new) |
 | 0.4 | open: close the research; fix or drop card lines no record carries, decide D2b (status) and D2c (new read method) | 0.2, 0.3 | `design.md`, `tasks.md`, `research.md`, specs, `proposal.md` |
@@ -268,7 +268,7 @@ Proposal merged into `main` from branch `propose/port` (docs only: `openspec/cha
 | 0.8 | open: close the research into `design.md` and `tasks.md` | 0.2 to 0.7 | `design.md`, `tasks.md`, `research.md`, specs |
 | 1.1 | open, XP-A: crate `bt-platform` (private dir/file, `is_owner_only`) | none | `crates/platform/**`, root `Cargo.toml`, `Cargo.lock` |
 | 1.2 | open, XP-A: `session.rs`, `runtime.rs` | 1.1 | `yandex-proto` `session.rs`, `runtime.rs`, `Cargo.toml` |
-| 1.3 | open, XP-A: `bt-probe.rs` two hunks | 1.1; the file free (NB 0.2 and TS 0.5 done; UC 0.1 first) | `bin/bt-probe.rs` |
+| 1.3 | open, XP-A: `bt-probe.rs` two hunks | 1.1; the file is free (NB 0.2, TS 0.5 and UC 0.1 done; XP-A is blocked by the user, so any other owner may take it first) | `bin/bt-probe.rs` |
 | 1.4 | open, XP-A: chat-core `cache.rs`, `client.rs` hunks (production and every Unix-only test), the `PartialMode` choice at `client.rs:773` | 1.1, 1.5; `client.rs` after NB-N 1.2 and TS 2.1 have merged (XP-A yields it, main-session decision 2026-11-28) | `cache.rs`, `client.rs`, `Cargo.toml` |
 | 1.5 | open, XP-A: `windows_safe_name`, `PartialMode::{Private, Ordinary}`, atomic final-name claim (no copy fallback) | 1.1 | chat-core `paths.rs` |
 | 1.6 | open, XP-A: `logging.rs` | 1.1 | `desktop/src/logging.rs`, `crates/desktop/Cargo.toml` (one line) |
