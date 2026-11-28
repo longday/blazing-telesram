@@ -67,7 +67,7 @@ The card of the current user SHALL be the same card (the account's name, avatar 
 - **THEN** the existing profile view opens, not the card
 
 ### Requirement: What the card shows
-From a read of the server the card SHALL show the status text, the position, the department, the email and the nickname, each on its own labelled line, verbatim, and only when the server gave a non-blank value. A person with several employments SHALL show one position and department, the server's current one.
+From a read of the server the card SHALL show the position, the department, the email and the nickname, each on its own labelled line, verbatim, and only when the server gave a non-blank value. A person with several employments SHALL show one position and department, the server's current one.
 
 #### Scenario: Full record
 - **GIVEN** the server's record of the person has a position, a department, an email and a nickname
@@ -77,15 +77,6 @@ From a read of the server the card SHALL show the status text, the position, the
 #### Scenario: Fields the server did not send
 - **WHEN** the record has no department, no nickname or a blank value for either
 - **THEN** the card shows no line, no label and no placeholder for it
-
-#### Scenario: Status text
-- **GIVEN** the server's status information for the person carries a non-blank text
-- **WHEN** the card has loaded
-- **THEN** the card shows that text verbatim under the name, without reading it as availability
-
-#### Scenario: No status information
-- **WHEN** the server sends an empty status or none for the person
-- **THEN** the card shows no status line
 
 ### Requirement: Name and avatar
 The card SHALL show the person's avatar (or initials) and name at once, from what the opening place already knew, replace them by the name and avatar the server reports once they arrive, and show «Без имени» when neither has a name.
@@ -112,7 +103,7 @@ When the server marks the person's account as deleted, the card SHALL say «Ак
 #### Scenario: Deleted account
 - **GIVEN** the record of the person is marked as a deleted account
 - **WHEN** the card has loaded
-- **THEN** the card shows the name and avatar, the line «Аккаунт удалён», and no position, department, email, nickname or status
+- **THEN** the card shows the name and avatar, the line «Аккаунт удалён», and no position, department, email or nickname
 
 ### Requirement: Card states
 The card SHALL open at once, show a loading state for the details while they are requested, and when they cannot be read show a retry action with the offline notice, the server's or network's reason, or a not-found notice. The name and avatar the opening place knew SHALL stay visible in every state.
@@ -221,7 +212,7 @@ The card SHALL close with its «Закрыть» action and with Escape, SHALL c
 - **THEN** a click behind it reaches nothing, and no second card, profile view or dialog opens over it
 
 ### Requirement: Privacy of the card
-The client SHALL keep a person's card details in memory only, for the card on screen: not in the offline cache, not in any table that outlives the card, and forgotten when the card closes, the session ends or the account is switched. No name, email, id, status text, position, department or clipboard text SHALL be written to the log at `debug` level or above, only counts and outcomes.
+The client SHALL keep a person's card details in memory only, for the card on screen: not in the offline cache, not in any table that outlives the card, and forgotten when the card closes, the session ends or the account is switched. No name, email, id, nickname, position, department or clipboard text SHALL be written to the log at `debug` level or above, only counts and outcomes.
 
 #### Scenario: Nothing is stored
 - **WHEN** a card has been opened and closed
@@ -234,7 +225,7 @@ The client SHALL keep a person's card details in memory only, for the card on sc
 #### Scenario: Trace level is not covered
 - **GIVEN** the developer enabled the request layer's `trace` level, which records raw reply bodies of every read
 - **WHEN** a card loads
-- **THEN** the card's replies are logged there as for any other read, and this capability changes nothing about that level
+- **THEN** the card's reply is logged there as for any other read, and this capability changes nothing about that level
 
 ### Requirement: Viewing changes nothing
 Opening a card SHALL send only read requests from the client's closed read set; it SHALL NOT change server state, send a presence or heartbeat message, or send any write.
