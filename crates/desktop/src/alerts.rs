@@ -3,7 +3,7 @@
 //!
 //! `Alerts` owns no UI. It reads the unread total of the store (`ChatStore::badge_count`: the unread
 //! counters of the chats that are not muted, as the list shows them) and hands the label to the
-//! `DockBadge` that the registered `AlertsFactory` makes; and it turns the store's
+//! `DockBadge` that the registered `AlertsFactory` makes, when its platform has one; and it turns the store's
 //! `StoreEvent::Incoming` (the window state comes with the call, `Alerts::incoming`) into at most one
 //! notification through the factory's `Notifier`, by the pure rules of `decide`. The only
 //! implementations that touch a platform API are `dock.rs` and `notifier.rs`; tests use the scripted
@@ -66,11 +66,12 @@ pub trait Notifier {
     fn clicks(&self) -> async_channel::Receiver<ChatId>;
 }
 
-/// What the platform gives the app to alert the user with. `notifier` is `None` when this process
-/// cannot show notifications (not running from an application bundle); the badge never depends
-/// on it.
+/// What the platform gives the app to alert the user with. Each part is optional and independent:
+/// `badge` is `None` where the platform has no icon badge to drive, `notifier` when this process
+/// cannot show notifications (not running from an application bundle, no notification service).
+/// `Alerts` serves the parts that are present; the badge never depends on the notifier.
 pub struct Platform {
-    pub badge: Box<dyn DockBadge>,
+    pub badge: Option<Box<dyn DockBadge>>,
     pub notifier: Option<Box<dyn Notifier>>,
 }
 
@@ -278,14 +279,15 @@ impl Alerts {
         self.platform.as_mut()?.notifier.as_mut()
     }
 
-    /// Hands the platform the label of the store's total, only when it differs from the last one.
+    /// Hands the badge the label of the store's total, only when it differs from the last one.
+    /// A platform without a badge never reads the total.
     fn sync_badge(&mut self, cx: &Context<Self>) {
-        let Some(platform) = self.platform.as_mut() else {
+        let Some(badge) = self.platform.as_mut().and_then(|p| p.badge.as_mut()) else {
             return;
         };
         let label = badge_label(self.store.read(cx).badge_count());
         if label != self.label {
-            platform.badge.set(label.as_deref());
+            badge.set(label.as_deref());
             self.label = label;
         }
     }
@@ -405,7 +407,9 @@ impl Drop for Alerts {
     /// The badge and the notifications never outlive the window that owns this entity.
     fn drop(&mut self) {
         if let Some(platform) = self.platform.as_mut() {
-            platform.badge.set(None);
+            if let Some(badge) = platform.badge.as_mut() {
+                badge.set(None);
+            }
             if let Some(notifier) = platform.notifier.as_mut() {
                 notifier.withdraw_all();
             }
@@ -436,6 +440,8 @@ pub(crate) mod fake {
         created: usize,
         /// Whether the factory makes a notifier.
         with_notifier: bool,
+        /// Whether the factory makes a badge.
+        with_badge: bool,
         permission: Permission,
         clicks: Option<async_channel::Sender<ChatId>>,
     }
@@ -447,6 +453,7 @@ pub(crate) mod fake {
                 notifier_calls: Vec::new(),
                 created: 0,
                 with_notifier: false,
+                with_badge: true,
                 permission: Permission::Granted,
                 clicks: None,
             }
@@ -472,13 +479,20 @@ pub(crate) mod fake {
 
     /// Registers the fakes as the app's alerts factory: a badge and a notifier.
     pub fn install(cx: &mut App) {
-        script(|s| s.with_notifier = true);
-        set_factory(cx);
+        install_parts(cx, true, true);
     }
 
     /// Registers the fakes with no notifier: a process that cannot show notifications.
     pub fn install_without_notifier(cx: &mut App) {
-        script(|s| s.with_notifier = false);
+        install_parts(cx, true, false);
+    }
+
+    /// Registers the fakes with the given parts of the platform made.
+    pub fn install_parts(cx: &mut App, badge: bool, notifier: bool) {
+        script(|s| {
+            s.with_badge = badge;
+            s.with_notifier = notifier;
+        });
         set_factory(cx);
     }
 
@@ -493,7 +507,7 @@ pub(crate) mod fake {
                 })
             });
             Platform {
-                badge: Box::new(Badge),
+                badge: script(|s| s.with_badge).then(|| Box::new(Badge) as Box<dyn DockBadge>),
                 notifier,
             }
         }));
@@ -859,6 +873,18 @@ mod tests {
             Self::build(cx, fake::reset())
         }
 
+        /// A rig whose factory makes the given parts of the platform.
+        fn with_parts(cx: &mut TestAppContext, badge: bool, notifier: bool) -> Self {
+            let fake = fake::reset();
+            cx.update(|cx| fake::install_parts(cx, badge, notifier));
+            Self::build(cx, fake)
+        }
+
+        /// The label `Alerts` last handed to the badge.
+        fn label(&self, cx: &mut TestAppContext) -> Option<String> {
+            self.alerts.read_with(cx, |alerts, _| alerts.label.clone())
+        }
+
         fn build(cx: &mut TestAppContext, fake: Fake) -> Self {
             let (client, event_rx) = async_channel::unbounded();
             let (command_tx, _commands) = async_channel::unbounded();
@@ -1035,6 +1061,67 @@ mod tests {
         drop(alerts);
         cx.update(|_| {});
         assert_eq!(fake.take_calls(), []);
+    }
+
+    #[gpui::test]
+    fn no_badge_means_no_label_and_notifications_still_show(cx: &mut TestAppContext) {
+        let rig = Rig::with_parts(cx, false, true);
+        assert_eq!(rig.fake.created(), 1);
+        rig.fake.take_notifier_calls();
+        rig.list(cx, vec![row("a", 3, false)]);
+        rig.incoming(cx, "a", preview(None, "привет", 1), false, None);
+        assert_eq!(
+            shown(&rig)
+                .iter()
+                .map(|n| n.body.as_str())
+                .collect::<Vec<_>>(),
+            ["привет"],
+            "the notification does not need the badge"
+        );
+        rig.apply(cx, ClientEvent::ChatUpdated(row("a", 9, false)));
+        // The unread total was never turned into a label, and nothing reached a badge.
+        assert_eq!(rig.label(cx), None);
+        assert_eq!(rig.fake.take_calls(), []);
+
+        rig.apply(cx, ClientEvent::SignedOut);
+        assert_eq!(rig.fake.take_notifier_calls(), [NotifierCall::WithdrawAll]);
+        let Rig { alerts, fake, .. } = rig;
+        drop(alerts);
+        cx.update(|_| {});
+        assert_eq!(fake.take_calls(), [], "dropping sets no label either");
+        assert_eq!(fake.take_notifier_calls(), [NotifierCall::WithdrawAll]);
+    }
+
+    #[gpui::test]
+    fn no_notifier_still_moves_the_badge(cx: &mut TestAppContext) {
+        let rig = Rig::with_parts(cx, true, false);
+        rig.list(cx, vec![row("a", 3, false)]);
+        rig.incoming(cx, "a", preview(None, "x", 1), false, None);
+        rig.apply(cx, ClientEvent::ChatUpdated(row("a", 5, false)));
+        assert_eq!(rig.fake.take_calls(), [some("3"), some("5")]);
+        assert_eq!(rig.fake.take_notifier_calls(), []);
+        let Rig { alerts, fake, .. } = rig;
+        drop(alerts);
+        cx.update(|_| {});
+        assert_eq!(fake.take_calls(), [None]);
+    }
+
+    #[gpui::test]
+    fn a_platform_with_neither_part_is_inert(cx: &mut TestAppContext) {
+        let rig = Rig::with_parts(cx, false, false);
+        assert_eq!(rig.fake.created(), 1, "the factory still made a platform");
+        rig.list(cx, vec![row("a", 7, false)]);
+        rig.incoming(cx, "a", preview(None, "x", 1), false, None);
+        rig.apply(cx, ClientEvent::SignedOut);
+        assert_eq!(rig.label(cx), None);
+        assert_eq!(rig.fake.take_calls(), []);
+        assert_eq!(rig.fake.take_notifier_calls(), []);
+
+        let Rig { alerts, fake, .. } = rig;
+        drop(alerts);
+        cx.update(|_| {});
+        assert_eq!(fake.take_calls(), []);
+        assert_eq!(fake.take_notifier_calls(), []);
     }
 
     // -- the entity: notifications ------------------------------------------------------------
