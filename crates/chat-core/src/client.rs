@@ -1921,6 +1921,7 @@ impl<B: Backend> Engine<B> {
                 author: target.author.clone(),
                 text: target.text.clone(),
                 timestamp: Some(target.timestamp),
+                partial: target.partial,
             }),
             forwarded_from: None,
             delivery,
@@ -2127,6 +2128,7 @@ impl<B: Backend> Engine<B> {
                         timestamp: original,
                         author: quote.author,
                         text: quote.text,
+                        partial: quote.partial,
                     })),
                     None => Err(()),
                 },
@@ -4325,6 +4327,7 @@ mod tests {
             author: Some("x".into()),
             text: "old".into(),
             timestamp: Some(3),
+            partial: false,
         });
         h.fake.push(LiveEvent::MessageUpserted(quoted.clone()));
         h.upserted("quoted copy");
@@ -4333,6 +4336,7 @@ mod tests {
             author: Some("x".into()),
             text: "new".into(),
             timestamp: Some(4),
+            partial: false,
         });
         h.fake.push(LiveEvent::MessageUpserted(requoted));
         let shown = h.upserted("requoted with flag");
@@ -5054,6 +5058,7 @@ mod tests {
             timestamp: 7,
             author: Some("Ann".into()),
             text: "question".into(),
+            partial: false,
         };
         h.client.send(Command::Send {
             chat: id("a"),
@@ -5066,7 +5071,43 @@ mod tests {
             Some(ReplyQuote {
                 author: Some("Ann".into()),
                 text: "question".into(),
-                timestamp: Some(7)
+                timestamp: Some(7),
+                partial: false,
+            })
+        );
+        h.wait_for("the send request", |s| !s.calls.is_empty());
+        let Call::Send { reply, .. } = h.fake.calls().remove(0) else {
+            panic!("not a send")
+        };
+        assert_eq!(reply, Some(target));
+    }
+
+    /// D9: a fragment target (`partial`) is quoted in the pending message with the flag and
+    /// reaches the backend unchanged, the fragment text uncut.
+    #[test]
+    fn a_fragment_target_keeps_partial_in_the_pending_message_and_the_backend() {
+        let h = start(|s, _| s.chats = vec![chat("a", Some(5), None)], 50);
+        h.online();
+        let fragment = "x".repeat(300);
+        let target = ReplyTarget {
+            timestamp: 7,
+            author: Some("Ann".into()),
+            text: fragment.clone(),
+            partial: true,
+        };
+        h.client.send(Command::Send {
+            chat: id("a"),
+            text: "answer".into(),
+            reply_to: Some(target.clone()),
+        });
+        let pending = h.upserted("pending fragment reply");
+        assert_eq!(
+            pending.reply_to,
+            Some(ReplyQuote {
+                author: Some("Ann".into()),
+                text: fragment,
+                timestamp: Some(7),
+                partial: true,
             })
         );
         h.wait_for("the send request", |s| !s.calls.is_empty());
@@ -5294,6 +5335,7 @@ mod tests {
             timestamp: 3,
             author: Some("Ann".into()),
             text: "quoted".into(),
+            partial: true,
         };
         h.client.send(Command::Send {
             chat: id("a"),
@@ -5856,6 +5898,7 @@ mod tests {
             author: Some("Ann".into()),
             text: "quoted".into(),
             timestamp,
+            partial: false,
         }
     }
 
@@ -5874,6 +5917,7 @@ mod tests {
             timestamp: 2,
             author: Some("Ann".into()),
             text: "quoted".into(),
+            partial: false,
         };
         assert_eq!(
             h.fake.calls(),
@@ -5884,6 +5928,41 @@ mod tests {
             cached.reply_to,
             Some(quote(Some(2))),
             "the quote survives the local edit"
+        );
+    }
+
+    /// D9: the edit target of a fragment reply carries the quote's `partial`; of a whole-message
+    /// reply it does not.
+    #[test]
+    fn the_edit_target_of_a_fragment_reply_is_partial() {
+        let h = start_with_own_message(|m| {
+            m.reply_to = Some(ReplyQuote {
+                partial: true,
+                ..quote(Some(2))
+            });
+        });
+        h.online();
+        h.history("catch-up");
+        h.client.send(Command::Edit {
+            chat: id("a"),
+            timestamp: 3,
+            text: "new".into(),
+        });
+        h.upserted("edited message");
+        let target = ReplyTarget {
+            timestamp: 2,
+            author: Some("Ann".into()),
+            text: "quoted".into(),
+            partial: true,
+        };
+        assert_eq!(
+            h.fake.calls(),
+            [Call::Edit(id("a"), 3, "new".into(), Some(target), false)]
+        );
+        let cached = h.cache().message(&id("a"), 3).unwrap().unwrap();
+        assert!(
+            cached.reply_to.unwrap().partial,
+            "the flag survives the local edit"
         );
     }
 
@@ -5926,6 +6005,7 @@ mod tests {
             timestamp: 2,
             author: Some("Ann".into()),
             text: "quoted".into(),
+            partial: false,
         };
         assert_eq!(
             h.fake.calls(),
@@ -7209,6 +7289,7 @@ mod tests {
             timestamp: 4,
             author: Some("Ann".into()),
             text: "hi".into(),
+            partial: true,
         };
         let stored = vec![
             Draft {
@@ -7262,6 +7343,7 @@ mod tests {
             timestamp: 4,
             author: None,
             text: "q".into(),
+            partial: false,
         };
         save("", Some(target.clone()));
         let drafts = wait_drafts(&h, "the reply-only draft", |d| d.len() == 1);
