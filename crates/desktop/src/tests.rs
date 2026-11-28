@@ -14556,7 +14556,7 @@ fn the_avatar_and_the_name_of_a_message_open_the_authors_card(cx: &mut TestAppCo
 }
 
 #[gpui::test]
-fn a_primary_click_on_the_avatar_or_the_name_enters_the_mode_once_and_opens_no_card(
+fn a_primary_click_on_the_avatar_or_the_name_enters_the_mode_with_the_message_and_opens_no_card(
     cx: &mut TestAppContext,
 ) {
     let (h, cx) = harness(cx);
@@ -14572,11 +14572,9 @@ fn a_primary_click_on_the_avatar_or_the_name_enters_the_mode_once_and_opens_no_c
     assert!(!in_mode(&h, cx));
 
     primary_click(cx, msg!(1, "author"));
-    assert_eq!(
-        marked(&h, cx),
-        Some(vec![1]),
-        "the bubble's own entry did not run a second time"
-    );
+    // `enter` ignores a message that is already marked, so a second entry from the bubble would be
+    // invisible here: that the press stops at the name is by the code, not asserted by this test.
+    assert_eq!(marked(&h, cx), Some(vec![1]));
     assert!(!card_is_open(&h, cx));
     assert!(h.commands().is_empty());
 }
