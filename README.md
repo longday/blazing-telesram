@@ -80,7 +80,9 @@ bt-probe create-chat <title> <guid>... --confirm-create  # sends the one request
 
 `create-chat` creates a group chat through the CSRF-guarded `create_chat` call with the payload the web client's own wizard sends (description empty, not a channel, `is_public: true`, your own guid not listed); that payload was read from the web client's code and has not been confirmed against the server yet. Same rules as `create-private`: once, never retried, no request without `--confirm-create`, the same exit codes; the title must be non-blank and at most 250 characters and at least one distinct guid is required. Participants the server could not add are printed by code; the group exists anyway.
 
-Every `bt-probe` command that writes (`send-self`, `edit-self`, `delete-self`, `react-self`, `typing-self`, `seen`, `typing`, `create-private`, `create-chat`) obeys `BT_WRITE_ONLY_CHAT` like the app: set, it limits writes to the chat it names; a write to another chat, a set but empty value and any creation (a new chat is never the named one) are refused on stderr with exit code 2 before the probe connects or sends anything.
+Every `bt-probe` command that writes (`send-self`, `edit-self`, `delete-self`, `react-self`, `typing-self`, `seen`, `delete`, `typing`, `create-private`, `create-chat`) obeys `BT_WRITE_ONLY_CHAT` like the app: set, it limits writes to the chat it names; a write to another chat, a set but empty value and any creation (a new chat is never the named one) are refused on stderr with exit code 2 before the probe connects or sends anything.
+
+`seen <chat> <micros> --seq <n>` reports the message with that timestamp and its own sequence number (both from one `history` row) as read; without `--seq` it prints the usage and exits 2, because a timestamp-only marker moves nothing on the server. `delete <chat> <micros>` removes one message (it cleans up disposable test messages). `chat-counters <chat>` is a read: it prints `unread`, the numeric and boolean keys of the chat's list entry and of its `ChatInfo` / `PrivateChatInfo` object, and the 14 newest history rows as `msg<TAB>timestamp<TAB>seq<TAB>kind`; no title, id or text.
 
 ## Diagnostics
 
