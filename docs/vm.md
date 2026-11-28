@@ -52,6 +52,29 @@ tart exec bt-vm sh -c "$VM BT_RUNTIME_DIR=\$HOME/bt/.runtime ./target/release/bt
 
 Remove `~/bt/src-$N` when the task is done.
 
+### Windows cross-check (compile only)
+
+`bt-vm` checks code for `x86_64-pc-windows-msvc` through `cargo-xwin`; this proves compilation, not behaviour (details and limits: `openspec/changes/add-cross-platform-support/research.md`, Results W1 to W7). Installed once, 2026-11-28 (do not repeat; agents never reinstall it):
+
+```bash
+rustup target add --toolchain 1.100.0 x86_64-pc-windows-msvc
+brew install llvm lld                                  # keg-only: clang-cl, llvm-rc, llvm-lib, lld-link are not on PATH by default
+cd ~ && cargo +1.100.0 install cargo-xwin --locked     # 0.24.2; `+1.100.0` because ~ has no rust-toolchain.toml
+```
+
+The first `cargo xwin` run downloads the MSVC CRT and Windows SDK into `~/Library/Caches/cargo-xwin` (about 1.1 GB, no prompt). Use it with the keg-only tools on `PATH`:
+
+```bash
+VMX="export PATH=/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:/opt/homebrew/bin:\$HOME/.cargo/bin:\$PATH; cd ~/bt/src-$N; "
+tart exec bt-vm sh -c "$VMX cargo xwin check --workspace --all-targets --locked --keep-going --target x86_64-pc-windows-msvc"
+```
+
+- Dev profile only: `--release` fails inside `gpui` on a Mac host (its build script picks the Windows code by the host OS).
+- `--keep-going` lists the errors of every crate; without it cargo stops at the first failing one.
+- Check does not find link-time errors (an undefined `localtime_r` is only reported by `cargo xwin build`).
+- Windows-only crates were fetched with network; an `--offline` run was not tried.
+- Disk: the VM disk is small (46 GB; LLVM 1.9 GB, xwin cache 1.1 GB, the `target` of one workspace for this target 2 GB). Remove `~/bt/src-$N` when done.
+
 ## 4. Running the app and screenshots
 
 Writes are limited to the self chat through `BT_WRITE_ONLY_CHAT`. `<self chat id>` is the account's self-chat id (not committed; ask the main session or look in the VM's `~/bt/.runtime`).
