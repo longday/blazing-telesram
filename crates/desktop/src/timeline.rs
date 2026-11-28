@@ -6,7 +6,7 @@ use crate::format::{
     fit_thumbnail, human_size,
 };
 use crate::player::{PlayFailure, Player, VoiceKey, VoicePhase, VoiceView, failure_label};
-use crate::selection::{Pos, clamp_lines, eligible, fragment_quote};
+use crate::selection::{Pos, eligible, fragment_quote, quote_lines};
 use crate::store::{ChatStore, DownloadState};
 use crate::text_lines::{caret_for, glyph_for, highlight_rects, paragraphs_of};
 use crate::theme::*;
@@ -449,6 +449,27 @@ fn reaction_chips(ctx: &RowContext, m: &Message) -> Option<Div> {
     )
 }
 
+/// A quoted fragment as at most `max` lines (D10), line breaks kept. One line may wrap, cut at `max` lines
+/// with an ellipsis. Several lines are one ellipsised line each: gpui measures the ellipsis budget of a
+/// text over all its lines together, so the line breaks could not stay if `line_clamp` held them.
+pub(crate) fn fragment_lines(text: &str, max: usize) -> Div {
+    let mut lines = quote_lines(text, max);
+    if lines.len() == 1 {
+        return div()
+            .line_clamp(max)
+            .text_ellipsis()
+            .child(lines.swap_remove(0));
+    }
+    div()
+        .flex()
+        .flex_col()
+        .children(lines.into_iter().map(|line| {
+            // An empty line would have no height.
+            let line = if line.is_empty() { " ".into() } else { line };
+            div().truncate().child(line)
+        }))
+}
+
 /// The quote block of a reply (D10): a whole-message reply shows one truncated line; a fragment shows the
 /// trimmed quote text, line breaks kept, up to three lines.
 fn reply_quote(ts: i64, quote: &ReplyQuote) -> Div {
@@ -473,11 +494,10 @@ fn reply_quote(ts: i64, quote: &ReplyQuote) -> Div {
         })
         .child(if quote.partial {
             let trimmed = fragment_quote(&quote.text).unwrap_or_else(|| quote.text.clone());
-            let (shown, wraps) = clamp_lines(&trimmed, 3);
-            text.debug_selector(move || format!("msg-{ts}-reply-fragment"))
-                .line_clamp(wraps)
-                .text_ellipsis()
-                .child(shown.into_owned())
+            fragment_lines(&trimmed, 3)
+                .text_size(px(13.))
+                .text_color(rgb(MUTED))
+                .debug_selector(move || format!("msg-{ts}-reply-fragment"))
         } else {
             text.truncate().child(quote.text.clone())
         })

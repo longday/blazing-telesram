@@ -4,10 +4,10 @@ use super::{AccountMenu, Desktop, OpenTimeline, SIDEBAR_WIDTH, overlay};
 use crate::format::{messages_count, one_line};
 use crate::input::{InputEvent, TextInput};
 use crate::selection::{
-    LEGACY_QUOTE_CHARS, clamp_lines, copy_text, eligible, fragment_quote, is_whole,
-    selectable_text, text_of,
+    LEGACY_QUOTE_CHARS, copy_text, eligible, fragment_quote, is_whole, selectable_text, text_of,
 };
 use crate::theme::*;
+use crate::timeline::fragment_lines;
 use crate::widgets::{Icon, button, icon};
 use bt_chat_core::model::{ChatId, Delivery, Draft, Message, MessageBody, MessageTs, ReplyTarget};
 use bt_chat_core::reactions::{KNOWN, ReactionCode};
@@ -977,14 +977,10 @@ impl Desktop {
                     )
                     .child(if fragment {
                         // A fragment shows up to two lines, line breaks kept (D10).
-                        let (shown, wraps) = clamp_lines(text, 2);
-                        div()
+                        fragment_lines(text, 2)
                             .debug_selector(|| "reply-bar-quote".into())
-                            .line_clamp(wraps)
-                            .text_ellipsis()
                             .text_size(px(12.))
                             .text_color(rgb(MUTED))
-                            .child(shown.into_owned())
                     } else {
                         div()
                             .truncate()

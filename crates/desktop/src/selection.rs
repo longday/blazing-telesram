@@ -72,19 +72,17 @@ pub fn fragment_quote(selected: &str) -> Option<String> {
     (!quote.is_empty()).then(|| quote.into_owned())
 }
 
-/// A fragment as the quote block and the bar show it (D10): at most `max` (>= 1) lines separated by `\n`,
-/// with `…` after the last when more follow, and the number of wrapped lines `line_clamp` may allow
-/// (gpui's clamp counts wraps only and leaves hard line breaks alone).
-pub fn clamp_lines(text: &str, max: usize) -> (Cow<'_, str>, usize) {
-    let breaks = text.matches('\n').count();
-    if breaks < max {
-        return (Cow::Borrowed(text), max - breaks);
+/// The lines of a fragment as the quote block and the bar show them (D10): at most `max` of the text's
+/// `\n`-separated lines, with `…` after the last when more follow.
+pub fn quote_lines(text: &str, max: usize) -> Vec<String> {
+    let mut lines: Vec<String> = text.split('\n').take(max + 1).map(str::to_owned).collect();
+    if lines.len() > max {
+        lines.truncate(max);
+        if let Some(last) = lines.last_mut() {
+            last.push('…');
+        }
     }
-    let end = text
-        .match_indices('\n')
-        .nth(max - 1)
-        .map_or(text.len(), |(at, _)| at);
-    (Cow::Owned(format!("{}…", &text[..end])), 1)
+    lines
 }
 
 /// The position of the message with timestamp `ts` in `messages` (sorted by timestamp).
@@ -1358,17 +1356,13 @@ mod tests {
     }
 
     #[test]
-    fn clamp_lines_cuts_hard_line_breaks_and_leaves_the_wraps_the_rest() {
-        assert_eq!(clamp_lines("one", 3), ("one".into(), 3));
-        assert_eq!(clamp_lines("a\nb\nc", 3), ("a\nb\nc".into(), 1));
-        assert_eq!(clamp_lines("a\nb", 3), ("a\nb".into(), 2));
-        assert_eq!(clamp_lines("a\nb\nc\nd\ne", 3), ("a\nb\nc…".into(), 1));
-        assert_eq!(clamp_lines("a\nb\nc", 2), ("a\nb…".into(), 1));
-        assert_eq!(
-            clamp_lines("a\n\n\nb", 2),
-            ("a\n…".into(), 1),
-            "blank lines count"
-        );
+    fn quote_lines_keeps_at_most_max_lines_and_marks_a_cut() {
+        assert_eq!(quote_lines("one", 3), ["one"]);
+        assert_eq!(quote_lines("a\nb\nc", 3), ["a", "b", "c"]);
+        assert_eq!(quote_lines("a\nb\nc\nd\ne", 3), ["a", "b", "c…"]);
+        assert_eq!(quote_lines("a\nb\nc", 2), ["a", "b…"]);
+        assert_eq!(quote_lines("a\n\n\nb", 2), ["a", "…"], "blank lines count");
+        assert_eq!(quote_lines("a\n\nb", 3), ["a", "", "b"]);
     }
 
     #[test]

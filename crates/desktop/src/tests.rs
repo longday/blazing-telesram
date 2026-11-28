@@ -13772,3 +13772,49 @@ fn editing_a_reply_sends_only_the_new_text_for_a_fragment_and_a_whole_reply(
         );
     }
 }
+
+#[gpui::test]
+fn long_lines_of_a_fragment_keep_their_line_breaks_in_the_block_and_the_bar(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = harness(cx);
+    cx.simulate_resize(size(px(850.), px(1400.)));
+    let line = |c: &str| c.repeat(20);
+    let three_long = format!("{}\n{}\n{}", line("a"), line("b"), line("c"));
+    let five_long = format!("{three_long}\n{}\n{}", line("d"), line("e"));
+    let wrapping = "слово ".repeat(80);
+    open_with(
+        &h,
+        cx,
+        vec![
+            plain(1, "original"),
+            reply_with(2, &three_long, true),
+            reply_with(3, "a\nb\nc", true),
+            reply_with(4, &five_long, true),
+            reply_with(5, &wrapping, true),
+        ],
+    );
+    let (long, short, cut, wrapped) = (
+        quote_height(cx, msg!(2, "reply-fragment")),
+        quote_height(cx, msg!(3, "reply-fragment")),
+        quote_height(cx, msg!(4, "reply-fragment")),
+        quote_height(cx, msg!(5, "reply-fragment")),
+    );
+    assert_eq!(long, short, "three lines that each fit are all shown");
+    assert_eq!(cut, short, "more lines are cut at three");
+    assert_eq!(wrapped, short, "one long line wraps and is cut at three");
+
+    // The bar: two lines of 60 characters are as tall as two short ones.
+    let bar_height = |h: &Harness, cx: &mut VisualTestContext, quote: &str| {
+        h.feed(cx, [refused("ответ", Some(fragment_target(1, quote)))]);
+        let height = quote_height(cx, "reply-bar-quote");
+        cx.simulate_keystrokes("escape");
+        height
+    };
+    let two_long = format!("{}\n{}", "a".repeat(60), "b".repeat(60));
+    let long_bar = bar_height(&h, cx, &two_long);
+    let short_bar = bar_height(&h, cx, "a\nb");
+    let cut_bar = bar_height(&h, cx, "a\nb\nc\nd");
+    assert_eq!(long_bar, short_bar);
+    assert_eq!(cut_bar, short_bar, "more lines are cut at two");
+}
