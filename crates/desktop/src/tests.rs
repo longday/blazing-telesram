@@ -14793,7 +14793,7 @@ fn a_refreshed_copy_arriving_behind_the_log_is_reported_when_it_closes(cx: &mut 
     h.feed(cx, [history("g", vec![without_seq(text("g", 1))], true)]);
     assert!(h.commands().is_empty());
 
-    cx.simulate_keystrokes("cmd-shift-l");
+    cx.simulate_keystrokes("secondary-shift-l");
     h.feed(cx, [ClientEvent::MessageUpserted(text("g", 1))]);
     assert!(h.commands().is_empty(), "the log covers the chat");
 
