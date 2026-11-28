@@ -19,4 +19,9 @@ rustup toolchain install --no-self-update
 export BT_RUNTIME_DIR="$PWD/.runtime"
 mkdir -p -m 700 "$BT_RUNTIME_DIR"
 
-exec cargo run --locked --release -p blazing-telesram "$@"
+# Notifications need an application bundle: build, wrap the binary (scripts/bundle.sh signs it
+# ad-hoc) and start the executable inside it directly. A plain `cargo run` still works and shows
+# the Dock badge only.
+cargo build --locked --release -p blazing-telesram
+exe="$(scripts/bundle.sh)"
+exec "$exe" "$@"
