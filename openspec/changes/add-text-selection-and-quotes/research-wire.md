@@ -105,12 +105,12 @@ Every reply came back as `ForwardedMessageStyles=[{Quote}]` (one entry, one key)
 - The quote is rendered as **markdown** (`**bold**` is shown bold; a quote of `**bold words here**` is shown as bold text without the marks). Newlines and blank lines are kept; padding spaces and a leading newline are shown; the 5000-character quote is shown whole.
 - **A quote of 7 lines or fewer is shown whole; 8 or more lines are cut after 7 lines and end with `...`** (checked with 8 and 10 lines; 7 is whole).
 - The empty quote (key dropped by the server) is a plain one-line reply preview with an ellipsis.
-- **Link to the original** (a click on the quote block): the web client scrolls to the original and highlights the quote in green; the highlight stays for more than 2 s. Measured with the original in view and out of view:
+- **Link to the original** (a click on the quote block): the web client highlights the quote in green in the original (stays more than 2 s). The single-word quote was measured with the original off-screen (the click scrolled to it and highlighted) and in view (highlighted); every other form only with the original in view:
   - single-word exact substring (`kilo`): **highlighted** (first occurrence only, where it occurs once in the line);
   - three-line exact substring: **not highlighted**; 250-character exact substring (multi-line): **not highlighted**;
   - exact substring with padding (`"   kilo   "`): **not highlighted**;
   - non-substring: **not highlighted**; bold-marked `**bold words here**` (a string that is not in the rendered text): **not highlighted**.
-  - So the highlight works only for a quote without newline, padding or marks; in all cases the click scrolls or stays on the original. [INFERENCE: the web client searches the rendered text for the quote; a quote with `\n`, outer spaces or markup marks does not match. Only the single-line case and the highlight were observed; the scroll itself without highlight was not told apart from "already in view".]
+  - So the **highlight** appears only for a quote without newline, padding or marks. **The jump itself is verified only for the single-word case** (original off-screen, the click scrolled to it); for the other forms the original was already in view, so "no highlight" says nothing about the jump [unverified]. [INFERENCE: the web client searches the rendered text for the quote; a quote with `\n`, outer spaces or markup marks does not match.]
 
 ## 0.4 — what the web client sends for selections (D9)
 
@@ -146,7 +146,7 @@ Findings:
 ## Outcome for D9 and 0.7
 
 - **Server:** stores any `Quote` verbatim; the only thing it changes is dropping an empty one. It cannot be relied on to validate or to tell a fragment from a whole quote.
-- **Web client (the reader on the other side):** shows any `Quote` as a markdown fragment block with a 7-line cap; links and highlights only for single-line quotes without marks or padding.
+- **Web client (the reader on the other side):** shows any `Quote` as a markdown fragment block with a 7-line cap; **highlights** the quote in the original only for a single-line quote without marks or padding. **Whether the click jumps to the original for the other forms is unverified**: those checks were made with the original already in view (the original was deleted before this was noticed), only the single-word case was seen to scroll to an off-screen original.
 - **For the app's whole-message reply** (0.7's decision): a `Quote` equal to the original (or its 200-cut) is displayed as a **fragment block** in the web client (confirmed live), and the 200-cut is shown cut with its partial `**`. If the app wants the web client to show a plain reply preview, it must **omit `Quote`** (as the web client does for a plain reply); `Type=3` accompanies any `Quote`, `Type=1` its absence.
 - **For the reader in the app** (is_fragment / original lookup): a quote can be a non-substring of the original (marks re-emitted), can contain `\n`, can equal the original exactly, can be a 200-cut, and can occur more than once; none of that needs a validity check on the server side.
 - The live session is closed: 0.6 and 0.4 ran in one session and the live slot is released with this commit.
