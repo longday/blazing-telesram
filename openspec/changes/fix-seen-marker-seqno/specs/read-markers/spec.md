@@ -3,7 +3,7 @@
 ## ADDED Requirements
 
 ### Requirement: The read report names the message by timestamp and sequence number
-When the client reports a message as read, the report SHALL carry the message's own timestamp and its own sequence number as the server numbered them. The client SHALL NOT send a read report for a message whose sequence number it does not know; the report goes out once a copy of that message with its sequence number is known, and the rule "at most once per newer message" of "Mark what the user saw" is unchanged.
+When the client reports a message as read, the report SHALL carry the message's own timestamp and its own sequence number as the server numbered them. The client SHALL NOT send a read report for a message whose sequence number it does not know. When a copy of that message with its sequence number becomes known later, the report is decided at that moment under the same conditions as any other (the window focused, no dialog or log view over the chat, that chat open, the message visible in the timeline), and nothing is stored in the meantime; the rule "at most once per newer message" of "Mark what the user saw" is unchanged.
 
 #### Scenario: The report carries both numbers
 - **GIVEN** an unread chat whose newest message has timestamp T and sequence number S
@@ -13,7 +13,12 @@ When the client reports a message as read, the report SHALL carry the message's 
 #### Scenario: A cached message without a sequence number
 - **GIVEN** a chat cached before sequence numbers were kept, so its newest cached message has none
 - **WHEN** the user opens it in the focused window
-- **THEN** no read report is sent for that cached copy, and once the history refresh or a live update delivers the message with its sequence number the report goes out for it
+- **THEN** no read report is sent for that cached copy; once the history refresh or a live update delivers the message with its sequence number, the report goes out for it only if the window is still focused, nothing covers the chat, the chat is still open and the message is still visible
+
+#### Scenario: The refreshed copy arrives after the user looked away
+- **GIVEN** the same cached chat opened in the focused window, its newest cached message without a sequence number
+- **WHEN** the window loses focus, or the user scrolls the message out of view, or opens another chat, before the history refresh delivers that message with its sequence number
+- **THEN** no read report is sent when the copy arrives, and the report for it goes out only when the window is focused again with that message visible in its chat
 
 #### Scenario: A message just sent from this client
 - **WHEN** the user sends a message and it is confirmed
