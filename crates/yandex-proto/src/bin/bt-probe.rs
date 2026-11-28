@@ -1123,10 +1123,22 @@ fn whoami_report(reply: &serde_json::Value, asked: &str) -> Vec<String> {
     lines
 }
 
+/// Whether a protocol error is the server refusing the request: a refused status of a socket
+/// reply (`status 4 ENTITY_NOT_FOUND`) or the registry's error code (`get_users_data failed:
+/// <code>`). A mismatched `RequestId`, a transport error, a non-JSON body or a reply without
+/// `data` is a broken exchange, not an answer.
+fn is_server_refusal(text: &str) -> bool {
+    let refused_status = text
+        .strip_prefix("status ")
+        .and_then(|rest| rest.split(' ').next())
+        .is_some_and(|status| status.parse::<i64>().is_ok());
+    refused_status || text.starts_with("get_users_data failed: ")
+}
+
 /// A server refusal is an answer worth recording, so the run goes on with a line saying so;
-/// anything else (offline, expired session, unreadable reply) fails the run.
+/// anything else (offline, expired session, a broken or unreadable reply) fails the run.
 fn refusal_line(label: &str, error: ProtoError) -> Result<String, Failure> {
-    if matches!(error, ProtoError::Protocol(_)) {
+    if matches!(&error, ProtoError::Protocol(text) if is_server_refusal(text)) {
         Ok(format!("{label} refused: {}", fail(error).1))
     } else {
         Err(fail(error))
@@ -3337,10 +3349,21 @@ mod user_keys_tests {
 
     #[test]
     fn a_server_refusal_is_a_line_and_any_other_error_fails_the_run() {
-        let refused = refusal_line("whoami", ProtoError::Protocol("whoami failed: nope".into()));
+        let refused = refusal_line(
+            "whoami",
+            ProtoError::Protocol("status 4 ENTITY_NOT_FOUND: SENTINEL reason".into()),
+        );
         assert_eq!(
             refused.unwrap(),
-            "whoami refused: unexpected server response: whoami failed: nope"
+            "whoami refused: unexpected server response: status 4 ENTITY_NOT_FOUND"
+        );
+        let refused = refusal_line(
+            "unknown",
+            ProtoError::Protocol("get_users_data failed: user_not_found".into()),
+        );
+        assert_eq!(
+            refused.unwrap(),
+            "unknown refused: unexpected server response: get_users_data failed: user_not_found"
         );
         assert_eq!(
             refusal_line("whoami", ProtoError::Network("offline".into()))
@@ -3349,6 +3372,22 @@ mod user_keys_tests {
             1
         );
         assert!(refusal_line("unknown", ProtoError::SessionExpired).is_err());
+    }
+
+    #[test]
+    fn a_broken_reply_fails_the_run_instead_of_reading_as_a_refusal() {
+        for broken in [
+            "RequestId of the reply does not match",
+            "get_users_data reply has no data",
+            "get_users_data returned HTTP 200 with a non-JSON body",
+            "transport error 1 unknown",
+            "csrf-token response has no token",
+            "status",
+            "status x NAME",
+        ] {
+            let result = refusal_line("whoami", ProtoError::Protocol(broken.into()));
+            assert_eq!(result.unwrap_err().0, 1, "{broken}");
+        }
     }
 
     #[test]
