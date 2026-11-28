@@ -8,7 +8,7 @@
 //! write guard). `create-private` and `create-chat` are the commands that change the
 //! account outside the self chat, and they send nothing without `--confirm-create`.
 //! Every command that sends a write (`send-self`, `send-reply`, `edit-self`, `delete-self`,
-//! `react-self`, `typing-self`, `seen`, `typing`, `create-private`, `create-chat`) obeys
+//! `react-self`, `typing-self`, `seen`, `delete`, `typing`, `create-private`, `create-chat`) obeys
 //! `BT_WRITE_ONLY_CHAT` like the desktop app: set, it limits writes to the chat it names, and it
 //! refuses every creation. `send-reply` is stricter: it refuses unless the variable is set and
 //! names its `<chat>`; without `--quote` its reply carries no quote (a whole-message reply), and
@@ -48,7 +48,8 @@ const USAGE: &str = "usage: bt-probe me | chats [--keys] | history <chat> [--bef
        bt-probe edit-self <micros> <text> [--reply <micros>] [--important] [--chat <self chat>]
        bt-probe delete-self <micros> [--chat <self chat>]
        bt-probe react-self <micros> <code|remove> [--chat <self chat>]
-       bt-probe typing-self [--chat <self chat>] | seen <chat> <micros> | typing <chat>
+       bt-probe typing-self [--chat <self chat>] | seen <chat> <micros> --seq <n> | typing <chat>
+       bt-probe delete <chat> <micros> | chat-counters <chat>
        bt-probe download <chat> <micros> [--item N] [--to <dir>] [--url original|plain]
        bt-probe search <query> [--entities messages,users,chats] [--limit <n>]
        bt-probe whoami | members <chat>
@@ -57,6 +58,8 @@ const USAGE: &str = "usage: bt-probe me | chats [--keys] | history <chat> [--bef
        bt-probe create-private <guid> --confirm-create
        bt-probe create-chat <title> <guid>... --confirm-create
 the *-self commands refuse any chat but the account's own self chat
+seen reports the message with timestamp <micros> and its own sequence number <n> (both from one history row) as read: the server moves the chat's read position to it. A report without --seq is not accepted: a timestamp-only marker is answered DUPLICATE and moves nothing
+delete removes the message <micros> of <chat> (a write, guarded by BT_WRITE_ONLY_CHAT like seen; it exists to clean up disposable test messages). chat-counters is a read (BT_WRITE_ONLY_CHAT does not apply): it prints `unread` and the numeric and boolean top-level keys of the chat's list entry and of its ChatInfo / PrivateChatInfo object as `path<TAB>value`, then the 14 newest history rows as `msg<TAB>timestamp<TAB>seq<TAB>kind` (seq `-` when absent, kind the body's variant name); never a title, an id or a text
 BT_WRITE_ONLY_CHAT limits every write command to the chat it names: a write to another chat, a set but empty value, and create-private / create-chat (a new chat is never the named one) are refused with exit code 2 before any connection or request
 send-reply sends a text reply to the message <micros> of <chat> and is a write guarded by BT_WRITE_ONLY_CHAT: it is refused with exit code 2 unless the variable is set and equals <chat> (the chat is required and never defaulted). Without --quote the reply carries no quote (a whole-message reply: the reply refs only, no ForwardedMessageStyles key); the same holds for the --reply of send-self and edit-self. --quote is sent verbatim, uncut, may exceed 200 characters and need not be a substring of the original, so only the private chat of the live check is meant for it
 download takes the file, voice message or the N-th (from 1) image of the message with that timestamp, saves it
@@ -146,16 +149,28 @@ fn main() -> ExitCode {
             Some(chat) => block_on(write_self(chat, |chat| WriteRequest::Typing { chat })),
             None => return usage(),
         },
-        ["seen", chat, ts] => match ts.parse() {
-            Ok(ts) => block_on(write_named(
+        ["seen", chat, ts, "--seq", seq] => match (ts.parse(), seq.parse()) {
+            (Ok(ts), Ok(seq)) => block_on(write_named(
                 chat,
                 WriteRequest::Seen {
+                    chat: (*chat).to_owned(),
+                    timestamp: ts,
+                    seq_no: seq,
+                },
+            )),
+            _ => return usage(),
+        },
+        ["delete", chat, ts] => match ts.parse() {
+            Ok(ts) => block_on(write_named(
+                chat,
+                WriteRequest::Delete {
                     chat: (*chat).to_owned(),
                     timestamp: ts,
                 },
             )),
             Err(_) => return usage(),
         },
+        ["chat-counters", chat] => block_on(chat_counters(chat)),
         ["typing", chat] => block_on(write_named(
             chat,
             WriteRequest::Typing {
@@ -210,6 +225,92 @@ fn main() -> ExitCode {
 fn usage() -> ExitCode {
     eprintln!("{USAGE}");
     ExitCode::from(2)
+}
+
+/// The newest history rows `chat-counters` prints.
+const COUNTER_ROWS: usize = 14;
+
+/// One history row as `chat-counters` prints it: timestamp, seq and the kind of the body.
+#[derive(Debug, PartialEq, Eq)]
+struct CounterRow {
+    timestamp: i64,
+    seq: Option<i64>,
+    kind: &'static str,
+}
+
+/// The variant name of a body, never anything it holds.
+fn body_kind(body: &WireBody) -> &'static str {
+    match body {
+        WireBody::Text(_) => "text",
+        WireBody::Image(_) => "image",
+        WireBody::File(_) => "file",
+        WireBody::Video(_) => "video",
+        WireBody::Voice { .. } => "voice",
+        WireBody::Gallery { .. } => "gallery",
+        WireBody::Sticker { .. } => "sticker",
+        WireBody::Poll { .. } => "poll",
+        WireBody::System { .. } => "system",
+        WireBody::Deleted => "deleted",
+        WireBody::Empty => "empty",
+        WireBody::Other(_) => "other",
+    }
+}
+
+/// The `chat-counters` report as `path<TAB>value` lines: `unread`, the numeric and boolean
+/// top-level keys of the chat entry and of its `ChatInfo` / `PrivateChatInfo` object, then the
+/// newest `COUNTER_ROWS` rows (oldest first) as `msg<TAB>timestamp<TAB>seq<TAB>kind`. Only
+/// numbers, booleans, key names and body kinds are printed: no title, id or text.
+fn counter_lines(unread: u32, entry: &serde_json::Value, rows: &[CounterRow]) -> Vec<String> {
+    let mut lines = vec![format!("unread\t{unread}")];
+    let level = |prefix: &str, map: &serde_json::Map<String, serde_json::Value>| {
+        map.iter()
+            .filter(|(_, value)| value.is_number() || value.is_boolean())
+            .map(|(name, value)| format!("{prefix}{name}\t{value}"))
+            .collect::<Vec<_>>()
+    };
+    if let Some(object) = entry.as_object() {
+        lines.extend(level("", object));
+        for key in ["ChatInfo", "PrivateChatInfo"] {
+            if let Some(inner) = object.get(key).and_then(serde_json::Value::as_object) {
+                lines.extend(level(&format!("{key}."), inner));
+            }
+        }
+    }
+    let newest = rows.len().saturating_sub(COUNTER_ROWS);
+    lines.extend(rows[newest..].iter().map(|row| {
+        let seq = row.seq.map_or_else(|| "-".to_owned(), |s| s.to_string());
+        format!("msg\t{}\t{seq}\t{}", row.timestamp, row.kind)
+    }));
+    lines
+}
+
+/// Diagnostic read of one chat (`BT_WRITE_ONLY_CHAT` does not apply): the counters that decide its
+/// unread number and the newest history rows, as `counter_lines` prints them.
+async fn chat_counters(chat: &str) -> Result<(), Failure> {
+    let (client, _events, _subscription_id) =
+        connect_silent(&load_session()?, ClientConfig::production()).await?;
+    let list = client.chat_list().await.map_err(fail)?;
+    let entry = list
+        .iter()
+        .find(|c| c.id == chat)
+        .ok_or_else(|| (1, "the chat is not in the chat list".to_owned()))?;
+    if !entry.raw.is_object() {
+        return Err((1, "the chat entry is not an object".to_owned()));
+    }
+    let page = client.history(chat, None).await.map_err(fail)?;
+    let rows: Vec<CounterRow> = page
+        .messages
+        .iter()
+        .map(|m| CounterRow {
+            timestamp: m.timestamp,
+            seq: m.seq_no,
+            kind: body_kind(&m.body),
+        })
+        .collect();
+    for line in counter_lines(entry.unread, &entry.raw, &rows) {
+        println!("{line}");
+    }
+    Ok(())
 }
 
 fn block_on(future: impl Future<Output = Result<(), Failure>>) -> Result<(), Failure> {
@@ -1858,6 +1959,89 @@ mod tests {
     use yandex_proto::wire::{WireChatKind, WireForwarded, WireRef};
 
     const GUID: &str = "c9a71201-70b5-992e-61f2-b27e2d3fc8fb";
+
+    const SENTINEL: &str = "SENTINEL-must-not-be-printed";
+
+    #[test]
+    fn counter_lines_print_only_numbers_booleans_and_body_kinds() {
+        let entry = serde_json::json!({
+            "ChatId": SENTINEL,
+            "Title": SENTINEL,
+            "LastSeqNo": 91,
+            "LastSeenByMeSeqNo": 90,
+            "Muted": true,
+            "Tags": [SENTINEL, 5],
+            "Nested": { "Inner": 7 },
+            "Nothing": null,
+            "ChatInfo": { "Name": SENTINEL, "Version": 3, "IsPublic": false, "Admins": [SENTINEL] },
+            "PrivateChatInfo": { "Partner": SENTINEL, "Flag": true },
+        });
+        let rows = [
+            CounterRow {
+                timestamp: 40,
+                seq: Some(89),
+                kind: body_kind(&WireBody::Text(SENTINEL.into())),
+            },
+            CounterRow {
+                timestamp: 41,
+                seq: None,
+                kind: body_kind(&WireBody::System {
+                    kind: SENTINEL.into(),
+                    text: Some(SENTINEL.into()),
+                }),
+            },
+            CounterRow {
+                timestamp: 42,
+                seq: Some(91),
+                kind: body_kind(&WireBody::Other(SENTINEL.into())),
+            },
+        ];
+        let mut lines = counter_lines(1, &entry, &rows);
+        let text = lines.join("\n");
+        assert!(!text.contains("SENTINEL"), "{text}");
+        let rows_part = lines.split_off(lines.len() - 3);
+        assert_eq!(
+            rows_part,
+            [
+                "msg\t40\t89\ttext",
+                "msg\t41\t-\tsystem",
+                "msg\t42\t91\tother"
+            ]
+        );
+        lines.sort();
+        assert_eq!(
+            lines,
+            [
+                "ChatInfo.IsPublic\tfalse",
+                "ChatInfo.Version\t3",
+                "LastSeenByMeSeqNo\t90",
+                "LastSeqNo\t91",
+                "Muted\ttrue",
+                "PrivateChatInfo.Flag\ttrue",
+                "unread\t1",
+            ]
+        );
+    }
+
+    #[test]
+    fn counter_lines_keep_the_newest_rows_oldest_first_and_survive_a_non_object_entry() {
+        let rows: Vec<CounterRow> = (1..=20)
+            .map(|n| CounterRow {
+                timestamp: n,
+                seq: Some(n + 100),
+                kind: "text",
+            })
+            .collect();
+        let lines = counter_lines(0, &serde_json::Value::Null, &rows);
+        assert_eq!(lines.len(), 1 + COUNTER_ROWS);
+        assert_eq!(lines[0], "unread\t0");
+        assert_eq!(lines[1], "msg\t7\t107\ttext");
+        assert_eq!(lines[COUNTER_ROWS], "msg\t20\t120\ttext");
+        assert_eq!(
+            counter_lines(3, &serde_json::Value::Null, &[]),
+            ["unread\t3"]
+        );
+    }
 
     fn message(relation: Relation) -> WireMessage {
         WireMessage {

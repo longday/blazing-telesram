@@ -74,10 +74,13 @@ pub enum WriteRequest {
         chat: String,
         timestamp: i64,
     },
-    /// Moves the read position of `chat` up to `timestamp` inclusive (`SeqNo` is optional).
+    /// Moves the read position of `chat` to the message with `timestamp` and `seq_no` (the
+    /// message's own numbers, from one server row). `SeqNo` is required: a timestamp-only marker
+    /// is answered `DUPLICATE` and leaves the position where it is (live research).
     Seen {
         chat: String,
         timestamp: i64,
+        seq_no: i64,
     },
     Typing {
         chat: String,
@@ -151,8 +154,12 @@ impl WriteRequest {
             Self::Delete { chat, timestamp } => {
                 json!({ "Plain": { "ChatId": chat, "Timestamp": timestamp } })
             }
-            Self::Seen { chat, timestamp } => {
-                json!({ "SeenMarker": { "ChatId": chat, "Timestamp": timestamp } })
+            Self::Seen {
+                chat,
+                timestamp,
+                seq_no,
+            } => {
+                json!({ "SeenMarker": { "ChatId": chat, "SeqNo": seq_no, "Timestamp": timestamp } })
             }
             Self::Typing { chat } => json!({ "Typing": { "ChatId": chat } }),
             Self::Reaction {
@@ -354,6 +361,7 @@ mod tests {
             WriteRequest::Seen {
                 chat: CHAT.into(),
                 timestamp: 5,
+                seq_no: 3,
             },
             WriteRequest::Typing { chat: CHAT.into() },
             WriteRequest::Reaction {
@@ -679,14 +687,15 @@ mod tests {
     }
 
     #[test]
-    fn seen_is_a_seen_marker_without_seq_no() {
+    fn seen_is_a_seen_marker_with_seq_no_and_timestamp() {
         let request = WriteRequest::Seen {
             chat: CHAT.into(),
             timestamp: 9,
+            seq_no: 4,
         };
         assert_eq!(
             frame(&request).body,
-            envelope(json!({ "SeenMarker": { "ChatId": CHAT, "Timestamp": 9 } }))
+            envelope(json!({ "SeenMarker": { "ChatId": CHAT, "SeqNo": 4, "Timestamp": 9 } }))
         );
     }
 

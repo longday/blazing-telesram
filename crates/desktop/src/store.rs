@@ -724,8 +724,12 @@ impl ChatStore {
         });
     }
 
-    pub fn mark_read(&self, chat: ChatId, timestamp: MessageTs) {
-        self.send(Command::MarkRead { chat, timestamp });
+    pub fn mark_read(&self, chat: ChatId, timestamp: MessageTs, seq: i64) {
+        self.send(Command::MarkRead {
+            chat,
+            timestamp,
+            seq,
+        });
     }
 
     /// The user changed the composer text of `chat`.
@@ -1901,6 +1905,7 @@ mod tests {
             delivery: bt_chat_core::model::Delivery::Sent,
             reactions: Default::default(),
             important: false,
+            seq: None,
         }
     }
 
@@ -4597,6 +4602,7 @@ mod tests {
                 delivery: Delivery::Sent,
                 reactions: Default::default(),
                 important: false,
+                seq: None,
             }
         }
 
@@ -4812,6 +4818,7 @@ mod tests {
                 delivery: Delivery::Sent,
                 reactions: Default::default(),
                 important: false,
+                seq: None,
             }
         }
 
