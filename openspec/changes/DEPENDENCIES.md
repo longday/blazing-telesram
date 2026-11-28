@@ -204,9 +204,9 @@ Proposal merged into `main` from branch `propose/select` (docs only: `openspec/c
 
 | ID | Status | Needs | Files / notes |
 |----|--------|-------|---------------|
-| 0.1 | open: gpui spike (drag capture, registry order, highlight, `click_count`, cursor, notify cost) | VM | `research-gpui.md` (new) |
-| 0.2 | open: the web bundle's «Цитировать» request | VM network | `research-bundle.md` (new) |
-| 0.3 | open, **[live]**: read-only scan of the real history for fragment quotes (counts and shapes only) | a free live slot | `research-wire.md` (new) |
+| 0.1 | **done**, on `main` (`da7a009`; docs only): gpui spike answers (drag capture, registry order, highlight, `click_count`, cursor, notify cost) in `research-gpui.md`; ticked in `tasks.md` | VM | `research-gpui.md` (new) |
+| 0.2 | **done**, on `main` (`b1c4bbf`; docs only): the web bundle's «Цитировать» request in `research-bundle.md`; ticked in `tasks.md` | VM network | `research-bundle.md` (new) |
+| 0.3 | **done**, on `main` (`630f252`; docs only): the read-only scan of the real history for fragment quotes (counts and shapes only) in `research-wire.md`; ticked in `tasks.md` | a free live slot | `research-wire.md` (new) |
 | 0.4 | **done**, on `main` as `b434495` (`ts/live` `11275a4`, `e46b4b4`; docs only): the admin web client's selections are recorded in `research-wire.md` | 0.3, the user | `research-wire.md` |
 | 0.5 | **done**, on `main` as `05887c7` (integ `38ff100`, `ts/0.5` `869189c`): `bt-probe send-reply <chat> <text> --reply <micros> [--quote]`, refused unless `BT_WRITE_ONLY_CHAT` names `<chat>`; an explicit uncut-quote encoder entry point used only by the probe (the app keeps the 200 cut) | none | `yandex-proto/src/bin/bt-probe.rs`, `tests/probe_write_guard.rs`, `src/write.rs` |
 | 0.6 | **done**, on `main` (`ts/live` `b434495`, link check re-run `ts/live2` merged as `5f32bbf`; docs only): the app account's send checks (fragment, non-substring, 250-char and padded quotes) read back with `history` and seen in the web client; the re-run jumped to the original for every form with the original off-screen; ticked in `tasks.md` | 0.5 merged, the user, a free live slot | `research-wire.md` |
