@@ -2229,7 +2229,7 @@ impl Desktop {
                             .p(px(8.))
                             .rounded(px(8.))
                             .bg(rgb(BG))
-                            .font_family(log_font_for(CURRENT).0)
+                            .font_family(log_font_family(cx))
                             .map(|mut view| {
                                 view.text_style()
                                     .get_or_insert_with(Default::default)
@@ -2317,25 +2317,56 @@ fn overlay(
         )
 }
 
-/// The monospace family of the log view and the fonts to try when it is missing, per platform
+/// The monospace family of the log view and the families to use when it is missing, per platform
 /// family (design D6): the system's own coding font first.
 fn log_font_for(family: Family) -> (&'static str, &'static [&'static str]) {
     match family {
         Family::Mac => ("Menlo", &[]),
         Family::Windows => ("Consolas", &["Courier New"]),
-        Family::Linux => ("DejaVu Sans Mono", &["Liberation Mono", "monospace"]),
+        Family::Linux => (
+            "DejaVu Sans Mono",
+            &["Liberation Mono", "Noto Sans Mono", "Ubuntu Mono"],
+        ),
     }
 }
 
+/// The first of `first` and `rest` that is among the `installed` family names, else `first`.
+fn first_installed(
+    first: &'static str,
+    rest: &[&'static str],
+    installed: &[String],
+) -> &'static str {
+    std::iter::once(first)
+        .chain(rest.iter().copied())
+        .find(|name| installed.iter().any(|f| f == name))
+        .unwrap_or(first)
+}
+
+/// The family the log view asks for. gpui 0.2.2 honours `FontFallbacks` on macOS and Windows but
+/// not on Linux (its text system there only looks the one family up), so on Linux the first
+/// installed family of the list is chosen here, once: the installed fonts do not change while the
+/// app runs. None of them installed leaves the first, and gpui's own stack decides.
+fn log_font_family(cx: &App) -> SharedString {
+    let (first, rest) = log_font_for(CURRENT);
+    if CURRENT != Family::Linux {
+        return first.into();
+    }
+    static PICKED: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    let picked =
+        PICKED.get_or_init(|| first_installed(first, rest, &cx.text_system().all_font_names()));
+    (*picked).into()
+}
+
+/// The fallbacks handed to gpui: only where it honours them (Windows).
 fn log_font_fallbacks() -> Option<FontFallbacks> {
-    let fallbacks = log_font_for(CURRENT).1;
-    (!fallbacks.is_empty())
-        .then(|| FontFallbacks::from_fonts(fallbacks.iter().map(|f| f.to_string()).collect()))
+    let (_, rest) = log_font_for(CURRENT);
+    (CURRENT == Family::Windows)
+        .then(|| FontFallbacks::from_fonts(rest.iter().map(|f| f.to_string()).collect()))
 }
 
 #[cfg(test)]
 mod log_font_tests {
-    use super::{log_font_fallbacks, log_font_for};
+    use super::{first_installed, log_font_fallbacks, log_font_for};
     use crate::keys::{CURRENT, Family};
 
     #[test]
@@ -2347,7 +2378,10 @@ mod log_font_tests {
         );
         assert_eq!(
             log_font_for(Family::Linux),
-            ("DejaVu Sans Mono", &["Liberation Mono", "monospace"][..])
+            (
+                "DejaVu Sans Mono",
+                &["Liberation Mono", "Noto Sans Mono", "Ubuntu Mono"][..]
+            )
         );
     }
 
@@ -2361,6 +2395,34 @@ mod log_font_tests {
             "DejaVu Sans Mono"
         };
         assert_eq!(log_font_for(CURRENT).0, expected);
-        assert_eq!(log_font_fallbacks().is_none(), cfg!(target_os = "macos"));
+        // Only Windows hands fallbacks to gpui; Linux picks an installed family itself.
+        assert_eq!(log_font_fallbacks().is_some(), cfg!(windows));
+    }
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn the_first_installed_family_of_the_list_wins() {
+        let (first, rest) = log_font_for(Family::Linux);
+        let all = names(&[
+            "Noto Sans",
+            "Ubuntu Mono",
+            "Liberation Mono",
+            "DejaVu Sans Mono",
+        ]);
+        assert_eq!(first_installed(first, rest, &all), "DejaVu Sans Mono");
+        let no_dejavu = names(&["Noto Sans", "Ubuntu Mono", "Liberation Mono"]);
+        assert_eq!(first_installed(first, rest, &no_dejavu), "Liberation Mono");
+        let only_ubuntu = names(&["Noto Sans", "Ubuntu Mono"]);
+        assert_eq!(first_installed(first, rest, &only_ubuntu), "Ubuntu Mono");
+    }
+
+    #[test]
+    fn with_none_installed_the_first_is_kept_for_gpuis_own_stack() {
+        let (first, rest) = log_font_for(Family::Linux);
+        assert_eq!(first_installed(first, rest, &names(&["Noto Sans"])), first);
+        assert_eq!(first_installed(first, rest, &[]), first);
     }
 }
