@@ -169,6 +169,23 @@ pub struct Profile {
     pub status_text: Option<String>,
 }
 
+/// Another person (or the account itself) as the server describes them, for the user card.
+/// Every line but `user` is optional: a line the server does not carry is `None`. `me` is set by
+/// the backend, which knows the account's own guid. Held in memory only, never cached.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UserCard {
+    pub user: UserId,
+    pub name: Option<String>,
+    pub avatar: Option<MediaRef>,
+    pub position: Option<String>,
+    pub department: Option<String>,
+    pub email: Option<String>,
+    pub nickname: Option<String>,
+    /// The server marks the account deleted; the other lines may still be present.
+    pub deleted: bool,
+    pub me: bool,
+}
+
 /// The quote block of a reply. `partial` is set when the reply carries a fragment `Quote`
 /// (not the whole original); it is derived by the adapter, never on the wire, and a row
 /// stored without it loads as a whole-message quote.
@@ -567,6 +584,26 @@ pub enum ClientEvent {
         reason: String,
         offline: bool,
     },
+    /// The card of a person, as loaded for a `LoadUserCard`; `request` is the command's token,
+    /// echoed unchanged. Never cached.
+    UserCard {
+        request: u64,
+        card: UserCard,
+    },
+    /// `LoadUserCard` for `user`: the server has no record of that person; `request` as above.
+    UserCardMissing {
+        user: UserId,
+        request: u64,
+    },
+    /// `LoadUserCard` for `user` produced no card; `request` as above. `offline` is set when the
+    /// client could not reach the server (it was not online and sent nothing, or the request
+    /// failed with a network error); otherwise `reason` is the server's, to show with a retry.
+    UserCardFailed {
+        user: UserId,
+        request: u64,
+        reason: String,
+        offline: bool,
+    },
     /// The chat the user asked for with `CreatePrivateChat` or `CreateGroupChat`. `existing` is set when no request was
     /// needed (the account already had the chat, or the refreshed list showed it after an unknown
     /// result); otherwise the server created it. The chat list was refreshed before this event, so
@@ -665,6 +702,13 @@ pub enum Command {
     /// Read the signed-in account's own profile (read-only). The reply is `Profile` or
     /// `ProfileFailed`; a request while a load is running is dropped.
     LoadProfile,
+    /// Read the card of `user` (read-only). The reply is `UserCard`, `UserCardMissing` or
+    /// `UserCardFailed`, each carrying `request`, a token chosen by the store and never
+    /// interpreted by the core. Not deduplicated, not cached: every command is answered.
+    LoadUserCard {
+        user: UserId,
+        request: u64,
+    },
     /// Start a private chat with `user`; the reply is `ChatCreated` or `CreationFailed`. One
     /// creation runs at a time (a command meanwhile is dropped), it is never queued or retried.
     CreatePrivateChat {

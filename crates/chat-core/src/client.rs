@@ -265,6 +265,13 @@ enum Input {
     },
     /// The answer to a `LoadProfile`.
     Profile(Result<Profile, BackendError>),
+    /// The answer to a `LoadUserCard` for `user`; `request` is the command's token, echoed
+    /// unchanged.
+    UserCard {
+        user: UserId,
+        request: u64,
+        result: Result<Option<UserCard>, BackendError>,
+    },
     /// The answer to a creation; `chats` is the list read right after it (only when the chat may
     /// have been created).
     Created {
@@ -1001,6 +1008,11 @@ impl<B: Backend> Engine<B> {
                 result,
             } => self.handle_reactors(chat, timestamp, request, result),
             Input::Profile(result) => self.handle_profile(result),
+            Input::UserCard {
+                user,
+                request,
+                result,
+            } => self.handle_user_card(user, request, result),
             Input::Created {
                 creation,
                 result,
@@ -1089,6 +1101,7 @@ impl<B: Backend> Engine<B> {
                 request,
             } => self.load_reactors(chat, timestamp, before, request),
             Command::LoadProfile => self.load_profile(),
+            Command::LoadUserCard { user, request } => self.load_user_card(user, request),
             Command::CreatePrivateChat { user } => self.create(Creation::Private(user)),
             Command::CreateGroupChat { title, users } => {
                 self.create(Creation::Group { title, users })
@@ -2511,6 +2524,64 @@ impl<B: Backend> Engine<B> {
         }
     }
 
+    /// Reads the card of `user`. A plain read: never queued, never cached, never deduplicated
+    /// (there is no in-flight set: the store tells answers apart by `request`, which is echoed
+    /// on every outcome, refusals included, and never interpreted). Offline answers at once with
+    /// nothing sent.
+    fn load_user_card(&mut self, user: UserId, request: u64) {
+        if !self.is_online() {
+            return self.emit(ClientEvent::UserCardFailed {
+                user,
+                request,
+                reason: OFFLINE_REASON.into(),
+                offline: true,
+            });
+        }
+        let (backend, inputs) = (self.backend.clone(), self.inputs.clone());
+        tokio::spawn(async move {
+            let result = backend.user_card(&user).await;
+            post(
+                &inputs,
+                Input::UserCard {
+                    user,
+                    request,
+                    result,
+                },
+            );
+        });
+    }
+
+    /// A network failure of a sent request is `offline` (the view offers the connection retry);
+    /// anything else carries the read-failure reason. Logs the outcome only, never a field.
+    fn handle_user_card(
+        &mut self,
+        user: UserId,
+        request: u64,
+        result: Result<Option<UserCard>, BackendError>,
+    ) {
+        match result {
+            Ok(Some(card)) => {
+                tracing::debug!("user card loaded");
+                self.emit(ClientEvent::UserCard { request, card });
+            }
+            Ok(None) => {
+                tracing::debug!("user card not found");
+                self.emit(ClientEvent::UserCardMissing { user, request });
+            }
+            Err(BackendError::SessionExpired) => self.expire(),
+            Err(error) => {
+                tracing::warn!(kind = error_kind(&error), "user card load failed");
+                let offline = matches!(error, BackendError::Network(_));
+                self.emit(ClientEvent::UserCardFailed {
+                    user,
+                    request,
+                    reason: read_failure_reason(error),
+                    offline,
+                });
+            }
+        }
+    }
+
     // -- chat creation --------------------------------------------------------------------
 
     /// Starts a creation, a private chat or a group. Attempted once, never queued, never retried,
@@ -3315,7 +3386,7 @@ impl<B: Backend> Engine<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixtures::{chat, id, msg, reactor};
+    use crate::fixtures::{chat, id, msg, reactor, user_card};
     use crate::reactions::ReactionCount;
     use std::collections::VecDeque;
     use std::sync::Mutex;
@@ -3398,6 +3469,10 @@ mod tests {
         profile_calls: usize,
         /// When set, `profile` records its call, then waits here before answering.
         profile_gate: Option<Arc<tokio::sync::Notify>>,
+        /// Answers of `user_card` per guid; a card with that guid's name when unset.
+        user_card_results: HashMap<String, Result<Option<UserCard>, BackendError>>,
+        /// Every `user_card` call: the guid.
+        user_card_calls: Vec<UserId>,
         /// Answers of `create_private_chat` and `create_group_chat`, then `Ok(None)` (created, the
         /// reply names no chat).
         create_results: VecDeque<Result<Option<ChatId>, CreateError>>,
@@ -3726,6 +3801,14 @@ mod tests {
                 gate.notified().await;
             }
             result
+        }
+        async fn user_card(&self, user: &UserId) -> Result<Option<UserCard>, BackendError> {
+            let mut s = self.state();
+            s.user_card_calls.push(user.clone());
+            s.user_card_results
+                .get(&user.0)
+                .cloned()
+                .unwrap_or_else(|| Ok(Some(user_card(&user.0, &format!("name {}", user.0)))))
         }
         async fn create_private_chat(&self, user: &UserId) -> Result<Option<ChatId>, CreateError> {
             let (result, gate) = {
@@ -9557,6 +9640,214 @@ mod tests {
             profile_events(&events).is_empty(),
             "expiry is not a profile failure: {events:?}"
         );
+    }
+
+    // -- user card ------------------------------------------------------------------------
+
+    fn card_of(guid: &str) -> Command {
+        card_with(guid, 1)
+    }
+
+    fn card_with(guid: &str, request: u64) -> Command {
+        Command::LoadUserCard {
+            user: UserId(guid.into()),
+            request,
+        }
+    }
+
+    fn is_card_outcome(event: &ClientEvent) -> bool {
+        matches!(
+            event,
+            ClientEvent::UserCard { .. }
+                | ClientEvent::UserCardMissing { .. }
+                | ClientEvent::UserCardFailed { .. }
+        )
+    }
+
+    #[test]
+    fn an_online_card_read_answers_with_the_card_and_the_commands_token() {
+        let mut full = user_card("g1", "Имя");
+        full.email = Some("e".into());
+        let expected = full.clone();
+        let h = start(
+            move |s, _| {
+                s.user_card_results.insert("g1".into(), Ok(Some(full)));
+            },
+            50,
+        );
+        h.online();
+        h.client.send(card_with("g1", 41));
+        assert_eq!(
+            h.next("card", is_card_outcome),
+            ClientEvent::UserCard {
+                request: 41,
+                card: expected
+            }
+        );
+        assert_eq!(h.fake.state().user_card_calls, [UserId("g1".into())]);
+        assert!(h.fake.calls().is_empty(), "a read, not a write");
+    }
+
+    #[test]
+    fn no_record_is_missing_with_the_user_and_the_token() {
+        let h = start(
+            |s, _| {
+                s.user_card_results.insert("g1".into(), Ok(None));
+            },
+            50,
+        );
+        h.online();
+        h.client.send(card_with("g1", 7));
+        assert_eq!(
+            h.next("missing", is_card_outcome),
+            ClientEvent::UserCardMissing {
+                user: UserId("g1".into()),
+                request: 7
+            }
+        );
+    }
+
+    #[test]
+    fn a_rejected_read_carries_the_reason_a_network_failure_is_offline() {
+        let h = start(
+            |s, _| {
+                s.user_card_results
+                    .insert("g1".into(), Err(rejected("нет доступа", true)));
+                s.user_card_results
+                    .insert("g2".into(), Err(BackendError::Network("reset".into())));
+                s.user_card_results
+                    .insert("g3".into(), Err(BackendError::Protocol("bad".into())));
+            },
+            50,
+        );
+        h.online();
+        let failure =
+            |guid: &str, request: u64, reason: &str, offline: bool| ClientEvent::UserCardFailed {
+                user: UserId(guid.into()),
+                request,
+                reason: reason.into(),
+                offline,
+            };
+        h.client.send(card_with("g1", 3));
+        assert_eq!(
+            h.next("rejected", is_card_outcome),
+            failure("g1", 3, "нет доступа", false)
+        );
+        h.client.send(card_with("g2", 4));
+        assert_eq!(
+            h.next("network", is_card_outcome),
+            failure("g2", 4, OFFLINE_REASON, true)
+        );
+        h.client.send(card_with("g3", 5));
+        assert_eq!(
+            h.next("protocol", is_card_outcome),
+            failure("g3", 5, "protocol error: bad", false)
+        );
+    }
+
+    #[test]
+    fn offline_the_card_read_is_refused_at_once_with_the_token_and_asks_nothing() {
+        let h = start(
+            |s, _| {
+                s.bootstrap_errors =
+                    std::iter::repeat_n(BackendError::Network("down".into()), 1000).collect()
+            },
+            50,
+        );
+        h.next("offline", |e| {
+            *e == ClientEvent::Connection(ConnectionState::Offline)
+        });
+        h.client.send(card_with("g1", 9));
+        assert_eq!(
+            h.next("refusal", is_card_outcome),
+            ClientEvent::UserCardFailed {
+                user: UserId("g1".into()),
+                request: 9,
+                reason: OFFLINE_REASON.into(),
+                offline: true
+            }
+        );
+        h.quiet();
+        assert!(h.fake.state().user_card_calls.is_empty());
+    }
+
+    #[test]
+    fn session_expiry_during_a_card_read_ends_the_session_and_emits_no_card_event() {
+        let h = start(
+            |s, _| {
+                s.user_card_results
+                    .insert("g1".into(), Err(BackendError::SessionExpired));
+            },
+            50,
+        );
+        h.online();
+        h.client.send(card_of("g1"));
+        h.next("expired", |e| *e == ClientEvent::SessionExpired);
+        h.quiet();
+        let events = h.drain();
+        assert!(
+            !events.iter().any(is_card_outcome),
+            "expiry is not a card failure: {events:?}"
+        );
+    }
+
+    #[test]
+    fn two_commands_for_one_person_both_reach_the_backend_with_their_own_tokens() {
+        let h = start(|_, _| {}, 50);
+        h.online();
+        h.client.send(card_with("g1", 7));
+        h.client.send(card_with("g1", 8));
+        let mut tokens = Vec::new();
+        for _ in 0..2 {
+            match h.next("card", is_card_outcome) {
+                ClientEvent::UserCard { request, card } => {
+                    assert_eq!(card.user, UserId("g1".into()));
+                    tokens.push(request);
+                }
+                other => panic!("not a card: {other:?}"),
+            }
+        }
+        tokens.sort_unstable();
+        assert_eq!(tokens, [7, 8]);
+        assert_eq!(
+            h.fake.state().user_card_calls.len(),
+            2,
+            "never deduplicated"
+        );
+    }
+
+    #[test]
+    fn two_different_people_run_together_each_answered_with_its_own_card() {
+        let h = start(|_, _| {}, 50);
+        h.online();
+        h.client.send(card_with("g1", 1));
+        h.client.send(card_with("g2", 2));
+        let mut answers = Vec::new();
+        for _ in 0..2 {
+            match h.next("card", is_card_outcome) {
+                ClientEvent::UserCard { request, card } => answers.push((request, card.user.0)),
+                other => panic!("not a card: {other:?}"),
+            }
+        }
+        answers.sort();
+        assert_eq!(answers, [(1, "g1".to_owned()), (2, "g2".to_owned())]);
+        assert_eq!(h.fake.state().user_card_calls.len(), 2);
+    }
+
+    #[test]
+    fn a_loaded_card_leaves_the_cache_as_it_was() {
+        let h = start_reacting_online(reacted(), |_| {});
+        let rows = |h: &Harness| {
+            (
+                h.cache().chats().unwrap(),
+                h.cache().message(&id("a"), 3).unwrap(),
+            )
+        };
+        let before = rows(&h);
+        h.client.send(card_of("g1"));
+        h.next("card", is_card_outcome);
+        h.quiet();
+        assert_eq!(rows(&h), before, "the cache rows are as they were");
     }
 
     // -- chat creation --------------------------------------------------------------------

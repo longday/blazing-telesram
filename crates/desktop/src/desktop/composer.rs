@@ -651,6 +651,8 @@ impl Desktop {
             self.close_viewer(cx);
         } else if self.profile {
             self.close_profile(cx);
+        } else if self.user_card {
+            self.close_user_card(cx);
         } else if self.new_chat.is_some() {
             self.close_new_chat(cx);
         } else if self.blocked(cx) {

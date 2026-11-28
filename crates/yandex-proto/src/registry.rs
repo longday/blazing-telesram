@@ -117,6 +117,12 @@ impl RegistryClient {
         if status == 401 {
             return Err(ProtoError::SessionExpired);
         }
+        // `get_users_data` answers a guid it does not know with HTTP 404 and an empty body (UC
+        // research R1 Q6). Only that exact form is "no such person": any other 404 (a moved
+        // endpoint, a body) stays the protocol error below.
+        if status == 404 && body.is_empty() && matches!(request, ReadRequest::GetUsersData { .. }) {
+            return Err(ProtoError::NotFound);
+        }
         let payload: Json = serde_json::from_slice(&body).map_err(|_| {
             ProtoError::Protocol(format!(
                 "{} returned HTTP {status} with a non-JSON body",
@@ -387,6 +393,47 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, ProtoError::Network(_)));
+    }
+
+    /// UC research R1 Q6: an unknown guid is HTTP 404 with an empty body. Only that form is
+    /// "no such person"; a 404 with a body and a 404 for another method stay protocol errors.
+    #[tokio::test]
+    async fn only_an_empty_404_for_get_users_data_is_not_found() {
+        let (base, _) = serve(vec![
+            json_response("404 Not Found", ""),
+            json_response("404 Not Found", "moved"),
+            json_response("404 Not Found", r#"{"detail":"moved"}"#),
+            json_response("404 Not Found", ""),
+            json_response("404 Not Found", ""),
+        ]);
+        let c = client(&base, Duration::from_secs(5));
+        let users = ReadRequest::GetUsersData {
+            guids: vec!["g".into()],
+        };
+        assert_eq!(c.execute(&users).await.unwrap_err(), ProtoError::NotFound);
+        assert!(matches!(
+            c.execute(&users).await.unwrap_err(),
+            ProtoError::Protocol(m) if m.contains("HTTP 404")
+        ));
+        assert!(matches!(
+            c.execute(&users).await.unwrap_err(),
+            ProtoError::Protocol(m) if m.contains("failed: unknown")
+        ));
+        // Another registry method keeps today's error (`search` takes no CSRF token).
+        let search = ReadRequest::Search {
+            query: "q".into(),
+            limit: 10,
+            entities: ALL.to_vec(),
+        };
+        assert!(matches!(
+            c.execute(&search).await.unwrap_err(),
+            ProtoError::Protocol(m) if m.contains("HTTP 404")
+        ));
+        // The name cache's caller sees the same 404 as `NotFound`, and still an error.
+        assert_eq!(
+            c.users(&["g".into()]).await.unwrap_err(),
+            ProtoError::NotFound
+        );
     }
 
     #[tokio::test]

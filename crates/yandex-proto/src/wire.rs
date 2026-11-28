@@ -48,6 +48,26 @@ pub struct WireUser {
     pub uid: Option<String>,
 }
 
+/// The lines of one person's card from a `get_users_data` record. Every text is trimmed and a
+/// blank one is absent; nothing else of the record is kept (`gender`, `is_connect`, `phone_id`,
+/// ... are never read). Memory only: no value of it is logged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireUserCard {
+    pub guid: String,
+    /// `display_name`, else `public_name`.
+    pub display_name: Option<String>,
+    pub avatar_id: Option<String>,
+    /// `position` of the employment (`employee_info`, else `employees_info[0]`).
+    pub position: Option<String>,
+    /// `department.name` of that employment.
+    pub department: Option<String>,
+    pub email: Option<String>,
+    /// The top-level `nickname`.
+    pub nickname: Option<String>,
+    /// `account_deleted: true`; the other lines are still decoded.
+    pub deleted: bool,
+}
+
 /// Role of a chat member as `get_chat_members` names it (`admin` and `member` observed).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WireMemberRole {
@@ -960,6 +980,81 @@ pub fn parse_users(data: &Json) -> Result<Vec<WireUser>, ProtoError> {
             })
         })
         .collect())
+}
+
+/// A non-blank string value, trimmed.
+fn text(value: &Json, key: &str) -> Option<String> {
+    let text = value.get(key)?.as_str()?.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+/// The email of a `get_users_data` record: among the `contacts[]` entries of type `email` with a
+/// non-blank `value`, the `default` one, else the first; else the top-level `email`. Entries of
+/// any other type are not read.
+fn card_email(user: &Json) -> Option<String> {
+    let emails: Vec<(bool, String)> = user
+        .get("contacts")
+        .and_then(Json::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|c| c.get("type").and_then(Json::as_str) == Some("email"))
+        .filter_map(|c| {
+            let default = c.get("default").and_then(Json::as_bool).unwrap_or(false);
+            Some((default, text(c, "value")?))
+        })
+        .collect();
+    emails
+        .iter()
+        .find(|(default, _)| *default)
+        .or_else(|| emails.first())
+        .map(|(_, email)| email.clone())
+        .or_else(|| text(user, "email"))
+}
+
+/// The card of `guid` from the `data` object of a `get_users_data` reply asked for that guid
+/// alone: the entry whose `guid` is the asked one (an entry for another guid never fills the
+/// card; the server sends one entry), `None` when there is none or `users` is empty. `Err` only
+/// when the reply has no `users` array. Keys are `snake_case` over HTTP; the socket's `PascalCase`
+/// is not accepted.
+///
+/// The employment is the object `employee_info`, else the first of `employees_info[]` (they agree
+/// on every observed record); `employee_info.deleted` is a per-organisation flag and does not make
+/// an account deleted, only `account_deleted` does.
+pub fn parse_user_card(data: &Json, guid: &str) -> Result<Option<WireUserCard>, ProtoError> {
+    let users = data
+        .get("users")
+        .and_then(Json::as_array)
+        .ok_or_else(|| ProtoError::Protocol("get_users_data reply has no users".into()))?;
+    let Some(user) = users
+        .iter()
+        .find(|u| u.get("guid").and_then(Json::as_str) == Some(guid))
+    else {
+        return Ok(None);
+    };
+    let employment = user
+        .get("employee_info")
+        .filter(|e| e.is_object())
+        .or_else(|| {
+            user.get("employees_info")
+                .and_then(Json::as_array)
+                .and_then(|list| list.first())
+                .filter(|e| e.is_object())
+        });
+    Ok(Some(WireUserCard {
+        guid: guid.to_owned(),
+        display_name: text(user, "display_name").or_else(|| text(user, "public_name")),
+        avatar_id: text(user, "avatar_id"),
+        position: employment.and_then(|e| text(e, "position")),
+        department: employment
+            .and_then(|e| e.get("department"))
+            .and_then(|d| text(d, "name")),
+        email: card_email(user),
+        nickname: text(user, "nickname"),
+        deleted: user
+            .get("account_deleted")
+            .and_then(Json::as_bool)
+            .unwrap_or(false),
+    }))
 }
 
 /// Members of a chat from the `data` object of a `get_chat_members` reply
@@ -2139,6 +2234,183 @@ mod tests {
         assert_eq!(users[1].uid.as_deref(), Some("7"));
         assert_eq!(parse_users(&json!([{ "guid": "g" }])).unwrap().len(), 1);
         assert!(parse_users(&json!({})).is_err());
+    }
+
+    fn card(user: Json) -> Option<WireUserCard> {
+        parse_user_card(&json!({ "users": [user] }), "g").unwrap()
+    }
+
+    #[test]
+    fn a_card_with_only_a_name_and_a_guid_has_every_other_line_absent() {
+        assert_eq!(
+            card(json!({ "guid": "g", "display_name": "<name>" })),
+            Some(WireUserCard {
+                guid: "g".into(),
+                display_name: Some("<name>".into()),
+                avatar_id: None,
+                position: None,
+                department: None,
+                email: None,
+                nickname: None,
+                deleted: false,
+            })
+        );
+    }
+
+    #[test]
+    fn card_blank_strings_are_absent_and_the_name_falls_back_to_the_public_name() {
+        let found = card(json!({
+            "guid": "g", "display_name": "  ", "public_name": " <name> ", "avatar_id": "",
+            "nickname": " \t", "email": "",
+            "employee_info": { "position": " ", "department": { "name": "" } },
+            "contacts": [{ "type": "email", "value": " ", "default": true }],
+        }))
+        .unwrap();
+        assert_eq!(found.display_name.as_deref(), Some("<name>"));
+        assert_eq!(
+            (
+                found.avatar_id,
+                found.position,
+                found.department,
+                found.email,
+                found.nickname
+            ),
+            (None, None, None, None, None)
+        );
+    }
+
+    #[test]
+    fn card_email_takes_the_default_contact_else_the_first_ignores_other_types_else_the_top_level()
+    {
+        let email = |user: Json| card(user).unwrap().email;
+        let both = json!([
+            { "type": "email", "value": "<first>" },
+            { "type": "email", "value": "<second>", "default": true },
+        ]);
+        assert_eq!(
+            email(json!({ "guid": "g", "contacts": both, "email": "<top>" })).as_deref(),
+            Some("<second>")
+        );
+        let none_default = json!([
+            { "type": "email", "value": "<first>", "default": false },
+            { "type": "email", "value": "<second>" },
+        ]);
+        assert_eq!(
+            email(json!({ "guid": "g", "contacts": none_default })).as_deref(),
+            Some("<first>")
+        );
+        let phone_first = json!([
+            { "type": "phone", "value": "<phone>", "default": true },
+            { "type": "email", "value": "<email>" },
+        ]);
+        assert_eq!(
+            email(json!({ "guid": "g", "contacts": phone_first })).as_deref(),
+            Some("<email>")
+        );
+        let phone_only = json!([{ "type": "phone", "value": "<phone>", "default": true }]);
+        assert_eq!(
+            email(json!({ "guid": "g", "contacts": phone_only, "email": " <top> " })).as_deref(),
+            Some("<top>")
+        );
+        assert_eq!(email(json!({ "guid": "g", "contacts": [] })), None);
+    }
+
+    #[test]
+    fn card_employment_prefers_employee_info_then_the_first_employees_info() {
+        let employment = |position: &str, department: &str| json!({ "position": position, "department": { "name": department } });
+        let both = card(json!({
+            "guid": "g",
+            "employee_info": employment("<a>", "<dept-a>"),
+            "employees_info": [employment("<b>", "<dept-b>"), employment("<c>", "<dept-c>")],
+        }))
+        .unwrap();
+        assert_eq!(
+            (both.position.as_deref(), both.department.as_deref()),
+            (Some("<a>"), Some("<dept-a>"))
+        );
+        let list_only = card(json!({
+            "guid": "g",
+            "employees_info": [employment("<b>", "<dept-b>"), employment("<c>", "<dept-c>")],
+        }))
+        .unwrap();
+        assert_eq!(
+            (
+                list_only.position.as_deref(),
+                list_only.department.as_deref()
+            ),
+            (Some("<b>"), Some("<dept-b>"))
+        );
+        let neither = card(json!({ "guid": "g", "employees_info": [] })).unwrap();
+        assert_eq!((neither.position, neither.department), (None, None));
+    }
+
+    #[test]
+    fn card_deleted_is_the_account_flag_only_and_the_lines_are_still_decoded() {
+        let employment_removed = card(json!({
+            "guid": "g",
+            "employee_info": { "deleted": true, "position": "<position>" },
+        }))
+        .unwrap();
+        assert!(!employment_removed.deleted);
+        assert_eq!(employment_removed.position.as_deref(), Some("<position>"));
+
+        let deleted = card(json!({
+            "guid": "g", "account_deleted": true, "display_name": "<name>", "public_name": "",
+            "employee_info": { "deleted": true, "position": "<position>" },
+            "contacts": [{ "type": "email", "value": "<email>", "default": true }],
+        }))
+        .unwrap();
+        assert!(deleted.deleted);
+        assert_eq!(deleted.display_name.as_deref(), Some("<name>"));
+        assert_eq!(deleted.position.as_deref(), Some("<position>"));
+        assert_eq!(deleted.email.as_deref(), Some("<email>"));
+        assert!(
+            !card(json!({ "guid": "g", "account_deleted": false }))
+                .unwrap()
+                .deleted
+        );
+    }
+
+    #[test]
+    fn card_nickname_is_read_from_the_top_level_only() {
+        let nested = card(json!({
+            "guid": "g",
+            "employees_info": [{ "nickname": "<nested>" }],
+            "employee_info": { "nickname": "<nested>" },
+        }))
+        .unwrap();
+        assert_eq!(nested.nickname, None);
+        let top = card(json!({ "guid": "g", "nickname": "<nickname>" })).unwrap();
+        assert_eq!(top.nickname.as_deref(), Some("<nickname>"));
+    }
+
+    #[test]
+    fn card_picks_the_entry_of_the_asked_guid_and_reads_a_missing_one_as_none() {
+        let data = json!({ "users": [
+            { "guid": "other", "display_name": "<other>" },
+            { "guid": "g", "display_name": "<name>" },
+        ] });
+        let found = parse_user_card(&data, "g").unwrap().unwrap();
+        assert_eq!(found.display_name.as_deref(), Some("<name>"));
+        let only_other = json!({ "users": [{ "guid": "other", "display_name": "<other>" }] });
+        assert_eq!(parse_user_card(&only_other, "g"), Ok(None));
+        assert_eq!(parse_user_card(&json!({ "users": [] }), "g"), Ok(None));
+    }
+
+    #[test]
+    fn card_needs_a_users_array_and_snake_case_keys() {
+        assert!(matches!(
+            parse_user_card(&json!({}), "g"),
+            Err(ProtoError::Protocol(_))
+        ));
+        assert!(parse_user_card(&json!({ "users": "x" }), "g").is_err());
+        // A bare array is not the shape of this reply (unlike `parse_users`).
+        assert!(parse_user_card(&json!([{ "guid": "g" }]), "g").is_err());
+        // PascalCase (the socket's casing) is not accepted: no entry has a `guid`.
+        let pascal = json!({ "users": [{ "Guid": "g", "DisplayName": "<name>" }] });
+        assert_eq!(parse_user_card(&pascal, "g"), Ok(None));
+        let mixed = card(json!({ "guid": "g", "DisplayName": "<name>", "AvatarId": "a" })).unwrap();
+        assert_eq!((mixed.display_name, mixed.avatar_id), (None, None));
     }
 
     #[test]

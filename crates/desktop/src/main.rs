@@ -20,6 +20,7 @@ mod tests;
 mod text_lines;
 mod theme;
 mod timeline;
+mod user_card;
 mod viewer;
 mod widgets;
 mod yandex_backend;

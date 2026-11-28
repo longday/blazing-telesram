@@ -54,3 +54,18 @@ pub fn reactor(guid: &str, code: i64, at: Option<MessageTs>) -> Reactor {
         me: false,
     }
 }
+
+/// A card of `guid` with a name and nothing else, as a backend answers it.
+pub fn user_card(guid: &str, name: &str) -> UserCard {
+    UserCard {
+        user: UserId(guid.into()),
+        name: Some(name.into()),
+        avatar: None,
+        position: None,
+        department: None,
+        email: None,
+        nickname: None,
+        deleted: false,
+        me: false,
+    }
+}
