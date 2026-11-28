@@ -158,3 +158,74 @@ Findings:
 - **For the app's whole-message reply** (0.7's decision): a `Quote` equal to the original (or its 200-cut) is displayed as a **fragment block** in the web client (confirmed live), and the 200-cut is shown cut with its partial `**`. If the app wants the web client to show a plain reply preview, it must **omit `Quote`** (as the web client does for a plain reply); `Type=3` accompanies any `Quote`, `Type=1` its absence.
 - **For the reader in the app** (is_fragment / original lookup): a quote can be a non-substring of the original (marks re-emitted), can contain `\n`, can equal the original exactly, can be a 200-cut, and can occur more than once; none of that needs a validity check on the server side.
 - Live sessions: 0.6 and 0.4 ran in the first session (`ts/live`); the link check was repeated in a second (`ts/live2`) with the original off-screen. Both slots are released; every disposable message of both sessions was deleted.
+
+# Live: hand check of the app in the VM (task 4.2)
+
+Run `ts/live42` (agent TsLive42): release build of `origin/main` at `9a2567e`; app in `bt-vm`, `BT_WRITE_ONLY_CHAT` = the private admin↔app chat, admin side = the web client. Input was synthesised with CGEvents (`osascript` JXA) in the VM; clipboard via `pbpaste`. Disposable messages: A (325 chars, 4 lines, `**bold words here**` on line 2), B, F1 (30 lines), plus replies R1, Q1, Q2, Q3 from the app and C, W1, W2, W3 from the admin web client. Everything is booleans and shapes; no names, no text beyond `TSL42-…` tags. Screenshots were deleted at the end (none kept).
+
+## Text selection
+
+| Check | Result |
+| --- | --- |
+| Drag inside one message | highlights the range; Cmd+C gives the bare substring (30 chars, a substring of A) — true |
+| Double click | selects the word — true |
+| Triple click | selects the paragraph (a soft-wrapped line 1 whole, line 3 exactly) — true |
+| Shift+click | extends a non-empty selection and keeps the anchor (274 chars, 2 newlines, a substring of A) — true |
+| Escape | clears; Cmd+C afterwards leaves the clipboard unchanged — true |
+| Cmd+A, Cmd+C (timeline focus) | 4 visible-message blocks, each `Name, DD.MM.YYYY HH:MM` header, blank-line separators — true |
+| Cmd+A, Cmd+C (composer focus) | copies the composer text — true |
+| Drag across A→B→C→F1 with autoscroll | list scrolled while the pointer was below it, stopped after release; copy = 4 blocks with headers, first starts mid-A, last ends mid-F1 — true |
+| Press in the bubble padding left of the text | starts no selection (menu then has no «Цитировать») — observation, not a defect |
+
+## Quotes sent from the app (read back with `bt-probe history`)
+
+| Message | How | `ForwardedMessageStyles` | `Quote` | `Type` | Notes |
+| --- | --- | --- | --- | --- | --- |
+| R1 | «Ответить» (whole) | absent (`styles_key` false) | — | 1 | `orig_len` 325; plain keys `ChatId, PayloadId, Text` |
+| Q1 | fragment `kilo` of A via «Цитировать» | present, one entry, key `Quote` only | 4 chars, no newline, substring of A | 3 | plain keys add `ForwardedMessageStyles` |
+| Q3 | drag from `alpha` to the end of A, «Цитировать» | present, key `Quote` only | **317 chars sent whole, uncut** (> 200), with `\n` and `**`, a substring of A | 3 | a fragment longer than 200 is not cut — true |
+| Q2 | whole text of A selected (copy confirmed 325 chars = A), «Цитировать» | absent | — | 1 | the bar is the plain reply bar (author only, no «Цитата ·»); a whole selection degrades to a whole-message reply (D9) — true |
+
+- «Цитировать» is present only when a selection exists; with none the menu is Ответить / Скопировать текст / Выбрать / Редактировать / Удалить. With a selection the menu is Цитировать / Ответить / Скопировать выделенное / Выбрать / Редактировать / Удалить; «Скопировать выделенное» copies the fragment exactly.
+- Quote bar «Цитата · {author}», 2 lines, ellipsis for the long fragment; the selection is cleared and the composer focused. **Escape cancels the quote bar and the whole-reply bar and keeps the draft** — true (bar gone, draft text intact on screen); that nothing was sent is [INFERENCE] (no history read between the Escape and the later deletions; the timeline showed no new bubble).
+- The sidebar draft preview shows the quote text (and for a whole reply the original's text) as «Черновик: …» — observation, same for both forms.
+- Admin web client: R1 and Q2 = one-line preview with no quote icon; Q1, Q3 = quote block with the quote icon and the fragment (Q3 with all four lines). Clicking the Q1 quote block jumped to A with the matching text `kilo` highlighted (green); clicking the R1 preview jumped to A too — true.
+- In the app: R1 and Q2 show as a one-line preview, Q1 a fragment block, Q3 a block clamped to 3 lines with «…» — true.
+
+## Edits (menu «Редактировать»)
+
+- R1 edited: `styles_key` still false, `Type` 1, `edited` true, `orig_len` 325 — the whole reply stays without a quote — true.
+- Q3 edited: `Quote` **identical byte for byte** before and after (317 chars, `\n` and `**` included), `Type` 3, `edited` true — true. (Q1 was not edited; Q3 is the harder case.)
+
+## The web client's quotes seen in the app
+
+| Message | Selection in the web client | `Quote` on the wire | Shown in the app |
+| --- | --- | --- | --- |
+| W1 | `words` inside the bold span of A line 2 | `**words**` (9 chars, not a substring of A) | block with the raw `**words**`, marks not rendered — true |
+| W2 | four lines of F1 (selection began mid-line: `-F1 filler line 22` … line 25) | 90 chars, 3 `\n`, substring of F1 | 3-line clamp with «…», newlines kept — true |
+| W3 | A from `alpha` to the end | **317 chars**, 3 `\n`, `**bold words here**` raw, a substring of A (equal to the app's Q3) | block clamped to 3 lines with «…» — true |
+
+W2 was taken from F1, not A: the web scroll helper did not reach A for that selection; the shape (newlines, a substring of an app message) is what was asked. The jump/highlight of a re-emitted `**words**` quote in the web client was not checked (limit; unchanged from 0.4).
+
+## Message mode
+
+- Cmd+click on a bubble enters the mode: the bar «Выбрано: 1», «Скопировать», «Удалить», «×» — true. **Harness gotcha:** CGEvents carrying only the Cmd flag leave the app with Cmd stuck, so later clicks became Cmd+clicks and entered the mode by accident; real modifier key events (keycode 55 for Cmd, 56 for Shift) around the click fixed it. This is a test-harness effect, not an app defect.
+- A plain click toggles (a foreign message: «Выбрано: 2»); **«Удалить» is disabled as soon as a foreign message is marked** — true. Shift+click marks the range from the anchor (4 messages, count 4) — true.
+- «Скопировать» with 4 marked messages: 4 blocks, each with the header regex `^.+, \d\d\.\d\d\.\d{4} \d\d:\d\d$` and one line of text (the quote text is not copied) — true; the mode stays after copying.
+- Cmd+A in the mode marks all eligible messages (11 with the foreign ones, 7 after the admin deleted its four; deleted-placeholders are not marked); «Скопировать» then gave 11 blocks, none missing — true.
+- Escape leaves the mode; **a draft typed before the mode was intact** after entering and leaving it (composer text unchanged, sidebar «Черновик» unchanged) — true.
+- The menu «Выбрать» enters the mode with that message marked (count 1) — true.
+- Deletion: with the 7 own messages marked «Удалить» opens «Удалить 7 сообщений?» (text: deleted for all participants); confirmed; the history read back showed no live `TSL42` row — true. The admin deleted C, W1, W2, W3 in the web client (each «Удалить сообщение?» → OK); the app showed them as «Сообщение удалено» live — true.
+
+## Closing step: unread number
+
+- After the tests, fresh start of the app: the chat row showed **3** unread (the server counter; deleted admin messages do not lower it).
+- One disposable message `TSL42-U1` sent from the app in that chat, deleted through «Удалить» of the message menu, app restarted: **0** (no badge) — true. So an own message sent from the app clears the server counter (the app's own `seen` was not involved) [INFERENCE for the mechanism].
+
+## Limits
+
+- No voice message in the chat (not tested). RTL text, ligatures, combining characters, emoji clusters and Retina (2×) were not tested; the screen is 1440×900 at 1:1.
+- A mouse-down on a bubble's padding does not select (observation, not specified).
+- Quote jump/highlight of `**words**` in the web client not tested.
+- Notification banners covered the top-right corner during the run (clicks avoided that region).
+- Cleanup: the VM dir `~/bt/src-TsLive42`, `~/bt/ts42` and all screenshots deleted; the app stopped. No live `TSL42` message remained on either side (history shows none; the web client shows only deleted-placeholders).
