@@ -8,6 +8,7 @@ mod input;
 mod logging;
 mod login;
 mod new_chat;
+mod notifier;
 mod player;
 mod profile;
 mod reactors;
@@ -67,6 +68,7 @@ fn main() {
         // Before any window: `Desktop` creates its `Alerts` from it.
         cx.set_global(AlertsFactory(|| Platform {
             badge: dock::badge(),
+            notifier: notifier::create(),
         }));
         input::bind(cx);
         cx.bind_keys([

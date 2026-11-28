@@ -17,7 +17,10 @@ objc2 = "=0.6.5"
 objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSApplication", "NSDockTile", "NSResponder", "NSScreen", "NSWindow", "objc2-core-foundation"] }
 # Voice playback (src/audio.rs): AVAudioFile + AVAudioEngine + AVAudioPlayerNode; AVAudioPlayer fails on web-recorded Ogg Opus.
 objc2-avf-audio = { version = "=0.3.2", default-features = false, features = ["std", "block2", "AVAudioEngine", "AVAudioFile", "AVAudioFormat", "AVAudioMixerNode", "AVAudioNode", "AVAudioPlayerNode", "AVAudioTime", "AVAudioTypes"] }
-objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSString", "NSURL"] }
+# The notifier (src/notifier.rs) reads NSBundle.mainBundle.bundleIdentifier and uses NSArray, NSDictionary and NSError directly.
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSString", "NSURL", "NSBundle", "NSArray", "NSDictionary", "NSError"] }
+# Notifications (src/notifier.rs): UNUserNotificationCenter and its delegate; the list is the exact one that compiles without warnings.
+objc2-user-notifications = { version = "=0.3.2", default-features = false, features = ["std", "block2", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationSettings", "UNNotificationSound", "UNNotificationTrigger", "UNUserNotificationCenter"] }
 tokio = { version = "=1.54.1", features = ["rt", "time", "sync"] }
 unicode-segmentation = "=1.13.3"
 tracing = "=0.1.44"
