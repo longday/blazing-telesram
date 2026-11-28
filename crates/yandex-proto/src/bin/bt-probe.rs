@@ -16,7 +16,7 @@
 //! chat of that check is meant.
 //! Command output goes to stdout; diagnostics go through `tracing` to stderr (filter: `BT_LOG`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, IsTerminal, Write};
 use std::path::Path;
@@ -36,10 +36,10 @@ use yandex_proto::runtime::RuntimeDir;
 use yandex_proto::search::SearchSet;
 use yandex_proto::session::Session;
 use yandex_proto::wire::{
-    Relation, WireBody, WireChat, WireFile, WireMessage, without_refusal_reason,
+    Relation, WireBody, WireChat, WireFile, WireMessage, check_status, without_refusal_reason,
 };
 use yandex_proto::write::{Committed, ReactionChange, ReplyRef, WriteRequest};
-use yandex_proto::xiva::{XivaEvent, XivaEvents};
+use yandex_proto::xiva::{XivaEvent, XivaEvents, without_overload_details};
 use yandex_proto::{Client, ClientConfig, MAX_CHAT_TITLE, ManageError, ProtoError};
 
 const USAGE: &str = "usage: bt-probe me | chats [--keys] | history <chat> [--before <micros>] | listen [--watch <chat>]
@@ -53,6 +53,7 @@ const USAGE: &str = "usage: bt-probe me | chats [--keys] | history <chat> [--bef
        bt-probe search <query> [--entities messages,users,chats] [--limit <n>]
        bt-probe whoami | members <chat>
        bt-probe reactors <chat> <micros> [--before <micros>] [--limit <n>]
+       bt-probe user-keys <guid> | --partner <private chat id> [--whoami] [--unknown]
        bt-probe create-private <guid> --confirm-create
        bt-probe create-chat <title> <guid>... --confirm-create
 the *-self commands refuse any chat but the account's own self chat
@@ -68,6 +69,7 @@ whoami, members and reactors are read-only and print the parsed reply (`{:#?}`) 
 reactors is read-only (a socket list_reactions, so BT_WRITE_ONLY_CHAT does not apply): it prints one page of the users who reacted to the message with that timestamp in <chat>, in server order; --before <micros> asks for the page older than that cursor, --limit <n> (at least 1, default 30) sets the page size. It always sends Mode 0; there is no --mode
 chats prints `muted` (after the unread count, before `pinned=`) for a muted chat and nothing for the others; it prints `pinned=<micros>` after that for a chat that has a pinned message (the message's timestamp); a chat without a pin prints nothing extra
 chats --keys prints, instead of the list, `entries=<n>` and then one `name<TAB>count<TAB>type=n,...` line per sorted top-level key of the raw chat entries, and the same under `ChatInfo entries=<n>` and `PrivateChatInfo entries=<n>` for the keys of those objects (count = entries that carry the key, type = the JSON value type); key names, counts and value types only, never a value, title or id, and no connection banner (stdout is only the report)
+user-keys is read-only (get_users_data over the registry and, with --whoami, a socket whoami; BT_WRITE_ONLY_CHAT does not apply) and prints shapes, never values: for the user <guid>, or for the partner named by a private chat id `<partner>_<own>` (--partner, so no guid is typed or printed; the own part must be the signed-in account), `get_users_data users=<n>`, then one `path<TAB>kinds` line per key path of the user records (kinds: string, number, bool, object, array[n], null; the elements of an array are merged under `path[]`, e.g. `contacts[].type`), the line `contacts[].type words: ...` (the only values printed: the type words of the contacts, sorted; a word that is not 1 to 32 characters of a-z, 0-9, _ or - prints as <other>), then `get_users_data envelope` and the key paths of the reply around the records. --whoami asks the socket whoami for that guid and prints `whoami`, `UserInfo.Guid == asked: true|false` and the key paths of the reply; a refusal prints `whoami refused: ...` and the run goes on. --unknown asks get_users_data for a random UUID (it needs no guid) and prints `unknown users=<n>` and the envelope paths in the same form; a refusal prints `unknown refused: ...`
 edit-self rewrites the whole message: --important adds `IsImportant: true` to it (off by default, so the default frame is the plain edit's) for a message that is marked important, to check whether an edit without the flag clears it; it never marks a message by itself
 create-private opens (creating it when missing) the private chat with the user <guid> on the real account, once and never retried; without --confirm-create it prints the target and exits with code 2 without any request. Exit codes: 0 created, 1 not sent or rejected (nothing was created), 3 outcome unknown (the chat may exist: check the web client before repeating)
 create-chat creates a group chat named <title> with the listed participants (guids, not your own) on the real account, once and never retried; the payload is the web client's own (description empty, not a channel, is_public true), not yet confirmed against the server. Without --confirm-create it prints the title and participants it would send and exits with code 2 without any request; the title must be non-blank and at most 250 characters, every guid distinct. Same exit codes as create-private; a created group whose reply lists participants the server could not add still exits 0 and names them";
@@ -169,6 +171,10 @@ fn main() -> ExitCode {
             None => return usage(),
         },
         ["whoami"] => block_on(whoami()),
+        ["user-keys", rest @ ..] => match user_keys_args(rest) {
+            Some(args) => block_on(user_keys(args)),
+            None => return usage(),
+        },
         ["members", chat] => block_on(members(chat)),
         ["reactors", rest @ ..] => match reactors_args(rest) {
             Some(args) => block_on(reactors(args)),
@@ -213,14 +219,19 @@ fn block_on(future: impl Future<Output = Result<(), Failure>>) -> Result<(), Fai
 }
 
 /// A failure as `main` logs it and the commands print it. A refused status keeps its code and
-/// name but not the server's reason (`ErrorInfo.Message`); the raw reply is at
-/// `BT_LOG=yandex_proto::xiva=trace` for a developer who wants it.
+/// name but not the server's reason (`ErrorInfo.Message`), and an overload keeps its class but
+/// not the server's `Details`; the raw reply is at `BT_LOG=yandex_proto::xiva=trace` for a
+/// developer who wants it.
 fn fail(e: ProtoError) -> Failure {
     match e {
         ProtoError::SessionExpired => (1, "session expired: sign in again in the app".to_owned()),
         ProtoError::Protocol(text) => (
             1,
             ProtoError::Protocol(without_refusal_reason(&text).into()).to_string(),
+        ),
+        ProtoError::Network(text) => (
+            1,
+            ProtoError::Network(without_overload_details(&text).into()).to_string(),
         ),
         other => (1, other.to_string()),
     }
@@ -905,6 +916,290 @@ async fn search(query: &str, flags: SearchFlags) -> Result<(), Failure> {
 async fn whoami() -> Result<(), Failure> {
     let (client, _events) = connect(&load_session()?, ClientConfig::production()).await?;
     println!("{:#?}", client.whoami().await.map_err(fail)?);
+    Ok(())
+}
+
+/// Whom `user-keys` asks about.
+#[derive(Debug, PartialEq, Eq)]
+enum KeysSubject<'a> {
+    Guid(&'a str),
+    /// The two guids of a private chat id `<partner>_<own>`.
+    Partner {
+        partner: &'a str,
+        own: &'a str,
+    },
+}
+
+/// What `user-keys` asks for: a user, a random unknown guid, or both, and optionally the
+/// socket `whoami` for the user.
+#[derive(Debug, PartialEq, Eq)]
+struct UserKeys<'a> {
+    subject: Option<KeysSubject<'a>>,
+    whoami: bool,
+    unknown: bool,
+}
+
+/// The partner and own guid of a private chat id `<partner>_<own>`; `None` for anything else
+/// (no or several separators, an empty part, a `/` as in a group chat id, whitespace).
+fn private_chat_guids(chat: &str) -> Option<(&str, &str)> {
+    let plain = |guid: &str| {
+        !guid.is_empty() && !guid.contains(['_', '/']) && !guid.contains(char::is_whitespace)
+    };
+    let (partner, own) = chat.split_once('_')?;
+    (plain(partner) && plain(own)).then_some((partner, own))
+}
+
+/// The arguments after `user-keys`: a guid or `--partner <private chat id>` (not both), and
+/// `--whoami` (needs the user) and `--unknown`, each at most once, in any order. Nothing to
+/// ask, a blank or flag-looking guid, a malformed chat id or any other flag is a usage error.
+fn user_keys_args<'a>(args: &[&'a str]) -> Option<UserKeys<'a>> {
+    let mut parsed = UserKeys {
+        subject: None,
+        whoami: false,
+        unknown: false,
+    };
+    let mut args = args.iter().copied();
+    while let Some(arg) = args.next() {
+        match arg {
+            "--whoami" if !parsed.whoami => parsed.whoami = true,
+            "--unknown" if !parsed.unknown => parsed.unknown = true,
+            "--partner" if parsed.subject.is_none() => {
+                let (partner, own) = private_chat_guids(args.next()?)?;
+                parsed.subject = Some(KeysSubject::Partner { partner, own });
+            }
+            guid if parsed.subject.is_none()
+                && !guid.starts_with('-')
+                && !guid.trim().is_empty() =>
+            {
+                parsed.subject = Some(KeysSubject::Guid(guid));
+            }
+            _ => return None,
+        }
+    }
+    (parsed.subject.is_some() || (parsed.unknown && !parsed.whoami)).then_some(parsed)
+}
+
+/// The path whose string values are printed: the contact types are a closed vocabulary.
+const TYPE_WORDS_PATH: &str = "contacts[].type";
+const OTHER_WORD: &str = "<other>";
+
+/// The kind of a JSON value as `user-keys` prints it; an array carries its length.
+fn value_kind(value: &serde_json::Value) -> String {
+    use serde_json::Value;
+    match value {
+        Value::Array(items) => format!("array[{}]", items.len()),
+        other => json_type(other).to_owned(),
+    }
+}
+
+/// A contact type as printed: a short lowercase word, else `<other>`, so that a free-text value
+/// never reaches the output.
+fn type_word(word: &str) -> String {
+    let plain = (1..=32).contains(&word.len())
+        && word
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
+    let shown = if plain { word } else { OTHER_WORD };
+    shown.to_owned()
+}
+
+/// Key paths of JSON values with the kinds seen at each (array elements merged under `path[]`),
+/// and the `contacts[].type` words. Values are never stored, only their kind (and the words).
+#[derive(Debug, Default)]
+struct Shape {
+    kinds: BTreeMap<String, BTreeSet<String>>,
+    words: BTreeSet<String>,
+}
+
+impl Shape {
+    /// Records the kind of `value` at `path` without looking inside it.
+    fn note(&mut self, path: &str, value: &serde_json::Value) {
+        self.kinds
+            .entry(path.to_owned())
+            .or_default()
+            .insert(value_kind(value));
+    }
+
+    fn add(&mut self, path: &str, value: &serde_json::Value) {
+        use serde_json::Value;
+        self.note(path, value);
+        match value {
+            Value::Object(map) => {
+                for (key, child) in map {
+                    self.add(&format!("{path}.{key}"), child);
+                }
+            }
+            Value::Array(items) => {
+                let element = format!("{path}[]");
+                for item in items {
+                    self.add(&element, item);
+                }
+            }
+            Value::String(word) if path == TYPE_WORDS_PATH => {
+                self.words.insert(type_word(word));
+            }
+            _ => {}
+        }
+    }
+
+    /// Adds `value` as a root: an object contributes its keys, anything else `(root)`.
+    fn add_root(&mut self, value: &serde_json::Value) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, child) in map {
+                    self.add(key, child);
+                }
+            }
+            other => self.add("(root)", other),
+        }
+    }
+
+    /// One `path<TAB>kinds` line per path, sorted.
+    fn lines(&self) -> impl Iterator<Item = String> + '_ {
+        self.kinds.iter().map(|(path, kinds)| {
+            let kinds: Vec<&str> = kinds.iter().map(String::as_str).collect();
+            format!("{path}\t{}", kinds.join("|"))
+        })
+    }
+}
+
+/// The report of a `get_users_data` reply (`data` object `{users: [...]}`, or a bare array):
+/// `<label> users=<n>`, the key paths of the user records, the contact type words when the
+/// records carry `contacts[].type`, then `<label> envelope` and the key paths around the records.
+/// Only shapes, plus the type words.
+fn users_report(label: &str, data: &serde_json::Value) -> Vec<String> {
+    use serde_json::Value;
+    let mut envelope = Shape::default();
+    let users = match data {
+        Value::Array(users) => {
+            envelope.note("(root)", data);
+            Some(users)
+        }
+        Value::Object(map) => {
+            for (key, value) in map {
+                if key == "users" {
+                    envelope.note(key, value);
+                } else {
+                    envelope.add(key, value);
+                }
+            }
+            map.get("users").and_then(Value::as_array)
+        }
+        other => {
+            envelope.add("(root)", other);
+            None
+        }
+    };
+    let mut records = Shape::default();
+    for user in users.into_iter().flatten() {
+        records.add_root(user);
+    }
+    let count = users.map_or_else(|| "-".to_owned(), |users| users.len().to_string());
+    let mut lines = vec![format!("{label} users={count}")];
+    lines.extend(records.lines());
+    if records.kinds.contains_key(TYPE_WORDS_PATH) {
+        let words: Vec<&str> = records.words.iter().map(String::as_str).collect();
+        let words = if words.is_empty() {
+            "-".to_owned()
+        } else {
+            words.join(",")
+        };
+        lines.push(format!("{TYPE_WORDS_PATH} words: {words}"));
+    }
+    lines.push(format!("{label} envelope"));
+    lines.extend(envelope.lines());
+    lines
+}
+
+/// The report of a socket `whoami` reply for `asked`: `whoami`, whether `UserInfo.Guid` is the
+/// guid asked, and the key paths of the reply.
+fn whoami_report(reply: &serde_json::Value, asked: &str) -> Vec<String> {
+    let same = reply
+        .pointer("/UserInfo/Guid")
+        .and_then(serde_json::Value::as_str)
+        == Some(asked);
+    let mut shape = Shape::default();
+    shape.add_root(reply);
+    let mut lines = vec![
+        "whoami".to_owned(),
+        format!("UserInfo.Guid == asked: {same}"),
+    ];
+    lines.extend(shape.lines());
+    lines
+}
+
+/// Whether a protocol error is the server refusing the request: a refused status of a socket
+/// reply (`status 4 ENTITY_NOT_FOUND`) or the registry's error code (`get_users_data failed:
+/// <code>`). A mismatched `RequestId`, a transport error, a non-JSON body, a reply without
+/// `data` and a failed reply without an error code (the registry client then writes `unknown`)
+/// are broken exchanges, not answers.
+fn is_server_refusal(text: &str) -> bool {
+    let refused_status = text
+        .strip_prefix("status ")
+        .and_then(|rest| rest.split(' ').next())
+        .is_some_and(|status| status.parse::<i64>().is_ok());
+    let refused_code = text
+        .strip_prefix("get_users_data failed: ")
+        .is_some_and(|code| !code.is_empty() && code != "unknown");
+    refused_status || refused_code
+}
+
+/// A server refusal is an answer worth recording, so the run goes on with a line saying so;
+/// anything else (offline, expired session, a broken or unreadable reply) fails the run.
+fn refusal_line(label: &str, error: ProtoError) -> Result<String, Failure> {
+    if matches!(&error, ProtoError::Protocol(text) if is_server_refusal(text)) {
+        Ok(format!("{label} refused: {}", fail(error).1))
+    } else {
+        Err(fail(error))
+    }
+}
+
+/// Prints the shapes of the registry's user record (and the socket `whoami` for the same guid),
+/// and of the answer for a random unknown guid. Reads only; no guid and no value but the contact
+/// type words reaches stdout, stderr or the log.
+async fn user_keys(args: UserKeys<'_>) -> Result<(), Failure> {
+    let session = load_session()?;
+    let asked = match args.subject {
+        None => None,
+        Some(KeysSubject::Guid(guid)) => Some(guid),
+        Some(KeysSubject::Partner { partner, own }) => {
+            if own != session.identity.guid {
+                return Err((
+                    2,
+                    "refusing: the chat id is not a private chat of the signed-in account"
+                        .to_owned(),
+                ));
+            }
+            Some(partner)
+        }
+    };
+    let (client, _events) = if args.whoami {
+        let (client, events, _) = connect_silent(&session, ClientConfig::production()).await?;
+        (client, events)
+    } else {
+        Client::start(&session, ClientConfig::production()).map_err(fail)?
+    };
+    let print = |lines: Vec<String>| lines.iter().for_each(|line| println!("{line}"));
+    if let Some(guid) = asked {
+        let data = client.users_raw(&[guid.to_owned()]).await.map_err(fail)?;
+        print(users_report("get_users_data", &data));
+        if args.whoami {
+            match client.whoami_raw(guid).await {
+                Ok(reply) => match check_status(&reply) {
+                    Ok(()) => print(whoami_report(&reply, guid)),
+                    Err(e) => println!("{}", refusal_line("whoami", e)?),
+                },
+                Err(e) => println!("{}", refusal_line("whoami", e)?),
+            }
+        }
+    }
+    if args.unknown {
+        let random = uuid::Uuid::new_v4().to_string();
+        match client.users_raw(&[random]).await {
+            Ok(data) => print(users_report("unknown", &data)),
+            Err(e) => println!("{}", refusal_line("unknown", e)?),
+        }
+    }
     Ok(())
 }
 
@@ -2869,5 +3164,334 @@ mod reactors_tests {
         );
         assert!(USAGE.contains("reactors is read-only"));
         assert!(USAGE.contains("BT_WRITE_ONLY_CHAT does not apply"));
+    }
+}
+
+#[cfg(test)]
+mod user_keys_tests {
+    use super::*;
+    use serde_json::json;
+
+    const SENTINEL: &str = "SENTINEL-VALUE";
+
+    fn parsed<'a>(args: &[&'a str]) -> Option<UserKeys<'a>> {
+        user_keys_args(args)
+    }
+
+    fn record() -> serde_json::Value {
+        json!({
+            "guid": SENTINEL,
+            "display_name": SENTINEL,
+            "n": 3,
+            "flag": true,
+            "status": null,
+            "tags": [],
+            "contacts": [
+                { "type": "email", "value": SENTINEL, "default": true },
+                { "type": "phone", "value": null }
+            ],
+            "org": { "name": SENTINEL, "deep": { "x": [[1], [2, 3]] } }
+        })
+    }
+
+    #[test]
+    fn the_shape_lists_every_path_with_its_kinds_and_merges_array_elements() {
+        let lines = users_report("get_users_data", &json!({ "users": [record()] }));
+        let expected = [
+            "get_users_data users=1",
+            "contacts\tarray[2]",
+            "contacts[]\tobject",
+            "contacts[].default\tbool",
+            "contacts[].type\tstring",
+            "contacts[].value\tnull|string",
+            "display_name\tstring",
+            "flag\tbool",
+            "guid\tstring",
+            "n\tnumber",
+            "org\tobject",
+            "org.deep\tobject",
+            "org.deep.x\tarray[2]",
+            "org.deep.x[]\tarray[1]|array[2]",
+            "org.deep.x[][]\tnumber",
+            "org.name\tstring",
+            "status\tnull",
+            "tags\tarray[0]",
+            "contacts[].type words: email,phone",
+            "get_users_data envelope",
+            "users\tarray[1]",
+        ];
+        assert_eq!(lines, expected);
+    }
+
+    #[test]
+    fn records_are_merged_and_the_envelope_keeps_the_keys_around_them() {
+        let data = json!({
+            "users": [{ "guid": "a", "x": 1 }, { "guid": "b", "x": null, "y": [] }],
+            "next": "cursor",
+            "meta": { "total": 2 }
+        });
+        assert_eq!(
+            users_report("get_users_data", &data),
+            [
+                "get_users_data users=2",
+                "guid\tstring",
+                "x\tnull|number",
+                "y\tarray[0]",
+                "get_users_data envelope",
+                "meta\tobject",
+                "meta.total\tnumber",
+                "next\tstring",
+                "users\tarray[2]",
+            ]
+        );
+    }
+
+    #[test]
+    fn no_string_value_reaches_the_output_except_the_contact_type_words() {
+        let mut lines = users_report("get_users_data", &json!({ "users": [record()] }));
+        lines.extend(users_report("unknown", &json!([record()])));
+        lines.extend(whoami_report(
+            &json!({
+                "UserInfo": { "Guid": SENTINEL, "DisplayName": SENTINEL, "Email": SENTINEL },
+                "UserStatusInfo": { "UserStatus": { "CustomStatus": { "Text": SENTINEL } } }
+            }),
+            "another-guid",
+        ));
+        let text = lines.join("\n");
+        assert!(!text.contains(SENTINEL), "{text}");
+        assert!(!text.to_lowercase().contains("sentinel"), "{text}");
+        assert!(
+            text.contains("contacts[].type words: email,phone"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_contact_type_that_is_not_a_plain_word_prints_as_other() {
+        let data = json!({ "users": [{ "contacts": [
+            { "type": "email" },
+            { "type": "Free text SENTINEL" },
+            { "type": "" },
+            { "type": "x".repeat(33) },
+            { "type": 7 },
+        ] }] });
+        let text = users_report("get_users_data", &data).join("\n");
+        assert!(
+            text.contains("contacts[].type words: <other>,email"),
+            "{text}"
+        );
+        assert!(text.contains("contacts[].type\tnumber|string"), "{text}");
+        assert!(
+            !text.contains("SENTINEL") && !text.contains("xxxx"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn records_without_contact_types_print_no_words_line_and_untyped_ones_print_a_dash() {
+        let none = users_report("get_users_data", &json!({ "users": [{ "guid": "a" }] }));
+        assert!(!none.iter().any(|line| line.contains("words")));
+        let empty = users_report(
+            "get_users_data",
+            &json!({ "users": [{ "contacts": [{ "type": null }] }] }),
+        );
+        assert!(
+            empty.contains(&"contacts[].type words: -".to_owned()),
+            "{empty:?}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_guid_prints_the_envelope_and_the_users_length() {
+        assert_eq!(
+            users_report("unknown", &json!({ "users": [] })),
+            ["unknown users=0", "unknown envelope", "users\tarray[0]"]
+        );
+        assert_eq!(
+            users_report("unknown", &json!({ "users": null, "error": { "code": 1 } })),
+            [
+                "unknown users=-",
+                "unknown envelope",
+                "error\tobject",
+                "error.code\tnumber",
+                "users\tnull",
+            ]
+        );
+        assert_eq!(
+            users_report("unknown", &json!([])),
+            ["unknown users=0", "unknown envelope", "(root)\tarray[0]"]
+        );
+        assert_eq!(
+            users_report("unknown", &json!("text")),
+            ["unknown users=-", "unknown envelope", "(root)\tstring"]
+        );
+    }
+
+    #[test]
+    fn the_whoami_report_says_whether_the_reply_names_the_guid_asked() {
+        let reply = json!({ "UserInfo": { "Guid": "g-1", "Uid": 5 }, "CurrentTime": 1 });
+        assert_eq!(
+            whoami_report(&reply, "g-1"),
+            [
+                "whoami",
+                "UserInfo.Guid == asked: true",
+                "CurrentTime\tnumber",
+                "UserInfo\tobject",
+                "UserInfo.Guid\tstring",
+                "UserInfo.Uid\tnumber",
+            ]
+        );
+        assert_eq!(
+            whoami_report(&reply, "g-2")[1],
+            "UserInfo.Guid == asked: false"
+        );
+        let no_guid = json!({ "UserInfo": { "Guid": null } });
+        assert_eq!(
+            whoami_report(&no_guid, "g-1")[1],
+            "UserInfo.Guid == asked: false"
+        );
+        assert_eq!(
+            whoami_report(&json!({}), "g-1")[1],
+            "UserInfo.Guid == asked: false"
+        );
+    }
+
+    #[test]
+    fn a_server_refusal_is_a_line_and_any_other_error_fails_the_run() {
+        let refused = refusal_line(
+            "whoami",
+            ProtoError::Protocol("status 4 ENTITY_NOT_FOUND: SENTINEL reason".into()),
+        );
+        assert_eq!(
+            refused.unwrap(),
+            "whoami refused: unexpected server response: status 4 ENTITY_NOT_FOUND"
+        );
+        let refused = refusal_line(
+            "unknown",
+            ProtoError::Protocol("get_users_data failed: user_not_found".into()),
+        );
+        assert_eq!(
+            refused.unwrap(),
+            "unknown refused: unexpected server response: get_users_data failed: user_not_found"
+        );
+        assert_eq!(
+            refusal_line("whoami", ProtoError::Network("offline".into()))
+                .unwrap_err()
+                .0,
+            1
+        );
+        assert!(refusal_line("unknown", ProtoError::SessionExpired).is_err());
+    }
+
+    #[test]
+    fn a_broken_reply_fails_the_run_instead_of_reading_as_a_refusal() {
+        for broken in [
+            "RequestId of the reply does not match",
+            "get_users_data reply has no data",
+            "get_users_data returned HTTP 200 with a non-JSON body",
+            "transport error 1 unknown",
+            "csrf-token response has no token",
+            "get_users_data failed: unknown",
+            "get_users_data failed: ",
+            "status",
+            "status x NAME",
+        ] {
+            let result = refusal_line("whoami", ProtoError::Protocol(broken.into()));
+            assert_eq!(result.unwrap_err().0, 1, "{broken}");
+        }
+    }
+
+    #[test]
+    fn an_overloads_details_never_reach_the_failure_text() {
+        let overloaded = ProtoError::Network("server overloaded: SENTINEL-details".into());
+        let (code, text) = refusal_line("whoami", overloaded).unwrap_err();
+        assert_eq!(code, 1);
+        assert!(text.contains("server overloaded"), "{text}");
+        assert!(!text.contains("SENTINEL"), "{text}");
+        let (_, text) = fail(ProtoError::Network("server overloaded: SENTINEL".into()));
+        assert!(!text.contains("SENTINEL"), "{text}");
+        let (_, text) = fail(ProtoError::Network("connection refused".into()));
+        assert!(text.contains("connection refused"), "{text}");
+    }
+
+    #[test]
+    fn a_private_chat_id_gives_the_partner_and_own_guid() {
+        assert_eq!(private_chat_guids("p-1_o-2"), Some(("p-1", "o-2")));
+        for bad in [
+            "", "_", "p_", "_o", "p_o_x", "p-1", "0/0/chat", "p/1_o", "p _o", "p_ o",
+        ] {
+            assert_eq!(private_chat_guids(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn user_keys_arguments_parse_in_any_order() {
+        let guid = Some(KeysSubject::Guid("g-1"));
+        let partner = Some(KeysSubject::Partner {
+            partner: "p-1",
+            own: "o-2",
+        });
+        let case = |subject, whoami, unknown| {
+            Some(UserKeys {
+                subject,
+                whoami,
+                unknown,
+            })
+        };
+        assert_eq!(parsed(&["g-1"]), case(guid, false, false));
+        assert_eq!(parsed(&["--whoami", "g-1", "--unknown"]), {
+            case(Some(KeysSubject::Guid("g-1")), true, true)
+        });
+        assert_eq!(
+            parsed(&["--partner", "p-1_o-2"]),
+            case(partner, false, false)
+        );
+        assert_eq!(
+            parsed(&["--unknown", "--partner", "p-1_o-2", "--whoami"]),
+            case(
+                Some(KeysSubject::Partner {
+                    partner: "p-1",
+                    own: "o-2"
+                }),
+                true,
+                true
+            )
+        );
+        assert_eq!(parsed(&["--unknown"]), case(None, false, true));
+    }
+
+    #[test]
+    fn malformed_user_keys_arguments_are_usage_errors() {
+        for bad in [
+            &[][..],
+            &["--whoami"],
+            &["--whoami", "--unknown"],
+            &["--partner"],
+            &["--partner", "no-separator"],
+            &["--partner", "p_o_x"],
+            &["--partner", "0/0/group"],
+            &["--partner", "--whoami"],
+            &["--partner", "p_o", "g-1"],
+            &["g-1", "--partner", "p_o"],
+            &["g-1", "g-2"],
+            &["--partner", "p_o", "--partner", "q_o"],
+            &["g-1", "--whoami", "--whoami"],
+            &["g-1", "--unknown", "--unknown"],
+            &["g-1", "--confirm"],
+            &["--guid", "g-1"],
+            &["  "],
+            &[""],
+        ] {
+            assert_eq!(parsed(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_usage_text_lists_user_keys_as_a_shapes_only_read() {
+        assert!(USAGE.contains(
+            "bt-probe user-keys <guid> | --partner <private chat id> [--whoami] [--unknown]"
+        ));
+        assert!(USAGE.contains("user-keys is read-only"));
+        assert!(USAGE.contains("never values"));
     }
 }
