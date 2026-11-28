@@ -432,6 +432,15 @@ pub enum ClientEvent {
     ChatUpdated(ChatSummary),
     History(HistoryChunk),
     MessageUpserted(Message),
+    /// A message of someone else arrived live in `chat` (not an edit, an own echo, a message the
+    /// cache already held, or one seen while the chat list was being reloaded after a
+    /// reconnect). Sent after the `MessageUpserted` and the `ChatUpdated` of the same message; it
+    /// carries the row's wording of the message and nothing else, so the UI decides what to do
+    /// with it from the chat row it already holds.
+    Incoming {
+        chat: ChatId,
+        preview: MessagePreview,
+    },
     /// The pinned message of `chat` changed (a pin push, or the preview of the pin was
     /// resolved or rebuilt). Carries nothing else on purpose: the row, its preview, unread
     /// counter and position are untouched, and so is the timeline.

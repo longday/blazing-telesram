@@ -4,9 +4,9 @@ use async_channel::{Receiver, Sender};
 use bt_chat_core::client::REACTORS_PAGE;
 use bt_chat_core::model::{
     ChatId, ChatKind, ChatMembers, ChatSummary, ClientEvent, Command, ConnectionState, Delivery,
-    DownloadFailure, Draft, HistoryChunk, MediaKind, MediaRef, Message, MessageBody, MessageTs,
-    PayloadId, PinnedMessage, Profile, Reactor, ReactorsPage, ReplyTarget, SearchFailure,
-    SearchHits, SearchId, UserId,
+    DownloadFailure, Draft, HistoryChunk, MediaKind, MediaRef, Message, MessageBody,
+    MessagePreview, MessageTs, PayloadId, PinnedMessage, Profile, Reactor, ReactorsPage,
+    ReplyTarget, SearchFailure, SearchHits, SearchId, UserId,
 };
 use bt_chat_core::reactions::{ReactionCode, Reactions};
 use gpui::{Context, EventEmitter, Task};
@@ -283,6 +283,13 @@ pub enum StoreEvent {
         chat: Option<ChatId>,
         existing: bool,
     },
+    /// A message of someone else arrived live in `chat` (the core's `ClientEvent::Incoming`),
+    /// emitted after the `Chats` of the same message. It changes nothing in the store: `Alerts`
+    /// reads the chat's row for what to do with it.
+    Incoming {
+        chat: ChatId,
+        preview: MessagePreview,
+    },
 }
 
 /// The total of the unread counters of the chats that are not muted, as the chat list shows them
@@ -433,6 +440,11 @@ impl ChatStore {
                 if !self.set_pinned(&chat, pinned) {
                     return;
                 }
+            }
+            ClientEvent::Incoming { chat, preview } => {
+                // Only the arrival is announced: no row, counter or timeline changes, so no redraw.
+                cx.emit(StoreEvent::Incoming { chat, preview });
+                return;
             }
             ClientEvent::MessageUpserted(message) => self.upsert(message, cx),
             ClientEvent::ReactionsChanged {
@@ -4924,6 +4936,142 @@ mod tests {
             );
             apply(&store, cx, ClientEvent::AccountSwitched);
             assert_eq!(count(&store, cx), 0);
+        }
+    }
+
+    mod incoming {
+        use super::*;
+        use gpui::{AppContext, Entity, Subscription, TestAppContext};
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+
+        fn row(tag: &str, unread: u32) -> ChatSummary {
+            ChatSummary {
+                id: ChatId(tag.into()),
+                kind: ChatKind::Private,
+                title: format!("chat {tag}"),
+                avatar: None,
+                last_message: None,
+                unread,
+                muted: false,
+                pinned_rank: None,
+                partner: None,
+                pinned_message: None,
+                pin_action_ts: None,
+            }
+        }
+
+        fn preview(text: &str, timestamp: i64) -> MessagePreview {
+            MessagePreview {
+                author: Some("Анна".into()),
+                text: text.into(),
+                timestamp,
+            }
+        }
+
+        struct Rig {
+            store: Entity<ChatStore>,
+            events: Rc<RefCell<Vec<StoreEvent>>>,
+            redraws: Rc<Cell<usize>>,
+            _client: Sender<ClientEvent>,
+            _subscriptions: [Subscription; 2],
+        }
+
+        impl Rig {
+            fn new(cx: &mut TestAppContext) -> Self {
+                let (client, event_rx) = async_channel::unbounded();
+                let (command_tx, _commands) = async_channel::unbounded();
+                let store = cx.new(|cx| ChatStore::new(event_rx, command_tx, cx));
+                let events = Rc::new(RefCell::new(Vec::new()));
+                let redraws = Rc::new(Cell::new(0));
+                let (log, count) = (events.clone(), redraws.clone());
+                let subscriptions = cx.update(|cx| {
+                    [
+                        cx.subscribe(&store, move |_, event: &StoreEvent, _| {
+                            log.borrow_mut().push(event.clone())
+                        }),
+                        cx.observe(&store, move |_, _| count.set(count.get() + 1)),
+                    ]
+                });
+                Self {
+                    store,
+                    events,
+                    redraws,
+                    _client: client,
+                    _subscriptions: subscriptions,
+                }
+            }
+
+            fn apply(&self, cx: &mut TestAppContext, event: ClientEvent) {
+                self.store.update(cx, |s, cx| s.apply(event, cx));
+            }
+
+            fn events(&self) -> Vec<StoreEvent> {
+                std::mem::take(&mut *self.events.borrow_mut())
+            }
+        }
+
+        #[gpui::test]
+        fn an_arrival_becomes_one_store_event_and_changes_nothing_else(cx: &mut TestAppContext) {
+            let rig = Rig::new(cx);
+            rig.apply(cx, ClientEvent::ChatsReplaced(vec![row("a", 2)]));
+            rig.events();
+            rig.redraws.set(0);
+            let before = rig.store.read_with(cx, |s, _| {
+                (s.chat(&ChatId("a".into())).cloned(), s.badge_count())
+            });
+
+            rig.apply(
+                cx,
+                ClientEvent::Incoming {
+                    chat: ChatId("a".into()),
+                    preview: preview("привет", 5),
+                },
+            );
+            assert_eq!(
+                rig.events(),
+                [StoreEvent::Incoming {
+                    chat: ChatId("a".into()),
+                    preview: preview("привет", 5),
+                }]
+            );
+            assert_eq!(rig.redraws.get(), 0, "no redraw");
+            let after = rig.store.read_with(cx, |s, _| {
+                (s.chat(&ChatId("a".into())).cloned(), s.badge_count())
+            });
+            assert_eq!(after, before, "no row, no unread counter");
+        }
+
+        #[gpui::test]
+        fn an_arrival_for_a_chat_the_list_lacks_is_forwarded_and_adds_no_row(
+            cx: &mut TestAppContext,
+        ) {
+            let rig = Rig::new(cx);
+            rig.apply(
+                cx,
+                ClientEvent::Incoming {
+                    chat: ChatId("new".into()),
+                    preview: preview("hi", 1),
+                },
+            );
+            assert_eq!(rig.events().len(), 1);
+            rig.store
+                .read_with(cx, |s, _| assert!(s.chat(&ChatId("new".into())).is_none()));
+        }
+
+        #[gpui::test]
+        fn the_list_and_its_updates_never_emit_it(cx: &mut TestAppContext) {
+            let rig = Rig::new(cx);
+            rig.apply(cx, ClientEvent::ChatsReplaced(vec![row("a", 1)]));
+            rig.apply(cx, ClientEvent::ChatUpdated(row("a", 2)));
+            rig.apply(cx, ClientEvent::SignedOut);
+            let events = rig.events();
+            assert!(!events.is_empty());
+            assert!(
+                events
+                    .iter()
+                    .all(|e| !matches!(e, StoreEvent::Incoming { .. }))
+            );
         }
     }
 }
