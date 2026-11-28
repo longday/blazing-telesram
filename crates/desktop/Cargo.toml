@@ -29,6 +29,10 @@ tracing-subscriber = { version = "=0.3.23", default-features = false, features =
 wry = "=0.57.3"
 yandex-proto = { path = "../yandex-proto" }
 
+# The user's Downloads folder off macOS (src/main.rs); the version wry already resolves.
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+dirs = "=7.0.0"
+
 [dev-dependencies]
 futures = "=0.3.34"
 gpui = { version = "=0.2.2", features = ["test-support"] }

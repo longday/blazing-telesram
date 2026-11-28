@@ -673,6 +673,7 @@ dependencies = [
  "bt-chat-core",
  "bt-platform",
  "cookie",
+ "dirs 7.0.0",
  "futures",
  "gpui",
  "objc2",

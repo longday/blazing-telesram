@@ -182,17 +182,32 @@ fn open_sign_in(runtime: RuntimeDir, cx: &mut App) {
     }
 }
 
-/// `$HOME/Downloads`, the one place saved originals go. A missing, empty or relative `HOME` gives
-/// `None`, and every download then fails with a destination error.
+/// `$HOME/Downloads`, the one place saved originals go on macOS. A missing, empty or relative
+/// `HOME` gives `None`, and every download then fails with a destination error.
+#[cfg(target_os = "macos")]
 fn downloads_dir(home: Option<std::ffi::OsString>) -> Option<std::path::PathBuf> {
     let home = std::path::PathBuf::from(home?);
     home.is_absolute().then(|| home.join("Downloads"))
 }
 
+/// The user's Downloads folder, absolute or `None` (every download then fails with a destination
+/// error): on macOS `$HOME/Downloads`; on Windows the known folder (it follows a redirected
+/// one) and on Linux `XDG_DOWNLOAD_DIR` of `user-dirs.dirs`, both through `dirs`.
+fn user_downloads_dir() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        downloads_dir(std::env::var_os("HOME"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        dirs::download_dir().filter(|dir| dir.is_absolute())
+    }
+}
+
 fn open_chat_window(runtime: RuntimeDir, session: Session, cx: &mut App) {
     let account = UserId(session.identity.xiva_user().to_owned());
     let mut config = ClientConfig::new(runtime.path(), runtime.session_file(), account);
-    config.downloads_dir = downloads_dir(std::env::var_os("HOME"));
+    config.downloads_dir = user_downloads_dir();
     let write_only = cx.global::<WriteOnly>().0.clone();
     let client = match ChatClient::spawn(YandexBackend::new(session, write_only), config) {
         Ok(client) => client,
@@ -257,8 +272,9 @@ fn open_chat_window(runtime: RuntimeDir, session: Session, cx: &mut App) {
     .detach();
 }
 
-/// Centers `preferred` in the primary screen area left by the menu bar and Dock, shrunk so that the window,
-/// title bar included, fits it.
+/// The size and place of the first window on macOS: `preferred` centred in the primary screen
+/// area left by the menu bar and Dock, shrunk so that the window, title bar included, fits it.
+#[cfg(target_os = "macos")]
 pub(crate) fn fitted_window_bounds(preferred: Size<Pixels>, cx: &App) -> Bounds<Pixels> {
     use objc2_app_kit::{NSScreen, NSWindow, NSWindowStyleMask};
     let Some(mtm) = objc2::MainThreadMarker::new() else {
@@ -283,6 +299,42 @@ pub(crate) fn fitted_window_bounds(preferred: Size<Pixels>, cx: &App) -> Bounds<
         top + (px(visible.size.height as f32) - frame_height) / 2.,
     );
     Bounds::new(origin, fitted)
+}
+
+/// The same elsewhere: `preferred` centred on the primary display, which has no menu bar. The
+/// task bar and the title bar are not in `bounds()`, so a fixed margin stays free (design D6).
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn fitted_window_bounds(preferred: Size<Pixels>, cx: &App) -> Bounds<Pixels> {
+    match cx.primary_display() {
+        Some(display) => fit_in(preferred, display.bounds()),
+        None => Bounds::centered(None, preferred, cx),
+    }
+}
+
+/// Space off the display that the window never takes: a title bar and a task bar of height, and
+/// the frame and some air of width.
+#[cfg(any(not(target_os = "macos"), test))]
+const DISPLAY_MARGIN: Size<Pixels> = Size {
+    width: px(32.),
+    height: px(96.),
+};
+
+/// `preferred` clamped to `display` minus the margin (never below zero) and centred on it.
+#[cfg(any(not(target_os = "macos"), test))]
+fn fit_in(preferred: Size<Pixels>, display: Bounds<Pixels>) -> Bounds<Pixels> {
+    let width = preferred
+        .width
+        .min(display.size.width - DISPLAY_MARGIN.width)
+        .max(px(0.));
+    let height = preferred
+        .height
+        .min(display.size.height - DISPLAY_MARGIN.height)
+        .max(px(0.));
+    let origin = point(
+        display.origin.x + (display.size.width - width) / 2.,
+        display.origin.y + (display.size.height - height) / 2.,
+    );
+    Bounds::new(origin, size(width, height))
 }
 
 #[cfg(test)]
@@ -326,22 +378,99 @@ mod session_tests {
 }
 
 #[cfg(test)]
-mod downloads_dir_tests {
-    use super::downloads_dir;
-    use std::path::PathBuf;
+mod fit_tests {
+    use super::fit_in;
+    use gpui::{Bounds, point, px, size};
+
+    fn display(x: f32, y: f32, w: f32, h: f32) -> Bounds<gpui::Pixels> {
+        Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
+    }
+
+    fn fitted(preferred: (f32, f32), display: Bounds<gpui::Pixels>) -> ((f32, f32), (f32, f32)) {
+        let b = fit_in(size(px(preferred.0), px(preferred.1)), display);
+        (
+            (f32::from(b.origin.x), f32::from(b.origin.y)),
+            (f32::from(b.size.width), f32::from(b.size.height)),
+        )
+    }
 
     #[test]
-    fn the_downloads_folder_is_under_an_absolute_home() {
+    fn a_large_display_keeps_the_preferred_size_centred() {
         assert_eq!(
-            downloads_dir(Some("/Users/me".into())),
-            Some(PathBuf::from("/Users/me/Downloads"))
+            fitted((1180., 800.), display(0., 0., 2560., 1440.)),
+            ((690., 320.), (1180., 800.))
         );
     }
 
     #[test]
-    fn no_usable_home_means_no_destination() {
-        assert_eq!(downloads_dir(None), None);
-        assert_eq!(downloads_dir(Some("".into())), None);
-        assert_eq!(downloads_dir(Some("relative/home".into())), None);
+    fn a_small_display_shrinks_the_window_by_the_title_bar_and_task_bar_margin() {
+        // 720 - 96 high; the width 1280 - 32 = 1248 is more than 1180.
+        assert_eq!(
+            fitted((1180., 800.), display(0., 0., 1280., 720.)),
+            ((50., 48.), (1180., 624.))
+        );
+        // Both sides shrink: 1000 - 32 wide, 600 - 96 high.
+        assert_eq!(
+            fitted((1180., 800.), display(0., 0., 1000., 600.)),
+            ((16., 48.), (968., 504.))
+        );
+    }
+
+    #[test]
+    fn a_display_smaller_than_the_margin_gives_an_empty_window_not_a_negative_one() {
+        assert_eq!(
+            fitted((1180., 800.), display(0., 0., 20., 50.)),
+            ((10., 25.), (0., 0.))
+        );
+    }
+
+    #[test]
+    fn the_window_centres_on_a_display_that_does_not_start_at_the_origin() {
+        assert_eq!(
+            fitted((800., 600.), display(1920., -200., 1920., 1080.)),
+            ((2480., 40.), (800., 600.))
+        );
+    }
+}
+
+#[cfg(test)]
+mod downloads_dir_tests {
+    use super::user_downloads_dir;
+
+    #[cfg(target_os = "macos")]
+    mod macos_rule {
+        use super::super::downloads_dir;
+        use std::path::PathBuf;
+
+        #[test]
+        fn the_downloads_folder_is_under_an_absolute_home() {
+            assert_eq!(
+                downloads_dir(Some("/Users/me".into())),
+                Some(PathBuf::from("/Users/me/Downloads"))
+            );
+        }
+
+        #[test]
+        fn no_usable_home_means_no_destination() {
+            assert_eq!(downloads_dir(None), None);
+            assert_eq!(downloads_dir(Some("".into())), None);
+            assert_eq!(downloads_dir(Some("relative/home".into())), None);
+        }
+    }
+
+    /// Whatever the platform answers is an absolute path or nothing: never a relative one.
+    #[test]
+    fn the_users_downloads_folder_is_absolute_or_absent() {
+        if let Some(dir) = user_downloads_dir() {
+            assert!(dir.is_absolute(), "{dir:?}");
+        }
+    }
+
+    /// The known folder `FOLDERID_Downloads` exists for every Windows account.
+    #[cfg(windows)]
+    #[test]
+    fn windows_has_a_downloads_folder() {
+        let dir = user_downloads_dir().expect("the Downloads known folder");
+        assert!(dir.is_absolute(), "{dir:?}");
     }
 }
