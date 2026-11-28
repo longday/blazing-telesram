@@ -5,19 +5,71 @@
 //! are always the loaded vector of the open chat, oldest first.
 
 use bt_chat_core::model::{Delivery, Message, MessageBody, MessageTs};
+use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::Arc;
 use unicode_segmentation::UnicodeSegmentation;
 
-/// The one selectable text of a message: `Text`, or the caption of an image or a gallery; nothing for the rest.
-pub fn selectable_text(m: &Message) -> Option<&str> {
-    match &m.body {
+/// The one selectable text of a body: `Text`, or the caption of an image or a gallery; nothing for the rest.
+pub fn body_text(body: &MessageBody) -> Option<&str> {
+    match body {
         MessageBody::Text(text) => Some(text),
         MessageBody::Image { caption, .. } | MessageBody::Gallery { caption, .. } => {
             caption.as_deref()
         }
         _ => None,
     }
+}
+
+/// The one selectable text of a message: `Text`, or the caption of an image or a gallery; nothing for the rest.
+pub fn selectable_text(m: &Message) -> Option<&str> {
+    body_text(&m.body)
+}
+
+/// The first characters of the original that this app quoted before the whole-message reply dropped its
+/// `Quote` (D9); it only recognises old rows.
+pub const LEGACY_QUOTE_CHARS: usize = 200;
+
+/// A quote or a selection as the quote rules compare it: `\r\n` is `\n`, trimmed.
+fn normalised(text: &str) -> Cow<'_, str> {
+    let text = text.trim();
+    if text.contains("\r\n") {
+        Cow::Owned(text.replace("\r\n", "\n"))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+/// The reader's rule (D9): whether the wire `quote` of a reply is a fragment of its `original` (the
+/// original's selectable text, `""` when it has none). `false` when the quote is blank, equals the original
+/// or equals the first `LEGACY_QUOTE_CHARS` characters of it (an old whole-message reply of this app);
+/// `true` for every other string, a non-substring included (the web client re-emits marks), so the quote
+/// is never lost by an edit. No substring test.
+pub fn is_fragment(original: &str, quote: &str) -> bool {
+    let quote = normalised(quote);
+    if quote.is_empty() {
+        return false;
+    }
+    if quote == normalised(original) {
+        return false;
+    }
+    let head = match original.char_indices().nth(LEGACY_QUOTE_CHARS) {
+        Some((end, _)) => &original[..end],
+        None => original,
+    };
+    quote != normalised(head)
+}
+
+/// The composer's rule (D9): the selection equals the whole original after normalisation. The first
+/// `LEGACY_QUOTE_CHARS` characters of a longer text are a fragment the user chose, so they are not whole.
+pub fn is_whole(original: &str, selected: &str) -> bool {
+    normalised(original) == normalised(selected)
+}
+
+/// The quote of a selected fragment (D9): line endings `\n`, trimmed, never cut; `None` when blank.
+pub fn fragment_quote(selected: &str) -> Option<String> {
+    let quote = normalised(selected);
+    (!quote.is_empty()).then(|| quote.into_owned())
 }
 
 /// The position of the message with timestamp `ts` in `messages` (sorted by timestamp).
@@ -1190,5 +1242,129 @@ mod tests {
             "hello",
             "one message with text is the bare text, the voice contributes nothing"
         );
+    }
+
+    // ---- fragment rules (TS 2.2, D9) ----
+
+    fn long(chars: usize) -> String {
+        (0..chars)
+            .map(|i| char::from(b'a' + (i % 26) as u8))
+            .collect()
+    }
+
+    #[test]
+    fn body_text_is_the_text_or_a_caption() {
+        let gallery = |caption: Option<&str>| MessageBody::Gallery {
+            items: Vec::new(),
+            caption: caption.map(Into::into),
+        };
+        assert_eq!(body_text(&MessageBody::Text("hi".into())), Some("hi"));
+        assert_eq!(body_text(&image(1, Some("cap")).body), Some("cap"));
+        assert_eq!(body_text(&gallery(Some("cap2"))), Some("cap2"));
+        assert_eq!(body_text(&gallery(None)), None);
+        assert_eq!(body_text(&voice(1).body), None);
+        assert_eq!(body_text(&MessageBody::Deleted), None);
+    }
+
+    #[test]
+    fn is_fragment_is_false_for_a_blank_an_equal_and_a_legacy_quote() {
+        assert!(!is_fragment("hello world", ""));
+        assert!(!is_fragment("hello world", "  \n "));
+        assert!(!is_fragment("hello world", "hello world"));
+        assert!(!is_fragment("hello world", "  hello world\r\n"));
+        assert!(!is_fragment("  hello world \r\n", "hello world"));
+        assert!(
+            !is_fragment("a\r\nb", "a\nb"),
+            "line endings are normalised"
+        );
+        let original = long(300);
+        let head: String = original.chars().take(LEGACY_QUOTE_CHARS).collect();
+        assert!(!is_fragment(&original, &head), "an old 200-cut reply");
+        let whitespace_cut = format!("{} {}", long(199), long(50));
+        let cut: String = whitespace_cut.chars().take(LEGACY_QUOTE_CHARS).collect();
+        assert!(cut.ends_with(' '), "the cut ends with whitespace");
+        assert!(!is_fragment(&whitespace_cut, &cut));
+        let bold = format!("**{}**", long(300));
+        let cut: String = bold.chars().take(LEGACY_QUOTE_CHARS).collect();
+        assert!(!is_fragment(&bold, &cut), "an unbalanced `**` at the cut");
+        let whole = long(299);
+        assert!(
+            !is_fragment(&whole, &whole),
+            "a whole original above 200 characters"
+        );
+    }
+
+    #[test]
+    fn is_fragment_is_true_for_every_other_string() {
+        assert!(is_fragment("hello world", "world"), "the end");
+        assert!(is_fragment("hello world", "lo wo"), "the middle");
+        assert!(is_fragment("hello world", "hello"), "a shorter beginning");
+        assert!(
+            is_fragment("one\ntwo\nthree", "one\ntwo"),
+            "lines of the original"
+        );
+        assert!(is_fragment("a b\nc d", "b\nc"), "crossing a line break");
+        assert!(is_fragment("hello world", "   world  "));
+        assert!(is_fragment("hello world", "\nworld\n"));
+        let original = long(299);
+        let most: String = original.chars().take(293).collect();
+        assert!(is_fragment(&original, &most), "293 of 299 characters");
+        let tail: String = original.chars().skip(6).collect();
+        assert!(is_fragment(&original, &tail), "above 200, not the whole");
+        assert!(
+            is_fragment("**bold words**", "**words**"),
+            "re-emitted marks"
+        );
+        assert!(is_fragment("with **bold words** x", "with **bold words**"));
+        assert!(
+            is_fragment("ab ab ab", "ab"),
+            "a fragment that occurs more than once"
+        );
+        let longer = long(300);
+        let first_201: String = longer.chars().take(201).collect();
+        assert!(is_fragment(&longer, &first_201), "201 of a longer original");
+        assert!(is_fragment("", "caption"), "a picture without a caption");
+        assert!(is_fragment("hello", "something else"), "not a substring");
+    }
+
+    #[test]
+    fn is_whole_is_equality_after_normalisation() {
+        assert!(is_whole("hello world", "hello world"));
+        assert!(is_whole(" hello\r\nworld ", "hello\nworld"));
+        assert!(!is_whole("hello world", "hello"));
+        let original = long(299);
+        assert!(is_whole(&original, &original), "also above 200 characters");
+        let longer = long(300);
+        let head: String = longer.chars().take(LEGACY_QUOTE_CHARS).collect();
+        assert!(
+            !is_whole(&longer, &head),
+            "the first 200 characters of a longer text are a fragment"
+        );
+    }
+
+    #[test]
+    fn fragment_quote_trims_normalises_and_never_cuts() {
+        assert_eq!(fragment_quote("  hi \r\n"), Some("hi".into()));
+        assert_eq!(
+            fragment_quote("a\r\n\r\nb\r\n c"),
+            Some("a\n\nb\n c".into()),
+            "inner line breaks and blank lines are kept"
+        );
+        let three_hundred = long(300);
+        assert_eq!(
+            fragment_quote(&three_hundred),
+            Some(three_hundred.clone()),
+            "300 characters"
+        );
+        let four_thousand = long(4000);
+        assert_eq!(fragment_quote(&four_thousand), Some(four_thousand.clone()));
+        let mixed = format!("{}😀{}", "я".repeat(199), "ы".repeat(150));
+        assert_eq!(
+            fragment_quote(&mixed),
+            Some(mixed.clone()),
+            "Cyrillic and an emoji at 200 are untouched"
+        );
+        assert_eq!(fragment_quote(""), None);
+        assert_eq!(fragment_quote(" \r\n\t"), None);
     }
 }
