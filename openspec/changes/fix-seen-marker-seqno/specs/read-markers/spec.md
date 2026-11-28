@@ -3,7 +3,7 @@
 ## ADDED Requirements
 
 ### Requirement: The read report names the message by timestamp and sequence number
-When the client reports a message as read, the report SHALL carry the message's own timestamp and its own sequence number as the server numbered them. The client SHALL NOT send a read report for a message whose sequence number it does not know. When a copy of that message with its sequence number becomes known later, the report is decided at that moment under the same conditions as any other (the window focused, no dialog or log view over the chat, that chat open, the message visible in the timeline), and nothing is stored in the meantime; the rule "at most once per newer message" of "Mark what the user saw" is unchanged.
+When the client reports a message as read, the report SHALL carry the message's own timestamp and sequence number as the server numbered them. The client SHALL NOT report a message whose sequence number it does not know; when it learns the number later, the report is decided then under the same conditions as any other report and nothing is stored meanwhile.
 
 #### Scenario: The report carries both numbers
 - **GIVEN** an unread chat whose newest message has timestamp T and sequence number S
