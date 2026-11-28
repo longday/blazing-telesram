@@ -67,6 +67,7 @@ fn main() {
         // Before any window: `Desktop` creates its `Alerts` from it.
         cx.set_global(AlertsFactory(|| Platform {
             badge: dock::badge(),
+            notifier: None,
         }));
         input::bind(cx);
         cx.bind_keys([
