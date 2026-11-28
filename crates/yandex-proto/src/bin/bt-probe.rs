@@ -48,7 +48,7 @@ const USAGE: &str = "usage: bt-probe me | chats [--keys] | history <chat> [--bef
        bt-probe edit-self <micros> <text> [--reply <micros>] [--important] [--chat <self chat>]
        bt-probe delete-self <micros> [--chat <self chat>]
        bt-probe react-self <micros> <code|remove> [--chat <self chat>]
-       bt-probe typing-self [--chat <self chat>] | seen <chat> <micros> | typing <chat>
+       bt-probe typing-self [--chat <self chat>] | seen <chat> <micros> --seq <n> | typing <chat>
        bt-probe download <chat> <micros> [--item N] [--to <dir>] [--url original|plain]
        bt-probe search <query> [--entities messages,users,chats] [--limit <n>]
        bt-probe whoami | members <chat>
@@ -57,6 +57,7 @@ const USAGE: &str = "usage: bt-probe me | chats [--keys] | history <chat> [--bef
        bt-probe create-private <guid> --confirm-create
        bt-probe create-chat <title> <guid>... --confirm-create
 the *-self commands refuse any chat but the account's own self chat
+seen reports the message with timestamp <micros> and its own sequence number <n> (both from one history row) as read: the server moves the chat's read position to it. A report without --seq is not accepted: a timestamp-only marker is answered DUPLICATE and moves nothing
 BT_WRITE_ONLY_CHAT limits every write command to the chat it names: a write to another chat, a set but empty value, and create-private / create-chat (a new chat is never the named one) are refused with exit code 2 before any connection or request
 send-reply sends a text reply to the message <micros> of <chat> and is a write guarded by BT_WRITE_ONLY_CHAT: it is refused with exit code 2 unless the variable is set and equals <chat> (the chat is required and never defaulted). Without --quote the reply carries no quote (a whole-message reply: the reply refs only, no ForwardedMessageStyles key); the same holds for the --reply of send-self and edit-self. --quote is sent verbatim, uncut, may exceed 200 characters and need not be a substring of the original, so only the private chat of the live check is meant for it
 download takes the file, voice message or the N-th (from 1) image of the message with that timestamp, saves it
@@ -146,15 +147,16 @@ fn main() -> ExitCode {
             Some(chat) => block_on(write_self(chat, |chat| WriteRequest::Typing { chat })),
             None => return usage(),
         },
-        ["seen", chat, ts] => match ts.parse() {
-            Ok(ts) => block_on(write_named(
+        ["seen", chat, ts, "--seq", seq] => match (ts.parse(), seq.parse()) {
+            (Ok(ts), Ok(seq)) => block_on(write_named(
                 chat,
                 WriteRequest::Seen {
                     chat: (*chat).to_owned(),
                     timestamp: ts,
+                    seq_no: seq,
                 },
             )),
-            Err(_) => return usage(),
+            _ => return usage(),
         },
         ["typing", chat] => block_on(write_named(
             chat,

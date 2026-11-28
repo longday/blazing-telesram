@@ -352,6 +352,10 @@ pub struct Message {
     /// The server's importance flag; rows cached before it existed are not important.
     #[serde(default)]
     pub important: bool,
+    /// The server's sequence number of the message: `None` for a row cached before it was kept
+    /// and for an own message built locally after a send, until a history or push copy arrives.
+    #[serde(default)]
+    pub seq: Option<i64>,
 }
 
 impl Message {
@@ -664,10 +668,12 @@ pub enum Command {
         timestamp: MessageTs,
         code: ReactionCode,
     },
-    /// The newest message of `chat` the user has seen in the focused window.
+    /// The newest message of `chat` the user has seen in the focused window, named by its
+    /// timestamp and the server's sequence number (the pair of one server row).
     MarkRead {
         chat: ChatId,
         timestamp: MessageTs,
+        seq: i64,
     },
     /// The user changed the composer text of `chat`.
     Typing(ChatId),

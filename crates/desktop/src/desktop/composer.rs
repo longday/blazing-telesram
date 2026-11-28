@@ -810,7 +810,10 @@ impl Desktop {
 
     /// Reports the newest sent message that has been seen in the viewport as read, while the window
     /// is the active one and nothing covers the chat. A row is seen when its bottom edge is inside the
-    /// viewport: a row taller than the viewport can never be entirely inside it.
+    /// viewport: a row taller than the viewport can never be entirely inside it. Only a message whose
+    /// server sequence number is known can be reported (the report names timestamp and seq); one
+    /// without it is skipped and nothing is stored for it: a later frame reports it once a copy
+    /// with the number has replaced it and every condition above holds again.
     pub(super) fn check_read(&mut self, window: &Window, cx: &mut Context<Self>) {
         let Some(open) = self.open.as_ref() else {
             return;
@@ -839,10 +842,16 @@ impl Desktop {
                 let ix = messages
                     .binary_search_by_key(timestamp, |m| m.timestamp)
                     .ok()?;
-                (messages[ix].delivery == Delivery::Sent).then_some(*timestamp)
+                let message = &messages[ix];
+                if message.delivery != Delivery::Sent {
+                    return None;
+                }
+                message.seq.map(|seq| (*timestamp, seq))
             })
             .max();
-        let Some(timestamp) = newest else { return };
+        let Some((timestamp, seq)) = newest else {
+            return;
+        };
         let chat = open.chat.clone();
         if self
             .compose
@@ -853,7 +862,7 @@ impl Desktop {
             return;
         }
         self.compose.marked.insert(chat.clone(), timestamp);
-        store.mark_read(chat, timestamp);
+        store.mark_read(chat, timestamp, seq);
     }
 
     pub(super) fn composer_view(&mut self, cx: &mut Context<Self>) -> Div {
@@ -1233,6 +1242,7 @@ mod tests {
             delivery: Delivery::Sent,
             reactions: Default::default(),
             important: false,
+            seq: None,
         }
     }
 

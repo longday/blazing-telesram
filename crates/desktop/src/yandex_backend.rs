@@ -499,16 +499,15 @@ impl Backend for YandexBackend {
             .map(drop)
     }
 
-    async fn mark_seen(&self, chat: &ChatId, timestamp: MessageTs) -> Result<(), BackendError> {
-        self.push(
-            chat,
-            WriteRequest::Seen {
-                chat: chat.0.clone(),
-                timestamp,
-            },
-        )
-        .await
-        .map(drop)
+    async fn mark_seen(
+        &self,
+        chat: &ChatId,
+        timestamp: MessageTs,
+        seq: i64,
+    ) -> Result<(), BackendError> {
+        self.push(chat, seen_request(chat, timestamp, seq))
+            .await
+            .map(drop)
     }
 
     async fn typing(&self, chat: &ChatId) -> Result<(), BackendError> {
@@ -1043,6 +1042,15 @@ fn reaction_request(
     }
 }
 
+/// The read report of one message: its own timestamp and sequence number, taken together.
+fn seen_request(chat: &ChatId, timestamp: MessageTs, seq: i64) -> WriteRequest {
+    WriteRequest::Seen {
+        chat: chat.0.clone(),
+        timestamp,
+        seq_no: seq,
+    }
+}
+
 /// Resolves display names and avatars of users the wire left anonymous.
 struct Users<'a> {
     client: &'a Client,
@@ -1502,6 +1510,7 @@ fn message(wire: &WireMessage, me: &str, users: &HashMap<String, WireUser>) -> M
             .map(|r| message_reactions(r, me))
             .unwrap_or_default(),
         important: wire.important,
+        seq: wire.seq_no,
     };
     match &wire.relation {
         Relation::None => {}
@@ -1683,14 +1692,14 @@ mod tests {
         let backend = YandexBackend::new(test_session(), Some(ChatId("self".into())));
         // Unbootstrapped: anything that got past the guard would fail with "not bootstrapped".
         assert!(matches!(
-            backend.mark_seen(&ChatId("0/0/other".into()), 1).await,
+            backend.mark_seen(&ChatId("0/0/other".into()), 1, 2).await,
             Err(BackendError::Rejected {
                 permanent: true,
                 ..
             })
         ));
         assert!(matches!(
-            backend.mark_seen(&ChatId("self".into()), 1).await,
+            backend.mark_seen(&ChatId("self".into()), 1, 2).await,
             Err(BackendError::Protocol(_))
         ));
     }
@@ -1747,6 +1756,30 @@ mod tests {
                 &users
             )
             .outgoing
+        );
+    }
+
+    #[test]
+    fn the_message_carries_the_seq_of_its_wire_row() {
+        let mut row = wire(WireBody::Text("hi".into()), Relation::None, "u1");
+        row.timestamp = 41;
+        row.seq_no = Some(7);
+        let m = message(&row, "me", &HashMap::new());
+        assert_eq!((m.timestamp, m.seq), (41, Some(7)));
+        row.seq_no = None;
+        assert_eq!(message(&row, "me", &HashMap::new()).seq, None);
+    }
+
+    #[test]
+    fn mark_seen_puts_the_seq_and_the_timestamp_of_one_message_on_the_wire() {
+        // The JSON of this request is pinned in `write.rs`; here: both numbers are the message's.
+        assert_eq!(
+            seen_request(&ChatId("0/0/a".into()), 41, 7),
+            WriteRequest::Seen {
+                chat: "0/0/a".into(),
+                timestamp: 41,
+                seq_no: 7
+            }
         );
     }
 

@@ -1742,6 +1742,7 @@ mod tests {
             delivery: Delivery::Sent,
             reactions: Default::default(),
             important,
+            seq: None,
         }
     }
 

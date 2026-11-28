@@ -191,7 +191,7 @@ fn named_chat_writes_are_refused_before_the_session_or_any_connection() {
         return;
     }
     let own = own_chat();
-    let commands: [Vec<&str>; 2] = [vec!["seen", &own, "5"], vec!["typing", &own]];
+    let commands: [Vec<&str>; 2] = [vec!["seen", &own, "5", "--seq", "3"], vec!["typing", &own]];
     for args in &commands {
         // No stored session at all: the guard answers first.
         probe(args, OTHER_CHAT, false).assert_refused(args, "nothing was sent");
@@ -227,7 +227,7 @@ fn an_empty_limit_refuses_every_write_command() {
     let commands: [Vec<&str>; 5] = [
         vec!["react-self", "5", "100101"],
         vec!["send-self", "hello"],
-        vec!["seen", &own, "5"],
+        vec!["seen", &own, "5", "--seq", "3"],
         vec!["create-private", GUID, "--confirm-create"],
         vec!["create-chat", "Team", GUID, "--confirm-create"],
     ];
@@ -299,6 +299,28 @@ fn send_reply_usage_errors_exit_with_code_2_before_the_guard_or_a_connection() {
         vec!["send-reply", &chat, "hello"],
         vec!["send-reply", &chat, "hello", "--reply", "x"],
         vec!["send-reply", &chat, "hello", "--reply", "5", "--bogus", "1"],
+    ];
+    for args in &commands {
+        let run = probe(args, &chat, true);
+        let stderr = run.stderr();
+        assert_eq!(run.output.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(stderr.contains("usage: bt-probe"), "{args:?}: {stderr}");
+        assert!(run.output.stdout.is_empty(), "{args:?}");
+        assert_eq!(run.connections, 0, "{args:?}");
+    }
+}
+
+#[test]
+fn seen_needs_its_sequence_number_and_a_bare_one_is_a_usage_error() {
+    if !sandbox_ready() {
+        return;
+    }
+    let chat = own_chat();
+    let commands: [Vec<&str>; 4] = [
+        vec!["seen", &chat, "5"],
+        vec!["seen", &chat, "5", "--seq"],
+        vec!["seen", &chat, "5", "--seq", "x"],
+        vec!["seen", &chat, "x", "--seq", "3"],
     ];
     for args in &commands {
         let run = probe(args, &chat, true);
