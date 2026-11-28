@@ -13869,4 +13869,10 @@ fn a_fragment_is_cut_by_its_wrapped_rows_and_the_cut_ends_with_an_ellipsis(
     assert_eq!(clamped(cx, "a\nb\nc\nd", 290., 3), "a\nb\nc…");
     assert_eq!(clamped(cx, "a\n\nb", 290., 3), "a\n\nb");
     assert_eq!(clamped(cx, "a\nb\nc", 290., 2), "a\nb…");
+    assert_eq!(
+        clamped(cx, "a\n\nb", 290., 2),
+        "a\n…",
+        "a blank row stays a row"
+    );
+    assert_eq!(clamped(cx, "a\n\n\nb", 290., 3), "a\n\n…");
 }

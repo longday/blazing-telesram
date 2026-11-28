@@ -490,8 +490,10 @@ pub(crate) fn clamp_rows(
     if row_count(&lines) <= max {
         return lines;
     }
-    // The byte offset where row `max` (counted from 0) starts: what is shown ends before it.
-    let mut cut = text.len();
+    // What is shown ends before the byte offset where row `max` (counted from 0) starts. A row that starts a
+    // logical line is preceded by its `\n`, which goes with it: the lines before keep theirs, a blank one
+    // among them. Spaces before the cut go too; the row break of a wrap is not a character.
+    let mut end = text.len();
     let (mut seen, mut line_start) = (0, 0);
     'rows: for line in &lines {
         let starts = std::iter::once(0).chain(
@@ -501,18 +503,25 @@ pub(crate) fn clamp_rows(
         );
         for start in starts {
             if seen == max {
-                cut = line_start + start;
+                end = if start == 0 && line_start > 0 {
+                    line_start - 1
+                } else {
+                    line_start + start
+                };
                 break 'rows;
             }
             seen += 1;
         }
         line_start += line.len() + 1;
     }
-    let mut shown = text[..cut].trim_end();
+    let padding = [' ', '\t'];
+    let mut shown = text[..end].trim_end_matches(padding);
     loop {
         let lines = shape(&format!("{shown}…"));
         match shown.char_indices().next_back() {
-            Some((last, _)) if row_count(&lines) > max => shown = shown[..last].trim_end(),
+            Some((last, _)) if row_count(&lines) > max => {
+                shown = shown[..last].trim_end_matches(padding);
+            }
             _ => return lines,
         }
     }
