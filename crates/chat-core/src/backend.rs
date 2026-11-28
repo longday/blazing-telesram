@@ -173,11 +173,13 @@ pub trait Backend: Send + Sync + 'static {
         target: Option<ReactionCode>,
     ) -> impl Future<Output = Result<(), BackendError>> + Send;
 
-    /// Moves the read position of `chat` up to `timestamp` inclusive.
+    /// Moves the read position of `chat` to the message with `timestamp` and sequence number
+    /// `seq` (both from the same server row).
     fn mark_seen(
         &self,
         chat: &ChatId,
         timestamp: MessageTs,
+        seq: i64,
     ) -> impl Future<Output = Result<(), BackendError>> + Send;
 
     fn typing(&self, chat: &ChatId) -> impl Future<Output = Result<(), BackendError>> + Send;

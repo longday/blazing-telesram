@@ -693,6 +693,71 @@ mod tests {
     }
 
     #[test]
+    fn a_row_written_before_seqs_were_kept_loads_without_one_and_is_not_lost() {
+        let cache = Cache::open_in_memory().unwrap();
+        let mut json: serde_json::Value =
+            serde_json::from_str(&encode(&msg("a", 1, "old"))).unwrap();
+        assert!(
+            json.as_object_mut().unwrap().remove("seq").is_some(),
+            "the field is serialized today"
+        );
+        cache
+            .conn
+            .execute(
+                "INSERT INTO messages (chat, ts, json) VALUES ('a', 1, ?1)",
+                [json.to_string()],
+            )
+            .unwrap();
+        let loaded = cache.message(&id("a"), 1).unwrap().unwrap();
+        assert_eq!((loaded.seq, texts_of(&loaded)), (None, "old".to_owned()));
+        let history = cache.history(&id("a"), None, 50).unwrap();
+        assert_eq!(history.messages.len(), 1);
+        assert_eq!(history.messages[0].seq, None);
+    }
+
+    #[test]
+    fn a_seq_survives_the_cache() {
+        let cache = Cache::open_in_memory().unwrap();
+        let with_seq = Message {
+            seq: Some(88),
+            ..msg("a", 1, "kept")
+        };
+        cache.upsert_message(&with_seq).unwrap();
+        assert_eq!(cache.message(&id("a"), 1).unwrap().unwrap().seq, Some(88));
+        assert_eq!(
+            cache.history(&id("a"), None, 50).unwrap().messages[0].seq,
+            Some(88)
+        );
+    }
+
+    #[test]
+    fn a_row_with_an_unknown_key_still_loads() {
+        // A rollback to a build without `seq` reads rows that carry it: `Message` ignores unknown keys.
+        let cache = Cache::open_in_memory().unwrap();
+        let mut json: serde_json::Value =
+            serde_json::from_str(&encode(&msg("a", 1, "kept"))).unwrap();
+        json["from_a_later_build"] = serde_json::json!(5);
+        cache
+            .conn
+            .execute(
+                "INSERT INTO messages (chat, ts, json) VALUES ('a', 1, ?1)",
+                [json.to_string()],
+            )
+            .unwrap();
+        assert_eq!(
+            texts_of(&cache.message(&id("a"), 1).unwrap().unwrap()),
+            "kept"
+        );
+    }
+
+    fn texts_of(message: &Message) -> String {
+        match &message.body {
+            MessageBody::Text(t) => t.clone(),
+            other => format!("{other:?}"),
+        }
+    }
+
+    #[test]
     fn a_chat_row_written_before_partner_existed_loads_without_one() {
         let mut cache = Cache::open_in_memory().unwrap();
         let with_partner = ChatSummary {

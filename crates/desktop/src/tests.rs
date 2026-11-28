@@ -41,6 +41,11 @@ fn ts(i: i64) -> MessageTs {
     i
 }
 
+/// The server's sequence number of fixture message `i`.
+fn seq_of(i: i64) -> i64 {
+    1000 + i
+}
+
 macro_rules! msg {
     ($ts:literal) => {
         concat!("msg-", $ts)
@@ -97,6 +102,7 @@ fn message(chat: &str, i: i64, author: &str, outgoing: bool, body: MessageBody) 
         delivery: bt_chat_core::model::Delivery::Sent,
         reactions: Default::default(),
         important: false,
+        seq: Some(seq_of(i)),
     }
 }
 
@@ -2585,7 +2591,8 @@ fn the_newest_visible_message_is_reported_once_while_the_window_is_active(cx: &m
         h.commands(),
         [Command::MarkRead {
             chat: chat_g(),
-            timestamp: ts(3)
+            timestamp: ts(3),
+            seq: seq_of(3)
         }]
     );
 
@@ -2594,7 +2601,8 @@ fn the_newest_visible_message_is_reported_once_while_the_window_is_active(cx: &m
         h.commands(),
         [Command::MarkRead {
             chat: chat_g(),
-            timestamp: ts(4)
+            timestamp: ts(4),
+            seq: seq_of(4)
         }]
     );
     let mut edited = text("g", 4);
@@ -2616,7 +2624,8 @@ fn the_newest_visible_message_is_reported_once_while_the_window_is_active(cx: &m
         h.commands(),
         [Command::MarkRead {
             chat: chat_g(),
-            timestamp: ts(5)
+            timestamp: ts(5),
+            seq: seq_of(5)
         }]
     );
 }
@@ -2643,7 +2652,8 @@ fn only_messages_in_view_are_reported_when_scrolled_up(cx: &mut TestAppContext) 
         h.commands(),
         [Command::MarkRead {
             chat: chat_g(),
-            timestamp: ts(80)
+            timestamp: ts(80),
+            seq: seq_of(80)
         }]
     );
 }
@@ -2669,7 +2679,8 @@ fn pending_and_failed_messages_are_never_reported(cx: &mut TestAppContext) {
         h.commands(),
         [Command::MarkRead {
             chat: chat_g(),
-            timestamp: ts(1)
+            timestamp: ts(1),
+            seq: seq_of(1)
         }]
     );
 }
@@ -2745,7 +2756,8 @@ fn typing_is_withheld_while_newer_messages_are_unseen(cx: &mut TestAppContext) {
         h.commands(),
         [Command::MarkRead {
             chat: chat_g(),
-            timestamp: ts(80)
+            timestamp: ts(80),
+            seq: seq_of(80)
         }]
     );
     h.feed(
@@ -3150,7 +3162,8 @@ fn a_message_taller_than_the_viewport_counts_as_seen_once_its_bottom_is_visible(
         h.commands(),
         [Command::MarkRead {
             chat: chat_g(),
-            timestamp: ts(2)
+            timestamp: ts(2),
+            seq: seq_of(2)
         }]
     );
 }
@@ -3177,7 +3190,8 @@ fn a_row_clipped_at_the_top_counts_as_seen_while_its_bottom_is_visible(cx: &mut 
         h.commands(),
         [Command::MarkRead {
             chat: chat_g(),
-            timestamp: ts(1)
+            timestamp: ts(1),
+            seq: seq_of(1)
         }]
     );
 }
@@ -3230,7 +3244,8 @@ fn a_sent_message_above_a_viewport_of_pending_ones_is_not_reported(cx: &mut Test
         h.commands(),
         [Command::MarkRead {
             chat: chat_g(),
-            timestamp: ts(1)
+            timestamp: ts(1),
+            seq: seq_of(1)
         }]
     );
 }
@@ -3246,7 +3261,8 @@ fn nothing_is_reported_while_the_log_covers_the_chat(cx: &mut TestAppContext) {
         h.commands(),
         [Command::MarkRead {
             chat: chat_g(),
-            timestamp: ts(3)
+            timestamp: ts(3),
+            seq: seq_of(3)
         }]
     );
 
@@ -3262,7 +3278,8 @@ fn nothing_is_reported_while_the_log_covers_the_chat(cx: &mut TestAppContext) {
         h.commands(),
         [Command::MarkRead {
             chat: chat_g(),
-            timestamp: ts(4)
+            timestamp: ts(4),
+            seq: seq_of(4)
         }]
     );
 }
@@ -3961,7 +3978,8 @@ fn an_open_viewer_blocks_the_composer_and_read_markers(cx: &mut TestAppContext) 
         h.commands(),
         [Command::MarkRead {
             chat: chat_g(),
-            timestamp: ts(2)
+            timestamp: ts(2),
+            seq: seq_of(2)
         }],
         "reading resumes after it closes"
     );
@@ -11486,7 +11504,8 @@ fn reading_the_open_chat_in_the_active_window_clears_the_label(cx: &mut TestAppC
         h.commands(),
         [Command::MarkRead {
             chat: chat_g(),
-            timestamp: ts(3)
+            timestamp: ts(3),
+            seq: seq_of(3)
         }],
         "the only command the badge's chat produced is the read marker"
     );
@@ -14691,4 +14710,143 @@ fn the_right_click_menu_of_the_bubble_is_unchanged(cx: &mut TestAppContext) {
     right_click(cx, msg!(1));
     assert!(menu_is_open(&h, cx));
     assert!(!card_is_open(&h, cx));
+}
+
+// ---- read marker with seq (SEEN 1.1) ----
+
+fn without_seq(mut m: Message) -> Message {
+    m.seq = None;
+    m
+}
+
+fn mark_read_of(i: i64) -> Command {
+    Command::MarkRead {
+        chat: chat_g(),
+        timestamp: ts(i),
+        seq: seq_of(i),
+    }
+}
+
+#[gpui::test]
+fn a_newest_visible_message_without_a_seq_is_not_reported_and_nothing_is_stored(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = harness(cx);
+    open_group(&h, cx);
+    activate(cx);
+    h.feed(cx, [history("g", vec![without_seq(text("g", 1))], true)]);
+    assert!(
+        h.commands().is_empty(),
+        "a cached copy without a seq is not reported"
+    );
+
+    h.feed(cx, [ClientEvent::MessageUpserted(text("g", 1))]);
+    assert_eq!(
+        h.commands(),
+        [mark_read_of(1)],
+        "the copy with the seq is reported, with that seq"
+    );
+    h.feed(cx, [ClientEvent::MessageUpserted(text("g", 1))]);
+    assert!(h.commands().is_empty(), "exactly once");
+}
+
+#[gpui::test]
+fn with_only_an_older_message_having_a_seq_the_older_one_is_reported(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_group(&h, cx);
+    h.feed(
+        cx,
+        [history(
+            "g",
+            vec![text("g", 1), text("g", 2), without_seq(text("g", 3))],
+            true,
+        )],
+    );
+    activate(cx);
+    assert_eq!(h.commands(), [mark_read_of(2)]);
+
+    h.feed(cx, [ClientEvent::MessageUpserted(text("g", 3))]);
+    assert_eq!(h.commands(), [mark_read_of(3)], "the newer report follows");
+}
+
+#[gpui::test]
+fn a_refreshed_copy_arriving_after_the_window_lost_focus_is_reported_when_it_is_focused_again(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = harness(cx);
+    open_group(&h, cx);
+    activate(cx);
+    h.feed(cx, [history("g", vec![without_seq(text("g", 1))], true)]);
+    assert!(h.commands().is_empty());
+
+    cx.deactivate_window();
+    h.feed(cx, [ClientEvent::MessageUpserted(text("g", 1))]);
+    assert!(h.commands().is_empty(), "the window is in the background");
+
+    activate(cx);
+    assert_eq!(h.commands(), [mark_read_of(1)]);
+}
+
+#[gpui::test]
+fn a_refreshed_copy_arriving_behind_the_log_is_reported_when_it_closes(cx: &mut TestAppContext) {
+    with_log_shortcut(cx);
+    let (h, cx) = harness(cx);
+    open_group(&h, cx);
+    activate(cx);
+    h.feed(cx, [history("g", vec![without_seq(text("g", 1))], true)]);
+    assert!(h.commands().is_empty());
+
+    cx.simulate_keystrokes("cmd-shift-l");
+    h.feed(cx, [ClientEvent::MessageUpserted(text("g", 1))]);
+    assert!(h.commands().is_empty(), "the log covers the chat");
+
+    click(cx, "log-close");
+    assert_eq!(h.commands(), [mark_read_of(1)]);
+}
+
+#[gpui::test]
+fn a_refreshed_copy_of_a_message_scrolled_out_of_view_is_reported_when_it_is_visible(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = harness(cx);
+    open_group(&h, cx);
+    h.feed(
+        cx,
+        [history(
+            "g",
+            (1..=80).map(|i| without_seq(text("g", i))).collect(),
+            true,
+        )],
+    );
+    scroll(cx, 800.);
+    activate(cx);
+    assert!(h.commands().is_empty(), "nothing visible has a seq");
+
+    h.feed(cx, [ClientEvent::MessageUpserted(text("g", 80))]);
+    assert!(
+        h.commands().is_empty(),
+        "the refreshed message is out of view"
+    );
+
+    scroll(cx, -1_000_000.);
+    cx.run_until_parked();
+    assert_eq!(h.commands(), [mark_read_of(80)]);
+}
+
+#[gpui::test]
+fn a_refreshed_copy_of_another_chat_than_the_open_one_is_not_reported(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_group(&h, cx);
+    activate(cx);
+    h.feed(cx, [history("g", vec![without_seq(text("g", 1))], true)]);
+    assert!(h.commands().is_empty());
+
+    click(cx, row!("p"));
+    h.feed(cx, [history("p", vec![without_seq(text("p", 1))], true)]);
+    h.commands();
+    h.feed(cx, [ClientEvent::MessageUpserted(text("g", 1))]);
+    assert!(
+        h.commands().is_empty(),
+        "the chat is not open any more, nothing is reported for it"
+    );
 }

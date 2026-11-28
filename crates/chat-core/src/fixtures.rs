@@ -37,6 +37,7 @@ pub fn msg(chat: &str, ts: MessageTs, text: &str) -> Message {
         delivery: Delivery::Sent,
         reactions: Default::default(),
         important: false,
+        seq: None,
     }
 }
 

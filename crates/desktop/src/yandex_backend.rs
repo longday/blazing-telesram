@@ -499,16 +499,15 @@ impl Backend for YandexBackend {
             .map(drop)
     }
 
-    async fn mark_seen(&self, chat: &ChatId, timestamp: MessageTs) -> Result<(), BackendError> {
-        self.push(
-            chat,
-            WriteRequest::Seen {
-                chat: chat.0.clone(),
-                timestamp,
-            },
-        )
-        .await
-        .map(drop)
+    async fn mark_seen(
+        &self,
+        chat: &ChatId,
+        timestamp: MessageTs,
+        seq: i64,
+    ) -> Result<(), BackendError> {
+        let committed = self.push(chat, seen_request(chat, timestamp, seq)).await?;
+        note_seen_commit(&committed, chat, timestamp, seq);
+        Ok(())
     }
 
     async fn typing(&self, chat: &ChatId) -> Result<(), BackendError> {
@@ -1043,6 +1042,30 @@ fn reaction_request(
     }
 }
 
+/// The read report of one message: its own timestamp and sequence number, taken together.
+fn seen_request(chat: &ChatId, timestamp: MessageTs, seq: i64) -> WriteRequest {
+    WriteRequest::Seen {
+        chat: chat.0.clone(),
+        timestamp,
+        seq_no: seq,
+    }
+}
+
+/// A `DUPLICATE` answer to a read report is a success, not a failure (measured: it is the reply to
+/// a marker the server already holds, and to a timestamp-only one that moves nothing): it is
+/// logged at `debug` with the chat and the two numbers of the report and nothing else. A
+/// `FULLY_COMMITTED` answer logs nothing here.
+fn note_seen_commit(committed: &Committed, chat: &ChatId, timestamp: MessageTs, seq: i64) {
+    if committed.duplicate() {
+        tracing::debug!(
+            chat = %chat.0,
+            timestamp,
+            seq,
+            "read marker answered DUPLICATE"
+        );
+    }
+}
+
 /// Resolves display names and avatars of users the wire left anonymous.
 struct Users<'a> {
     client: &'a Client,
@@ -1502,6 +1525,7 @@ fn message(wire: &WireMessage, me: &str, users: &HashMap<String, WireUser>) -> M
             .map(|r| message_reactions(r, me))
             .unwrap_or_default(),
         important: wire.important,
+        seq: wire.seq_no,
     };
     match &wire.relation {
         Relation::None => {}
@@ -1643,9 +1667,18 @@ mod tests {
         )
     }
 
+    /// The `yandexuid` cookie is what a push needs for its `LogData`.
     fn test_session() -> Session {
         Session {
-            cookies: Vec::new(),
+            cookies: vec![yandex_proto::session::SessionCookie {
+                name: "yandexuid".into(),
+                value: "uid-test".into(),
+                domain: ".yandex.ru".into(),
+                path: "/".into(),
+                expires_unix: None,
+                secure: true,
+                http_only: false,
+            }],
             identity: yandex_proto::session::Identity {
                 uid: None,
                 guid: "me".into(),
@@ -1683,14 +1716,14 @@ mod tests {
         let backend = YandexBackend::new(test_session(), Some(ChatId("self".into())));
         // Unbootstrapped: anything that got past the guard would fail with "not bootstrapped".
         assert!(matches!(
-            backend.mark_seen(&ChatId("0/0/other".into()), 1).await,
+            backend.mark_seen(&ChatId("0/0/other".into()), 1, 2).await,
             Err(BackendError::Rejected {
                 permanent: true,
                 ..
             })
         ));
         assert!(matches!(
-            backend.mark_seen(&ChatId("self".into()), 1).await,
+            backend.mark_seen(&ChatId("self".into()), 1, 2).await,
             Err(BackendError::Protocol(_))
         ));
     }
@@ -1747,6 +1780,30 @@ mod tests {
                 &users
             )
             .outgoing
+        );
+    }
+
+    #[test]
+    fn the_message_carries_the_seq_of_its_wire_row() {
+        let mut row = wire(WireBody::Text("hi".into()), Relation::None, "u1");
+        row.timestamp = 41;
+        row.seq_no = Some(7);
+        let m = message(&row, "me", &HashMap::new());
+        assert_eq!((m.timestamp, m.seq), (41, Some(7)));
+        row.seq_no = None;
+        assert_eq!(message(&row, "me", &HashMap::new()).seq, None);
+    }
+
+    #[test]
+    fn mark_seen_puts_the_seq_and_the_timestamp_of_one_message_on_the_wire() {
+        // The JSON of this request is pinned in `write.rs`; here: both numbers are the message's.
+        assert_eq!(
+            seen_request(&ChatId("0/0/a".into()), 41, 7),
+            WriteRequest::Seen {
+                chat: "0/0/a".into(),
+                timestamp: 41,
+                seq_no: 7
+            }
         );
     }
 
@@ -4399,6 +4456,67 @@ mod tests {
         let logged = sink.text();
         assert!(logged.contains("ENTITY_NOT_FOUND"), "{logged}");
         assert!(!logged.contains("server-secret-reason"), "{logged}");
+    }
+
+    /// Runs one `mark_seen` against a socket that answers `reply`; returns its result and the log.
+    async fn mark_seen_answered(reply: serde_json::Value) -> (Result<(), BackendError>, String) {
+        let (sink, _guards) = capture_debug_log();
+        let (backend, sent) = backend_with_replies(None, vec![reply], HashMap::new()).await;
+        let result = backend.mark_seen(&ChatId("0/0/c".into()), 41, 7).await;
+        assert_eq!(
+            sent.lock().unwrap().len(),
+            1,
+            "exactly one request, no retry"
+        );
+        (result, sink.text())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_duplicate_answer_to_a_read_report_is_a_success_logged_once_at_debug() {
+        let (result, logged) = mark_seen_answered(serde_json::json!({ "Status": 8 })).await;
+        assert_eq!(result, Ok(()));
+        let duplicates: Vec<_> = logged.lines().filter(|l| l.contains("DUPLICATE")).collect();
+        assert_eq!(duplicates.len(), 1, "{logged}");
+        let line = duplicates[0];
+        assert!(line.contains("DEBUG"), "{line}");
+        assert!(
+            line.contains("chat=0/0/c") && line.contains("timestamp=41") && line.contains("seq=7"),
+            "{line}"
+        );
+        assert!(
+            !logged.contains("WARN") && !logged.contains("ERROR"),
+            "{logged}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_committed_answer_to_a_read_report_is_a_success_with_no_duplicate_line() {
+        let (result, logged) = mark_seen_answered(serde_json::json!({ "Status": 1 })).await;
+        assert_eq!(result, Ok(()));
+        assert!(!logged.contains("DUPLICATE"), "{logged}");
+        assert!(
+            !logged.contains("WARN") && !logged.contains("ERROR"),
+            "{logged}"
+        );
+    }
+
+    #[test]
+    fn only_a_duplicate_commit_status_is_noted() {
+        let (sink, _guards) = capture_debug_log();
+        let chat = ChatId("0/0/c".into());
+        for status in [1, 8] {
+            note_seen_commit(
+                &Committed {
+                    status,
+                    message: None,
+                },
+                &chat,
+                41,
+                7,
+            );
+        }
+        let logged = sink.text();
+        assert_eq!(logged.matches("DUPLICATE").count(), 1, "{logged}");
     }
 
     #[test]

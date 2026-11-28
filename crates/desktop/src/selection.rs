@@ -546,6 +546,7 @@ pub(crate) mod fixtures {
             delivery: Delivery::Sent,
             reactions: Default::default(),
             important: false,
+            seq: None,
         }
     }
 

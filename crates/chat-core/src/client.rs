@@ -388,10 +388,11 @@ struct Engine<B> {
     /// generation `outbox_hold` ends or the connection is renewed.
     outbox_held: bool,
     outbox_hold: u64,
-    /// Newest read marker issued per chat.
+    /// Newest read marker issued per chat (by timestamp).
     read_marks: HashMap<ChatId, MessageTs>,
-    /// Markers requested while we could not send; the newest per chat goes out once online.
-    read_deferred: HashMap<ChatId, MessageTs>,
+    /// Markers requested while we could not send; the newest (timestamp, own seq) per chat goes
+    /// out once online.
+    read_deferred: HashMap<ChatId, (MessageTs, i64)>,
     typing_sent: HashMap<ChatId, tokio::time::Instant>,
     /// The newest search asked for and still awaited; an answer for any other id is dropped.
     search_latest: Option<SearchId>,
@@ -1088,7 +1089,11 @@ impl<B: Backend> Engine<B> {
                 timestamp,
                 code,
             } => self.toggle_reaction(chat, timestamp, code),
-            Command::MarkRead { chat, timestamp } => self.mark_read(chat, timestamp),
+            Command::MarkRead {
+                chat,
+                timestamp,
+                seq,
+            } => self.mark_read(chat, timestamp, seq),
             Command::Typing(chat) => self.typing(chat),
             Command::SaveDraft(draft) => self.save_draft(draft),
             Command::Search { id, query } => self.search(id, query),
@@ -1196,8 +1201,8 @@ impl<B: Backend> Engine<B> {
         self.outbox_hold += 1;
         self.outbox_held = false;
         self.pump_outbox();
-        for (chat, timestamp) in std::mem::take(&mut self.read_deferred) {
-            self.send_read_marker(chat, timestamp);
+        for (chat, (timestamp, seq)) in std::mem::take(&mut self.read_deferred) {
+            self.send_read_marker(chat, timestamp, seq);
         }
     }
 
@@ -1940,6 +1945,7 @@ impl<B: Backend> Engine<B> {
             delivery,
             reactions: Default::default(),
             important: false,
+            seq: None,
         }
     }
 
@@ -2761,7 +2767,7 @@ impl<B: Backend> Engine<B> {
 
     /// Never marks twice for the same or an older message. The counter drops at once; the
     /// request goes out now, or once online when it cannot (only the newest per chat is kept).
-    fn mark_read(&mut self, chat: ChatId, timestamp: MessageTs) {
+    fn mark_read(&mut self, chat: ChatId, timestamp: MessageTs, seq: i64) {
         if self
             .read_marks
             .get(&chat)
@@ -2782,16 +2788,16 @@ impl<B: Backend> Engine<B> {
             }
         }
         if self.is_online() {
-            self.send_read_marker(chat, timestamp);
+            self.send_read_marker(chat, timestamp, seq);
         } else {
-            self.read_deferred.insert(chat, timestamp);
+            self.read_deferred.insert(chat, (timestamp, seq));
         }
     }
 
-    fn send_read_marker(&self, chat: ChatId, timestamp: MessageTs) {
+    fn send_read_marker(&self, chat: ChatId, timestamp: MessageTs, seq: i64) {
         let backend = self.backend.clone();
         tokio::spawn(async move {
-            if let Err(error) = backend.mark_seen(&chat, timestamp).await {
+            if let Err(error) = backend.mark_seen(&chat, timestamp, seq).await {
                 tracing::warn!(chat = %chat.0, %error, "read marker failed");
             }
         });
@@ -3403,7 +3409,7 @@ mod tests {
         },
         Edit(ChatId, MessageTs, String, Option<ReplyTarget>, bool),
         Delete(ChatId, MessageTs),
-        Seen(ChatId, MessageTs),
+        Seen(ChatId, MessageTs, i64),
         Typing(ChatId),
         React(ChatId, MessageTs, Option<ReactionCode>),
     }
@@ -3718,8 +3724,13 @@ mod tests {
             }
             result
         }
-        async fn mark_seen(&self, chat: &ChatId, timestamp: MessageTs) -> Result<(), BackendError> {
-            self.record(Call::Seen(chat.clone(), timestamp))
+        async fn mark_seen(
+            &self,
+            chat: &ChatId,
+            timestamp: MessageTs,
+            seq: i64,
+        ) -> Result<(), BackendError> {
+            self.record(Call::Seen(chat.clone(), timestamp, seq))
         }
         async fn typing(&self, chat: &ChatId) -> Result<(), BackendError> {
             self.record(Call::Typing(chat.clone()))
@@ -6998,6 +7009,7 @@ mod tests {
             h.client.send(Command::MarkRead {
                 chat: id("a"),
                 timestamp,
+                seq: timestamp * 10,
             })
         };
         mark(5);
@@ -7021,7 +7033,8 @@ mod tests {
         h.quiet();
         assert_eq!(
             h.fake.calls(),
-            [Call::Seen(id("a"), 5), Call::Seen(id("a"), 10)]
+            [Call::Seen(id("a"), 5, 50), Call::Seen(id("a"), 10, 100)],
+            "each report goes out with the seq of its own message"
         );
     }
 
@@ -7038,6 +7051,7 @@ mod tests {
         h.client.send(Command::MarkRead {
             chat: id("a"),
             timestamp: 10,
+            seq: 100,
         });
         h.next(
             "row update",
@@ -7138,6 +7152,7 @@ mod tests {
             h.client.send(Command::MarkRead {
                 chat: id("a"),
                 timestamp,
+                seq: timestamp * 10,
             });
         }
         // The counter drops at once, even though nothing can be sent yet.
@@ -7153,8 +7168,8 @@ mod tests {
         h.quiet();
         assert_eq!(
             h.fake.calls(),
-            [Call::Seen(id("a"), 10)],
-            "only the newest request is sent, once"
+            [Call::Seen(id("a"), 10, 100)],
+            "only the newest request is sent, once, with its own seq"
         );
     }
 
@@ -7169,6 +7184,7 @@ mod tests {
         h.client.send(Command::MarkRead {
             chat: id("a"),
             timestamp: 10,
+            seq: 100,
         });
         h.quiet();
         assert!(h.fake.calls().is_empty());
@@ -7177,9 +7193,10 @@ mod tests {
         h.client.send(Command::MarkRead {
             chat: id("a"),
             timestamp: 10,
+            seq: 100,
         });
         h.quiet();
-        assert_eq!(h.fake.calls(), [Call::Seen(id("a"), 10)]);
+        assert_eq!(h.fake.calls(), [Call::Seen(id("a"), 10, 100)]);
     }
 
     /// Engine tests on a paused clock: the runtime advances virtual time whenever every task
