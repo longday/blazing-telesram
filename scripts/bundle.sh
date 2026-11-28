@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# Wraps the release binary into target/release/Blazing Telesram.app and prints the path of the
+# Wraps the release binary into <target dir>/release/Blazing Telesram.app and prints the path of the
 # executable inside it. macOS shows notifications only for an application bundle that has a bundle
 # identifier and a signature; the cargo-linked binary is only "linker-signed", which the
 # notification system rejects, so the bundle is signed ad-hoc after every copy.
 #
 # Build first: cargo build --locked --release -p blazing-telesram
+# The target directory is the one cargo itself uses (CARGO_TARGET_DIR, build.target-dir or
+# ./target), so this finds what run-mac.sh just built wherever it went.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -20,13 +22,16 @@ if [[ "$(uname -s)" != Darwin ]]; then
   exit 1
 fi
 
-bin="target/release/$EXE"
+# plutil reads the JSON of cargo metadata: no jq needed and nothing parsed by hand.
+target_dir="$(cargo metadata --format-version 1 --no-deps --locked | plutil -extract target_directory raw -o - -)"
+
+bin="$target_dir/release/$EXE"
 if [[ ! -x "$bin" ]]; then
   echo "$bin not found: run cargo build --locked --release -p blazing-telesram first" >&2
   exit 1
 fi
 
-app="target/release/$NAME.app"
+app="$target_dir/release/$NAME.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS"
 cp "$bin" "$app/Contents/MacOS/$EXE"
@@ -52,4 +57,4 @@ PLIST
 
 codesign -s - --force "$app" >&2
 
-echo "$PWD/$app/Contents/MacOS/$EXE"
+echo "$app/Contents/MacOS/$EXE"
