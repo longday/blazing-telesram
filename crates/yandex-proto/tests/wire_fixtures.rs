@@ -5,7 +5,7 @@ use yandex_proto::search::parse_search;
 use yandex_proto::wire::{
     DEFAULT_EXCLUDED_NAMESPACES, PushEvent, ReactionAction, Relation, WireBody, WireChatKind,
     WireMemberRole, WireReactionCount, WireReactions, WireReactor, decode_push, parse_chat_list,
-    parse_history, parse_members, parse_profile, parse_reactors, parse_users,
+    parse_history, parse_members, parse_profile, parse_reactors, parse_user_card, parse_users,
 };
 
 fn fixture(name: &str) -> Value {
@@ -40,6 +40,7 @@ fn fixtures_hold_no_credentials() {
         "members-private",
         "whoami",
         "create-private",
+        "user-record",
         "create-chat",
     ]
     .map(|n| format!("live-{n}"));
@@ -357,6 +358,87 @@ fn users_fixture() {
         users[1].avatar_id, None,
         "an empty avatar id means no avatar"
     );
+}
+
+/// One record per observed kind (`live-user-record.json`, shapes of research R1, placeholder
+/// values): every line decodes, and the lines a record lacks are absent.
+#[test]
+fn live_user_record_fixture() {
+    let data = fixture("live-user-record.json");
+    let guid = |n: u8| format!("00000000-0000-4000-8000-00000000000{n}");
+    let card = |n: u8| {
+        parse_user_card(&data, &guid(n))
+            .unwrap()
+            .unwrap_or_else(|| panic!("record {n} decodes"))
+    };
+    // Every record decodes to its own guid, and an unknown guid is not found.
+    for n in 1..=6 {
+        assert_eq!(card(n).guid, guid(n));
+    }
+    assert_eq!(parse_user_card(&data, &guid(7)), Ok(None));
+
+    let colleague = card(1);
+    assert_eq!(
+        (
+            colleague.display_name.as_deref(),
+            colleague.avatar_id.as_deref(),
+            colleague.position.as_deref(),
+            colleague.department.as_deref(),
+            colleague.email.as_deref(),
+        ),
+        (
+            Some("<name>"),
+            Some("user_avatar/yapic/1/placeholder"),
+            Some("<position>"),
+            Some("<department>"),
+            Some("<email>")
+        )
+    );
+    assert_eq!((colleague.nickname, colleague.deleted), (None, false));
+
+    // An external person: a name and nothing else.
+    let external = card(2);
+    assert_eq!(external.display_name.as_deref(), Some("<name>"));
+    assert_eq!(
+        (
+            external.avatar_id,
+            external.position,
+            external.department,
+            external.email,
+            external.nickname,
+            external.deleted
+        ),
+        (None, None, None, None, None, false)
+    );
+
+    // A deleted account: a blank `public_name`, the lines still decoded, the flag set.
+    let deleted = card(3);
+    assert!(deleted.deleted);
+    assert_eq!(deleted.display_name.as_deref(), Some("<name>"));
+    assert_eq!(
+        (deleted.position.as_deref(), deleted.email.as_deref()),
+        (Some("<position>"), Some("<email>"))
+    );
+
+    // Employment removed, the account alive: no position, not deleted, the rest as it is.
+    let removed = card(4);
+    assert!(!removed.deleted);
+    assert_eq!(removed.position, None);
+    assert_eq!(removed.department.as_deref(), Some("<department>"));
+    assert_eq!(removed.email.as_deref(), Some("<email>"));
+
+    // A bot: a nickname, no email, no avatar; `status` and `is_robot` are not read.
+    let bot = card(5);
+    assert_eq!(bot.nickname.as_deref(), Some("<nickname>"));
+    assert_eq!((bot.email, bot.avatar_id, bot.position), (None, None, None));
+
+    // The account itself: the top-level `email` and `nickname`, `organizations` ignored.
+    let own = card(6);
+    assert_eq!(
+        (own.email.as_deref(), own.nickname.as_deref()),
+        (Some("<email>"), Some("<nickname>"))
+    );
+    assert_eq!(own.position.as_deref(), Some("<position>"));
 }
 
 #[test]
