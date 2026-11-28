@@ -10437,10 +10437,7 @@ fn the_action_row_downloads_the_original_and_never_offers_the_playback_copy(
     let path = saved_file(&dir, "v.ogg");
     saved(&h, cx, &original("vf"), &path);
     assert!(shown(cx, msg!(5, "saved")));
-    assert!(
-        shown(cx, msg!(5, "reveal")),
-        "Saved shows «Показать в Finder»"
-    );
+    assert!(shown(cx, msg!(5, "reveal")), "Saved shows the reveal link");
     let log = record_store_events(&h, cx);
     click(cx, msg!(5, "reveal"));
     assert_eq!(take_events(&log), [StoreEvent::Reveal(path)]);
@@ -10957,7 +10954,7 @@ fn a_downloaded_original_is_not_opened_and_its_state_is_independent(cx: &mut Tes
         "the playback copy did not touch the download's state"
     );
 
-    // «Показать в Finder» is the original's.
+    // The reveal link is the original's.
     let log = record_store_events(&h, cx);
     click(cx, msg!(5, "reveal"));
     assert_eq!(take_events(&log), [StoreEvent::Reveal(downloaded)]);

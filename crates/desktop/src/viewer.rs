@@ -6,6 +6,7 @@
 
 use crate::desktop::Desktop;
 use crate::format::human_size;
+use crate::keys::{CURRENT, Family};
 use crate::store::{ChatStore, DownloadState};
 use crate::theme::*;
 use crate::widgets::button;
@@ -101,8 +102,19 @@ impl Action {
     }
 }
 
-/// The label of the local "show the saved file in Finder" action, on the viewer and the file card.
-pub const REVEAL_LABEL: &str = "Показать в Finder";
+/// The label of the local "show the saved file in the file manager" action, on the viewer and the
+/// file card: the manager's own name where it has one (design D9).
+pub fn reveal_label() -> &'static str {
+    reveal_label_for(CURRENT)
+}
+
+fn reveal_label_for(family: Family) -> &'static str {
+    match family {
+        Family::Mac => "Показать в Finder",
+        Family::Windows => "Показать в Проводнике",
+        Family::Linux => "Показать в папке",
+    }
+}
 
 /// What the download line under the picture says and offers for a download state.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -296,7 +308,7 @@ pub fn render(frame: Frame, cx: &mut Context<Desktop>) -> Div {
                 }))
                 .when(reveal, |d| {
                     d.child(
-                        button("viewer-reveal", REVEAL_LABEL)
+                        button("viewer-reveal", reveal_label())
                             .debug_selector(|| "viewer-reveal".into())
                             .text_color(rgb(ACCENT))
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -335,7 +347,11 @@ fn arrow(
 
 #[cfg(test)]
 mod tests {
-    use super::{Action, ActionLine, REVEAL_LABEL, action_line, picture_box, position_label, step};
+    use super::{
+        Action, ActionLine, action_line, picture_box, position_label, reveal_label,
+        reveal_label_for, step,
+    };
+    use crate::keys::{CURRENT, Family};
     use crate::store::DownloadState;
     use bt_chat_core::model::DownloadFailure;
     use std::path::Path;
@@ -467,7 +483,22 @@ mod tests {
         // Offline, the download button is off but the reveal stays on.
         let line = action_line(saved().as_ref(), false);
         assert!(line.reveal && !line.enabled);
-        assert_eq!(REVEAL_LABEL, "Показать в Finder");
+        assert_eq!(reveal_label(), reveal_label_for(CURRENT));
+    }
+
+    #[test]
+    fn the_reveal_label_names_the_platforms_file_manager() {
+        assert_eq!(reveal_label_for(Family::Mac), "Показать в Finder");
+        assert_eq!(reveal_label_for(Family::Windows), "Показать в Проводнике");
+        assert_eq!(reveal_label_for(Family::Linux), "Показать в папке");
+        assert_eq!(
+            reveal_label(),
+            match CURRENT {
+                Family::Mac => "Показать в Finder",
+                Family::Windows => "Показать в Проводнике",
+                Family::Linux => "Показать в папке",
+            }
+        );
     }
 
     fn near(actual: (f32, f32), expected: (f32, f32)) {
