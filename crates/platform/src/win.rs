@@ -5,12 +5,12 @@
 //! a `SAFETY:` comment.
 
 use crate::OpenMode;
-use std::ffi::{OsStr, c_void};
-use std::fs::File;
+use std::ffi::c_void;
+use std::fs::{self, File};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::FromRawHandle;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr;
 
 use windows::Win32::Foundation::{
@@ -57,9 +57,22 @@ fn win32(status: WIN32_ERROR) -> io::Result<()> {
     }
 }
 
-/// `path` as a NUL-terminated UTF-16 string.
+/// The absolute path with its parent canonicalised, which on Windows gives the extended-length
+/// (`\\?\`, `\\?\UNC\`) form: `std` makes long paths work for its own calls, the direct Win32
+/// calls below fail past `MAX_PATH` without it. The last component is kept as it is, so a path
+/// that is a symlink is not followed, and it need not exist yet; the parent must.
+fn extended(path: &Path) -> io::Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    match (absolute.parent(), absolute.file_name()) {
+        (Some(parent), Some(name)) => Ok(fs::canonicalize(parent)?.join(name)),
+        // A root: there is no parent to canonicalise.
+        _ => Ok(absolute),
+    }
+}
+
+/// `path` in extended-length form (see [`extended`]) as a NUL-terminated UTF-16 string.
 fn wide(path: &Path) -> io::Result<Vec<u16>> {
-    let mut units: Vec<u16> = OsStr::new(path).encode_wide().collect();
+    let mut units: Vec<u16> = extended(path)?.as_os_str().encode_wide().collect();
     if units.contains(&0) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,

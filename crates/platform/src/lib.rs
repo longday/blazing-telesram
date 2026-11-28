@@ -337,3 +337,59 @@ mod windows_tests {
         assert_eq!(fs::read(&to).unwrap(), b"new");
     }
 }
+
+/// A path past the 260 characters of `MAX_PATH` through every entry point; on Windows the
+/// direct Win32 calls need the extended-length form for it (run by the hand check 8.3,
+/// compiled by the cross-target check 1.7).
+#[cfg(test)]
+mod long_path_tests {
+    use super::*;
+    use std::fs;
+    use std::io::Write;
+
+    #[test]
+    fn every_entry_point_accepts_a_path_past_260_characters() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Three 100-character components: each is a valid name, the path is over 300 long.
+        let dir = ["a", "b", "c"]
+            .iter()
+            .fold(tmp.path().to_path_buf(), |dir, c| dir.join(c.repeat(100)));
+        let file = dir.join("f".repeat(100));
+        assert!(file.as_os_str().len() > 300);
+
+        create_private_dir_all(&dir).unwrap();
+        assert!(is_owner_only(&dir).unwrap());
+        assert!(is_owner_only(dir.parent().unwrap()).unwrap());
+        ensure_private_dir(&dir).unwrap();
+
+        let mut open = open_private_file(&file, OpenMode::CreateNew).unwrap();
+        open.write_all(b"long").unwrap();
+        drop(open);
+        assert!(is_owner_only(&file).unwrap());
+        ensure_private_file(&file).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"long");
+
+        #[cfg(any(target_os = "linux", windows))]
+        {
+            let moved = dir.join("g".repeat(100));
+            rename_no_replace(&file, &moved).unwrap();
+            assert!(!file.exists());
+            assert_eq!(fs::read(&moved).unwrap(), b"long");
+            fs::write(&file, b"other").unwrap();
+            let err = rename_no_replace(&file, &moved).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        }
+    }
+
+    #[test]
+    fn a_relative_path_with_no_parent_part_still_works() {
+        // `extended` must cope with a path of one component (the working directory is the
+        // parent); the file is created and removed in the crate's own folder.
+        let name = format!("bt-platform-relative-{}", std::process::id());
+        let path = Path::new(&name);
+        drop(open_private_file(path, OpenMode::CreateNew).unwrap());
+        let owner_only = is_owner_only(path);
+        fs::remove_file(path).unwrap();
+        assert!(owner_only.unwrap());
+    }
+}
