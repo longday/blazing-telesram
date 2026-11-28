@@ -7,7 +7,7 @@ use crate::format::{
 };
 use crate::player::{PlayFailure, Player, VoiceKey, VoicePhase, VoiceView, failure_label};
 use crate::selection::{Pos, eligible, fragment_quote, snap};
-use crate::store::{ChatStore, DownloadState};
+use crate::store::{ChatStore, DownloadState, UserCardSeed};
 use crate::text_lines::{caret_for, glyph_for, highlight_rects, paragraphs_of};
 use crate::theme::*;
 use crate::viewer::{Action, ActionLine, REVEAL_LABEL, action_line};
@@ -130,15 +130,18 @@ pub fn message_row(ctx: &RowContext, ix: usize, cx: &App) -> AnyElement {
     let avatar_slot = in_group_chat.then(|| {
         let name = m.author_name.as_deref().unwrap_or("?");
         if group_end {
-            avatar(
+            let avatar = avatar(
                 store,
                 m.author_avatar.as_ref(),
                 &m.author.0,
                 name,
                 AVATAR,
                 format!("msg-{ts}-avatar"),
-            )
-            .into_any_element()
+            );
+            match author_target(ctx, m, "avatar") {
+                Some(target) => target.flex_none().child(avatar).into_any_element(),
+                None => avatar.into_any_element(),
+            }
         } else {
             div().size(px(AVATAR)).flex_none().into_any_element()
         }
@@ -246,6 +249,84 @@ fn mark_layer(ctx: &RowContext, ts: MessageTs) -> Div {
         })
 }
 
+// How many times a press asked `Desktop::enter_mode` to enter message mode; the tests read it to see
+// that one press asks once (a press on the name, inside the bubble, must not reach the bubble's entry).
+#[cfg(test)]
+thread_local! {
+    pub(crate) static MODE_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A primary-modifier press on a message asks the desktop to enter message mode with it (D11); the
+/// bubble and the author's avatar and name are the callers.
+fn enter_message_mode(
+    desktop: &WeakEntity<Desktop>,
+    chat: &ChatId,
+    ts: MessageTs,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    #[cfg(test)]
+    MODE_ENTRIES.with(|entries| entries.set(entries.get() + 1));
+    desktop
+        .update(cx, |desktop, cx| {
+            desktop.enter_mode(chat.clone(), ts, window, cx)
+        })
+        .ok();
+}
+
+/// The avatar or the author name of a message as the click target for the author's card (UC D7);
+/// `None` for a message without an author. Three cases, by the selection mode (TS): a plain left
+/// click with the mode off opens the card and goes no further; with the mode on nothing happens here,
+/// the row's layer owns the click; with the primary modifier and the mode off the press enters the
+/// mode with this message (a message that cannot be marked does nothing) and opens no card. The
+/// modifier is read from the press: the release of a click may come without it. The name sits inside
+/// the bubble and the avatar beside it, so the press stops here and the bubble's own entry runs once.
+/// The element is `msg-<ts>-<suffix>-open`.
+fn author_target(ctx: &RowContext, m: &Message, suffix: &str) -> Option<Stateful<Div>> {
+    if m.author.0.is_empty() {
+        return None;
+    }
+    let ts = m.timestamp;
+    let seed = UserCardSeed {
+        user: m.author.clone(),
+        name: m.author_name.clone(),
+        avatar: m.author_avatar.clone(),
+    };
+    let (press_desktop, press_chat) = (ctx.desktop.clone(), ctx.chat.clone());
+    let desktop = ctx.desktop.clone();
+    Some(
+        div()
+            .id(SharedString::from(format!("msg-{ts}-{suffix}-open")))
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                if !event.modifiers.secondary() {
+                    return;
+                }
+                let Ok(false) = press_desktop.update(cx, |desktop, cx| desktop.in_mode(cx)) else {
+                    return;
+                };
+                cx.stop_propagation();
+                enter_message_mode(&press_desktop, &press_chat, ts, window, cx);
+            })
+            .on_click(move |event, _, cx| {
+                let pressed_with_modifier = match event {
+                    ClickEvent::Mouse(click) => click.down.modifiers.secondary(),
+                    ClickEvent::Keyboard(_) => false,
+                };
+                if pressed_with_modifier {
+                    return;
+                }
+                let Ok(false) = desktop.update(cx, |desktop, cx| desktop.in_mode(cx)) else {
+                    return;
+                };
+                cx.stop_propagation();
+                desktop
+                    .update(cx, |desktop, cx| desktop.open_user_card(seed.clone(), cx))
+                    .ok();
+            }),
+    )
+}
+
 fn bubble(ctx: &RowContext, store: &ChatStore, cx: &App, m: &Message, show_name: bool) -> Div {
     let ts = m.timestamp;
     let (desktop, chat) = (ctx.desktop.clone(), ctx.chat.clone());
@@ -265,11 +346,7 @@ fn bubble(ctx: &RowContext, store: &ChatStore, cx: &App, m: &Message, show_name:
             d.on_mouse_down(MouseButton::Left, move |event, window, cx| {
                 if event.modifiers.secondary() {
                     cx.stop_propagation();
-                    desktop
-                        .update(cx, |desktop, cx| {
-                            desktop.enter_mode(chat.clone(), ts, window, cx)
-                        })
-                        .ok();
+                    enter_message_mode(&desktop, &chat, ts, window, cx);
                 }
             })
         })
@@ -284,18 +361,20 @@ fn bubble(ctx: &RowContext, store: &ChatStore, cx: &App, m: &Message, show_name:
         .rounded(px(12.))
         .bg(rgb(if m.outgoing { OUTGOING } else { INCOMING }))
         .when(show_name, |d| {
-            d.child(
-                div()
-                    .debug_selector(move || format!("msg-{ts}-author"))
-                    .text_size(px(13.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(avatar_color(&m.author.0)))
-                    .child(
-                        m.author_name
-                            .clone()
-                            .unwrap_or_else(|| "Неизвестный".into()),
-                    ),
-            )
+            let label = div()
+                .debug_selector(move || format!("msg-{ts}-author"))
+                .text_size(px(13.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(avatar_color(&m.author.0)))
+                .child(
+                    m.author_name
+                        .clone()
+                        .unwrap_or_else(|| "Неизвестный".into()),
+                );
+            match author_target(ctx, m, "author") {
+                Some(target) => d.child(target.child(label)),
+                None => d.child(label),
+            }
         })
         .when_some(m.forwarded_from.as_ref(), |d, from| {
             d.child(

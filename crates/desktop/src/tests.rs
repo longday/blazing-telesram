@@ -12467,6 +12467,8 @@ fn the_quote_the_author_and_a_voice_card_are_not_selectable(cx: &mut TestAppCont
         assert!(!dragging(&h, cx), "{selector} starts no selection");
         release(cx, at);
         assert!(!has_selection(&h, cx), "{selector}");
+        // The author's name opens the author's card (UC 5.2); put it away for the next press.
+        h.desktop.update(cx, |d, cx| d.close_user_card(cx));
     }
     assert!(
         !shown(cx, msg!(2, "text")),
@@ -14506,5 +14508,187 @@ fn the_account_menu_still_opens_the_profile(cx: &mut TestAppContext) {
     open_profile(&h, cx);
     assert!(profile_open(&h, cx));
     assert!(shown(cx, "profile-view"));
+    assert!(!card_is_open(&h, cx));
+}
+
+// ---- user card from the timeline (UC 6.2) ----
+//
+// The group chat "g" of `open_with`: incoming messages by `alice` (`plain`) or by another author
+// (`message`), each author in a group of their own, so every message has its avatar and its name.
+
+/// The one `LoadUserCard` in `commands`, for `guid`; the seed on the open card is the message's.
+fn assert_card_of_the_author(h: &Harness, cx: &mut VisualTestContext, guid: &str, name: &str) {
+    the_load(h.commands(), guid);
+    assert!(card_is_open(h, cx));
+    let view = card_view(h, cx).expect("the store holds the card");
+    assert_eq!(view.seed.user.0, guid);
+    assert_eq!(view.seed.name.as_deref(), Some(name));
+    assert!(!in_mode(h, cx), "a plain click does not enter the mode");
+    assert!(!has_selection(h, cx));
+}
+
+fn assert_nothing_happened(h: &Harness, cx: &mut VisualTestContext) {
+    assert!(!card_is_open(h, cx), "no card");
+    assert!(!in_mode(h, cx), "no selection mode");
+    assert!(!has_selection(h, cx));
+    assert!(!menu_is_open(h, cx));
+    assert!(h.commands().is_empty(), "nothing was asked");
+}
+
+#[gpui::test]
+fn the_avatar_and_the_name_of_a_message_open_the_authors_card(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_with(&h, cx, vec![plain(1, "hello")]);
+    assert!(!in_mode(&h, cx), "selection mode is off");
+
+    click(cx, msg!(1, "avatar"));
+    assert_card_of_the_author(&h, cx, "alice", "ALICE");
+    assert!(shown(cx, "user-card"));
+    h.desktop.update(cx, |d, cx| d.close_user_card(cx));
+    h.commands();
+
+    click(cx, msg!(1, "author"));
+    assert_card_of_the_author(&h, cx, "alice", "ALICE");
+    assert!(
+        !menu_is_open(&h, cx),
+        "a click on the name does not act on the message"
+    );
+}
+
+#[gpui::test]
+fn a_primary_click_on_the_avatar_or_the_name_enters_the_mode_once_and_opens_no_card(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = harness(cx);
+    open_with(&h, cx, vec![plain(1, "hello")]);
+
+    let entries = || crate::timeline::MODE_ENTRIES.with(|n| n.get());
+    let before = entries();
+    primary_click(cx, msg!(1, "avatar"));
+    assert_eq!(entries() - before, 1, "the avatar asks for the mode once");
+    assert_eq!(marked(&h, cx), Some(vec![1]));
+    assert!(!card_is_open(&h, cx));
+    assert!(h.commands().is_empty());
+    assert!(!has_selection(&h, cx));
+
+    cx.simulate_keystrokes("escape");
+    assert!(!in_mode(&h, cx));
+
+    // `PickState::enter` ignores a message that is already marked, so a second entry from the bubble
+    // changes no state; the count of asks is what shows that the press stops at the name.
+    let before = entries();
+    primary_click(cx, msg!(1, "author"));
+    assert_eq!(
+        entries() - before,
+        1,
+        "the name asks for the mode once: the press does not reach the bubble's entry"
+    );
+    assert_eq!(marked(&h, cx), Some(vec![1]));
+    assert!(!card_is_open(&h, cx));
+    assert!(h.commands().is_empty());
+}
+
+#[gpui::test]
+fn a_primary_click_on_an_author_of_a_message_that_cannot_be_marked_does_nothing(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = harness(cx);
+    let mut queued = message("g", 1, "alice", false, MessageBody::Text("queued".into()));
+    queued.delivery = Delivery::Pending(PayloadId("p1".into()));
+    let mut refused = message("g", 2, "bob", false, MessageBody::Text("refused".into()));
+    refused.delivery = Delivery::Failed {
+        payload: PayloadId("p2".into()),
+        reason: "no".into(),
+    };
+    let gone = message("g", 3, "carol", false, MessageBody::Deleted);
+    open_with(&h, cx, vec![queued, refused, gone]);
+    for selector in [
+        msg!(1, "avatar"),
+        msg!(1, "author"),
+        msg!(2, "avatar"),
+        msg!(2, "author"),
+        msg!(3, "avatar"),
+        msg!(3, "author"),
+    ] {
+        primary_click(cx, selector);
+        assert_nothing_happened(&h, cx);
+    }
+}
+
+#[gpui::test]
+fn with_the_mode_on_a_click_on_the_avatar_or_the_name_toggles_the_message(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_with(
+        &h,
+        cx,
+        vec![
+            plain(1, "one"),
+            message("g", 2, "bob", false, MessageBody::Text("two".into())),
+            message("g", 3, "carol", false, MessageBody::Text("three".into())),
+        ],
+    );
+    primary_click(cx, msg!(1));
+    assert_eq!(marked(&h, cx), Some(vec![1]));
+
+    click(cx, msg!(2, "avatar"));
+    assert_eq!(marked(&h, cx), Some(vec![1, 2]));
+    click(cx, msg!(3, "author"));
+    assert_eq!(marked(&h, cx), Some(vec![1, 2, 3]));
+    click(cx, msg!(3, "avatar"));
+    assert_eq!(marked(&h, cx), Some(vec![1, 2]));
+    click(cx, msg!(2, "author"));
+    assert_eq!(marked(&h, cx), Some(vec![1]));
+    assert!(!card_is_open(&h, cx), "no card opened in the mode");
+    assert!(h.commands().is_empty());
+}
+
+#[gpui::test]
+fn an_outgoing_message_and_one_without_an_author_have_no_click_target(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_with(
+        &h,
+        cx,
+        vec![
+            own("g", 1, "mine"),
+            message("g", 2, "", false, MessageBody::Text("anonymous".into())),
+        ],
+    );
+    assert!(!shown(cx, msg!(1, "avatar")) && !shown(cx, msg!(1, "author")));
+    assert!(shown(cx, msg!(2, "avatar")), "the avatar is drawn");
+    click(cx, msg!(2, "avatar"));
+    assert_nothing_happened(&h, cx);
+    if shown(cx, msg!(2, "author")) {
+        click(cx, msg!(2, "author"));
+        assert_nothing_happened(&h, cx);
+    }
+    primary_click(cx, msg!(2, "avatar"));
+    assert_nothing_happened(&h, cx);
+}
+
+#[gpui::test]
+fn a_private_chat_and_a_channel_timeline_have_no_author_target(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_group(&h, cx);
+    for id in ["p", "ch"] {
+        match id {
+            "p" => click(cx, row!("p")),
+            _ => click(cx, row!("ch")),
+        }
+        h.feed(cx, [history(id, vec![text(id, 1)], true)]);
+        h.commands();
+        assert!(shown(cx, msg!(1)), "the message is drawn in {id}");
+        assert!(!shown(cx, msg!(1, "avatar")), "{id} draws no avatar");
+        assert!(!shown(cx, msg!(1, "author")), "{id} draws no name");
+        click(cx, msg!(1));
+        assert_nothing_happened(&h, cx);
+    }
+}
+
+#[gpui::test]
+fn the_right_click_menu_of_the_bubble_is_unchanged(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_with(&h, cx, vec![plain(1, "hello")]);
+    right_click(cx, msg!(1));
+    assert!(menu_is_open(&h, cx));
     assert!(!card_is_open(&h, cx));
 }
