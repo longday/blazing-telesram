@@ -1,7 +1,6 @@
 use std::fmt;
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -76,10 +75,7 @@ impl Session {
     /// file, so a crash never leaves a partial session behind.
     pub fn save(&self, dir: &RuntimeDir) -> Result<(), SessionError> {
         let target = dir.session_file();
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir.path())?;
+        bt_platform::create_private_dir_all(dir.path())?;
         let tmp = target.with_extension(format!("json.tmp{}", std::process::id()));
         let result = write_private(&tmp, &serde_json::to_vec(self)?)
             .and_then(|()| fs::rename(&tmp, &target));
@@ -99,11 +95,7 @@ impl Session {
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)?;
+    let mut file = bt_platform::open_private_file(path, bt_platform::OpenMode::CreateNew)?;
     file.write_all(bytes)?;
     file.sync_all()
 }
@@ -132,8 +124,6 @@ fn domain_matches(cookie_domain: &str, host: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
-
     use super::*;
 
     fn cookie(name: &str, value: &str, domain: &str) -> SessionCookie {
@@ -192,9 +182,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = RuntimeDir::new(tmp.path().join("rt"));
         sample().save(&dir).unwrap();
-        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(&dir.session_file()), 0o600);
-        assert_eq!(mode(dir.path()), 0o700);
+        assert!(bt_platform::is_owner_only(&dir.session_file()).unwrap());
+        assert!(bt_platform::is_owner_only(dir.path()).unwrap());
     }
 
     #[test]
