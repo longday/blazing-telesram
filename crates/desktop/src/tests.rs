@@ -792,7 +792,7 @@ fn a_short_query_sends_nothing_and_two_characters_send_one_search_after_the_paus
     );
 
     // Keystrokes inside the pause restart it: only the last text is sent, once, 300 ms after the last keystroke.
-    cx.simulate_keystrokes("cmd-a backspace");
+    cx.simulate_keystrokes("secondary-a backspace");
     type_search(cx, "a");
     pass(cx, Duration::from_millis(200));
     type_search(cx, "b");
@@ -845,7 +845,7 @@ fn results_list_below_the_local_rows_and_clearing_cancels_the_search(cx: &mut Te
     assert_eq!(search_sections(&h, cx), ["Чаты", "Люди", "Сообщения"]);
     assert_eq!(search_status(&h, cx), None);
 
-    cx.simulate_keystrokes("cmd-a backspace");
+    cx.simulate_keystrokes("secondary-a backspace");
     assert_eq!(
         h.commands(),
         [Command::CancelSearch],
@@ -1694,17 +1694,17 @@ fn log_window_opens_by_shortcut_follows_new_records_and_copies(cx: &mut TestAppC
     buffer.push(log_line("disconnected reason=closed"));
     cx.update(|cx| {
         cx.set_global(buffer.clone());
-        cx.bind_keys([KeyBinding::new(
-            "cmd-shift-l",
+        cx.bind_keys(crate::keys::bindings(
+            crate::keys::Shortcut::ToggleLog,
             ToggleLog,
             Some("BlazingTelesram"),
-        )]);
+        ));
     });
     let (h, cx) = harness(cx);
     let text = |cx: &mut VisualTestContext| h.desktop.read_with(cx, |d, _| d.log_text());
     assert_eq!(text(cx), None);
 
-    cx.simulate_keystrokes("cmd-shift-l");
+    cx.simulate_keystrokes("secondary-shift-l");
     assert!(shown(cx, "log-view"));
     assert_eq!(
         text(cx).unwrap(),
@@ -1898,7 +1898,7 @@ fn blank_text_is_not_sent_and_the_rest_is_trimmed(cx: &mut TestAppContext) {
     assert!(writes(&h).is_empty(), "spaces and line breaks only");
     assert_eq!(composer_text(&h, cx), "   \n");
 
-    cx.simulate_keystrokes("cmd-a backspace");
+    cx.simulate_keystrokes("secondary-a backspace");
     cx.simulate_input("  привет \n");
     cx.simulate_keystrokes("enter");
     assert_eq!(writes(&h), [send_command("привет", None)]);
@@ -1920,7 +1920,7 @@ fn composer_wraps_and_grows_up_to_eight_rows(cx: &mut TestAppContext) {
     );
     assert_eq!(f32::from(wrapped) % 22., 0., "whole rows");
 
-    cx.simulate_keystrokes("cmd-a backspace");
+    cx.simulate_keystrokes("secondary-a backspace");
     cx.simulate_input("x");
     for _ in 0..19 {
         cx.simulate_keystrokes("shift-enter");
@@ -1934,7 +1934,7 @@ fn composer_wraps_and_grows_up_to_eight_rows(cx: &mut TestAppContext) {
     );
 
     // Backspace until empty: the field shrinks back to one row.
-    cx.simulate_keystrokes("cmd-a backspace");
+    cx.simulate_keystrokes("secondary-a backspace");
     cx.run_until_parked();
     assert_eq!(composer_height(cx), one_row);
 }
@@ -2229,7 +2229,7 @@ fn a_chat_with_a_draft_shows_it_instead_of_the_last_message(cx: &mut TestAppCont
     });
 
     click(cx, row!("g"));
-    cx.simulate_keystrokes("cmd-a backspace");
+    cx.simulate_keystrokes("secondary-a backspace");
     click(cx, row!("p"));
     h.store.read_with(cx, |s, _| {
         let summary = s.chat(&chat_g()).unwrap();
@@ -2319,7 +2319,7 @@ fn a_draft_that_arrives_late_fills_an_untouched_composer_only(cx: &mut TestAppCo
     h.feed(cx, [draft("пришёл позже")]);
     assert_eq!(composer_text(&h, cx), "пришёл позже");
 
-    cx.simulate_keystrokes("cmd-a backspace");
+    cx.simulate_keystrokes("secondary-a backspace");
     cx.simulate_input("мой текст");
     h.feed(cx, [draft("чужой")]);
     assert_eq!(
@@ -2403,7 +2403,7 @@ fn edit_loads_the_message_and_enter_saves_the_new_text(cx: &mut TestAppContext) 
     );
     assert_eq!(composer_text(&h, cx), "старый");
 
-    cx.simulate_keystrokes("cmd-a");
+    cx.simulate_keystrokes("secondary-a");
     cx.simulate_input("новый");
     assert!(h.commands().is_empty(), "no typing notice while editing");
     cx.simulate_keystrokes("enter");
@@ -2840,15 +2840,15 @@ fn an_already_expired_typing_event_is_ignored(cx: &mut TestAppContext) {
 
 // ---- review fixes: overlays, refused sends, read markers, editable rules ----
 
-/// Installs the log buffer and the Cmd+Shift+L binding the real app has.
+/// Installs the log buffer and the log-toggle binding the real app has (this platform's).
 fn with_log_shortcut(cx: &mut TestAppContext) {
     cx.update(|cx| {
         cx.set_global(LogBuffer::default());
-        cx.bind_keys([KeyBinding::new(
-            "cmd-shift-l",
+        cx.bind_keys(crate::keys::bindings(
+            crate::keys::Shortcut::ToggleLog,
             ToggleLog,
             Some("BlazingTelesram"),
-        )]);
+        ));
     });
 }
 
@@ -2864,7 +2864,7 @@ fn the_log_view_takes_the_keyboard_from_the_composer(cx: &mut TestAppContext) {
     cx.simulate_input("привет");
     h.commands();
 
-    cx.simulate_keystrokes("cmd-shift-l");
+    cx.simulate_keystrokes("secondary-shift-l");
     cx.simulate_keystrokes("enter");
     cx.simulate_input("ещё");
     assert!(
@@ -2889,7 +2889,7 @@ fn escape_closes_the_log_before_touching_the_reply(cx: &mut TestAppContext) {
     let (h, cx) = harness(cx);
     open_with(&h, cx, vec![text("g", 1), text("g", 2)]);
     choose_reply_to_2(cx);
-    cx.simulate_keystrokes("cmd-shift-l");
+    cx.simulate_keystrokes("secondary-shift-l");
     assert!(log_is_open(&h, cx));
     cx.simulate_keystrokes("escape");
     assert!(!log_is_open(&h, cx));
@@ -3192,7 +3192,7 @@ fn opening_the_log_closes_an_open_message_menu(cx: &mut TestAppContext) {
     right_click(cx, msg!(2));
     assert!(h.desktop.read_with(cx, |d, _| d.menu_is_open()));
 
-    cx.simulate_keystrokes("cmd-shift-l");
+    cx.simulate_keystrokes("secondary-shift-l");
     assert!(log_is_open(&h, cx));
     assert!(
         !h.desktop.read_with(cx, |d, _| d.menu_is_open()),
@@ -3250,7 +3250,7 @@ fn nothing_is_reported_while_the_log_covers_the_chat(cx: &mut TestAppContext) {
         }]
     );
 
-    cx.simulate_keystrokes("cmd-shift-l");
+    cx.simulate_keystrokes("secondary-shift-l");
     h.feed(cx, [ClientEvent::MessageUpserted(text("g", 4))]);
     assert!(
         h.commands().is_empty(),
@@ -13760,7 +13760,7 @@ fn editing_a_reply_sends_only_the_new_text_for_a_fragment_and_a_whole_reply(
     for (i, selector) in [(2, msg!(2)), (3, msg!(3))] {
         right_click(cx, selector);
         click(cx, "menu-edit");
-        cx.simulate_keystrokes("cmd-a");
+        cx.simulate_keystrokes("secondary-a");
         cx.simulate_input("новый");
         cx.simulate_keystrokes("enter");
         assert_eq!(

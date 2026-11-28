@@ -5,6 +5,7 @@ mod dock;
 mod format;
 mod info_panel;
 mod input;
+mod keys;
 mod logging;
 mod login;
 mod new_chat;
@@ -33,6 +34,7 @@ use desktop::{
 };
 use format::Clock;
 use gpui::{prelude::*, *};
+use keys::Shortcut;
 use login::{LoginCookie, SignInWindow};
 use player::PlayerEvent;
 use store::{ChatStore, SessionState, StoreEvent};
@@ -72,17 +74,20 @@ fn main() {
             notifier: notifier::create(),
         }));
         input::bind(cx);
-        cx.bind_keys([
-            KeyBinding::new("cmd-f", Search, Some("BlazingTelesram")),
-            KeyBinding::new("ctrl-f", Search, Some("BlazingTelesram")),
-            KeyBinding::new("cmd-shift-l", ToggleLog, Some("BlazingTelesram")),
-            KeyBinding::new("escape", Dismiss, Some("BlazingTelesram")),
-            KeyBinding::new("secondary-c", CopySelection, Some("BlazingTelesram")),
-            KeyBinding::new("secondary-a", SelectAllText, Some("BlazingTelesram")),
-            KeyBinding::new("left", ViewerPrev, Some("BlazingTelesram")),
-            KeyBinding::new("right", ViewerNext, Some("BlazingTelesram")),
-            KeyBinding::new("cmd-q", Quit, None),
-        ]);
+        let app = Some("BlazingTelesram");
+        cx.bind_keys(
+            keys::bindings(Shortcut::Search, Search, app)
+                .into_iter()
+                .chain(keys::bindings(Shortcut::ToggleLog, ToggleLog, app))
+                .chain([
+                    KeyBinding::new("escape", Dismiss, app),
+                    KeyBinding::new("secondary-c", CopySelection, app),
+                    KeyBinding::new("secondary-a", SelectAllText, app),
+                    KeyBinding::new("left", ViewerPrev, app),
+                    KeyBinding::new("right", ViewerNext, app),
+                ]),
+        );
+        cx.bind_keys(keys::bindings(Shortcut::Quit, Quit, None));
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
