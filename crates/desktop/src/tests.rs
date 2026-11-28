@@ -1,6 +1,7 @@
 //! Headless UI tests: the real `ChatStore` and `Desktop` driven through channels, inspected via debug bounds.
 
-use crate::alerts::fake as alerts_fake;
+use crate::alerts::fake::{self as alerts_fake, NotifierCall};
+use crate::alerts::{Notification, Permission};
 use crate::desktop::{
     AccountMenu, CopySelection, Desktop, Dismiss, Preview, Search, SelectAllText, ToggleLog,
     ViewerNext, ViewerPrev, chat_preview,
@@ -163,21 +164,33 @@ fn harness_with(
     events: Vec<ClientEvent>,
     setup: impl FnOnce(&mut Desktop, &mut Context<Desktop>) + 'static,
 ) -> (Harness, &mut VisualTestContext) {
-    build_harness(cx, events, setup, true)
+    build_harness(cx, events, setup, AlertsSetup::Full)
 }
 
-/// `alerts_registered` false leaves the app without an `AlertsFactory`.
+/// What the app registers as its `AlertsFactory`.
+#[derive(Clone, Copy)]
+enum AlertsSetup {
+    /// No factory: the app has no alerts.
+    None,
+    /// A badge and a notifier.
+    Full,
+    /// A badge only: a process that cannot show notifications.
+    BadgeOnly,
+}
+
 fn build_harness(
     cx: &mut TestAppContext,
     events: Vec<ClientEvent>,
     setup: impl FnOnce(&mut Desktop, &mut Context<Desktop>) + 'static,
-    alerts_registered: bool,
+    alerts_setup: AlertsSetup,
 ) -> (Harness, &mut VisualTestContext) {
     let fake = fake::reset();
     cx.update(fake::install);
     let alerts = alerts_fake::reset();
-    if alerts_registered {
-        cx.update(alerts_fake::install);
+    match alerts_setup {
+        AlertsSetup::None => {}
+        AlertsSetup::Full => cx.update(alerts_fake::install),
+        AlertsSetup::BadgeOnly => cx.update(alerts_fake::install_without_notifier),
     }
     cx.update(|cx| {
         if !cx.has_global::<KeysBound>() {
@@ -11671,7 +11684,7 @@ fn no_badge_change_sends_a_command(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn without_a_factory_nothing_is_called_and_the_window_renders(cx: &mut TestAppContext) {
-    let (h, cx) = build_harness(cx, vec![], |_, _| {}, false);
+    let (h, cx) = build_harness(cx, vec![], |_, _| {}, AlertsSetup::None);
     h.feed(
         cx,
         [badge_list(vec![
@@ -11699,6 +11712,372 @@ fn without_a_factory_nothing_is_called_and_the_window_renders(cx: &mut TestAppCo
         [],
         "closing the window calls nothing either"
     );
+}
+
+// ---- notifications (NB 6.2) ----
+
+fn note_row(id: &str, kind: ChatKind, title: &str, unread: u32, muted: bool) -> ChatSummary {
+    let mut row = chat(id, kind, title, None);
+    row.unread = unread;
+    row.muted = muted;
+    row
+}
+
+/// What the core sends after the row of an arrival.
+fn arrival_event(chat: &str, author: Option<&str>, body: &str, i: i64) -> ClientEvent {
+    ClientEvent::Incoming {
+        chat: ChatId(chat.into()),
+        preview: MessagePreview {
+            author: author.map(str::to_owned),
+            text: body.into(),
+            timestamp: ts(i),
+        },
+    }
+}
+
+/// An arrival as the core orders it: the updated row, then `Incoming`.
+fn arrive(
+    h: &Harness,
+    cx: &mut VisualTestContext,
+    row: ChatSummary,
+    author: Option<&str>,
+    body: &str,
+    i: i64,
+) {
+    let chat = row.id.0.clone();
+    h.feed(
+        cx,
+        [
+            ClientEvent::ChatUpdated(row),
+            arrival_event(&chat, author, body, i),
+        ],
+    );
+}
+
+/// The notifications shown since the last take; takes everything the notifier was asked.
+fn notes(h: &Harness) -> Vec<Notification> {
+    h.alerts
+        .take_notifier_calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            NotifierCall::Show(n) => Some(n),
+            _ => None,
+        })
+        .collect()
+}
+
+fn group_g(unread: u32) -> ChatSummary {
+    note_row("g", ChatKind::Group, "Команда", unread, false)
+}
+
+fn private_p(unread: u32) -> ChatSummary {
+    note_row("p", ChatKind::Private, "Аня", unread, false)
+}
+
+/// Chats g (group), p (private) and m (muted) with nothing unread, g open, window left as it is,
+/// the notifier's log and the commands emptied.
+fn notify_rig(cx: &mut TestAppContext) -> (Harness, &mut VisualTestContext) {
+    let (h, cx) = harness(cx);
+    h.feed(
+        cx,
+        [badge_list(vec![
+            group_g(0),
+            private_p(0),
+            note_row("m", ChatKind::Private, "Тихий", 0, true),
+        ])],
+    );
+    click(cx, row!("g"));
+    h.commands();
+    h.alerts.take_notifier_calls();
+    h.alerts.take_calls();
+    (h, cx)
+}
+
+#[gpui::test]
+fn the_matrix_of_the_policy_runs_through_the_real_desktop(cx: &mut TestAppContext) {
+    let (h, cx) = notify_rig(cx);
+
+    cx.deactivate_window();
+    arrive(&h, cx, group_g(1), None, "один", 1);
+    assert_eq!(notes(&h).len(), 1, "window in the background, chat open");
+
+    activate(cx);
+    arrive(&h, cx, group_g(2), None, "два", 2);
+    assert_eq!(notes(&h), [], "window active, chat open");
+
+    arrive(&h, cx, private_p(1), None, "три", 3);
+    assert_eq!(notes(&h).len(), 1, "window active, another chat");
+
+    arrive(
+        &h,
+        cx,
+        note_row("m", ChatKind::Private, "Тихий", 1, true),
+        None,
+        "тихо",
+        4,
+    );
+    assert_eq!(notes(&h), [], "muted");
+
+    arrive(&h, cx, private_p(0), None, "пять", 5);
+    assert_eq!(notes(&h), [], "the row says everything is read");
+}
+
+#[gpui::test]
+fn the_notification_carries_title_body_prefix_and_the_cut(cx: &mut TestAppContext) {
+    let (h, cx) = notify_rig(cx);
+    cx.deactivate_window();
+
+    arrive(&h, cx, group_g(1), Some("Аня"), "  привет\n\nмир  ", 5);
+    arrive(&h, cx, private_p(1), Some("Аня"), "личное", 6);
+    let long = "я".repeat(141);
+    arrive(&h, cx, private_p(2), None, &long, 7);
+    arrive(&h, cx, private_p(3), None, " \n ", 8);
+    assert_eq!(
+        notes(&h),
+        [
+            Notification {
+                chat: ChatId("g".into()),
+                id: "g:5".into(),
+                title: "Команда".into(),
+                body: "Аня: привет мир".into(),
+            },
+            Notification {
+                chat: ChatId("p".into()),
+                id: "p:6".into(),
+                title: "Аня".into(),
+                body: "личное".into(),
+            },
+            Notification {
+                chat: ChatId("p".into()),
+                id: "p:7".into(),
+                title: "Аня".into(),
+                body: format!("{}…", "я".repeat(140)),
+            },
+            Notification {
+                chat: ChatId("p".into()),
+                id: "p:8".into(),
+                title: "Аня".into(),
+                body: "Новое сообщение".into(),
+            },
+        ]
+    );
+}
+
+#[gpui::test]
+fn recovery_and_start_up_lists_show_nothing_while_the_badge_moves(cx: &mut TestAppContext) {
+    let (h, cx) = notify_rig(cx);
+    cx.deactivate_window();
+    h.feed(
+        cx,
+        [
+            ClientEvent::Connection(ConnectionState::Offline),
+            ClientEvent::Connection(ConnectionState::Online),
+            ClientEvent::ChatUpdated(group_g(3)),
+            ClientEvent::ChatUpdated(private_p(2)),
+            badge_list(vec![group_g(4), private_p(2)]),
+        ],
+    );
+    assert_eq!(notes(&h), [], "no Incoming, no notification");
+    assert_eq!(
+        h.alerts.take_calls(),
+        [badge_label("3"), badge_label("5"), badge_label("6")],
+        "while the badge moved"
+    );
+}
+
+#[gpui::test]
+fn a_start_up_list_shows_nothing(cx: &mut TestAppContext) {
+    let (h, _cx) = harness_with(
+        cx,
+        vec![badge_list(vec![group_g(2), private_p(5)])],
+        |_, _| {},
+    );
+    assert_eq!(
+        h.alerts.take_notifier_calls(),
+        [NotifierCall::RequestPermission],
+        "a start-up list shows nothing"
+    );
+}
+
+#[gpui::test]
+fn a_row_update_alone_or_anything_but_an_arrival_shows_nothing(cx: &mut TestAppContext) {
+    let (h, cx) = notify_rig(cx);
+    cx.deactivate_window();
+    let mut edited = text("p", 6);
+    edited.edited = true;
+    h.feed(
+        cx,
+        [
+            ClientEvent::ChatUpdated(private_p(1)),
+            ClientEvent::MessageUpserted(own("g", 5, "мой")),
+            ClientEvent::MessageUpserted(edited),
+            ClientEvent::MessageDeleted {
+                chat: ChatId("p".into()),
+                timestamp: ts(6),
+            },
+            ClientEvent::ReactionsChanged {
+                chat: ChatId("p".into()),
+                timestamp: ts(6),
+                reactions: Default::default(),
+            },
+            ClientEvent::Typing {
+                chat: ChatId("p".into()),
+                user: UserId("alice".into()),
+                name: Some("Alice".into()),
+                until: std::time::Instant::now() + Duration::from_secs(5),
+            },
+        ],
+    );
+    assert_eq!(notes(&h), []);
+}
+
+#[gpui::test]
+fn the_same_arrival_twice_shows_once(cx: &mut TestAppContext) {
+    let (h, cx) = notify_rig(cx);
+    cx.deactivate_window();
+    arrive(&h, cx, private_p(1), None, "раз", 7);
+    h.feed(cx, [arrival_event("p", None, "раз", 7)]);
+    assert_eq!(notes(&h).len(), 1);
+}
+
+#[gpui::test]
+fn an_arrival_in_an_unknown_chat_waits_for_its_row_and_not_across_a_connection_event(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = notify_rig(cx);
+    cx.deactivate_window();
+
+    h.feed(cx, [arrival_event("n", None, "новое", 9)]);
+    assert_eq!(notes(&h), [], "no row yet");
+    h.feed(
+        cx,
+        [ClientEvent::ChatUpdated(note_row(
+            "n",
+            ChatKind::Private,
+            "Новый",
+            1,
+            false,
+        ))],
+    );
+    let shown = notes(&h);
+    assert_eq!(
+        shown.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(),
+        ["n:9"]
+    );
+
+    h.feed(
+        cx,
+        [
+            arrival_event("q", None, "потом", 10),
+            ClientEvent::Connection(ConnectionState::Offline),
+            ClientEvent::ChatUpdated(note_row("q", ChatKind::Private, "Кью", 1, false)),
+        ],
+    );
+    assert_eq!(
+        notes(&h),
+        [],
+        "a connection event drops the waiting arrival"
+    );
+}
+
+#[gpui::test]
+fn a_click_opens_the_chat_and_activates_the_window_with_one_open_command(cx: &mut TestAppContext) {
+    let (h, cx) = notify_rig(cx);
+    cx.deactivate_window();
+    assert!(!cx.update(|window, _| window.is_window_active()));
+
+    h.alerts.click("p");
+    cx.run_until_parked();
+    assert_eq!(
+        h.store.read_with(cx, |s, _| s.selected().cloned()),
+        Some(ChatId("p".into()))
+    );
+    assert!(cx.update(|window, _| window.is_window_active()));
+    assert_eq!(h.commands(), [Command::OpenChat(ChatId("p".into()))]);
+
+    h.alerts.click("p");
+    cx.run_until_parked();
+    assert_eq!(h.commands(), [], "the chat is already open");
+
+    h.alerts.click("gone");
+    cx.run_until_parked();
+    assert_eq!(
+        h.store.read_with(cx, |s, _| s.selected().cloned()),
+        Some(ChatId("p".into())),
+        "a chat that left the list changes nothing"
+    );
+    assert_eq!(h.commands(), []);
+}
+
+#[gpui::test]
+fn reading_withdraws_the_chat_and_sign_out_withdraws_all(cx: &mut TestAppContext) {
+    let (h, cx) = notify_rig(cx);
+    cx.deactivate_window();
+    arrive(&h, cx, group_g(1), None, "раз", 1);
+    arrive(&h, cx, private_p(1), None, "два", 2);
+    h.alerts.take_notifier_calls();
+
+    h.feed(cx, [ClientEvent::ChatUpdated(group_g(0))]);
+    assert_eq!(
+        h.alerts.take_notifier_calls(),
+        [NotifierCall::Withdraw(ChatId("g".into()))]
+    );
+
+    h.feed(cx, [ClientEvent::SignedOut]);
+    assert_eq!(h.alerts.take_notifier_calls(), [NotifierCall::WithdrawAll]);
+}
+
+#[gpui::test]
+fn permission_is_asked_once_and_a_refusal_or_no_notifier_shows_nothing(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    assert_eq!(
+        h.alerts.take_notifier_calls(),
+        [NotifierCall::RequestPermission],
+        "once, at window open"
+    );
+    h.feed(cx, [badge_list(vec![group_g(0), private_p(0)])]);
+    h.alerts.take_calls();
+    cx.deactivate_window();
+
+    h.alerts.set_permission(Permission::Denied);
+    arrive(&h, cx, private_p(1), None, "отказ", 1);
+    h.alerts.set_permission(Permission::Undetermined);
+    arrive(&h, cx, private_p(2), None, "ждём", 2);
+    assert_eq!(h.alerts.take_notifier_calls(), []);
+    assert_eq!(
+        h.alerts.take_calls(),
+        [badge_label("1"), badge_label("2")],
+        "the badge count still moves"
+    );
+
+    h.alerts.set_permission(Permission::Granted);
+    arrive(&h, cx, private_p(3), None, "можно", 3);
+    h.feed(cx, [ClientEvent::SignedOut]);
+    let calls = h.alerts.take_notifier_calls();
+    assert!(!calls.contains(&NotifierCall::RequestPermission));
+    assert_eq!(calls.len(), 2, "one Show, then WithdrawAll");
+}
+
+#[gpui::test]
+fn without_a_notifier_the_badge_moves_and_nothing_is_shown(cx: &mut TestAppContext) {
+    let (h, cx) = build_harness(cx, vec![], |_, _| {}, AlertsSetup::BadgeOnly);
+    h.feed(cx, [badge_list(vec![private_p(0)])]);
+    cx.deactivate_window();
+    arrive(&h, cx, private_p(1), None, "x", 1);
+    assert_eq!(h.alerts.take_notifier_calls(), []);
+    assert_eq!(h.alerts.take_calls(), [badge_label("1")]);
+}
+
+#[gpui::test]
+fn showing_withdrawing_and_asking_send_no_command(cx: &mut TestAppContext) {
+    let (h, cx) = notify_rig(cx);
+    cx.deactivate_window();
+    arrive(&h, cx, group_g(1), Some("Аня"), "раз", 1);
+    arrive(&h, cx, private_p(1), None, "два", 2);
+    h.feed(cx, [ClientEvent::ChatUpdated(group_g(0))]);
+    h.feed(cx, [ClientEvent::SignedOut]);
+    assert!(!h.alerts.take_notifier_calls().is_empty());
+    assert_eq!(h.commands(), []);
 }
 
 // ---- text selection (TS 1.8) ----
