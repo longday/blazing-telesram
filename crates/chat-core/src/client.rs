@@ -205,7 +205,11 @@ enum Input {
         event: LiveEvent,
     },
     LiveClosed(u64),
-    Chats(Result<Vec<ChatSummary>, BackendError>),
+    /// The answer to the chat-list reload that the `Reconnected` numbered `token` started.
+    Chats {
+        token: u64,
+        result: Result<Vec<ChatSummary>, BackendError>,
+    },
     /// The answer to a pinned-message preview read for `(chat, timestamp)`.
     PinPreview {
         chat: ChatId,
@@ -336,6 +340,12 @@ struct Engine<B> {
     live_log: HashMap<ChatId, VecDeque<(u64, LiveChange)>>,
     /// The count of the last change to each chat's cache, replayable or not.
     touched: HashMap<ChatId, u64>,
+    /// Numbers the chat-list reloads that a reconnect starts; only the answer to the latest one
+    /// ends the hold of `incoming_hold`.
+    reload_token: u64,
+    /// Set from a reconnect until its chat-list reload has answered: the pushes of that gap
+    /// (seen markers, state refreshes, messages of the offline period) are not arrivals.
+    incoming_hold: bool,
     /// History requests started and not yet answered: each holds a snapshot that may be older
     /// than what the cache accepts meanwhile.
     history_out: usize,
@@ -510,6 +520,20 @@ fn message_preview_of(message: &Message) -> MessagePreview {
         text: message.body.preview_text(),
         timestamp: message.timestamp,
     }
+}
+
+/// Whether a live message is an arrival the user should hear about (design D4): someone else's,
+/// not deleted, not an edit push (`edited`; also a flag-only change), not already in the message
+/// cache (`cached`), not older than the chat row's last message (`row_last`, read before this
+/// message replaced it; equal is allowed, a list refresh may have brought the row up to date
+/// first), and not inside the recovery hold after a reconnect (`hold`).
+fn is_arrival(message: &Message, cached: bool, row_last: Option<MessageTs>, hold: bool) -> bool {
+    !hold
+        && !cached
+        && !message.outgoing
+        && !message.edited
+        && !matches!(message.body, MessageBody::Deleted)
+        && row_last.is_none_or(|last| last <= message.timestamp)
 }
 
 /// Applies the pin of a chat-list entry (`incoming`) over the cached summary of the same chat
@@ -839,6 +863,8 @@ impl<B: Backend> Engine<B> {
             live_seq: 0,
             live_log: HashMap::new(),
             touched: HashMap::new(),
+            reload_token: 0,
+            incoming_hold: false,
             history_out: 0,
             reaction_ledger: HashMap::new(),
             media_inflight: HashSet::new(),
@@ -935,7 +961,7 @@ impl<B: Backend> Engine<B> {
             }
             Input::Live { epoch, event } if epoch == self.epoch => self.handle_live(event),
             Input::LiveClosed(epoch) if epoch == self.epoch => self.connection_lost(),
-            Input::Chats(result) => self.handle_chats(result),
+            Input::Chats { token, result } => self.handle_reload(token, result),
             Input::PinPreview {
                 chat,
                 timestamp,
@@ -1138,8 +1164,16 @@ impl<B: Backend> Engine<B> {
             self.resolve_pin_preview(&chat, true);
         }
         if refresh_chats {
-            let (backend, inputs) = (self.backend.clone(), self.inputs.clone());
-            tokio::spawn(async move { post(&inputs, Input::Chats(backend.chat_list().await)) });
+            // The list that is read now settles what the gap held: until it has been applied,
+            // no push is an arrival, and an answer of an earlier reload no longer counts.
+            self.reload_token += 1;
+            self.incoming_hold = true;
+            let (backend, inputs, token) =
+                (self.backend.clone(), self.inputs.clone(), self.reload_token);
+            tokio::spawn(async move {
+                let result = backend.chat_list().await;
+                post(&inputs, Input::Chats { token, result })
+            });
         }
         self.spawn_catch_up();
         for media in std::mem::take(&mut self.media_deferred) {
@@ -1158,6 +1192,7 @@ impl<B: Backend> Engine<B> {
         if self.phase == Phase::Expired {
             return;
         }
+        self.end_incoming_hold();
         if let Some(pump) = self.live_pump.take() {
             pump.abort();
         }
@@ -1201,6 +1236,7 @@ impl<B: Backend> Engine<B> {
         remove_playback_dir(&self.config.runtime_dir, &account);
         self.cache = open_cache(&self.config.runtime_dir, &account);
         self.account = account;
+        self.end_incoming_hold();
         self.open_chat = None;
         self.live_log.clear();
         self.touched.clear();
@@ -1252,10 +1288,16 @@ impl<B: Backend> Engine<B> {
                 // what the ledger kept of it. The log keeps what the copy said, apart from the
                 // merged copy it replays, which is only the fallback for an absent row.
                 let supplied = message.reactions.clone();
-                match self
+                let cached = self
                     .db(self.cache.message(&message.chat, message.timestamp))
+                    .flatten();
+                let was_cached = cached.is_some();
+                // Before `update_preview` replaces it.
+                let row_last = self
+                    .db(self.cache.chat(&message.chat))
                     .flatten()
-                {
+                    .and_then(|row| row.last_message.map(|p| p.timestamp));
+                match cached {
                     Some(cached) => {
                         message.inherit_reactions(&cached);
                         // The server stamps `LastEditTimestamp` on a flag-only change too (a mark
@@ -1284,6 +1326,12 @@ impl<B: Backend> Engine<B> {
                 self.emit(ClientEvent::MessageUpserted(message.clone()));
                 self.update_preview(&message);
                 self.follow_pin(&message);
+                if is_arrival(&message, was_cached, row_last, self.incoming_hold) {
+                    self.emit(ClientEvent::Incoming {
+                        chat: message.chat.clone(),
+                        preview: message_preview_of(&message),
+                    });
+                }
             }
             LiveEvent::ReactionsChanged {
                 chat,
@@ -1764,6 +1812,21 @@ impl<B: Backend> Engine<B> {
             }
             self.set_pin_preview(&chunk.chat, pin.timestamp, message_preview_of(message));
         }
+    }
+
+    /// The answer to a reload that a reconnect started: applied like any list, and it ends the
+    /// hold only when it answers the latest reload (a late answer of an earlier one leaves it on).
+    fn handle_reload(&mut self, token: u64, result: Result<Vec<ChatSummary>, BackendError>) {
+        self.handle_chats(result);
+        if token == self.reload_token {
+            self.incoming_hold = false;
+        }
+    }
+
+    /// Ends the hold and voids the reload in flight: its answer must not release a later hold.
+    fn end_incoming_hold(&mut self) {
+        self.incoming_hold = false;
+        self.reload_token += 1;
     }
 
     fn handle_chats(&mut self, result: Result<Vec<ChatSummary>, BackendError>) {
@@ -3344,6 +3407,11 @@ mod tests {
         create_gate: Option<Arc<tokio::sync::Notify>>,
         /// Failures of the next `chat_list` calls, one per call, then the list again.
         chat_list_errors: VecDeque<BackendError>,
+        /// One gate per upcoming `chat_list` call, taken in call order: the call takes its answer
+        /// (the list as it is then), counts itself in `chat_list_waiting` and waits on its gate.
+        chat_list_gates: VecDeque<Arc<tokio::sync::Notify>>,
+        /// `chat_list` calls that took a gate (they may still be waiting on it).
+        chat_list_waiting: usize,
         /// Answers of `message_preview` per message, repeated on every call; `Ok(None)` when unset.
         preview_results: HashMap<(ChatId, MessageTs), Result<Option<MessagePreview>, BackendError>>,
         /// Every `message_preview` call: chat and message.
@@ -3410,11 +3478,22 @@ mod tests {
             }
         }
         async fn chat_list(&self) -> Result<Vec<ChatSummary>, BackendError> {
-            let mut s = self.state();
-            match s.chat_list_errors.pop_front() {
-                Some(error) => Err(error),
-                None => Ok(s.chats.clone()),
+            let (answer, gate) = {
+                let mut s = self.state();
+                let answer = match s.chat_list_errors.pop_front() {
+                    Some(error) => Err(error),
+                    None => Ok(s.chats.clone()),
+                };
+                let gate = s.chat_list_gates.pop_front();
+                if gate.is_some() {
+                    s.chat_list_waiting += 1;
+                }
+                (answer, gate)
+            };
+            if let Some(gate) = gate {
+                gate.notified().await;
             }
+            answer
         }
         async fn history(
             &self,
@@ -10214,6 +10293,7 @@ mod tests {
         }
     }
 
+    mod incoming;
     mod pins;
     mod reaction_model;
 }
