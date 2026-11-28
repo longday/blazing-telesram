@@ -28,7 +28,7 @@ use objc2_user_notifications::{
 };
 use std::ptr::NonNull;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicIsize, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 /// The key of the chat id in the user info of a notification, the only thing it carries.
 const CHAT_KEY: &str = "chat";
@@ -138,13 +138,46 @@ fn permission_of(completion: Option<Completion>, status: isize) -> Permission {
 /// What the completion handlers leave for `permission()`.
 struct Answers {
     completion: AtomicU8,
-    status: AtomicIsize,
+    /// The newest settings read that has answered: its ticket in the high half, the
+    /// `authorizationStatus` in the low half.
+    status: AtomicU64,
+    /// The tickets handed to the settings reads so far.
+    issued: AtomicU32,
 }
 
 impl Answers {
+    fn new() -> Self {
+        Self {
+            completion: AtomicU8::new(Completion::encode(None)),
+            status: AtomicU64::new(0),
+            issued: AtomicU32::new(0),
+        }
+    }
+
+    /// The ticket of a settings read that is about to be issued: a later read has a larger one.
+    fn begin_read(&self) -> u32 {
+        self.issued.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Records the answer of the read with `ticket`, unless a read issued later has answered
+    /// already: the handlers run on any thread in any order, and the older answer is stale.
+    fn finish_read(&self, ticket: u32, status: isize) {
+        let packed = (u64::from(ticket) << 32) | u64::from(status as i32 as u32);
+        self.status
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (ticket > (current >> 32) as u32).then_some(packed)
+            })
+            .ok();
+    }
+
+    fn status(&self) -> isize {
+        let packed = self.status.load(Ordering::Acquire);
+        isize::try_from(packed as u32 as i32).unwrap_or(0)
+    }
+
     fn permission(&self) -> Permission {
         let completion = Completion::decode(self.completion.load(Ordering::Acquire));
-        permission_of(completion, self.status.load(Ordering::Acquire))
+        permission_of(completion, self.status())
     }
 }
 
@@ -156,11 +189,12 @@ fn error_code(error: *mut NSError) -> Option<isize> {
 
 /// Reads the authorization status into `answers`.
 fn read_status(center: &UNUserNotificationCenter, answers: &Arc<Answers>) {
+    let ticket = answers.begin_read();
     let answers = answers.clone();
     let handler = RcBlock::new(move |settings: NonNull<UNNotificationSettings>| {
         // SAFETY: the centre hands over a valid settings object for the call.
         let status = unsafe { settings.as_ref() }.authorizationStatus().0;
-        answers.status.store(status, Ordering::Release);
+        answers.finish_read(ticket, status);
     });
     center.getNotificationSettingsWithCompletionHandler(&handler);
 }
@@ -242,10 +276,7 @@ impl Center {
         let center = UNUserNotificationCenter::currentNotificationCenter();
         let delegate = Delegate::new(sender);
         center.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-        let answers = Arc::new(Answers {
-            completion: AtomicU8::new(Completion::encode(None)),
-            status: AtomicIsize::new(0),
-        });
+        let answers = Arc::new(Answers::new());
         read_status(&center, &answers);
         Self {
             center,
@@ -439,18 +470,49 @@ mod tests {
 
     #[test]
     fn the_atomics_give_the_permission() {
-        let answers = Answers {
-            completion: AtomicU8::new(Completion::encode(None)),
-            status: AtomicIsize::new(0),
-        };
+        let answers = Answers::new();
         assert_eq!(answers.permission(), Permission::Undetermined);
         answers.completion.store(
             Completion::encode(Some(Completion::Failed)),
             Ordering::Release,
         );
         // A later read of 0 never lifts the refusal.
-        answers.status.store(0, Ordering::Release);
+        let ticket = answers.begin_read();
+        answers.finish_read(ticket, 0);
         assert_eq!(answers.permission(), Permission::Denied);
+    }
+
+    #[test]
+    fn an_older_settings_answer_arriving_late_does_not_overwrite_a_newer_one() {
+        // The read at creation (ticket 1) and the read after the grant (ticket 2).
+        let answers = Answers::new();
+        let at_creation = answers.begin_read();
+        let after_grant = answers.begin_read();
+        answers.completion.store(
+            Completion::encode(Some(Completion::Accepted)),
+            Ordering::Release,
+        );
+
+        // Reversed order: the newer answer first, the stale status 0 after it.
+        answers.finish_read(after_grant, 2);
+        answers.finish_read(at_creation, 0);
+        assert_eq!(answers.status(), 2);
+        assert_eq!(answers.permission(), Permission::Granted);
+
+        // In order: the later answer wins, whatever its value.
+        let answers = Answers::new();
+        let at_creation = answers.begin_read();
+        let after_grant = answers.begin_read();
+        answers.finish_read(at_creation, 0);
+        assert_eq!(answers.status(), 0);
+        answers.finish_read(after_grant, 1);
+        assert_eq!(answers.status(), 1);
+
+        // A status below 0 survives the packing.
+        let answers = Answers::new();
+        let ticket = answers.begin_read();
+        answers.finish_read(ticket, -1);
+        assert_eq!(answers.status(), -1);
     }
 
     #[test]
