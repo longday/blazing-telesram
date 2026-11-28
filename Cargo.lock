@@ -757,6 +757,7 @@ name = "bt-chat-core"
 version = "0.1.0"
 dependencies = [
  "async-channel 2.5.0",
+ "bt-platform",
  "rusqlite",
  "serde",
  "serde_json",

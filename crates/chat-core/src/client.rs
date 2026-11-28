@@ -8,7 +8,8 @@ use crate::backend::{Backend, BackendError, CreateError, LiveEvent};
 use crate::cache::{self, Cache, CacheError, OutboxEntry};
 use crate::model::*;
 use crate::paths::{
-    commit_partial, create_partial_with_mode, escape_component, media_dir, sanitize_file_name,
+    PartialMode, commit_partial, create_partial_with_mode, escape_component, media_dir,
+    sanitize_file_name,
 };
 use crate::reactions::{ReactionCode, Reactions, ReactionsUpdate};
 use async_channel::{Receiver, Sender};
@@ -770,7 +771,11 @@ async fn run_download<B: Backend>(
     let name = sanitize_file_name(name);
     let dir = landing.dir.as_path();
     landing.check().map_err(DownloadError::Destination)?;
-    let mode = if landing.private { 0o600 } else { 0o666 };
+    let mode = if landing.private {
+        PartialMode::Private
+    } else {
+        PartialMode::Ordinary
+    };
     let (mut file, partial) =
         create_partial_with_mode(dir, &name, mode).map_err(DownloadError::Destination)?;
     // A playback folder swapped for a symlink must not make the cleanup remove by name through it.
