@@ -18,7 +18,7 @@ use yandex_proto::session::Session;
 use yandex_proto::wire::{
     PushEvent, ReactionAction, Relation, WireBody, WireChat, WireChatKind, WireFile, WireMember,
     WireMemberRole, WireMembers, WireMessage, WireProfile, WireReactions, WireReactorEntry,
-    WireReactors, WireSender, WireUser, refusal_reason, without_refusal_reason,
+    WireReactors, WireSender, WireUser, WireUserCard, refusal_reason, without_refusal_reason,
 };
 use yandex_proto::write::{Committed, ReactionChange, ReplyRef, WriteRequest};
 use yandex_proto::xiva::{XivaEvent, XivaEvents};
@@ -616,6 +616,20 @@ impl Backend for YandexBackend {
         Ok(profile_of(wire, &me))
     }
 
+    async fn user_card(&self, user: &UserId) -> Result<Option<UserCard>, BackendError> {
+        let (client, me) = self.client()?;
+        // The card is not put into `users`: that map outlives it, and a card is memory-only.
+        let wire = client.user_card(&user.0).await.map_err(backend_error)?;
+        let card = wire.map(|wire| card_of(wire, &me));
+        // The outcome and a count only: no guid, name or any other line reaches the log.
+        tracing::debug!(
+            found = card.is_some(),
+            fields = card.as_ref().map_or(0, card_fields),
+            "user card mapped"
+        );
+        Ok(card)
+    }
+
     async fn reactors(
         &self,
         chat: &ChatId,
@@ -938,6 +952,40 @@ fn profile_of(wire: WireProfile, me: &str) -> Profile {
         }),
         status_text: wire.status_text,
     }
+}
+
+/// One person's card; `me` is the session's own guid, which the server does not mark. Nothing is
+/// derived: a line the record lacks stays `None`.
+fn card_of(wire: WireUserCard, me: &str) -> UserCard {
+    UserCard {
+        me: wire.guid == me,
+        user: UserId(wire.guid),
+        name: wire.display_name,
+        avatar: wire.avatar_id.map(|id| MediaRef {
+            id,
+            kind: MediaKind::Avatar,
+        }),
+        position: wire.position,
+        department: wire.department,
+        email: wire.email,
+        nickname: wire.nickname,
+        deleted: wire.deleted,
+    }
+}
+
+/// How many of a card's lines are present, for the log.
+fn card_fields(card: &UserCard) -> usize {
+    [
+        card.name.is_some(),
+        card.avatar.is_some(),
+        card.position.is_some(),
+        card.department.is_some(),
+        card.email.is_some(),
+        card.nickname.is_some(),
+    ]
+    .into_iter()
+    .filter(|present| *present)
+    .count()
 }
 
 /// A fragment goes out as the `Quote` exactly as the user chose it; a whole-message reply names only
@@ -3980,6 +4028,15 @@ mod tests {
         replies: Vec<serde_json::Value>,
         cache: HashMap<String, WireUser>,
     ) -> (YandexBackend, Arc<Mutex<Vec<(String, serde_json::Value)>>>) {
+        backend_with_config(ClientConfig::production(), write_only, replies, cache).await
+    }
+
+    async fn backend_with_config(
+        config: ClientConfig,
+        write_only: Option<ChatId>,
+        replies: Vec<serde_json::Value>,
+        cache: HashMap<String, WireUser>,
+    ) -> (YandexBackend, Arc<Mutex<Vec<(String, serde_json::Value)>>>) {
         let (echo, incoming) = tokio::sync::mpsc::unbounded_channel();
         echo.send(SocketEvent::Text(
             serde_json::json!({ "operation": "subscribed", "subscription-id": "s1" }).to_string(),
@@ -3997,7 +4054,7 @@ mod tests {
         let (client, mut events) = Client::start_with(
             ScriptedConnector(Mutex::new(Some(socket))),
             &test_session(),
-            ClientConfig::production(),
+            config,
         )
         .unwrap();
         while !matches!(events.recv().await, Some(XivaEvent::Connected { .. })) {}
@@ -4266,31 +4323,43 @@ mod tests {
         );
     }
 
-    /// A refusal's reason belongs to the reactor list alone: every other read fails with the
-    /// status code and name, so the engine's `%error` log lines and the failure text carry no
-    /// server text.
-    #[tokio::test(start_paused = true)]
-    async fn a_refusal_outside_the_reactor_list_carries_no_server_reason() {
-        use std::io::Write;
-        #[derive(Clone, Default)]
-        struct Sink(Arc<Mutex<Vec<u8>>>);
-        impl Write for Sink {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
+    /// Collects what the tracing macros print at `debug` and above on this thread, until the
+    /// returned guards drop.
+    #[derive(Clone, Default)]
+    struct LogSink(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogSink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
         }
-        impl tracing_subscriber::fmt::MakeWriter<'_> for Sink {
-            type Writer = Self;
-            fn make_writer(&self) -> Self {
-                self.clone()
-            }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
         }
-        let sink = Sink::default();
-        let _guard = tracing::subscriber::set_default(
+    }
+
+    impl tracing_subscriber::fmt::MakeWriter<'_> for LogSink {
+        type Writer = Self;
+        fn make_writer(&self) -> Self {
+            self.clone()
+        }
+    }
+
+    impl LogSink {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+    }
+
+    fn capture_debug_log() -> (
+        LogSink,
+        (
+            tracing::subscriber::DefaultGuard,
+            tracing::dispatcher::Dispatch,
+        ),
+    ) {
+        let sink = LogSink::default();
+        let guard = tracing::subscriber::set_default(
             tracing_subscriber::fmt()
                 .with_writer(sink.clone())
                 .with_max_level(tracing::Level::DEBUG)
@@ -4301,7 +4370,16 @@ mod tests {
         // thread's default, which `set_default` has not installed yet, so a callsite that another
         // test already hit stays disabled for this capture. A second registered dispatcher makes
         // it consider all of them.
-        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        (sink, (guard, second))
+    }
+
+    /// A refusal's reason belongs to the reactor list alone: every other read fails with the
+    /// status code and name, so the engine's `%error` log lines and the failure text carry no
+    /// server text.
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_outside_the_reactor_list_carries_no_server_reason() {
+        let (sink, _guards) = capture_debug_log();
         let refusal = || serde_json::json!({ "ErrorInfo": { "Message": "server-secret-reason", "WorkerId": 1 }, "Status": 4 });
         let (backend, _) =
             backend_with_replies(None, vec![refusal(), refusal()], HashMap::new()).await;
@@ -4318,7 +4396,7 @@ mod tests {
                 "protocol error: status 4 ENTITY_NOT_FOUND"
             );
         }
-        let logged = String::from_utf8_lossy(&sink.0.lock().unwrap()).into_owned();
+        let logged = sink.text();
         assert!(logged.contains("ENTITY_NOT_FOUND"), "{logged}");
         assert!(!logged.contains("server-secret-reason"), "{logged}");
     }
@@ -4339,5 +4417,228 @@ mod tests {
             backend_error(ProtoError::Protocol("push url: a: b".into())),
             BackendError::Protocol("push url: a: b".into())
         );
+    }
+
+    // ---- user card (UC 3.1) ----
+
+    const OWN: &str = "me";
+    const OTHER: &str = "00000000-0000-4000-8000-0000000000a1";
+
+    fn wire_card(guid: &str) -> WireUserCard {
+        WireUserCard {
+            guid: guid.into(),
+            display_name: Some("<name>".into()),
+            avatar_id: Some("av-1".into()),
+            position: Some("<position>".into()),
+            department: Some("<department>".into()),
+            email: Some("<email>".into()),
+            nickname: Some("<nickname>".into()),
+            deleted: false,
+        }
+    }
+
+    #[test]
+    fn the_card_maps_every_line_and_the_avatar_is_an_avatar_ref() {
+        let card = card_of(wire_card(OTHER), OWN);
+        assert_eq!(
+            card,
+            UserCard {
+                user: UserId(OTHER.into()),
+                name: Some("<name>".into()),
+                avatar: Some(MediaRef {
+                    id: "av-1".into(),
+                    kind: MediaKind::Avatar
+                }),
+                position: Some("<position>".into()),
+                department: Some("<department>".into()),
+                email: Some("<email>".into()),
+                nickname: Some("<nickname>".into()),
+                deleted: false,
+                me: false,
+            }
+        );
+        assert_eq!(card_fields(&card), 6);
+    }
+
+    #[test]
+    fn only_the_own_guid_is_me_and_a_missing_line_stays_none() {
+        assert!(card_of(wire_card(OWN), OWN).me);
+        let sparse = card_of(
+            WireUserCard {
+                display_name: None,
+                avatar_id: None,
+                position: None,
+                department: None,
+                email: None,
+                nickname: None,
+                deleted: true,
+                ..wire_card(OTHER)
+            },
+            OWN,
+        );
+        assert_eq!(
+            sparse,
+            UserCard {
+                user: UserId(OTHER.into()),
+                name: None,
+                avatar: None,
+                position: None,
+                department: None,
+                email: None,
+                nickname: None,
+                deleted: true,
+                me: false,
+            }
+        );
+        assert_eq!(card_fields(&sparse), 0);
+    }
+
+    /// Serves one plain-HTTP reply per request, in order; returns the registry config for it and
+    /// the raw requests seen.
+    fn registry_stub(
+        replies: Vec<(&'static str, String)>,
+    ) -> (ClientConfig, Arc<Mutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for (status, body) in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = vec![0u8; 16384];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                log.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let response = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        let mut config = ClientConfig::production();
+        config.registry.api_url = format!("{base}/api/");
+        config.registry.csrf_url = format!("{base}/csrf/");
+        (config, seen)
+    }
+
+    fn users_reply(records: serde_json::Value) -> String {
+        serde_json::json!({ "status": "ok", "data": { "users": records } }).to_string()
+    }
+
+    fn record(guid: &str) -> serde_json::Value {
+        serde_json::json!({
+            "guid": guid, "display_name": "SENTINEL-NAME", "avatar_id": "sentinel-avatar",
+            "nickname": "SENTINEL-NICK",
+            "employee_info": { "position": "SENTINEL-POSITION",
+                               "department": { "name": "SENTINEL-DEPARTMENT" } },
+            "contacts": [{ "type": "email", "value": "sentinel@example.invalid", "default": true }],
+        })
+    }
+
+    #[tokio::test]
+    async fn a_card_read_asks_for_that_person_alone_and_leaves_the_users_map_as_it_was() {
+        let (config, seen) = registry_stub(vec![(
+            "200 OK",
+            users_reply(serde_json::json!([record(OTHER)])),
+        )]);
+        let cache = HashMap::from([user("a", "A")]);
+        let (backend, sent) = backend_with_config(config, None, Vec::new(), cache.clone()).await;
+
+        let card = backend
+            .user_card(&UserId(OTHER.into()))
+            .await
+            .unwrap()
+            .expect("a card");
+        assert_eq!(card.user, UserId(OTHER.into()));
+        assert_eq!(card.name.as_deref(), Some("SENTINEL-NAME"));
+        assert_eq!(card.email.as_deref(), Some("sentinel@example.invalid"));
+        assert!(!card.me);
+        assert_eq!(
+            *backend.users.lock().unwrap(),
+            cache,
+            "no card line enters the users map"
+        );
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "one request");
+        assert!(
+            seen[0].contains("get_users_data")
+                && seen[0].contains(&format!(r#""guids":["{OTHER}"]"#)),
+            "{}",
+            seen[0]
+        );
+        assert!(
+            sent.lock().unwrap().is_empty(),
+            "nothing went over the socket"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_own_guid_is_me_and_no_record_is_no_card() {
+        let (config, _) = registry_stub(vec![
+            ("200 OK", users_reply(serde_json::json!([record(OWN)]))),
+            ("200 OK", users_reply(serde_json::json!([]))),
+            ("404 Not Found", String::new()),
+        ]);
+        let (backend, _) = backend_with_config(config, None, Vec::new(), HashMap::new()).await;
+        let own = backend.user_card(&UserId(OWN.into())).await.unwrap();
+        assert!(own.is_some_and(|card| card.me));
+        assert_eq!(backend.user_card(&UserId(OTHER.into())).await, Ok(None));
+        assert_eq!(backend.user_card(&UserId(OTHER.into())).await, Ok(None));
+    }
+
+    #[tokio::test]
+    async fn a_failed_card_read_is_an_error_mapped_like_the_other_reads() {
+        let (config, _) = registry_stub(vec![
+            ("401 Unauthorized", String::new()),
+            ("500 Internal Server Error", "oops".into()),
+        ]);
+        let (backend, _) = backend_with_config(config, None, Vec::new(), HashMap::new()).await;
+        let who = UserId(OTHER.into());
+        assert_eq!(
+            backend.user_card(&who).await,
+            Err(BackendError::SessionExpired)
+        );
+        assert!(matches!(
+            backend.user_card(&who).await,
+            Err(BackendError::Protocol(_))
+        ));
+        let unbootstrapped = YandexBackend::new(test_session(), None);
+        assert_eq!(
+            unbootstrapped.user_card(&who).await,
+            Err(BackendError::Protocol("not bootstrapped".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_card_read_logs_no_line_of_the_card_at_debug_and_above() {
+        let (sink, _guards) = capture_debug_log();
+        let (config, _) = registry_stub(vec![
+            ("200 OK", users_reply(serde_json::json!([record(OTHER)]))),
+            ("500 Internal Server Error", "SENTINEL-BODY".into()),
+        ]);
+        let (backend, _) = backend_with_config(config, None, Vec::new(), HashMap::new()).await;
+        let who = UserId(OTHER.into());
+        assert!(backend.user_card(&who).await.unwrap().is_some());
+        assert!(backend.user_card(&who).await.is_err());
+        let logged = sink.text();
+        assert!(logged.contains("user card mapped"), "{logged}");
+        for sentinel in [
+            "SENTINEL-NAME",
+            "SENTINEL-NICK",
+            "SENTINEL-POSITION",
+            "SENTINEL-DEPARTMENT",
+            "SENTINEL-BODY",
+            "sentinel@example.invalid",
+            "sentinel-avatar",
+            OTHER,
+        ] {
+            assert!(
+                !logged.contains(sentinel),
+                "{sentinel} in the log: {logged}"
+            );
+        }
     }
 }
