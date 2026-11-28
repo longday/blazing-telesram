@@ -6,7 +6,7 @@ use crate::format::{
     fit_thumbnail, human_size,
 };
 use crate::player::{PlayFailure, Player, VoiceKey, VoicePhase, VoiceView, failure_label};
-use crate::selection::{Pos, eligible};
+use crate::selection::{Pos, clamp_lines, eligible, fragment_quote};
 use crate::store::{ChatStore, DownloadState};
 use crate::text_lines::{caret_for, glyph_for, highlight_rects, paragraphs_of};
 use crate::theme::*;
@@ -449,7 +449,10 @@ fn reaction_chips(ctx: &RowContext, m: &Message) -> Option<Div> {
     )
 }
 
+/// The quote block of a reply (D10): a whole-message reply shows one truncated line; a fragment shows the
+/// trimmed quote text, line breaks kept, up to three lines.
 fn reply_quote(ts: i64, quote: &ReplyQuote) -> Div {
+    let text = div().text_size(px(13.)).text_color(rgb(MUTED));
     div()
         .debug_selector(move || format!("msg-{ts}-reply"))
         .flex()
@@ -468,13 +471,16 @@ fn reply_quote(ts: i64, quote: &ReplyQuote) -> Div {
                     .child(author.clone()),
             )
         })
-        .child(
-            div()
-                .truncate()
-                .text_size(px(13.))
-                .text_color(rgb(MUTED))
-                .child(quote.text.clone()),
-        )
+        .child(if quote.partial {
+            let trimmed = fragment_quote(&quote.text).unwrap_or_else(|| quote.text.clone());
+            let (shown, wraps) = clamp_lines(&trimmed, 3);
+            text.debug_selector(move || format!("msg-{ts}-reply-fragment"))
+                .line_clamp(wraps)
+                .text_ellipsis()
+                .child(shown.into_owned())
+        } else {
+            text.truncate().child(quote.text.clone())
+        })
 }
 
 fn body(ctx: &RowContext, store: &ChatStore, cx: &App, m: &Message) -> AnyElement {
