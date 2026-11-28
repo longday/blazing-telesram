@@ -24,9 +24,6 @@ pub const WRITE_METHODS: [&str; 1] = ["push"];
 /// Every `ClientMessage` variant `WriteRequest` can build.
 pub const CLIENT_MESSAGE_VARIANTS: [&str; 4] = ["Plain", "SeenMarker", "Typing", "Reaction"];
 
-/// Longest quote of a reply, in characters (the reference's bound).
-pub const QUOTE_MAX_CHARS: usize = 200;
-
 /// `ReactionAction` of the wire: `REMOVE`.
 const REACTION_REMOVE: i64 = 1;
 /// `ReactionAction` of the wire: `REPLACE`.
@@ -39,9 +36,9 @@ const ORIGIN_SERVICE_ID: u32 = 27;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReplyRef {
     pub timestamp: i64,
-    /// Text of the original; cut to [`QUOTE_MAX_CHARS`] when encoded, except by
-    /// [`WriteRequest::SendTextUncutQuote`].
-    pub quote: String,
+    /// The fragment the user quoted, written as given (no cut, padding kept); `None` is a
+    /// whole-message reply and writes no quote.
+    pub quote: Option<String>,
 }
 
 /// What a [`WriteRequest::Reaction`] does to the account's reaction on a message.
@@ -62,15 +59,6 @@ pub enum WriteRequest {
         payload_id: String,
         text: String,
         reply: Option<ReplyRef>,
-    },
-    /// A reply whose quote is encoded **as given**, not cut to [`QUOTE_MAX_CHARS`]: the one
-    /// entry point that lets `bt-probe send-reply --quote` measure the server's own limit. Only
-    /// that command builds it; the app's send and edit path keep the cut of [`Self::SendText`].
-    SendTextUncutQuote {
-        chat: String,
-        payload_id: String,
-        text: String,
-        reply: ReplyRef,
     },
     /// Rewrites the whole `Plain`, so a reply must be repeated or the server drops its quote. An
     /// important message repeats `IsImportant: true` too (the key is sent only when set).
@@ -102,19 +90,14 @@ pub enum WriteRequest {
     },
 }
 
-/// The quote as the app sends it: the first [`QUOTE_MAX_CHARS`] characters, never cut inside one.
-fn quote(text: &str) -> &str {
-    match text.char_indices().nth(QUOTE_MAX_CHARS) {
-        Some((end, _)) => &text[..end],
-        None => text,
-    }
-}
-
-/// Reply refs and quote of a `Plain` (a reply is a forward with a quote); the original is in the
-/// same chat. `quote` is written as given: the caller decides whether it was cut.
-fn add_reply(plain: &mut Value, chat: &str, reply: &ReplyRef, quote: &str) {
+/// Reply refs and, for a fragment quote only, the quote of a `Plain` (a reply is a forward with a
+/// quote); the original is in the same chat. A `None` quote writes no `ForwardedMessageStyles`
+/// key: a whole-message reply. A `Some` quote is written as given, never cut.
+fn add_reply(plain: &mut Value, chat: &str, reply: &ReplyRef) {
     plain["ForwardedMessageRefs"] = json!([{ "ChatId": chat, "Timestamp": reply.timestamp }]);
-    plain["ForwardedMessageStyles"] = json!([{ "Quote": quote }]);
+    if let Some(quote) = &reply.quote {
+        plain["ForwardedMessageStyles"] = json!([{ "Quote": quote }]);
+    }
 }
 
 impl WriteRequest {
@@ -125,7 +108,7 @@ impl WriteRequest {
     /// Short name for logs; never the content.
     pub fn kind(&self) -> &'static str {
         match self {
-            Self::SendText { .. } | Self::SendTextUncutQuote { .. } => "send",
+            Self::SendText { .. } => "send",
             Self::Edit { .. } => "edit",
             Self::Delete { .. } => "delete",
             Self::Seen { .. } => "seen",
@@ -145,18 +128,8 @@ impl WriteRequest {
             } => {
                 let mut plain = json!({ "ChatId": chat, "PayloadId": payload_id, "Text": { "MessageText": text } });
                 if let Some(reply) = reply {
-                    add_reply(&mut plain, chat, reply, quote(&reply.quote));
+                    add_reply(&mut plain, chat, reply);
                 }
-                json!({ "Plain": plain })
-            }
-            Self::SendTextUncutQuote {
-                chat,
-                payload_id,
-                text,
-                reply,
-            } => {
-                let mut plain = json!({ "ChatId": chat, "PayloadId": payload_id, "Text": { "MessageText": text } });
-                add_reply(&mut plain, chat, reply, &reply.quote);
                 json!({ "Plain": plain })
             }
             Self::Edit {
@@ -168,7 +141,7 @@ impl WriteRequest {
             } => {
                 let mut plain = json!({ "ChatId": chat, "Timestamp": timestamp, "Text": { "MessageText": text } });
                 if let Some(reply) = reply {
-                    add_reply(&mut plain, chat, reply, quote(&reply.quote));
+                    add_reply(&mut plain, chat, reply);
                 }
                 if *important {
                     plain["IsImportant"] = json!(true);
@@ -328,17 +301,17 @@ mod tests {
                 text: "re".into(),
                 reply: Some(ReplyRef {
                     timestamp: 1_784_117_592_261_029,
-                    quote: "orig".into(),
+                    quote: Some("orig".into()),
                 }),
             },
-            WriteRequest::SendTextUncutQuote {
+            WriteRequest::SendText {
                 chat: CHAT.into(),
                 payload_id: "p-3".into(),
                 text: "re".into(),
-                reply: ReplyRef {
+                reply: Some(ReplyRef {
                     timestamp: 1_784_117_592_261_029,
-                    quote: "orig".into(),
-                },
+                    quote: None,
+                }),
             },
             WriteRequest::Edit {
                 chat: CHAT.into(),
@@ -360,7 +333,17 @@ mod tests {
                 text: "newer".into(),
                 reply: Some(ReplyRef {
                     timestamp: 4,
-                    quote: "orig".into(),
+                    quote: Some("orig".into()),
+                }),
+                important: false,
+            },
+            WriteRequest::Edit {
+                chat: CHAT.into(),
+                timestamp: 6,
+                text: "newer".into(),
+                reply: Some(ReplyRef {
+                    timestamp: 4,
+                    quote: None,
                 }),
                 important: false,
             },
@@ -388,7 +371,6 @@ mod tests {
         for request in &all {
             match request {
                 WriteRequest::SendText { .. }
-                | WriteRequest::SendTextUncutQuote { .. }
                 | WriteRequest::Edit { .. }
                 | WriteRequest::Delete { .. }
                 | WriteRequest::Seen { .. }
@@ -451,7 +433,7 @@ mod tests {
             text: "re".into(),
             reply: Some(ReplyRef {
                 timestamp: 1_784_117_592_261_029,
-                quote: "orig".into(),
+                quote: Some("orig".into()),
             }),
         };
         assert_eq!(
@@ -466,26 +448,16 @@ mod tests {
         );
     }
 
-    #[test]
-    fn quote_is_cut_to_200_characters_not_bytes() {
-        let long = "я".repeat(250);
-        let request = WriteRequest::SendText {
+    fn reply_of(quote: Option<&str>) -> WriteRequest {
+        WriteRequest::SendText {
             chat: CHAT.into(),
             payload_id: "p".into(),
             text: "t".into(),
             reply: Some(ReplyRef {
                 timestamp: 1,
-                quote: long.clone(),
+                quote: quote.map(str::to_owned),
             }),
-        };
-        let body = frame(&request).body;
-        let sent = body["ClientMessage"]["Plain"]["ForwardedMessageStyles"][0]["Quote"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        assert_eq!(sent, long.chars().take(200).collect::<String>());
-        assert_eq!(quote("short"), "short");
-        assert_eq!(quote(&"a".repeat(200)).len(), 200);
+        }
     }
 
     /// The JSON body of the frame as it goes out: the real encoder, then the real decoder.
@@ -500,69 +472,69 @@ mod tests {
         }
     }
 
-    fn wire_quote(request: &WriteRequest) -> String {
-        wire_body(request)["ClientMessage"]["Plain"]["ForwardedMessageStyles"][0]["Quote"]
-            .as_str()
-            .unwrap()
-            .to_owned()
+    fn wire_plain(request: &WriteRequest) -> Value {
+        wire_body(request)["ClientMessage"]["Plain"].clone()
     }
 
-    fn reply_with(quote: &str, uncut: bool) -> WriteRequest {
-        let (chat, payload_id, text) = (CHAT.to_owned(), "p".to_owned(), "t".to_owned());
-        let reply = ReplyRef {
-            timestamp: 1,
-            quote: quote.to_owned(),
-        };
-        if uncut {
-            WriteRequest::SendTextUncutQuote {
-                chat,
-                payload_id,
-                text,
-                reply,
-            }
-        } else {
-            WriteRequest::SendText {
-                chat,
-                payload_id,
-                text,
-                reply: Some(reply),
-            }
-        }
-    }
-
+    /// A `Some` quote reaches the wire as given: uncut (250 and 5000 characters), with a line
+    /// break, padding kept, as the only element of `ForwardedMessageStyles`.
     #[test]
-    fn an_uncut_quote_of_250_characters_reaches_the_wire_whole() {
-        let long = "я".repeat(250);
-        let body = wire_body(&reply_with(&long, true));
-        let styles = &body["ClientMessage"]["Plain"]["ForwardedMessageStyles"];
-        assert_eq!(styles.as_array().unwrap().len(), 1);
-        let sent = styles[0]["Quote"].as_str().unwrap();
-        assert_eq!(sent.chars().count(), 250);
-        assert_eq!(sent, long);
-        // The ordinary path still cuts the very same text to 200 characters.
-        assert_eq!(
-            wire_quote(&reply_with(&long, false)),
-            long.chars().take(QUOTE_MAX_CHARS).collect::<String>()
-        );
-    }
-
-    #[test]
-    fn an_uncut_reply_differs_from_an_ordinary_one_only_in_the_quote_length() {
-        for quote in ["", "orig", "x\n y ", &"a".repeat(QUOTE_MAX_CHARS)] {
+    fn a_fragment_quote_reaches_the_wire_as_given() {
+        for quote in [
+            "я".repeat(250),
+            "я".repeat(5000),
+            "line one\nline two".to_owned(),
+            "  padded \r\n".to_owned(),
+            "orig".to_owned(),
+        ] {
+            let plain = wire_plain(&reply_of(Some(&quote)));
+            let styles = plain["ForwardedMessageStyles"].as_array().unwrap();
+            assert_eq!(styles.len(), 1);
+            assert_eq!(styles[0], json!({ "Quote": quote }));
             assert_eq!(
-                frame(&reply_with(quote, true)),
-                frame(&reply_with(quote, false))
+                plain["ForwardedMessageRefs"],
+                json!([{ "ChatId": CHAT, "Timestamp": 1 }])
             );
         }
-        let long = "b".repeat(QUOTE_MAX_CHARS + 1);
-        let (mut uncut, mut cut) = (
-            wire_body(&reply_with(&long, true)),
-            wire_body(&reply_with(&long, false)),
+    }
+
+    /// A whole-message reply (`None`) keeps the refs and has no style key at all.
+    #[test]
+    fn a_whole_message_reply_writes_the_refs_and_no_style_key() {
+        let plain = wire_plain(&reply_of(None));
+        assert_eq!(
+            plain["ForwardedMessageRefs"],
+            json!([{ "ChatId": CHAT, "Timestamp": 1 }])
         );
-        uncut["ClientMessage"]["Plain"]["ForwardedMessageStyles"] = Value::Null;
-        cut["ClientMessage"]["Plain"]["ForwardedMessageStyles"] = Value::Null;
-        assert_eq!(uncut, cut);
-        assert_eq!(reply_with(&long, true).kind(), "send");
+        assert!(
+            plain
+                .as_object()
+                .unwrap()
+                .get("ForwardedMessageStyles")
+                .is_none()
+        );
+        assert_eq!(
+            frame(&reply_of(None)).body,
+            envelope(json!({ "Plain": {
+                "ChatId": CHAT,
+                "PayloadId": "p",
+                "Text": { "MessageText": "t" },
+                "ForwardedMessageRefs": [{ "ChatId": CHAT, "Timestamp": 1 }],
+            } }))
+        );
+    }
+
+    /// The quote is the only thing that differs between a fragment and a whole-message reply.
+    #[test]
+    fn a_fragment_and_a_whole_reply_differ_only_in_the_style_key() {
+        let mut fragment = wire_body(&reply_of(Some("orig")));
+        let whole = wire_body(&reply_of(None));
+        fragment["ClientMessage"]["Plain"]
+            .as_object_mut()
+            .unwrap()
+            .remove("ForwardedMessageStyles");
+        assert_eq!(fragment, whole);
+        assert_eq!(reply_of(Some("orig")).kind(), "send");
     }
 
     #[test]
@@ -591,7 +563,7 @@ mod tests {
             text: "new".into(),
             reply: Some(ReplyRef {
                 timestamp: 10,
-                quote: "orig".into(),
+                quote: Some("orig".into()),
             }),
             important: false,
         };
@@ -604,6 +576,38 @@ mod tests {
                 "ForwardedMessageRefs": [{ "ChatId": CHAT, "Timestamp": 10 }],
                 "ForwardedMessageStyles": [{ "Quote": "orig" }],
             } }))
+        );
+    }
+
+    /// An edit of a whole-message reply repeats the refs and still writes no style key; an edit
+    /// of a fragment reply repeats the quote uncut, padding kept.
+    #[test]
+    fn editing_a_reply_writes_the_style_only_for_a_fragment() {
+        let edit = |quote: Option<&str>| WriteRequest::Edit {
+            chat: CHAT.into(),
+            timestamp: 20,
+            text: "new".into(),
+            reply: Some(ReplyRef {
+                timestamp: 10,
+                quote: quote.map(str::to_owned),
+            }),
+            important: false,
+        };
+        assert_eq!(
+            frame(&edit(None)).body,
+            envelope(json!({ "Plain": {
+                "ChatId": CHAT,
+                "Timestamp": 20,
+                "Text": { "MessageText": "new" },
+                "ForwardedMessageRefs": [{ "ChatId": CHAT, "Timestamp": 10 }],
+            } }))
+        );
+        let long = format!("  {}\n", "я".repeat(300));
+        let plain = wire_plain(&edit(Some(&long)));
+        assert_eq!(plain["ForwardedMessageStyles"], json!([{ "Quote": long }]));
+        assert_eq!(
+            plain["ForwardedMessageRefs"],
+            json!([{ "ChatId": CHAT, "Timestamp": 10 }])
         );
     }
 
@@ -629,7 +633,7 @@ mod tests {
         );
         let reply = Some(ReplyRef {
             timestamp: 10,
-            quote: "orig".into(),
+            quote: Some("orig".into()),
         });
         let both = WriteRequest::Edit {
             chat: CHAT.into(),
