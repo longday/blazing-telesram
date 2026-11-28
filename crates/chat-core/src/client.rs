@@ -8640,9 +8640,6 @@ mod tests {
         );
     }
 
-    // Unix only: a folder that holds an open partial cannot be renamed on Windows, so the swap
-    // cannot be staged there; the regular-file refusal above covers the same check.
-    #[cfg(unix)]
     #[test]
     fn a_playback_folder_swapped_for_a_symlink_during_the_transfer_is_not_finalised_into() {
         let outside = tempfile::tempdir().unwrap();
@@ -8657,7 +8654,7 @@ mod tests {
         h.wait_for("the transfer", |s| s.download_calls.len() == 1);
         let moved = h.dir.path().join("moved");
         fs::rename(h.playback_dir(), &moved).unwrap();
-        std::os::unix::fs::symlink(outside.path(), h.playback_dir()).unwrap();
+        plant_not_a_folder(outside.path(), &h.playback_dir());
         gate.notify_one();
         h.next("refusal", |e| {
             *e == ClientEvent::DownloadFailed {
@@ -8674,7 +8671,6 @@ mod tests {
         assert!(!moved.join("playback-b%2F1.mp4").exists());
     }
 
-    #[cfg(unix)]
     #[test]
     fn cancelling_after_the_playback_folder_was_swapped_removes_nothing_outside() {
         let outside = tempfile::tempdir().unwrap();
@@ -8687,7 +8683,7 @@ mod tests {
         h.download(&playback("b/1"), "a.mp4");
         h.wait_for("the transfer", |s| s.download_calls.len() == 1);
         fs::rename(h.playback_dir(), h.dir.path().join("moved")).unwrap();
-        std::os::unix::fs::symlink(outside.path(), h.playback_dir()).unwrap();
+        plant_not_a_folder(outside.path(), &h.playback_dir());
         h.client.send(Command::CancelDownload(playback("b/1")));
         h.next("cancelled", |e| {
             *e == ClientEvent::DownloadCancelled(playback("b/1"))
