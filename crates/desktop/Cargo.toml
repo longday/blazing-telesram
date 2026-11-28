@@ -6,12 +6,22 @@ license = "MIT AND Apache-2.0"
 
 [dependencies]
 async-channel = "=2.5.0"
-block2 = "=0.6.2"
 bt-chat-core = { path = "../chat-core" }
 bt-platform = { path = "../platform" }
 cookie = "=0.18.2"
 # Compile Metal shaders at runtime: building them ahead of time needs full Xcode.
 gpui = { version = "=0.2.2", features = ["runtime_shaders"] }
+tokio = { version = "=1.54.1", features = ["rt", "time", "sync"] }
+unicode-segmentation = "=1.13.3"
+tracing = "=0.1.44"
+tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["fmt", "ansi", "env-filter", "json", "std", "tracing-log"] }
+wry = "=0.57.3"
+yandex-proto = { path = "../yandex-proto" }
+
+# The macOS-only parts: the Dock badge, the notifier and the voice output (until the backend of
+# XP-P replaces the last) are Objective-C bindings and need no other platform.
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "=0.6.2"
 objc2 = "=0.6.5"
 # gpui 0.2.2 exposes only full display bounds; the initial window must fit the area left by the menu bar and Dock.
 # The Dock badge (src/dock.rs) adds NSApplication and NSDockTile: NSApplication::dockTile, NSDockTile::setBadgeLabel.
@@ -22,12 +32,6 @@ objc2-avf-audio = { version = "=0.3.2", default-features = false, features = ["s
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSString", "NSURL", "NSBundle", "NSArray", "NSDictionary", "NSError"] }
 # Notifications (src/notifier.rs): UNUserNotificationCenter and its delegate; the list is the exact one that compiles without warnings.
 objc2-user-notifications = { version = "=0.3.2", default-features = false, features = ["std", "block2", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationSettings", "UNNotificationSound", "UNNotificationTrigger", "UNUserNotificationCenter"] }
-tokio = { version = "=1.54.1", features = ["rt", "time", "sync"] }
-unicode-segmentation = "=1.13.3"
-tracing = "=0.1.44"
-tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["fmt", "ansi", "env-filter", "json", "std", "tracing-log"] }
-wry = "=0.57.3"
-yandex-proto = { path = "../yandex-proto" }
 
 # The user's Downloads folder off macOS (src/main.rs); the version wry already resolves.
 [target.'cfg(not(target_os = "macos"))'.dependencies]

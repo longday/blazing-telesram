@@ -1,6 +1,7 @@
 mod alerts;
 mod audio;
 mod desktop;
+#[cfg(target_os = "macos")]
 mod dock;
 mod format;
 mod info_panel;
@@ -9,6 +10,7 @@ mod keys;
 mod logging;
 mod login;
 mod new_chat;
+#[cfg(target_os = "macos")]
 mod notifier;
 mod player;
 mod profile;
@@ -26,7 +28,6 @@ mod viewer;
 mod widgets;
 mod yandex_backend;
 
-use alerts::{AlertsFactory, Platform};
 use bt_chat_core::model::{ChatId, UserId};
 use bt_chat_core::{ChatClient, ClientConfig};
 use desktop::{
@@ -68,8 +69,10 @@ fn main() {
         cx.set_global(WriteOnly(write_only));
         // Before any window: the player reads it when the first voice message is clicked.
         cx.set_global(player::AudioFactory(audio::output));
-        // Before any window: `Desktop` creates its `Alerts` from it.
-        cx.set_global(AlertsFactory(|| Platform {
+        // Before any window: `Desktop` creates its `Alerts` from it. Off macOS nothing is registered
+        // until XP-N registers a `Platform` there.
+        #[cfg(target_os = "macos")]
+        cx.set_global(alerts::AlertsFactory(|| alerts::Platform {
             badge: dock::badge(),
             notifier: notifier::create(),
         }));
