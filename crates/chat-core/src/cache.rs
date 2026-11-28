@@ -527,7 +527,7 @@ pub fn move_aside(runtime_dir: &Path, account: &UserId, unix_secs: u64) -> io::R
 mod tests {
     use super::*;
     use crate::fixtures::{chat, id, msg};
-    use crate::model::{Delivery, MessagePreview, PinnedMessage};
+    use crate::model::{Delivery, MessagePreview, PinnedMessage, ReplyQuote};
 
     fn texts(chunk: &HistoryChunk) -> Vec<(MessageTs, String)> {
         chunk
@@ -985,6 +985,7 @@ mod tests {
             timestamp: 4,
             author: Some("Ann".into()),
             text: "hi".into(),
+            partial: false,
         };
         cache
             .put_draft(&Draft {
@@ -1015,6 +1016,49 @@ mod tests {
         );
         cache.remove_draft(&id("a")).unwrap();
         assert_eq!(cache.drafts().unwrap().len(), 1);
+    }
+
+    /// D9: `partial` survives the cache for a message, a draft and an outbox row.
+    #[test]
+    fn partial_round_trips_through_message_draft_and_outbox_rows() {
+        let mut cache = Cache::open_in_memory().unwrap();
+        let target = ReplyTarget {
+            timestamp: 4,
+            author: Some("Ann".into()),
+            text: "fragment".into(),
+            partial: true,
+        };
+        let mut quoted = msg("a", 5, "answer");
+        quoted.reply_to = Some(ReplyQuote {
+            author: target.author.clone(),
+            text: target.text.clone(),
+            timestamp: Some(4),
+            partial: true,
+        });
+        cache
+            .replace_range(
+                &id("a"),
+                None,
+                None,
+                std::slice::from_ref(&quoted),
+                Some(true),
+            )
+            .unwrap();
+        assert_eq!(cache.message(&id("a"), 5).unwrap(), Some(quoted));
+
+        let mut queued = entry("p1", "a", 6, "answer");
+        queued.reply_to = Some(target.clone());
+        cache.put_outbox(&queued).unwrap();
+        assert_eq!(cache.outbox().unwrap(), [queued]);
+
+        cache
+            .put_draft(&Draft {
+                chat: id("a"),
+                text: String::new(),
+                reply_to: Some(target.clone()),
+            })
+            .unwrap();
+        assert_eq!(cache.drafts().unwrap()[0].reply_to, Some(target));
     }
 
     #[test]

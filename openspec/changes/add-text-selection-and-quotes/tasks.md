@@ -132,49 +132,49 @@ Work happens on integration branches; a unit reaches `main` only after the check
 
 ## 2. Quotes (unit TS-Q; starts after TS-A is on `main` and 0.7)
 
-- [ ] 2.1 `partial` in the model
+- [x] 2.1 `partial` in the model
   - Owns: `crates/chat-core/src/model.rs`, `crates/chat-core/src/fixtures.rs`, `crates/chat-core/src/client.rs`, `crates/chat-core/src/cache.rs`, `crates/desktop/src/store.rs`.
   - Depends on: 0.7 (done).
   - Do: `ReplyQuote.partial` and `ReplyTarget.partial`, `bool`, `#[serde(default)]` (D9: "this reply carries a fragment `Quote`", and what a send and an edit write as the quote); every literal of both types in these files updated (found with `lsp` references; the literal sites of `yandex_backend.rs`, `composer.rs` and `tests.rs` belong to 2.4, 2.5, 2.7); `client.rs` copies `target.partial` into the pending message's `reply_to`, and the target of an edit that `client.rs` builds from a message's `reply_to` carries that quote's `partial`; a pending send and a refused send keep it.
   - Tests: old JSON of a `Message`, a `Draft` and a `Command::Send` without the field loads with `partial == false`; a cached message and an outbox row round-trip `partial == true`; the pending message of a fragment send carries it; a refused send restores the target with it; the edit target of a message whose `reply_to` is partial is partial, of a non-partial one is not.
   - Done when: these tests exist.
 
-- [ ] 2.2 Fragment rules (D9)
+- [x] 2.2 Fragment rules (D9)
   - Owns: `crates/desktop/src/selection.rs`.
   - Depends on: 2.1, TS-A merged.
   - Do: `LEGACY_QUOTE_CHARS` (200), `is_fragment(original, quote)`, `is_whole(original, selected)` and `fragment_quote(selected)` exactly as D9 states them, and a helper that gives the selectable text of a `MessageBody` (the text, or the caption of an image or gallery, `None` for the rest) which `selectable_text(&Message)` and the adapter (2.4) both call; one private normaliser (`\r\n` → `\n`, trimmed).
   - Tests: `is_fragment` is **false** for: a blank quote; a quote equal to the original; the same with padding or `\r\n` on either side; the first 200 characters of a longer original (also when the cut ends with whitespace or an unbalanced `**`); a whole original above 200 characters (what the web client sends for a whole-text selection). It is **true** for: a word from the middle, the end, `hello` of `hello world` (a shorter beginning); a quote with `\n` (lines of the original, and a multi-line quote crossing a line break); `"   world  "` and `"\nworld\n"`; a quote above 200 characters that is not the whole original (293 of 299); a non-substring (`**words**` for `words` inside `**bold words**`, `with **bold words**`); a quote that occurs twice in the original; 201 characters of a longer original; an original `""` (a picture without a caption). `is_whole`: equal after normalisation (also above 200 characters), **not** equal for the first 200 characters of a longer text. `fragment_quote`: trims, `\r\n` → `\n`, keeps inner `\n` and blank lines, does **not** cut (a 300-character and a 4000-character selection, Cyrillic and an emoji at 200 are untouched), blank gives `None`. The body helper: text, image caption, gallery caption give the text; voice and deleted give `None`. The composer test (2.5), the adapter test (2.4) and the timeline test (2.7) all go through these functions.
   - Done when: these tests exist.
 
-- [ ] 2.3 Wire: no `Quote` for a whole-message reply, no cut (D9)
+- [x] 2.3 Wire: no `Quote` for a whole-message reply, no cut (D9)
   - Owns: `crates/yandex-proto/src/write.rs`, `crates/yandex-proto/tests/wire_fixtures.rs`, `crates/yandex-proto/src/bin/bt-probe.rs` (the call sites of `ReplyRef` and `SendTextUncutQuote` only; the file passed to XP 1.3 after TS 0.5, UC 0.1 and NB 0.2, so rules 1 and 6 apply if XP 1.3 or another task has started on it), `crates/yandex-proto/tests/probe_write_guard.rs` if it names the removed variant. **No new fixture and no `wire.rs` change:** no key beyond `Quote` exists (research 0.2, 0.4).
   - Depends on: 0.7 (done).
   - Do: `ReplyRef.quote` becomes `Option<String>` (`None` = a whole-message reply); `add_reply` writes `ForwardedMessageRefs` always and `ForwardedMessageStyles: [{Quote}]` **only for `Some`**; the cut is removed: `QUOTE_MAX_CHARS` and `quote()` go, and `SendTextUncutQuote` is merged into `SendText` (`kind()`, the match arms and the probe's `send-reply --quote`, which uses `SendText` with `Some(quote)`; without `--quote` the probe's reply now carries none, say so in its `--help`), so `SendText` and `Edit` write the quote as given. The shape of `[{Quote}]` and of the refs is unchanged byte for byte.
   - Tests: the request body of a reply with a `Some` quote is as before (also 250 and 5000 characters, uncut, with `\n`, padding kept); a reply with `None` has `ForwardedMessageRefs` and **no `ForwardedMessageStyles` key**; an edit of a reply repeats the refs, with or without the style by the same rule; a plain message has neither; the existing reply tests that cut at 200 are rewritten to the uncut rule; the `bt-probe` tests of `send-reply` (the guard, the shape) pass with the merged variant. `cargo test -p yandex-proto --locked`; the workspace builds after 2.4.
   - Done when: these tests exist and pass.
 
-- [ ] 2.4 Adapter: derive `partial` from the wire, write the quote only for a fragment
+- [x] 2.4 Adapter: derive `partial` from the wire, write the quote only for a fragment
   - Owns: `crates/desktop/src/yandex_backend.rs`.
   - Depends on: 2.1, 2.2, 2.3.
   - Do: in the reply mapping, with the wire `quote` and the original, **the text and the flag are set by explicit branches, not by `Option::or`** (an empty or whitespace-only `Some` would win over the preview): (1) **no quote, an empty one or a whitespace-only one** → `partial = false`, `text` = the original's `preview_text` (as now); (2) **a non-blank quote** → `text` = the quote string **unchanged** (no trim, so an edit repeats it byte for byte), and `partial` = `is_fragment(text of the original's body via the 2.2 helper, quote)` when the original is known, where that text is the **caption** for an image or a gallery (not `preview_text`) and `""` for a body without text, **`true` when the original is unknown**. `reply_ref(target)` becomes `ReplyRef { timestamp, quote: target.partial.then(|| target.text.clone()) }` and serves the send and the edit; every `ReplyRef` and `ReplyQuote` literal in this file updated.
   - Tests: the fixture reply with `"Quote": "plain text"` of a matching original stays non-partial; **a reply with `Quote` `""`, `"   "` and `"\n"` shows the original's preview as `text` and is non-partial (not an empty quote), and an edit or a send of it writes no style key**; a quote that is a middle word, a shorter beginning (`hello` of `hello world`), a multi-line quote, a padded one (`text` keeps the padding), `**words**` (a non-substring), 250 characters of a 300-character original are partial, and the whole 299-character original is non-partial; the first 200 characters of a 300-character original (an old app reply) is non-partial; a quote of a gallery original is judged against its caption; a quote with a deleted or missing original is partial and an edit repeats it; a reply with no quote is non-partial and **an edit and a send of it build a request with no style key**; a send of a non-partial target (`Reply`, a whole-text selection) writes no quote; a send of a partial target writes the text as given, uncut; an edit of a partial reply sends the same quote text, byte for byte.
   - Done when: these tests exist.
 
-- [ ] 2.5 «Цитировать» and the quote bar (D6, D10)
+- [x] 2.5 «Цитировать» and the quote bar (D6, D10)
   - Owns: `crates/desktop/src/desktop/composer.rs`.
   - Depends on: 2.1, 2.2, 1.7.
   - Do: `MenuAction::Quote` (selector `menu-quote`, before `Reply`, offered per D6); `start_quote(ts, selected)`: `fragment_quote(selected)`, then `partial = !is_whole(text of the message, &fragment)`; a whole-text selection builds the same target as `start_reply` (the display text, `partial: false`); the bar for `partial` (title «Цитата · {author}», two lines with an ellipsis, selector `reply-bar-quote`); the private `QUOTE_CHARS` gives way to `LEGACY_QUOTE_CHARS`, used for the display text of a whole-message reply target only (nothing of it is sent); every `ReplyTarget`/`ReplyQuote` literal in this file updated; `start_reply` sets `partial: false`; a send with the empty composer text stays refused (no change to the rule).
   - Tests: «Цитировать» offered for a selection inside one message, not for none, a blank one, two messages, a message that cannot be replied to; choosing it sets the target with the fragment, `partial`, clears the selection, focuses the composer; the whole text selected (also above 200 characters) gives `partial == false` and the display text; the first 200 characters of a longer message give a **partial** target with those 200 characters; a 300-character selection is kept whole in the target; a selection with padding or `\r\n` is trimmed and normalised; a quote bar with an empty composer sends nothing and stays; the bar shows title and two lines; Escape cancels and sends nothing; edit mode is cancelled by the quote like by a reply; a draft keeps the fragment.
   - Done when: these tests exist.
 
-- [ ] 2.6 Fragment block in the timeline (D10)
+- [x] 2.6 Fragment block in the timeline (D10)
   - Owns: `crates/desktop/src/timeline.rs`.
   - Depends on: 2.1, 2.2.
   - Do: `reply_quote` renders `partial` with the **trimmed** quote text (`\r\n` → `\n`), `line_clamp(3)` and newlines kept, selector `msg-{ts}-reply-fragment`; the non-partial block is unchanged; no quote icon, no click.
   - Tests: in 2.7.
   - Done when: the code is in place and existing timeline tests pass.
 
-- [ ] 2.7 Tests for the unit
+- [x] 2.7 Tests for the unit
   - Owns: `crates/desktop/src/tests.rs`.
   - Depends on: 2.1-2.6.
   - Do: a section `// ---- quotes (TS 2.7) ----`; every `ReplyTarget`/`ReplyQuote` literal in this file updated.

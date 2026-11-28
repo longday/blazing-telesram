@@ -169,19 +169,28 @@ pub struct Profile {
     pub status_text: Option<String>,
 }
 
+/// The quote block of a reply. `partial` is set when the reply carries a fragment `Quote`
+/// (not the whole original); it is derived by the adapter, never on the wire, and a row
+/// stored without it loads as a whole-message quote.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ReplyQuote {
     pub author: Option<String>,
     pub text: String,
     pub timestamp: Option<MessageTs>,
+    #[serde(default)]
+    pub partial: bool,
 }
 
-/// The message a draft or send answers: a loaded message of the same chat.
+/// The message a draft or send answers: a loaded message of the same chat. `partial` means
+/// `text` is a fragment of it that goes out as the `Quote`; otherwise `text` is only the
+/// display line and nothing of it is sent.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ReplyTarget {
     pub timestamp: MessageTs,
     pub author: Option<String>,
     pub text: String,
+    #[serde(default)]
+    pub partial: bool,
 }
 
 /// Client-generated id of one send, fixed before the first attempt; the server answers a
@@ -948,6 +957,40 @@ mod tests {
         important.important = true;
         let json = serde_json::to_string(&important).unwrap();
         assert_eq!(serde_json::from_str::<Message>(&json).unwrap(), important);
+    }
+
+    /// D9: a message or draft stored before `partial` existed loads as a whole-message quote.
+    #[test]
+    fn a_quote_stored_without_partial_loads_as_whole() {
+        let mut quoted = crate::fixtures::msg("0/0/c", 1, "hi");
+        quoted.reply_to = Some(ReplyQuote {
+            author: Some("Ann".into()),
+            text: "q".into(),
+            timestamp: Some(1),
+            partial: true,
+        });
+        let mut json = serde_json::to_value(&quoted).unwrap();
+        let removed = json["reply_to"].as_object_mut().unwrap().remove("partial");
+        assert_eq!(removed, Some(serde_json::Value::Bool(true)));
+        let message: Message = serde_json::from_value(json).unwrap();
+        assert!(!message.reply_to.unwrap().partial);
+
+        let draft = Draft {
+            chat: ChatId("0/0/c".into()),
+            text: "x".into(),
+            reply_to: Some(ReplyTarget {
+                timestamp: 1,
+                author: None,
+                text: "q".into(),
+                partial: true,
+            }),
+        };
+        let json = serde_json::to_string(&draft).unwrap();
+        assert_eq!(serde_json::from_str::<Draft>(&json).unwrap(), draft);
+        let old = json.replace(",\"partial\":true", "");
+        assert_ne!(old, json);
+        let loaded: Draft = serde_json::from_str(&old).unwrap();
+        assert!(!loaded.reply_to.unwrap().partial);
     }
 
     #[test]

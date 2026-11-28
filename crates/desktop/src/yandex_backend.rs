@@ -1,5 +1,6 @@
 //! `Backend` over the Yandex web protocol: maps wire types to the domain model.
 
+use crate::selection::{body_text, is_fragment};
 use bt_chat_core::model::*;
 use bt_chat_core::reactions::{ReactionCode, ReactionCount, Reactions, ReactionsUpdate};
 use bt_chat_core::{Backend, BackendError, CreateError, LiveEvent};
@@ -451,12 +452,7 @@ impl Backend for YandexBackend {
         text: &str,
         reply_to: Option<&ReplyTarget>,
     ) -> Result<Option<MessageTs>, BackendError> {
-        let request = WriteRequest::SendText {
-            chat: chat.0.clone(),
-            payload_id: payload.0.clone(),
-            text: text.to_owned(),
-            reply: reply_to.map(reply_ref),
-        };
+        let request = send_request(chat, payload, text, reply_to);
         Ok(self
             .push(chat, request)
             .await?
@@ -944,11 +940,26 @@ fn profile_of(wire: WireProfile, me: &str) -> Profile {
     }
 }
 
-/// The quote is cut to the protocol's bound when the request is encoded.
+/// A fragment goes out as the `Quote` exactly as the user chose it; a whole-message reply names only
+/// the original, so the server and the web client show a plain reply.
 fn reply_ref(target: &ReplyTarget) -> ReplyRef {
     ReplyRef {
         timestamp: target.timestamp,
-        quote: target.text.clone(),
+        quote: target.partial.then(|| target.text.clone()),
+    }
+}
+
+fn send_request(
+    chat: &ChatId,
+    payload: &PayloadId,
+    text: &str,
+    reply_to: Option<&ReplyTarget>,
+) -> WriteRequest {
+    WriteRequest::SendText {
+        chat: chat.0.clone(),
+        payload_id: payload.0.clone(),
+        text: text.to_owned(),
+        reply: reply_to.map(reply_ref),
     }
 }
 
@@ -1451,7 +1462,7 @@ fn message(wire: &WireMessage, me: &str, users: &HashMap<String, WireUser>) -> M
             reference,
             original,
         } => {
-            let original_text = original.as_ref().map(|o| body(&o.body).preview_text());
+            let original_body = original.as_ref().map(|o| body(&o.body));
             // A forward with a comment parses as a reply to its original, which lives in another
             // chat. An edit would rebuild the reference with this chat's id, so such a quote gets
             // no target timestamp: it stays visible, and core refuses to edit the message.
@@ -1464,12 +1475,31 @@ fn message(wire: &WireMessage, me: &str, users: &HashMap<String, WireUser>) -> M
                 .as_ref()
                 .and_then(|r| r.timestamp)
                 .or(original.as_ref().and_then(|o| o.timestamp));
+            // No quote, an empty one or a blank one is a whole-message reply: the original's preview
+            // is shown. Any other quote is shown as it came and is a fragment unless it is the
+            // original (D9); a quote whose original is unknown stays a fragment so an edit repeats it.
+            let (text, partial) = match quote.as_deref().filter(|q| !q.trim().is_empty()) {
+                None => (
+                    original_body
+                        .as_ref()
+                        .map(MessageBody::preview_text)
+                        .unwrap_or_default(),
+                    false,
+                ),
+                Some(quote) => (
+                    quote.to_owned(),
+                    original_body
+                        .as_ref()
+                        .is_none_or(|b| is_fragment(body_text(b).unwrap_or_default(), quote)),
+                ),
+            };
             message.reply_to = Some(ReplyQuote {
                 author: original
                     .as_ref()
                     .and_then(|o| sender_name(o.from.as_ref(), users)),
-                text: quote.clone().or(original_text).unwrap_or_default(),
+                text,
                 timestamp: timestamp.filter(|_| !cross_chat),
+                partial,
             });
         }
         Relation::Forward { originals } => {
@@ -1738,6 +1768,218 @@ mod tests {
         assert_eq!((reply.text.as_str(), reply.timestamp), ("orig", Some(5)));
     }
 
+    /// The reply of `quote` to an original with `original_body` (`None`: the original is unknown).
+    fn reply_of(quote: Option<&str>, original_body: Option<WireBody>) -> ReplyQuote {
+        let relation = Relation::Reply {
+            quote: quote.map(Into::into),
+            reference: None,
+            original: original_body.map(|body| WireForwarded {
+                chat: None,
+                timestamp: Some(5),
+                from: None,
+                body,
+            }),
+        };
+        message(
+            &wire(WireBody::Text("a".into()), relation, "u1"),
+            "me",
+            &HashMap::new(),
+        )
+        .reply_to
+        .unwrap()
+    }
+
+    fn text_of(text: &str) -> Option<WireBody> {
+        Some(WireBody::Text(text.into()))
+    }
+
+    fn long_text(chars: usize) -> String {
+        (0..chars)
+            .map(|i| char::from(b'a' + (i % 26) as u8))
+            .collect()
+    }
+
+    fn target_of(reply: &ReplyQuote) -> ReplyTarget {
+        ReplyTarget {
+            timestamp: 5,
+            author: reply.author.clone(),
+            text: reply.text.clone(),
+            partial: reply.partial,
+        }
+    }
+
+    /// Neither an edit nor a send of this reply writes a style key.
+    fn assert_no_quote_written(reply: &ReplyQuote) {
+        let target = target_of(reply);
+        let chat = ChatId("0/0/a".into());
+        let WriteRequest::Edit { reply: edit, .. } =
+            edit_request(&chat, 9, "new", Some(&target), false)
+        else {
+            panic!("not an edit")
+        };
+        assert_eq!(edit.unwrap().quote, None);
+        let WriteRequest::SendText { reply: send, .. } =
+            send_request(&chat, &PayloadId("p".into()), "new", Some(&target))
+        else {
+            panic!("not a send")
+        };
+        assert_eq!(send.unwrap().quote, None);
+    }
+
+    #[test]
+    fn a_quote_equal_to_its_original_is_a_whole_message_reply() {
+        let reply = reply_of(Some("plain text"), text_of("plain text"));
+        assert_eq!((reply.text.as_str(), reply.partial), ("plain text", false));
+        let whole = long_text(299);
+        let reply = reply_of(Some(&whole), text_of(&whole));
+        assert!(!reply.partial, "the whole 299-character original");
+        assert_no_quote_written(&reply);
+    }
+
+    #[test]
+    fn a_blank_quote_shows_the_original_and_is_whole() {
+        for quote in [None, Some(""), Some("   "), Some("\n")] {
+            let reply = reply_of(quote, text_of("orig"));
+            assert_eq!(
+                (reply.text.as_str(), reply.partial),
+                ("orig", false),
+                "{quote:?}"
+            );
+            assert_no_quote_written(&reply);
+        }
+    }
+
+    #[test]
+    fn a_fragment_quote_is_partial_and_keeps_its_text_as_received() {
+        let original = long_text(300);
+        let most: String = original.chars().take(250).collect();
+        let fragments = [
+            ("a middle word", "hello brave world", "brave"),
+            ("a shorter beginning", "hello world", "hello"),
+            ("a multi-line quote", "one\ntwo\nthree", "one\ntwo"),
+            ("a padded quote", "hello world", "  world \n"),
+            ("re-emitted marks", "**bold words**", "**words**"),
+            ("250 of 300 characters", original.as_str(), most.as_str()),
+        ];
+        for (what, original, quote) in fragments {
+            let reply = reply_of(Some(quote), text_of(original));
+            assert_eq!(
+                (reply.text.as_str(), reply.partial),
+                (quote, true),
+                "{what}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_old_200_cut_reply_is_whole() {
+        let original = long_text(300);
+        let cut: String = original.chars().take(200).collect();
+        let reply = reply_of(Some(&cut), text_of(&original));
+        assert!(!reply.partial);
+        assert_eq!(reply.text, cut);
+    }
+
+    #[test]
+    fn a_quote_of_a_gallery_is_judged_against_its_caption() {
+        let gallery = |caption: &str| {
+            let image = |id: &str| yandex_proto::wire::WireImage {
+                file: WireFile {
+                    id: id.into(),
+                    name: None,
+                    size: None,
+                },
+                width: 4,
+                height: 3,
+                animated: false,
+            };
+            Some(WireBody::Gallery {
+                items: vec![image("b/1"), image("b/2")],
+                text: Some(caption.into()),
+            })
+        };
+        assert!(!reply_of(Some("caption"), gallery("caption")).partial);
+        assert!(reply_of(Some("cap"), gallery("caption")).partial);
+    }
+
+    #[test]
+    fn a_quote_with_a_deleted_or_missing_original_is_partial_and_an_edit_repeats_it() {
+        for original in [None, Some(WireBody::Deleted), Some(WireBody::Empty)] {
+            let reply = reply_of(Some("kept words"), original);
+            assert!(reply.partial);
+            let chat = ChatId("0/0/a".into());
+            let WriteRequest::Edit { reply: edit, .. } =
+                edit_request(&chat, 9, "new", Some(&target_of(&reply)), false)
+            else {
+                panic!("not an edit")
+            };
+            assert_eq!(edit.unwrap().quote.as_deref(), Some("kept words"));
+        }
+    }
+
+    #[test]
+    fn a_reply_with_no_quote_is_whole_and_writes_none() {
+        let reply = reply_of(None, text_of("orig"));
+        assert!(!reply.partial);
+        assert_no_quote_written(&reply);
+    }
+
+    #[test]
+    fn a_send_writes_a_quote_only_for_a_partial_target_and_never_cuts_it() {
+        let chat = ChatId("0/0/a".into());
+        let payload = PayloadId("p-1".into());
+        let long_quote = long_text(300);
+        let target = |partial: bool| ReplyTarget {
+            timestamp: 7,
+            author: None,
+            text: long_quote.clone(),
+            partial,
+        };
+        assert_eq!(
+            send_request(&chat, &payload, "answer", Some(&target(false))),
+            WriteRequest::SendText {
+                chat: "0/0/a".into(),
+                payload_id: "p-1".into(),
+                text: "answer".into(),
+                reply: Some(ReplyRef {
+                    timestamp: 7,
+                    quote: None
+                }),
+            }
+        );
+        assert_eq!(
+            send_request(&chat, &payload, "answer", Some(&target(true))),
+            WriteRequest::SendText {
+                chat: "0/0/a".into(),
+                payload_id: "p-1".into(),
+                text: "answer".into(),
+                reply: Some(ReplyRef {
+                    timestamp: 7,
+                    quote: Some(long_quote.clone())
+                }),
+            }
+        );
+    }
+
+    #[test]
+    fn an_edit_of_a_fragment_reply_repeats_the_quote_byte_for_byte() {
+        let reply = reply_of(
+            Some("\n  padded \r\nfragment "),
+            text_of("a padded fragment"),
+        );
+        assert!(reply.partial);
+        let chat = ChatId("0/0/a".into());
+        let WriteRequest::Edit { reply: edit, .. } =
+            edit_request(&chat, 9, "new", Some(&target_of(&reply)), false)
+        else {
+            panic!("not an edit")
+        };
+        assert_eq!(
+            edit.unwrap().quote.as_deref(),
+            Some("\n  padded \r\nfragment ")
+        );
+    }
+
     #[test]
     fn a_reply_keeps_its_timestamp_only_when_the_original_is_in_the_same_chat() {
         let users = HashMap::new();
@@ -1852,6 +2094,7 @@ mod tests {
             timestamp: 7,
             author: Some("Ann".into()),
             text: "orig".into(),
+            partial: true,
         };
         assert_eq!(
             edit_request(&chat, 9, "new", Some(&target), false),
@@ -1861,7 +2104,7 @@ mod tests {
                 text: "new".into(),
                 reply: Some(ReplyRef {
                     timestamp: 7,
-                    quote: "orig".into()
+                    quote: Some("orig".into())
                 }),
                 important: false,
             }
