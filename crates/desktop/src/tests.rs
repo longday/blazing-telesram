@@ -13889,3 +13889,622 @@ fn a_fragment_is_cut_by_its_wrapped_rows_and_the_cut_ends_with_an_ellipsis(
         "a wrap inside the modifier sequence"
     );
 }
+
+// ---- user card (UC 6.1) ----
+
+use crate::store::{UserCardSeed, UserCardState, UserCardView};
+
+fn card_seed(guid: &str, name: &str) -> UserCardSeed {
+    UserCardSeed {
+        user: UserId(guid.into()),
+        name: Some(name.into()),
+        avatar: None,
+    }
+}
+
+/// A record with a name and nothing else.
+fn card_of(guid: &str, name: &str) -> UserCard {
+    UserCard {
+        user: UserId(guid.into()),
+        name: Some(name.into()),
+        avatar: None,
+        position: None,
+        department: None,
+        email: None,
+        nickname: None,
+        deleted: false,
+        me: false,
+    }
+}
+
+/// A record with every line.
+fn full_card(guid: &str, name: &str) -> UserCard {
+    UserCard {
+        position: Some("<position>".into()),
+        department: Some("<department>".into()),
+        email: Some("<email>".into()),
+        nickname: Some("<nickname>".into()),
+        ..card_of(guid, name)
+    }
+}
+
+fn card_answer(request: u64, card: UserCard) -> ClientEvent {
+    ClientEvent::UserCard { request, card }
+}
+
+fn card_failed(guid: &str, request: u64, reason: &str, offline: bool) -> ClientEvent {
+    ClientEvent::UserCardFailed {
+        user: UserId(guid.into()),
+        request,
+        reason: reason.into(),
+        offline,
+    }
+}
+
+fn card_view(h: &Harness, cx: &mut VisualTestContext) -> Option<UserCardView> {
+    h.store.read_with(cx, |s, _| s.user_card_state().cloned())
+}
+
+fn card_state(h: &Harness, cx: &mut VisualTestContext) -> Option<UserCardState> {
+    card_view(h, cx).map(|view| view.state)
+}
+
+fn card_is_open(h: &Harness, cx: &mut VisualTestContext) -> bool {
+    h.desktop.read_with(cx, |d, _| d.user_card_is_open())
+}
+
+/// The token of the one `LoadUserCard` for `guid` that `commands` consist of.
+fn the_load(commands: Vec<Command>, guid: &str) -> u64 {
+    let [Command::LoadUserCard { user, request }] = commands.as_slice() else {
+        panic!("expected exactly one LoadUserCard, got {commands:?}");
+    };
+    assert_eq!(user.0, guid);
+    *request
+}
+
+/// Opens the card the way the timeline will (not through a member row); returns the token sent.
+fn open_card(h: &Harness, cx: &mut VisualTestContext, guid: &str, name: &str) -> u64 {
+    h.desktop
+        .update(cx, |d, cx| d.open_user_card(card_seed(guid, name), cx));
+    cx.run_until_parked();
+    the_load(h.commands(), guid)
+}
+
+/// The private chat "p" with Анна (partner `anna`) open and loaded; commands drained.
+fn open_private_p(h: &Harness, cx: &mut VisualTestContext) {
+    h.feed(
+        cx,
+        [
+            ClientEvent::ChatsReplaced(people_chats()),
+            ClientEvent::Connection(ConnectionState::Online),
+        ],
+    );
+    click(cx, row!("p"));
+    h.feed(cx, [history("p", vec![text("p", 1)], true)]);
+    h.commands();
+}
+
+#[gpui::test]
+fn a_member_rows_name_opens_the_card_with_the_seed_before_the_answer(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_people_panel(&h, cx);
+    assert!(!card_is_open(&h, cx));
+    click(cx, "member-alice-name");
+    cx.run_until_parked();
+    the_load(h.commands(), "alice");
+    assert!(card_is_open(&h, cx));
+    assert!(shown(cx, "user-card"));
+    assert!(shown(cx, "user-card-loading"));
+    assert!(shown(cx, "user-card-name"), "the seed name is on the card");
+    assert!(
+        shown(cx, "user-card-avatar-initials"),
+        "and the seed avatar, initials for a person without one"
+    );
+    assert_eq!(
+        card_view(&h, cx).map(|view| (view.seed, view.state)),
+        Some((card_seed("alice", "Алиса"), UserCardState::Loading))
+    );
+}
+
+#[gpui::test]
+fn a_member_rows_avatar_opens_the_card_too(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_people_panel(&h, cx);
+    click(cx, "member-boris-avatar");
+    cx.run_until_parked();
+    the_load(h.commands(), "boris");
+    assert!(card_is_open(&h, cx));
+}
+
+#[gpui::test]
+fn write_in_a_member_row_starts_the_write_flow_and_opens_no_card(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_people_panel(&h, cx);
+    click(cx, "member-alice-write");
+    cx.run_until_parked();
+    assert!(dialog_open(&h, cx), "one click, the write flow");
+    assert!(!card_is_open(&h, cx), "and not the card");
+    assert_eq!(
+        h.commands(),
+        [Command::LoadProfile],
+        "no LoadUserCard, nothing created"
+    );
+}
+
+#[gpui::test]
+fn the_current_users_row_opens_a_card_without_write(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_people_panel(&h, cx);
+    assert!(!shown(cx, "member-me-write"));
+    click(cx, "member-me-name");
+    cx.run_until_parked();
+    let request = the_load(h.commands(), "me");
+    let mut me = full_card("me", "Я");
+    me.me = true;
+    h.feed(cx, [card_answer(request, me)]);
+    assert!(shown(cx, "user-card-position"));
+    assert!(shown(cx, "user-card-copy-id"));
+    assert!(!shown(cx, "user-card-write"), "no \"Написать\" to oneself");
+}
+
+#[gpui::test]
+fn the_header_avatar_of_a_private_chat_opens_the_card_and_the_title_the_panel(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = harness(cx);
+    open_private_p(&h, cx);
+    click(cx, "header-avatar");
+    cx.run_until_parked();
+    the_load(h.commands(), "anna");
+    assert!(card_is_open(&h, cx));
+    assert!(!info_open(&h, cx), "the avatar does not toggle the panel");
+    assert_eq!(
+        card_view(&h, cx).map(|view| view.seed),
+        Some(card_seed("anna", "Анна")),
+        "the seed is the chat's title"
+    );
+
+    click(cx, "user-card-close");
+    assert!(!card_is_open(&h, cx));
+    click(cx, "header-title");
+    cx.run_until_parked();
+    assert!(info_open(&h, cx), "the title still toggles the panel");
+    assert!(!card_is_open(&h, cx), "and opens no card");
+    assert_eq!(h.commands(), [Command::LoadMembers(ChatId("p".into()))]);
+}
+
+#[gpui::test]
+fn the_header_avatar_of_a_private_chat_without_a_partner_opens_no_card(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    h.feed(
+        cx,
+        [
+            ClientEvent::ChatsReplaced(vec![chat("x", ChatKind::Private, "Икс", Some(1))]),
+            ClientEvent::Connection(ConnectionState::Online),
+        ],
+    );
+    click(cx, row!("x"));
+    h.feed(cx, [history("x", vec![text("x", 1)], true)]);
+    h.commands();
+    click(cx, "header-avatar");
+    cx.run_until_parked();
+    assert!(!card_is_open(&h, cx));
+    assert!(info_open(&h, cx), "the header toggles the panel as before");
+    assert_eq!(h.commands(), [Command::LoadMembers(ChatId("x".into()))]);
+}
+
+#[gpui::test]
+fn the_header_avatar_of_a_group_opens_no_card(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_people(&h, cx);
+    click(cx, "header-avatar");
+    cx.run_until_parked();
+    assert!(!card_is_open(&h, cx));
+    assert!(info_open(&h, cx));
+    assert_eq!(h.commands(), [Command::LoadMembers(chat_g())]);
+}
+
+#[gpui::test]
+fn a_record_shows_exactly_its_lines(cx: &mut TestAppContext) {
+    let (h, cx) = online_with_people(cx);
+    let request = open_card(&h, cx, "anna", "Анна");
+    h.feed(cx, [card_answer(request, full_card("anna", "Анна"))]);
+    for selector in [
+        "user-card-position",
+        "user-card-position-label",
+        "user-card-department",
+        "user-card-department-label",
+        "user-card-email",
+        "user-card-email-label",
+        "user-card-nickname",
+        "user-card-nickname-label",
+        "user-card-copy-email",
+        "user-card-copy-id",
+        "user-card-write",
+        "user-card-close",
+    ] {
+        assert!(shown(cx, selector), "{selector}");
+    }
+    assert!(!shown(cx, "user-card-deleted"));
+    assert!(h.commands().is_empty());
+}
+
+#[gpui::test]
+fn a_record_with_only_a_name_has_no_label_no_placeholder_no_empty_line(cx: &mut TestAppContext) {
+    let (h, cx) = online_with_people(cx);
+    let request = open_card(&h, cx, "anna", "Анна");
+    h.feed(cx, [card_answer(request, card_of("anna", "Анна"))]);
+    assert!(shown(cx, "user-card-name"));
+    assert!(shown(cx, "user-card-write"));
+    assert!(shown(cx, "user-card-copy-id"));
+    for selector in [
+        "user-card-position",
+        "user-card-position-label",
+        "user-card-department",
+        "user-card-department-label",
+        "user-card-email",
+        "user-card-email-label",
+        "user-card-nickname",
+        "user-card-nickname-label",
+        "user-card-copy-email",
+        "user-card-deleted",
+    ] {
+        assert!(!shown(cx, selector), "{selector}");
+    }
+}
+
+#[gpui::test]
+fn a_deleted_record_shows_the_notice_and_neither_lines_nor_write_nor_copy_email(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = online_with_people(cx);
+    let request = open_card(&h, cx, "anna", "Анна");
+    let deleted = UserCard {
+        deleted: true,
+        ..full_card("anna", "Анна")
+    };
+    h.feed(cx, [card_answer(request, deleted)]);
+    assert!(shown(cx, "user-card-deleted"));
+    assert!(shown(cx, "user-card-copy-id"));
+    for selector in [
+        "user-card-position",
+        "user-card-department",
+        "user-card-email",
+        "user-card-nickname",
+        "user-card-copy-email",
+        "user-card-write",
+    ] {
+        assert!(!shown(cx, selector), "{selector}");
+    }
+}
+
+#[gpui::test]
+fn a_failure_shows_the_reason_and_retry_asks_again_with_a_new_token(cx: &mut TestAppContext) {
+    let (h, cx) = online_with_people(cx);
+    let first = open_card(&h, cx, "anna", "Анна");
+    h.feed(cx, [card_failed("anna", first, "<reason>", false)]);
+    assert!(shown(cx, "user-card-error"));
+    assert!(shown(cx, "user-card-error-reason"));
+    assert!(shown(cx, "user-card-retry"));
+    assert!(shown(cx, "user-card-name"), "the seed stays on the card");
+    assert!(!shown(cx, "user-card-write"), "nobody to write to yet");
+
+    click(cx, "user-card-retry");
+    cx.run_until_parked();
+    let second = the_load(h.commands(), "anna");
+    assert!(second > first);
+    assert_eq!(card_state(&h, cx), Some(UserCardState::Loading));
+    h.feed(cx, [card_answer(second, full_card("anna", "Анна"))]);
+    assert!(shown(cx, "user-card-position"), "the new answer is shown");
+    assert!(h.commands().is_empty());
+}
+
+#[gpui::test]
+fn an_offline_refusal_shows_its_notice_and_sends_nothing_more(cx: &mut TestAppContext) {
+    let (h, cx) = online_with_people(cx);
+    h.feed(cx, [ClientEvent::Connection(ConnectionState::Offline)]);
+    let request = open_card(&h, cx, "anna", "Анна");
+    h.feed(cx, [card_failed("anna", request, "<offline>", true)]);
+    assert!(shown(cx, "user-card-offline"));
+    assert!(shown(cx, "user-card-retry"));
+    assert!(shown(cx, "user-card-name"));
+    assert!(!shown(cx, "user-card-error"), "not an error");
+    assert!(h.commands().is_empty());
+}
+
+#[gpui::test]
+fn no_record_shows_the_not_found_notice(cx: &mut TestAppContext) {
+    let (h, cx) = online_with_people(cx);
+    let request = open_card(&h, cx, "anna", "Анна");
+    h.feed(
+        cx,
+        [ClientEvent::UserCardMissing {
+            user: UserId("anna".into()),
+            request,
+        }],
+    );
+    assert!(shown(cx, "user-card-notfound"));
+    assert!(shown(cx, "user-card-name"));
+    assert!(!shown(cx, "user-card-write"));
+    assert!(!shown(cx, "user-card-position"));
+}
+
+#[gpui::test]
+fn a_connection_drop_turns_a_shown_card_into_the_offline_notice(cx: &mut TestAppContext) {
+    let (h, cx) = online_with_people(cx);
+    let request = open_card(&h, cx, "anna", "Анна");
+    h.feed(cx, [card_answer(request, full_card("anna", "Анна"))]);
+    assert!(shown(cx, "user-card-position"));
+    assert!(!shown(cx, "user-card-offline"));
+    h.feed(cx, [ClientEvent::Connection(ConnectionState::Offline)]);
+    assert!(shown(cx, "user-card-offline"));
+    h.store.read_with(cx, |s, _| {
+        let state = s.user_card_state().map(|view| &view.state).unwrap();
+        assert_eq!(
+            crate::user_card::body(state, s.connection()),
+            crate::user_card::Body::Offline
+        );
+    });
+    assert!(h.commands().is_empty(), "going offline sends nothing");
+}
+
+#[gpui::test]
+fn a_card_that_arrives_while_offline_is_not_shown(cx: &mut TestAppContext) {
+    let (h, cx) = online_with_people(cx);
+    let request = open_card(&h, cx, "anna", "Анна");
+    h.feed(cx, [ClientEvent::Connection(ConnectionState::Offline)]);
+    h.feed(cx, [card_answer(request, full_card("anna", "Анна"))]);
+    assert!(shown(cx, "user-card-offline"));
+    assert!(!shown(cx, "user-card-position"));
+    assert!(!shown(cx, "user-card-email"));
+    assert!(!shown(cx, "user-card-write"));
+    assert!(h.commands().is_empty());
+}
+
+/// Online with a card in the state `answer` leaves (none: still loading), then offline, then online:
+/// the card asks once more, with a new token.
+fn reconnect_asks_again(cx: &mut TestAppContext, answer: Option<fn(u64) -> ClientEvent>) {
+    let (h, cx) = online_with_people(cx);
+    let first = open_card(&h, cx, "anna", "Анна");
+    if let Some(answer) = answer {
+        h.feed(cx, [answer(first)]);
+    }
+    h.feed(cx, [ClientEvent::Connection(ConnectionState::Offline)]);
+    assert!(h.commands().is_empty());
+    h.feed(cx, [ClientEvent::Connection(ConnectionState::Online)]);
+    let second = the_load(h.commands(), "anna");
+    assert!(second > first, "a new token");
+    assert_eq!(card_state(&h, cx), Some(UserCardState::Loading));
+}
+
+#[gpui::test]
+fn a_ready_card_asks_again_when_the_connection_returns(cx: &mut TestAppContext) {
+    reconnect_asks_again(
+        cx,
+        Some(|request| card_answer(request, full_card("anna", "Анна"))),
+    );
+}
+
+#[gpui::test]
+fn an_offline_failed_card_asks_again_when_the_connection_returns(cx: &mut TestAppContext) {
+    reconnect_asks_again(
+        cx,
+        Some(|request| card_failed("anna", request, "<offline>", true)),
+    );
+}
+
+#[gpui::test]
+fn a_loading_card_asks_again_when_the_connection_returns(cx: &mut TestAppContext) {
+    reconnect_asks_again(cx, None);
+}
+
+#[gpui::test]
+fn a_reopened_card_shows_the_second_answer_even_when_the_first_arrives_after_it(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = online_with_people(cx);
+    let first = open_card(&h, cx, "anna", "Анна");
+    click(cx, "user-card-close");
+    assert!(!card_is_open(&h, cx));
+    let second = open_card(&h, cx, "anna", "Анна");
+    assert!(second > first, "two commands, two tokens");
+
+    let old = UserCard {
+        position: Some("<old>".into()),
+        ..card_of("anna", "Анна")
+    };
+    let new = UserCard {
+        position: Some("<new>".into()),
+        ..card_of("anna", "Анна")
+    };
+    h.feed(cx, [card_answer(first, old.clone())]);
+    assert_eq!(card_state(&h, cx), Some(UserCardState::Loading));
+    assert!(
+        !shown(cx, "user-card-position"),
+        "the first answer is not shown"
+    );
+    h.feed(cx, [card_answer(second, new.clone())]);
+    assert_eq!(card_state(&h, cx), Some(UserCardState::Ready(new.clone())));
+    assert!(shown(cx, "user-card-position"));
+    h.feed(cx, [card_answer(first, old)]);
+    assert_eq!(
+        card_state(&h, cx),
+        Some(UserCardState::Ready(new)),
+        "and the first one arriving last changes nothing"
+    );
+    assert!(h.commands().is_empty());
+}
+
+#[gpui::test]
+fn an_answer_for_another_person_or_after_a_retry_is_not_shown(cx: &mut TestAppContext) {
+    let (h, cx) = online_with_people(cx);
+    // Open A, close, open B: A's answer, even under B's token, is not B's card.
+    let first = open_card(&h, cx, "anna", "Анна");
+    click(cx, "user-card-close");
+    let second = open_card(&h, cx, "boris", "Борис");
+    h.feed(cx, [card_answer(first, full_card("anna", "Анна"))]);
+    h.feed(cx, [card_answer(second, full_card("anna", "Анна"))]);
+    assert_eq!(card_state(&h, cx), Some(UserCardState::Loading));
+    assert!(!shown(cx, "user-card-position"));
+    h.feed(cx, [card_answer(second, card_of("boris", "Борис"))]);
+    assert_eq!(
+        card_state(&h, cx),
+        Some(UserCardState::Ready(card_of("boris", "Борис")))
+    );
+
+    // A stale token after a retry.
+    click(cx, "user-card-close");
+    let third = open_card(&h, cx, "anna", "Анна");
+    h.feed(cx, [card_failed("anna", third, "<reason>", false)]);
+    click(cx, "user-card-retry");
+    cx.run_until_parked();
+    let fourth = the_load(h.commands(), "anna");
+    assert!(fourth > third);
+    h.feed(cx, [card_answer(third, full_card("anna", "Анна"))]);
+    assert_eq!(card_state(&h, cx), Some(UserCardState::Loading));
+    h.feed(cx, [card_answer(fourth, card_of("anna", "Анна"))]);
+    assert_eq!(
+        card_state(&h, cx),
+        Some(UserCardState::Ready(card_of("anna", "Анна")))
+    );
+}
+
+#[gpui::test]
+fn the_copy_buttons_put_the_email_and_the_guid_on_the_clipboard(cx: &mut TestAppContext) {
+    let (h, cx) = online_with_people(cx);
+    let request = open_card(&h, cx, "anna", "Анна");
+    h.feed(cx, [card_answer(request, full_card("anna", "Анна"))]);
+    click(cx, "user-card-copy-email");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("<email>".to_string())
+    );
+    click(cx, "user-card-copy-id");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("anna".to_string())
+    );
+    h.store.read_with(cx, |s, _| {
+        let state = s.user_card_state().map(|view| &view.state).unwrap();
+        let shown = crate::user_card::body(state, s.connection());
+        assert!(
+            !format!("{shown:?}").contains("anna"),
+            "the guid is on no line of the card"
+        );
+    });
+    assert!(card_is_open(&h, cx), "copying keeps the card");
+    assert!(h.commands().is_empty());
+}
+
+#[gpui::test]
+fn write_on_a_person_with_a_private_chat_selects_it_and_closes_the_card(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_people_panel(&h, cx);
+    click(cx, "member-anna-name");
+    cx.run_until_parked();
+    let request = the_load(h.commands(), "anna");
+    h.feed(cx, [card_answer(request, card_of("anna", "Анна"))]);
+    click(cx, "user-card-write");
+    cx.run_until_parked();
+    assert!(!card_is_open(&h, cx));
+    assert!(!dialog_open(&h, cx));
+    assert_eq!(selected_chat(&h, cx), Some(ChatId("p".into())));
+    assert_eq!(
+        h.commands(),
+        [Command::OpenChat(ChatId("p".into()))],
+        "no creation, no dialog"
+    );
+}
+
+#[gpui::test]
+fn write_on_a_person_without_a_chat_opens_the_dialog_with_them_chosen_and_creates_nothing(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = harness(cx);
+    open_people(&h, cx);
+    assert!(!info_open(&h, cx), "the group's panel is closed");
+    let request = open_card(&h, cx, "zoya", "Зоя");
+    h.feed(cx, [card_answer(request, card_of("zoya", "Зоя Иванова"))]);
+    click(cx, "user-card-write");
+    cx.run_until_parked();
+    assert!(!card_is_open(&h, cx));
+    assert!(dialog_open(&h, cx));
+    assert_eq!(
+        h.desktop.read_with(cx, |d, _| d.new_chat_choice().cloned()),
+        Some(person("zoya", "Зоя Иванова")),
+        "chosen and named as the loaded card says"
+    );
+    assert!(shown(cx, "new-chat-participant"));
+    assert_eq!(creations(&h.commands()), 0, "nothing is created");
+}
+
+#[gpui::test]
+fn write_from_a_card_that_never_loaded_names_the_person_by_the_seed(cx: &mut TestAppContext) {
+    let (h, cx) = online_with_people(cx);
+    open_card(&h, cx, "zoya", "Зоя");
+    h.desktop.update(cx, |d, cx| d.write_to_person(cx));
+    cx.run_until_parked();
+    assert!(!card_is_open(&h, cx));
+    assert_eq!(
+        h.desktop.read_with(cx, |d, _| d.new_chat_choice().cloned()),
+        Some(person("zoya", "Зоя"))
+    );
+}
+
+#[gpui::test]
+fn escape_and_close_close_the_card(cx: &mut TestAppContext) {
+    let (h, cx) = online_with_people(cx);
+    open_card(&h, cx, "anna", "Анна");
+    cx.simulate_keystrokes("escape");
+    assert!(!card_is_open(&h, cx));
+    assert_eq!(card_view(&h, cx), None, "the store dropped it too");
+    open_card(&h, cx, "anna", "Анна");
+    click(cx, "user-card-close");
+    assert!(!card_is_open(&h, cx));
+    assert_eq!(card_view(&h, cx), None);
+    assert!(h.commands().is_empty());
+}
+
+#[gpui::test]
+fn the_end_of_the_session_closes_the_card(cx: &mut TestAppContext) {
+    let (h, cx) = online_with_people(cx);
+    open_card(&h, cx, "anna", "Анна");
+    h.feed(cx, [ClientEvent::SessionExpired]);
+    assert!(!card_is_open(&h, cx));
+    assert_eq!(card_view(&h, cx), None);
+    assert!(shown(cx, "session-expired"));
+}
+
+#[gpui::test]
+fn nothing_behind_the_card_reacts_and_nothing_opens_over_it(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_people(&h, cx);
+    open_card(&h, cx, "anna", "Анна");
+    click(cx, "chat-header");
+    assert!(!info_open(&h, cx), "a click on the header reaches nothing");
+    click(cx, "menu-button");
+    assert_eq!(h.desktop.read_with(cx, |d, _| d.menu), AccountMenu::Closed);
+    click(cx, "new-chat-button");
+    assert!(!dialog_open(&h, cx));
+    click(cx, row!("p"));
+    assert_eq!(selected_chat(&h, cx), Some(chat_g()));
+    h.desktop.update(cx, |d, cx| {
+        d.open_profile(cx);
+        d.open_new_chat(None, cx);
+        d.toggle_info(cx);
+    });
+    assert!(!profile_open(&h, cx));
+    assert!(!dialog_open(&h, cx));
+    assert!(!info_open(&h, cx));
+    assert!(card_is_open(&h, cx), "the card stays");
+    assert!(h.commands().is_empty(), "nothing was asked");
+}
+
+#[gpui::test]
+fn the_account_menu_still_opens_the_profile(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_profile(&h, cx);
+    assert!(profile_open(&h, cx));
+    assert!(shown(cx, "profile-view"));
+    assert!(!card_is_open(&h, cx));
+}
