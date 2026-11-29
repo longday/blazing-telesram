@@ -1,17 +1,30 @@
 //! The title bar and the resize bands of a window the compositor does not decorate (design D6).
 //!
-//! GPUI asks for server-side decorations. A Wayland compositor without an xdg-decoration server
-//! (GNOME) gives the window `Decorations::Client` and then nothing is drawn around it: it could not
-//! be moved, resized or closed. This draws a 32 px title bar in the theme (title, minimise,
+//! GNOME's compositor has no xdg-decoration server and never draws a frame around a window. A
+//! window that asks for server-side decorations (GPUI's default) is then left bare: it could not be
+//! moved, resized or closed. So on Linux both windows ask for `WindowDecorations::Client`
+//! ([`REQUESTED`]), as Zed does: a compositor with a decoration server may still answer
+//! server-side, and X11 without a compositor falls back to server-side itself. When the window ends
+//! up with `Decorations::Client`, this draws a 32 px title bar in the theme (title, minimise,
 //! maximise/restore, close), starts a move on a drag of the bar and a maximise on a double click,
 //! and lays an invisible 6 px resize band along the edges and corners. With `Decorations::Server`
-//! (X11, sway, macOS) nothing is drawn and the content is returned as it is.
+//! (X11 without a compositor, a tiled window under sway, macOS) nothing is drawn and the content is
+//! returned as it is.
 //!
 //! The geometry is the pure `layout`, tested on every OS. macOS always reports `Server`, so the
 //! view compiles there too and returns the content untouched.
 
 use gpui::{
-    Bounds, Decorations, Pixels, ResizeEdge, Size, Tiling, WindowControls, point, px, size,
+    Bounds, Decorations, Pixels, ResizeEdge, Size, Tiling, WindowControls, WindowDecorations,
+    point, px, size,
+};
+
+/// The decorations the windows ask for: the client's own on Linux, the platform's default
+/// elsewhere (macOS and Windows draw the frame themselves).
+pub const REQUESTED: Option<WindowDecorations> = if cfg!(target_os = "linux") {
+    Some(WindowDecorations::Client)
+} else {
+    None
 };
 
 /// The height of the title bar.

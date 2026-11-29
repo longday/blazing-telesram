@@ -309,6 +309,7 @@ fn open_chat_window(runtime: RuntimeDir, session: Session, cx: &mut App) {
                 title: Some(WINDOW_TITLE.into()),
                 ..Default::default()
             }),
+            window_decorations: window_chrome::REQUESTED,
             ..Default::default()
         },
         |window, cx| {

@@ -53,6 +53,7 @@ pub fn open(runtime: RuntimeDir, cx: &mut App) -> Result<WindowHandle<SignInWait
             title: Some(TITLE.into()),
             ..Default::default()
         }),
+        window_decorations: crate::window_chrome::REQUESTED,
         ..Default::default()
     };
     cx.open_window(options, |window, cx| {
