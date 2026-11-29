@@ -134,74 +134,154 @@ trait Contained: Send + Sync {
     fn terminate(&self);
 }
 
+/// How the helper is held together with what it starts. A start that cannot do it fails: the helper
+/// is never left running uncontained.
+trait Containment {
+    /// Before the spawn: have the process start held, so that it starts nothing before `contain`.
+    fn prepare(&self, command: &mut Command);
+    /// After the spawn: hold the process, then let it run. `None` when this platform has nothing
+    /// to hold it with. An error means the process is not held (and may not run): the caller kills
+    /// it.
+    fn contain(&self, child: &Child) -> io::Result<Option<Arc<dyn Contained>>>;
+}
+
 /// Windows: a Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` holds the helper and what it
 /// starts. `terminate` ends all of them; closing the handle (the app's exit included) does too.
-/// The helper is put in the job right after it starts, so a child it made in between would be
-/// outside; the helper makes its web view long after that. If the job cannot be made (a parent
-/// job without nesting), the helper runs as before and its readers end with its pipes.
+///
+/// The helper must be in the job before it makes its first child, so it is created with
+/// `CREATE_SUSPENDED`, put in the job, and only then resumed. std does not give the primary
+/// thread's handle, so it is found through a Toolhelp thread snapshot (documented, and a process
+/// that has not run yet has exactly one thread). `PROC_THREAD_ATTRIBUTE_JOB_LIST` would start it
+/// in the job directly but needs our own `CreateProcessW` and pipe plumbing in place of
+/// `std::process`, which nobody here can run; `NtResumeProcess` is undocumented.
 #[cfg(windows)]
 mod job {
-    use super::Contained;
+    use super::{Contained, Containment};
     use std::ffi::c_void;
+    use std::io;
     use std::os::windows::io::AsRawHandle;
-    use std::process::Child;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Child, Command};
     use std::sync::Arc;
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
     use windows::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
         SetInformationJobObject, TerminateJobObject,
     };
+    use windows::Win32::System::Threading::{
+        CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
+    };
     use windows::core::PCWSTR;
 
-    struct Job(HANDLE);
+    /// A kernel handle, closed once.
+    struct Handle(HANDLE);
 
-    // SAFETY: a job handle is a kernel object handle; any thread may use or close it.
-    unsafe impl Send for Job {}
-    unsafe impl Sync for Job {}
+    // SAFETY: a kernel object handle may be used and closed from any thread.
+    unsafe impl Send for Handle {}
+    unsafe impl Sync for Handle {}
 
-    impl Contained for Job {
-        fn terminate(&self) {
-            // SAFETY: `self.0` is the job this value owns and has not closed.
-            let _ = unsafe { TerminateJobObject(self.0, 1) };
-        }
-    }
-
-    impl Drop for Job {
+    impl Drop for Handle {
         fn drop(&mut self) {
-            // SAFETY: the owner closes the handle once; KILL_ON_JOB_CLOSE ends what is left.
+            // SAFETY: the owner closes the handle once; for a job KILL_ON_JOB_CLOSE ends what is left.
             let _ = unsafe { CloseHandle(self.0) };
         }
     }
 
-    pub fn contain(child: &Child) -> Option<Arc<dyn Contained>> {
-        // SAFETY: plain calls on a job this function creates and on the live process handle
-        // `child` owns; the limit structure outlives the call that reads it.
+    struct Job(Handle);
+
+    impl Contained for Job {
+        fn terminate(&self) {
+            // SAFETY: `self.0` is the job this value owns and has not closed.
+            let _ = unsafe { TerminateJobObject((self.0).0, 1) };
+        }
+    }
+
+    pub struct Jobs;
+
+    impl Containment for Jobs {
+        fn prepare(&self, command: &mut Command) {
+            command.creation_flags(CREATE_SUSPENDED.0);
+        }
+
+        fn contain(&self, child: &Child) -> io::Result<Option<Arc<dyn Contained>>> {
+            let job = new_job()?;
+            // SAFETY: both handles are live: the job is owned above, the process by `child`.
+            unsafe { AssignProcessToJobObject((job.0).0, HANDLE(child.as_raw_handle())) }?;
+            resume(child.id())?;
+            Ok(Some(Arc::new(job)))
+        }
+    }
+
+    fn new_job() -> io::Result<Job> {
+        // SAFETY: plain calls on the job this function creates; the limit structure outlives the
+        // call that reads it.
         unsafe {
-            let handle = CreateJobObjectW(None, PCWSTR::null()).ok()?;
-            let job = Job(handle);
+            let job = Job(Handle(CreateJobObjectW(None, PCWSTR::null())?));
             let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
             limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
             SetInformationJobObject(
-                job.0,
+                (job.0).0,
                 JobObjectExtendedLimitInformation,
                 std::ptr::from_ref(&limits).cast::<c_void>(),
                 std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            )
-            .ok()?;
-            AssignProcessToJobObject(job.0, HANDLE(child.as_raw_handle())).ok()?;
-            Some(Arc::new(job))
+            )?;
+            Ok(job)
+        }
+    }
+
+    /// Resumes the one thread of the suspended process `pid`.
+    fn resume(pid: u32) -> io::Result<()> {
+        // SAFETY: the snapshot and the thread handle are owned by `Handle`s that outlive their
+        // use; `entry` is a plain structure with its size set as the API requires.
+        unsafe {
+            let snapshot = Handle(CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)?);
+            let mut entry = THREADENTRY32 {
+                dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
+                ..Default::default()
+            };
+            Thread32First(snapshot.0, &mut entry)?;
+            loop {
+                if entry.th32OwnerProcessID == pid {
+                    let thread = Handle(OpenThread(
+                        THREAD_SUSPEND_RESUME,
+                        false,
+                        entry.th32ThreadID,
+                    )?);
+                    // `u32::MAX` is the failure value; otherwise the previous suspend count.
+                    if ResumeThread(thread.0) == u32::MAX {
+                        return Err(io::Error::last_os_error());
+                    }
+                    return Ok(());
+                }
+                if Thread32Next(snapshot.0, &mut entry).is_err() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "the helper's thread was not found",
+                    ));
+                }
+            }
         }
     }
 }
 
 #[cfg(windows)]
-use job::contain;
+use job::Jobs as Platform;
 
 /// Unix: nothing to hold the helper's descendants with; the readers end by themselves (`Collector`).
 #[cfg(not(windows))]
-fn contain(_: &Child) -> Option<Arc<dyn Contained>> {
-    None
+struct Platform;
+
+#[cfg(not(windows))]
+impl Containment for Platform {
+    fn prepare(&self, _: &mut Command) {}
+
+    fn contain(&self, _: &Child) -> io::Result<Option<Arc<dyn Contained>>> {
+        Ok(None)
+    }
 }
 
 /// A started helper. Dropping it kills the process, so a closed window, a cancel or a panic never
@@ -216,20 +296,26 @@ pub struct Running {
 
 /// Starts `command` as the helper: stdin, stdout and stderr are pipes, nothing else is shared.
 pub fn start(command: Command) -> io::Result<Running> {
-    start_with(command, contain)
+    start_with(command, &Platform)
 }
 
-/// `contain` is given the started process and returns what ends it with everything it started.
-fn start_with(
-    mut command: Command,
-    contain: impl FnOnce(&Child) -> Option<Arc<dyn Contained>>,
-) -> io::Result<Running> {
+/// Fails, with the process killed and reaped, when `containment` cannot hold it: the caller maps
+/// that to "web sign-in unavailable", as for a process that cannot be started.
+fn start_with(mut command: Command, containment: &impl Containment) -> io::Result<Running> {
+    containment.prepare(&mut command);
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    let contained = contain(&child);
+    let contained = match containment.contain(&child) {
+        Ok(contained) => contained,
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
+    };
     let stdin = child.stdin.take();
     let stdout = child.stdout.take().map(Collector::start);
     let stderr = child.stderr.take().map(Collector::start);
@@ -602,32 +688,100 @@ mod tests {
         assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
     }
 
+    /// A `Containment` for the tests: counts the calls, and refuses when told to.
+    struct Fake {
+        prepared: Arc<std::sync::atomic::AtomicUsize>,
+        ends: Arc<std::sync::atomic::AtomicUsize>,
+        refuse: bool,
+        /// The process `contain` was given; 0 until it is asked.
+        pid: Arc<std::sync::atomic::AtomicU32>,
+    }
+
+    impl Fake {
+        fn new(refuse: bool) -> Fake {
+            Fake {
+                prepared: Arc::default(),
+                ends: Arc::default(),
+                refuse,
+                pid: Arc::default(),
+            }
+        }
+    }
+
+    struct Counter(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Contained for Counter {
+        fn terminate(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl Containment for Fake {
+        fn prepare(&self, _: &mut Command) {
+            self.prepared.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn contain(&self, child: &Child) -> io::Result<Option<Arc<dyn Contained>>> {
+            self.pid.store(child.id(), Ordering::SeqCst);
+            if self.refuse {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "refused"));
+            }
+            Ok(Some(Arc::new(Counter(self.ends.clone()))))
+        }
+    }
+
     /// What ends the helper's processes is asked after the helper exited (before its output is read
     /// to the end) and again when the guard drops: the Windows Job Object hangs on this.
     #[test]
     fn the_helpers_processes_are_ended_when_it_exits_and_when_it_is_dropped() {
-        use std::sync::atomic::AtomicUsize;
-
-        struct Counter(Arc<AtomicUsize>);
-        impl Contained for Counter {
-            fn terminate(&self) {
-                self.0.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-        let ends = Arc::new(AtomicUsize::new(0));
-        let counter = Counter(ends.clone());
-        let running = start_with(script("exit 0", ""), |_| {
-            Some(Arc::new(counter) as Arc<dyn Contained>)
-        })
-        .expect("sh starts");
+        let fake = Fake::new(false);
+        let running = start_with(script("exit 0", ""), &fake).expect("sh starts");
+        assert_eq!(
+            fake.prepared.load(Ordering::SeqCst),
+            1,
+            "prepared before the spawn"
+        );
         running.ended().recv_blocking().expect("the watcher ends");
         assert_eq!(
-            ends.load(Ordering::SeqCst),
+            fake.ends.load(Ordering::SeqCst),
             1,
             "asked once the helper exited"
         );
         drop(running);
-        assert_eq!(ends.load(Ordering::SeqCst), 2, "and once more by the guard");
+        assert_eq!(
+            fake.ends.load(Ordering::SeqCst),
+            2,
+            "and once more by the guard"
+        );
+    }
+
+    /// A helper that cannot be put in the job is not left running uncontained: the start fails
+    /// (the window shows "unavailable"), and the process is killed and reaped.
+    #[cfg(unix)]
+    #[test]
+    fn a_helper_that_cannot_be_contained_fails_the_start_and_is_killed() {
+        let fake = Fake::new(true);
+        let mut command = Command::new("sleep");
+        command.arg("30");
+        let error = match start_with(command, &fake) {
+            Err(error) => error,
+            Ok(_) => panic!("the start must fail when the helper cannot be contained"),
+        };
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(matches!(
+            outcome(Err(error.kind())),
+            Outcome::Unavailable(Failure::Other)
+        ));
+        let pid = fake.pid.load(Ordering::SeqCst);
+        assert_ne!(pid, 0, "contain was asked");
+        // `kill -0` succeeds only for a process that exists; a reaped one is gone.
+        let alive = Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .status()
+            .expect("kill runs")
+            .success();
+        assert!(!alive, "the helper {pid} is still running");
+        assert_eq!(fake.ends.load(Ordering::SeqCst), 0, "nothing was held");
     }
 
     /// Dropping the guard (Отмена, the window closed, a panic) ends the process.
