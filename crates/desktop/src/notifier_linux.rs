@@ -204,12 +204,21 @@ fn serve<S: Service>(service: &S, commands: &mpsc::Receiver<Command>, shared: &S
         match command {
             // Asked once: the answer is already given.
             Command::Probe => {}
-            Command::Show(notification) => match service.notify(&notification) {
-                Ok(id) => {
-                    lock(&shared.ids).0.insert(id, notification.chat);
+            Command::Show(notification) => {
+                // The table stays locked from before the call to after the id is stored: the
+                // signal thread, which takes the same lock for every signal, cannot look an id up
+                // before it is known, whichever of the reply and the first signal for it the bus
+                // delivers first. Nothing else takes the lock for long, and the UI thread never.
+                let mut ids = lock(&shared.ids);
+                match service.notify(&notification) {
+                    Ok(id) => {
+                        ids.0.insert(id, notification.chat);
+                    }
+                    Err(failure) => {
+                        tracing::warn!(reason = %failure, "cannot show a notification");
+                    }
                 }
-                Err(failure) => tracing::warn!(reason = %failure, "cannot show a notification"),
-            },
+            }
             Command::Withdraw(chat) => {
                 let ids = lock(&shared.ids).take_chat(&chat);
                 close_all(service, ids);
@@ -463,6 +472,8 @@ mod tests {
         next: Mutex<u32>,
         refuse_server: bool,
         refuse_notify: bool,
+        /// Signals that the bus delivers while a `Notify` is still waiting for its reply.
+        during_notify: Mutex<Option<(mpsc::Sender<Signal>, Vec<Signal>)>>,
     }
 
     impl Fake {
@@ -473,6 +484,7 @@ mod tests {
                 next: Mutex::new(1),
                 refuse_server: false,
                 refuse_notify: false,
+                during_notify: Mutex::default(),
             };
             (fake, calls)
         }
@@ -494,6 +506,13 @@ mod tests {
 
         fn notify(&self, notification: &Notification) -> Result<u32, Failure> {
             lock(&self.calls).push(Call::Notify(notification.id.clone()));
+            if let Some((signals, early)) = lock(&self.during_notify).take() {
+                for signal in early {
+                    signals.send(signal).expect("the reader is alive");
+                }
+                // The reader has time to look the id up before the reply is made.
+                thread::sleep(Duration::from_millis(100));
+            }
             if self.refuse_notify {
                 return Err(Failure("refused".to_owned()));
             }
@@ -668,6 +687,45 @@ mod tests {
         run(&fake, &shared, vec![Command::WithdrawAll]);
         assert_eq!(closed(&calls), [1, 2, 3]);
         assert_eq!(lock(&shared.ids).chat(2), None);
+    }
+
+    /// `early` reaches the signal thread while the first `Notify` is waiting for its reply (so
+    /// before the table knows its id, 1). Returns the table and the clicks once both threads are done.
+    fn show_with_early_signals(early: Vec<Signal>) -> (Arc<Shared>, Vec<ChatId>) {
+        let (fake, _calls) = Fake::new();
+        let (signal_tx, signal_rx) = mpsc::channel();
+        *lock(&fake.during_notify) = Some((signal_tx, early));
+        let shared = Arc::new(shared());
+        let (click_tx, clicks) = async_channel::unbounded();
+        let reader = {
+            let shared = shared.clone();
+            thread::spawn(move || dispatch(signal_rx.into_iter(), &shared, &click_tx))
+        };
+        run(&fake, &shared, vec![Command::Show(notification("a", 1))]);
+        reader.join().expect("the reader ends with its signals");
+        let mut clicked = Vec::new();
+        while let Ok(chat) = clicks.try_recv() {
+            clicked.push(chat);
+        }
+        (shared, clicked)
+    }
+
+    #[test]
+    fn a_click_that_beats_the_reply_to_notify_is_not_lost() {
+        let (shared, clicked) = show_with_early_signals(vec![action(1, "default")]);
+        assert_eq!(clicked, [chat("a")]);
+        assert_eq!(lock(&shared.ids).chat(1), Some(chat("a")));
+    }
+
+    #[test]
+    fn a_close_that_beats_the_reply_to_notify_leaves_no_id() {
+        let (shared, clicked) = show_with_early_signals(vec![Signal::Closed { id: 1 }]);
+        assert!(clicked.is_empty());
+        assert_eq!(
+            lock(&shared.ids).chat(1),
+            None,
+            "the notification is gone: its id must not stay"
+        );
     }
 
     fn signals_into(shared: &Shared, signals: Vec<Signal>) -> Vec<ChatId> {
