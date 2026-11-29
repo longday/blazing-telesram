@@ -764,8 +764,12 @@ mod tests {
             ],
         );
         assert_eq!(closed(&calls), [1, 3]);
-        assert_eq!(lock(&shared.ids).chat(2), Some(chat("b")), "b is untouched");
-        assert_eq!(lock(&shared.ids).chat(1), None);
+        assert_eq!(
+            lock(&shared.ids).chat(&slot(2)),
+            Some(chat("b")),
+            "b is untouched"
+        );
+        assert_eq!(lock(&shared.ids).chat(&slot(1)), None);
 
         run(&fake, &shared, vec![Command::Withdraw(chat("a"))]);
         assert_eq!(
@@ -865,6 +869,65 @@ mod tests {
             Some(chat("a")),
             "an action does not close"
         );
+    }
+
+    fn closes(calls: &Arc<Mutex<Vec<Call>>>) -> Vec<Call> {
+        lock(calls)
+            .iter()
+            .filter(|call| matches!(call, Call::Close(_)))
+            .cloned()
+            .collect()
+    }
+
+    #[test]
+    fn after_a_daemon_restart_another_owners_ids_are_not_ours() {
+        let (fake, calls) = Fake::new();
+        let shared = shared();
+        run(&fake, &shared, vec![Command::Show(notification("a", 1))]);
+        // The daemon restarts and counts from 1 again: its notification 1 is another app's.
+        fake.restart(":1.2");
+        let clicked = signals_into(
+            &shared,
+            vec![
+                action_from(":1.2", 1, "default"),
+                Signal::Closed {
+                    slot: slot_of(":1.2", 1),
+                },
+            ],
+        );
+        assert!(clicked.is_empty(), "a click on another app's notification");
+        assert_eq!(
+            lock(&shared.ids).chat(&slot(1)),
+            Some(chat("a")),
+            "its closing is not ours"
+        );
+
+        // Withdrawing asks the old unique name, which the bus no longer has: never the new daemon.
+        run(&fake, &shared, vec![Command::Withdraw(chat("a"))]);
+        assert_eq!(closes(&calls), [Call::Close(slot(1))]);
+    }
+
+    #[test]
+    fn the_first_answer_of_a_new_owner_drops_the_slots_of_the_old_one() {
+        let (fake, calls) = Fake::new();
+        let shared = shared();
+        run(&fake, &shared, vec![Command::Show(notification("a", 1))]);
+        fake.restart(":1.2");
+        run(&fake, &shared, vec![Command::Show(notification("b", 2))]);
+
+        assert_eq!(lock(&shared.ids).chat(&slot(1)), None);
+        assert_eq!(lock(&shared.ids).chat(&slot_of(":1.2", 1)), Some(chat("b")));
+        let clicked = signals_into(
+            &shared,
+            vec![
+                action_from(OWNER, 1, "default"),
+                action_from(":1.2", 1, "default"),
+            ],
+        );
+        assert_eq!(clicked, [chat("b")]);
+
+        run(&fake, &shared, vec![Command::WithdrawAll]);
+        assert_eq!(closes(&calls), [Call::Close(slot_of(":1.2", 1))]);
     }
 
     /// The worker and the signal thread together, over the fake: the permission goes
