@@ -461,6 +461,37 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(3));
     }
 
+    /// A process that keeps the pipe open past `DRAIN` (WebKit's, a grandchild) must not keep the
+    /// reader thread in `read()`: it ends, drops its descriptor, and a retry leaks nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_reader_ends_after_the_drain_while_a_process_still_holds_the_pipe() {
+        let mut holder = Command::new("sleep")
+            .arg("30")
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("sleep starts");
+        let collector = Collector::start(holder.stdout.take().expect("piped"));
+        let text = collector.text.clone();
+        let started = Instant::now();
+        assert_eq!(collector.finish(), "");
+        let elapsed = started.elapsed();
+        let holder_alive = holder.try_wait().expect("status").is_none();
+        let _ = holder.kill();
+        let _ = holder.wait();
+        assert!(
+            holder_alive,
+            "the pipe was still held when the reader ended"
+        );
+        assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+        // The thread owned the other `Arc` of the text and the pipe: both are gone with it.
+        assert_eq!(
+            Arc::strong_count(&text),
+            1,
+            "the reader thread is still running"
+        );
+    }
+
     /// Dropping the guard (Отмена, the window closed, a panic) ends the process.
     #[cfg(unix)]
     #[test]

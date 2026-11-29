@@ -200,8 +200,20 @@ impl Render for SignInWait {
                 )
             })
             .child(
-                button("sign-in-wait-action", action)
-                    .on_click(cx.listener(|this, _, _, cx| this.quit(cx))),
+                div()
+                    .flex()
+                    .gap_3()
+                    .when(self.state == State::Rejected, |row| {
+                        row.child(
+                            button("sign-in-wait-retry", "Повторить").on_click(
+                                cx.listener(|this, _, window, cx| this.retry(window, cx)),
+                            ),
+                        )
+                    })
+                    .child(
+                        button("sign-in-wait-action", action)
+                            .on_click(cx.listener(|this, _, _, cx| this.quit(cx))),
+                    ),
             )
     }
 }
@@ -215,7 +227,9 @@ mod tests {
     use gpui::{TestAppContext, WindowHandle};
     use std::io;
     use std::process::Command;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
+    use yandex_proto::bootstrap::BootstrapError;
     use yandex_proto::runtime::RuntimeDir;
 
     fn runtime() -> (tempfile::TempDir, RuntimeDir) {
@@ -310,6 +324,60 @@ mod tests {
         // A process a signal killed has no exit code; the watcher thread reports it.
         let finished = ended.recv_blocking().expect("the watcher ends");
         assert!(format!("{finished:?}").contains("code: None"));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    /// A verification that fails (refused, no answer) leaves the window on its failure text:
+    /// no helper starts until Повторить, and Повторить starts exactly one.
+    #[gpui::test]
+    fn a_rejected_verification_starts_no_helper_until_retry(cx: &mut TestAppContext) {
+        static LAUNCHES: AtomicUsize = AtomicUsize::new(0);
+        let (dir, window) = open(cx, || {
+            LAUNCHES.fetch_add(1, Ordering::SeqCst);
+            sh("sleep 30")
+        });
+        assert_eq!(LAUNCHES.load(Ordering::SeqCst), 1);
+        let refused = Some((vec![], Err(BootstrapError::Network("refused".into()))));
+        window
+            .update(cx, |view, window, cx| {
+                view.helper = None;
+                view.verified(refused, window, cx);
+            })
+            .unwrap();
+        assert_eq!(state(cx, &window), State::Rejected);
+        // Nothing answered: the same stop.
+        window
+            .update(cx, |view, window, cx| view.verified(None, window, cx))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        cx.run_until_parked();
+        assert_eq!(state(cx, &window), State::Rejected);
+        assert_eq!(
+            LAUNCHES.load(Ordering::SeqCst),
+            1,
+            "no helper before Повторить"
+        );
+        assert!(
+            window
+                .read_with(cx, |view, _| view.helper.is_none())
+                .unwrap()
+        );
+
+        window
+            .update(cx, |view, window, cx| view.retry(window, cx))
+            .unwrap();
+        assert_eq!(LAUNCHES.load(Ordering::SeqCst), 2);
+        assert_eq!(state(cx, &window), State::Waiting);
+        assert!(
+            window
+                .read_with(cx, |view, _| view.helper.is_some())
+                .unwrap()
+        );
+        // Повторить is only offered by the verification failure.
+        window
+            .update(cx, |view, window, cx| view.retry(window, cx))
+            .unwrap();
+        assert_eq!(LAUNCHES.load(Ordering::SeqCst), 2);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 }
