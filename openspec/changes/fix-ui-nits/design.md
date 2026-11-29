@@ -63,7 +63,7 @@ Three units, each with the first consumer of everything it adds (rule 3): **P** 
 
 - A cut in the bar can lose the last characters of the last word to make room for `…` (D1, the algorithm of `clamp_rows`). Accepted; the spec promises a prefix and an ellipsis inside the line, not a word boundary.
 - The `ClampedText` layout hazard (D1) is covered by the red/green test at both window sizes.
-- Unit N may change the name of every private chat whose registry name differs from the server's (D2 risk). Measured in 4.2(b) on the integration branch, before anything reaches `main`; a large share takes N out of the integration branch.
+- Unit N may change the name of every private chat whose registry name differs from the server's (D2 risk). Measured in 4.2(b) on the integration branch, before anything reaches `main`; a large share rejects N: its merge is reverted in the integration branch and its deltas (`chat-list`, `chat-creation`), tasks and D2 are split into a new change `fix-private-chat-names`, so no requirement is archived without its implementation; 4.1 is rerun on the reduced tree (tasks 4.3).
 - A frame in which the list's cap is stale during a live window resize (D3): converges in one extra frame through the deferred notify; pinned by test 3.2(i), and 3.2(j) pins that an idle open list schedules no redraw.
 
 ## Open questions
