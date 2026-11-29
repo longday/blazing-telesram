@@ -64,7 +64,7 @@ BT_WRITE_ONLY_CHAT limits every write command to the chat it names: a write to a
 send-reply sends a text reply to the message <micros> of <chat> and is a write guarded by BT_WRITE_ONLY_CHAT: it is refused with exit code 2 unless the variable is set and equals <chat> (the chat is required and never defaulted). Without --quote the reply carries no quote (a whole-message reply: the reply refs only, no ForwardedMessageStyles key); the same holds for the --reply of send-self and edit-self. --quote is sent verbatim, uncut, may exceed 200 characters and need not be a substring of the original, so only the private chat of the live check is meant for it
 download takes the file, voice message or the N-th (from 1) image of the message with that timestamp, saves it
 into <dir> (default: the current directory) and refuses to overwrite an existing file
-download --url is the playback research request: it asks for one URL variant (original: file_shortterm/{id}?attach=true, plain: file_shortterm/{id}), needs --to <dir> that already exists with mode 0700 (the sample directory: the bytes are message content, nothing else is saved under a name that shows them) and prints only status, landed host, content-type, content-length, accept-ranges, whether content-disposition is present, bytes received and sha256; a non-2xx answer reads no body, prints the same lines and exits 1
+download --url is the playback research request: it asks for one URL variant (original: file_shortterm/{id}?attach=true, plain: file_shortterm/{id}), needs --to <dir> that already exists and is owner only (the sample directory: the bytes are message content, nothing else is saved under a name that shows them) and prints only status, landed host, content-type, content-length, accept-ranges, whether content-disposition is present, bytes received and sha256; a non-2xx answer reads no body, prints the same lines and exits 1
 log filter: BT_LOG (default info), e.g. BT_LOG=yandex_proto=debug or BT_LOG=yandex_proto::xiva=trace
 search is read-only: per entity it prints total/limit/page/pages and the raw items, one JSON per line (the query is not echoed or logged above trace; items carry names and message text)
 react-self puts the reaction <code> (a positive integer, the web client's reaction type) on the self-chat message with that timestamp, or takes the account's reaction away with `remove`; it sends one write push and prints the same status line as the other *-self commands. history lists a row's reactions after its text: code x count, the version, the recent reactors (user:code)
@@ -1737,15 +1737,15 @@ async fn download(chat: &str, timestamp: i64, flags: DownloadFlags<'_>) -> Resul
 /// The sample directory of the research: it holds message content, so it must exist already
 /// and be reachable by its owner only.
 fn check_sample_dir(dir: &Path) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
-
     let meta =
         fs::metadata(dir).map_err(|e| format!("--to: cannot read the directory: {}", e.kind()))?;
     if !meta.is_dir() {
         return Err("--to: not a directory".to_owned());
     }
-    if meta.permissions().mode() & 0o077 != 0 {
-        return Err("--to: the sample directory must have mode 0700".to_owned());
+    let owner_only = bt_platform::is_owner_only(dir)
+        .map_err(|e| format!("--to: cannot read the directory's access: {}", e.kind()))?;
+    if !owner_only {
+        return Err("--to: the sample directory must be owner only".to_owned());
     }
     Ok(())
 }
@@ -1854,7 +1854,7 @@ async fn sample_download(
     let dir = Path::new(flags.to.ok_or_else(|| {
         (
             2,
-            "--url needs --to <sample directory> (existing, mode 0700)".to_owned(),
+            "--url needs --to <sample directory> (existing, owner only)".to_owned(),
         )
     })?);
     check_sample_dir(dir).map_err(|e| (2, e))?;
@@ -3142,6 +3142,26 @@ mod download_tests {
 
     #[test]
     fn only_a_private_existing_directory_is_a_sample_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        // A fresh temporary directory is `0700` on Unix and has inherited access on Windows.
+        if cfg!(windows) {
+            assert!(
+                check_sample_dir(dir.path())
+                    .unwrap_err()
+                    .contains("owner only")
+            );
+        }
+        bt_platform::ensure_private_dir(dir.path()).unwrap();
+        assert_eq!(check_sample_dir(dir.path()), Ok(()));
+        assert!(check_sample_dir(&dir.path().join("missing")).is_err());
+        let plain = dir.path().join("file");
+        std::fs::write(&plain, b"x").unwrap();
+        assert!(check_sample_dir(&plain).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_sample_directory_open_to_group_or_others_is_refused() {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
@@ -3151,14 +3171,12 @@ mod download_tests {
         for mode in [0o750, 0o705, 0o755, 0o777] {
             set(mode).unwrap();
             assert!(
-                check_sample_dir(dir.path()).unwrap_err().contains("0700"),
+                check_sample_dir(dir.path())
+                    .unwrap_err()
+                    .contains("owner only"),
                 "{mode:o}"
             );
         }
-        assert!(check_sample_dir(&dir.path().join("missing")).is_err());
-        let plain = dir.path().join("file");
-        std::fs::write(&plain, b"x").unwrap();
-        assert!(check_sample_dir(&plain).is_err());
     }
 
     #[test]

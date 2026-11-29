@@ -3,10 +3,11 @@
 mod composer;
 mod selecting;
 
-use crate::alerts::{Alerts, AlertsEvent};
+use crate::alerts::{Alerts, AlertsEvent, native_window};
 use crate::format::{Clock, chat_time, log_time, one_line};
 use crate::info_panel;
 use crate::input::{InputEvent, TextInput};
+use crate::keys::{CURRENT, Family};
 use crate::logging::{LogBuffer, LogLine};
 use crate::new_chat::{self, Candidate, Mode, NewChat};
 use crate::player::Player;
@@ -160,7 +161,8 @@ impl Desktop {
         let search = cx.new(|cx| TextInput::single_line("Поиск", cx));
         let compose = Compose::new(cx);
         let player = cx.new(|cx| Player::new(store.clone(), cx));
-        let alerts = cx.new(|cx| Alerts::new(store.clone(), cx));
+        let native = native_window(window);
+        let alerts = cx.new(|cx| Alerts::new(store.clone(), native, cx));
         let subscriptions = vec![
             cx.observe(&search, |this, _, cx| {
                 this.search_changed(cx);
@@ -173,6 +175,9 @@ impl Desktop {
                 |this, _, event: &InputEvent, _, cx| this.composer_event(*event, cx),
             ),
             cx.observe(&player, |_, _, cx| cx.notify()),
+            // The decorations and the window controls arrive from the compositor after the first
+            // frame (`window_chrome`): draw again when they do.
+            cx.observe_window_appearance(window, |_, _, cx| cx.notify()),
             cx.observe_in(&store, window, |this, _, window, cx| {
                 let before = this.open.as_ref().map(|o| o.chat.clone());
                 this.sync_open(window, cx);
@@ -2085,7 +2090,7 @@ impl Render for Desktop {
         let viewer = self.viewer_view(window, cx);
         let delete = self.delete_dialog(cx);
 
-        div()
+        let root = div()
             .key_context("BlazingTelesram")
             .track_focus(&self.focus)
             .relative()
@@ -2162,7 +2167,9 @@ impl Render for Desktop {
                     "Данные сессии удалены.",
                     vec![],
                 ))
-            })
+            });
+        // A window the compositor does not decorate gets a title bar and resize bands (D6).
+        crate::window_chrome::frame(window, crate::WINDOW_TITLE, root)
     }
 }
 
@@ -2228,7 +2235,13 @@ impl Desktop {
                             .p(px(8.))
                             .rounded(px(8.))
                             .bg(rgb(BG))
-                            .font_family("Menlo")
+                            .font_family(log_font_family(cx))
+                            .map(|mut view| {
+                                view.text_style()
+                                    .get_or_insert_with(Default::default)
+                                    .font_fallbacks = log_font_fallbacks();
+                                view
+                            })
                             .text_size(px(12.))
                             .child(
                                 uniform_list(
@@ -2308,4 +2321,114 @@ fn overlay(
                 .child(div().text_color(rgb(MUTED)).child(text.into()))
                 .child(div().flex().justify_end().gap(px(8.)).children(actions)),
         )
+}
+
+/// The monospace family of the log view and the families to use when it is missing, per platform
+/// family (design D6): the system's own coding font first.
+fn log_font_for(family: Family) -> (&'static str, &'static [&'static str]) {
+    match family {
+        Family::Mac => ("Menlo", &[]),
+        Family::Windows => ("Consolas", &["Courier New"]),
+        Family::Linux => (
+            "DejaVu Sans Mono",
+            &["Liberation Mono", "Noto Sans Mono", "Ubuntu Mono"],
+        ),
+    }
+}
+
+/// The first of `first` and `rest` that is among the `installed` family names, else `first`.
+fn first_installed(
+    first: &'static str,
+    rest: &[&'static str],
+    installed: &[String],
+) -> &'static str {
+    std::iter::once(first)
+        .chain(rest.iter().copied())
+        .find(|name| installed.iter().any(|f| f == name))
+        .unwrap_or(first)
+}
+
+/// The family the log view asks for. gpui 0.2.2 honours `FontFallbacks` on macOS and Windows but
+/// not on Linux (its text system there only looks the one family up), so on Linux the first
+/// installed family of the list is chosen here, once: the installed fonts do not change while the
+/// app runs. None of them installed leaves the first, and gpui's own stack decides.
+fn log_font_family(cx: &App) -> SharedString {
+    let (first, rest) = log_font_for(CURRENT);
+    if CURRENT != Family::Linux {
+        return first.into();
+    }
+    static PICKED: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    let picked =
+        PICKED.get_or_init(|| first_installed(first, rest, &cx.text_system().all_font_names()));
+    (*picked).into()
+}
+
+/// The fallbacks handed to gpui: only where it honours them (Windows).
+fn log_font_fallbacks() -> Option<FontFallbacks> {
+    let (_, rest) = log_font_for(CURRENT);
+    (CURRENT == Family::Windows)
+        .then(|| FontFallbacks::from_fonts(rest.iter().map(|f| f.to_string()).collect()))
+}
+
+#[cfg(test)]
+mod log_font_tests {
+    use super::{first_installed, log_font_fallbacks, log_font_for};
+    use crate::keys::{CURRENT, Family};
+
+    #[test]
+    fn each_family_has_its_coding_font_and_macos_keeps_menlo_alone() {
+        assert_eq!(log_font_for(Family::Mac), ("Menlo", &[][..]));
+        assert_eq!(
+            log_font_for(Family::Windows),
+            ("Consolas", &["Courier New"][..])
+        );
+        assert_eq!(
+            log_font_for(Family::Linux),
+            (
+                "DejaVu Sans Mono",
+                &["Liberation Mono", "Noto Sans Mono", "Ubuntu Mono"][..]
+            )
+        );
+    }
+
+    #[test]
+    fn the_log_view_uses_the_current_platforms_family() {
+        let expected = if cfg!(target_os = "macos") {
+            "Menlo"
+        } else if cfg!(windows) {
+            "Consolas"
+        } else {
+            "DejaVu Sans Mono"
+        };
+        assert_eq!(log_font_for(CURRENT).0, expected);
+        // Only Windows hands fallbacks to gpui; Linux picks an installed family itself.
+        assert_eq!(log_font_fallbacks().is_some(), cfg!(windows));
+    }
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn the_first_installed_family_of_the_list_wins() {
+        let (first, rest) = log_font_for(Family::Linux);
+        let all = names(&[
+            "Noto Sans",
+            "Ubuntu Mono",
+            "Liberation Mono",
+            "DejaVu Sans Mono",
+        ]);
+        assert_eq!(first_installed(first, rest, &all), "DejaVu Sans Mono");
+        let no_dejavu = names(&["Noto Sans", "Ubuntu Mono", "Liberation Mono"]);
+        assert_eq!(first_installed(first, rest, &no_dejavu), "Liberation Mono");
+        let only_ubuntu = names(&["Noto Sans", "Ubuntu Mono"]);
+        assert_eq!(first_installed(first, rest, &only_ubuntu), "Ubuntu Mono");
+    }
+
+    #[test]
+    fn with_none_installed_the_first_is_kept_for_gpuis_own_stack() {
+        let (first, rest) = log_font_for(Family::Linux);
+        assert_eq!(first_installed(first, rest, &names(&["Noto Sans"])), first);
+        assert_eq!(first_installed(first, rest, &[]), first);
+    }
 }

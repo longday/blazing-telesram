@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/chat-core", "crates/desktop", "crates/yandex-proto"]
+members = ["crates/chat-core", "crates/desktop", "crates/platform", "crates/yandex-proto"]
 resolver = "2"
 
 [workspace.package]

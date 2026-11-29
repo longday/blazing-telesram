@@ -9,9 +9,8 @@ use crate::model::{
 };
 use crate::paths::cache_path;
 use rusqlite::{Connection, OptionalExtension, params};
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::fs;
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, thiserror::Error)]
@@ -98,19 +97,14 @@ fn encode<T: serde::Serialize>(value: &T) -> String {
 }
 
 impl Cache {
-    /// Opens (creating, mode 0600) `<runtime_dir>/cache/<account>.sqlite` and migrates it.
+    /// Opens (creating, owner-only) `<runtime_dir>/cache/<account>.sqlite` and migrates it.
     pub fn open(runtime_dir: &Path, account: &UserId) -> Result<Self, CacheError> {
         let path = cache_path(runtime_dir, account);
         if let Some(dir) = path.parent() {
-            DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+            bt_platform::create_private_dir_all(dir)?;
         }
-        OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(&path)?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        bt_platform::open_private_file(&path, bt_platform::OpenMode::Create)?;
+        bt_platform::ensure_private_file(&path)?;
         Self::init(Connection::open(&path)?, true)
     }
 
@@ -564,10 +558,7 @@ mod tests {
                 .unwrap();
         }
         let path = cache_path(dir.path(), &account);
-        assert_eq!(
-            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+        assert!(bt_platform::is_owner_only(&path).unwrap());
 
         let cache = Cache::open(dir.path(), &account).unwrap();
         let order: Vec<_> = cache.chats().unwrap().into_iter().map(|c| c.id.0).collect();
@@ -1164,10 +1155,7 @@ mod tests {
         assert_eq!(first, named(".broken-1700"));
         assert!(!path.exists() && !named("-wal").exists());
         assert_eq!(fs::read(named(".broken-1700-wal")).unwrap(), b"wal");
-        assert_eq!(
-            fs::metadata(&first).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+        assert!(bt_platform::is_owner_only(&first).unwrap());
 
         // A repeat in the same second keeps both.
         fs::write(&path, b"second").unwrap();
