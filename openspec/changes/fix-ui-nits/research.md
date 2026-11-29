@@ -71,4 +71,49 @@ Integration branch `integ/fix-ui-nits` at `8c81623` (units P `8762361`, N `f6f44
 
 ## Live check
 
-(task 4.2 appends its results here)
+Task 4.2, 2026-11-29 (agent `NitsLive`), VM `bt-vm`, the live slot, **reads only, no account write**. Builds (release, `--locked --offline`, own directory `~/bt/src-NitsLive`, removed afterwards): **after** = `integ/fix-ui-nits` `04b79a9` (worktree clean); **before** = `main` `4cf97b2` (its `crates/` are the integration branch's base: `main` moved only in `DEPENDENCIES.md`). Both apps ran with `BT_WRITE_ONLY_CHAT=00000000-0000-0000-0000-000000000000` (matches no chat) and `BT_LOG=debug`. No name, text or id is written here; counts and shapes only. Screenshots were viewed and deleted at once; **none is kept, so no path is reported**. Every claim is **[observed]** (live, this run) or **[INFERENCE]**.
+
+**Write guard (all three checks together) [observed].** The log of the UI session (329 lines): 3 `read marker failed` and 3 `write blocked by BT_WRITE_ONLY_CHAT` (three read-marker attempts, each refused by the guard, as expected; a refused read marker is not a send); the socket requests were `history` 25, `list_reactions` 3 (the three popover openings, a read), `whoami` 1; no other request method, so no message, reaction, pin, edit, create or delete was sent. The two earlier runs and the cache runs opened no chat.
+
+### (a) Pin bar [observed]
+
+- A group chat whose pinned preview is 82 characters (a link; the author prefix «Вы: » comes first): at the **minimum window (850 × 560)** the bar's second line ends with `…` (zoomed crop checked); in the **same open chat, window enlarged to 1400 wide**, the whole text is shown, no `…` (the cut is re-made at the width after a live resize).
+- A private chat whose pinned text is a short link (about 40 characters): shown whole at the minimum width and at the large one, no `…`.
+- The bar's height is the same in all four cases: the label and the text line stand at the same y and the timeline starts at the same y (compared on the screenshots, 54 px band under the header) [observed by eye on the screenshots, not measured in code].
+- Not observed: a pinned text that does not fit even the largest window (none found; the unit tests carry that). 9 of the 117 chats have a pin; 2 were opened (the others have no cached preview; not needed).
+
+### (b) «Новый чат» and the D2 mass-rename risk gate [observed unless marked]
+
+Method: the chat list is cached in `.runtime/cache/<account>.sqlite` (`chats`, one JSON per chat) and **replaced by every chat-list load**. To be sure a name came from the run and not from an old cache, the titles of all 44 private chats were overwritten with a dummy value before each run (a local file, not the account), the build was run, and the cache read back: **0 dummy titles left in both runs**, so both builds wrote fresh titles. The two caches were then compared by chat id.
+
+| Measure | Value |
+|---------|-------|
+| Chats in the list (both builds), ids only in one | 117, 0 |
+| Private chats | 44 |
+| **Private chats renamed, before (main) → after (integ)** | **0 of 44 (0 %)** |
+| Non-private chats renamed | 0 of 73 |
+| Fields other than title / last message / unread that differ in a private chat | 0 |
+| The self chat («Избранное»; the id's two halves are equal) | 1, **name unchanged** |
+| Bots (private chats whose partner's user record carries `is_robot`) | 2, **names unchanged** (both named, both resolved by the lookup) |
+| Other classes (record keys, shapes only) | 4 deleted accounts (`account_deleted` and `employee_info.deleted`), 1 employment removed, the rest ordinary; every one unchanged |
+
+**D2 verdict: the risk does not materialise. 0 of 44 private chats (0 %) changed name, the self chat and both bots included, so N passes the gate and does not have to be split (4.3 step 1 does not apply).**
+
+How many were decided by the registry: the app's lookup ran as 9 `get_users_data` calls (the same in both builds, one `404` with an empty body in third place; checked from the debug log of every run) and its replies (read at `trace` level into a VM file, only booleans taken out) contained **41 of the 44 partners**; 3 partners are in no reply (the `404` chunk, which `absorb_users` drops whole): one of them is a named chat, two are the «Без названия» rows below. So the rule had a registry name to choose for 41 chats and for every one of them the registry name equals the name the server put on the chat entry; the 3 fall back to the entry as before [observed for the 41/3 split and the equality; the cause of the `404` is **not examined**, a pre-existing behaviour of the lookup].
+
+**The dialog [observed], after build, window of 1180 wide:** 2 people named «Unknown» (they are the first rows) and 2 named «Без названия» (adjacent rows, sorted by name); nothing else is unnamed. **The expectation "0 «Unknown» if the lookup names them" is not met.** Why (from the lookup's own reply, booleans): the four unnamed-looking people are the **4 deleted accounts**, and for all four the registry's `display_name` is the literal string `Unknown` (non-blank; the employee record's name is not); the two «Unknown» rows are therefore named «Unknown» by **both** sources, and the two «Без названия» rows are deleted accounts whose lookup chunk answered `404`, so they have only the entry (which has no name). `bt-probe user-keys` on those four: `account_deleted` and `employee_info.deleted` present, `is_robot` absent; one more partner (not unnamed) has `employee_info.deleted` only.
+
+**O2 answered: no. The lookup does not name the two «Unknown» people better than the server; it says «Unknown» too, so N changes nothing visible for them on this account (and nothing for any other of the 44 chats).** Main-session decision needed (proposal, Follow-ups): leave them, or a label (a new change). N is harmless (0 renames) and its tests pin the rule; whether to keep a rule that changes no name on the one real account is the main session's call, the gate for it is passed.
+
+### (c) Reactors popover [observed]
+
+- **Bottom message (1400 × 794 window).** A private chat's last message (one reaction) right above the composer: «Кто отреагировал» opened from the click point, which is near the bottom. The list (one row) ended about 10 px above the composer's top edge (the timeline's bottom minus the 8 px margin, as designed), did not touch the composer or the header, and was shifted up from the click point to do that.
+- **Long list.** A group message with 12 reactors: at the large window the list was about 420 px high (the cap), its top below the header, its bottom about 8 px above the composer; the 8th row was cut at the bottom edge and a wheel scroll inside the list moved it to the last row (12 rows): it scrolls. At the **minimum window (850 × 560)** the same message: the list was again about 420 px, top below the header (118 px band), bottom about 8 px above the composer, x inside the window and inside the timeline; the 8th row cut, so it scrolls.
+- A click on the composer closed the list (large window). Not run live: a click on the sidebar (the unit test covers it).
+- Not observed: the minimum window **with a pin bar and a long list** (no message with a long reactor list in a chat that has a pin; the pinned group's message has 2 reactors); the unit test (b) covers it.
+- **O3 (the context menu): observed to cover the composer.** The same bottom message at the large window: the message menu (emoji row plus four entries, about 182 px) started at the click point shifted up only as far as the window edge needs and ended at about y 815, over the composer's top part (composer top about 770). At the minimum window with the message mid-timeline the menu lay clear above the composer. So the menu has the same defect as the list had, when opened on a bottom message; it stays out of this change (non-goal) and is the follow-up of O3.
+- O5 (horizontal): in both windows the list lay inside the timeline (it moved left of the click point when the window edge required it); the list over the sidebar or the info panel was not seen.
+
+### Left in the VM
+
+`~/bt/src-NitsLive`, the two binaries, the cache copies and the scratch files were removed; no screenshot is left on the VM or the host. The VM's `.runtime` cache now holds the after build's chat list (equal to the before one) and the logs of the four runs of this task stay in `.runtime/logs` (the registry reply bodies of the `trace` run were deleted with its log).
