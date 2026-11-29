@@ -143,3 +143,8 @@ tart exec bt-vm-linux sh -c "$VML cargo clippy --workspace --all-targets --locke
 ```
 
 Remove `~/bt/src-$N` when the task is done (the `target` of the workspace is several GB; the disk is 40 GB). The Linux VM has no signed-in session and no `.runtime`: nothing that needs the live account runs here without the main session's go-ahead (one live slot at a time).
+
+Two things found on 2026-11-29 that cost hours if forgotten:
+
+- **`cargo` cannot reach crates.io from this VM until the MTU is lowered.** `curl`, `apt` and `git` work, but `cargo fetch` (its own TLS stack) sat on "transfer too slow ... 0 bytes" forever: `strace` showed the TCP connection made over IPv4 and the server never answering the TLS hello (the IPv6 attempts fail at once with `ENETUNREACH`, a red herring: preferring IPv4 in `/etc/gai.conf` changed nothing). Fix, per boot (it is not persistent): `tart exec bt-vm-linux sudo ip link set dev enp0s1 mtu 1280`; after it `cargo fetch --locked` finishes in seconds. Probable cause: a larger TLS hello is dropped on the host's VPN path **[INFERENCE: only the MTU change was tested]**.
+- **The disk fsyncs for real, so tests that write durably a lot are slow:** a `dd oflag=dsync` write takes 8 ms. Two `bt-chat-core` tests (`..._after_the_live_log_overflowed`, 300 durable writes against a 5 s deadline) time out on the disk and pass with `TMPDIR=/dev/shm/<dir>` (tmpfs); run `cargo test` that way when they matter.
