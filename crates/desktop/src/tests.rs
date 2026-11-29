@@ -14410,19 +14410,26 @@ fn a_quoted_selection_is_trimmed_and_keeps_its_inner_line_breaks(cx: &mut TestAp
 fn a_quote_bar_with_an_empty_composer_sends_nothing_and_escape_cancels_it(cx: &mut TestAppContext) {
     let (h, cx) = harness(cx);
     open_with(&h, cx, vec![plain(1, "hello brave world")]);
-    let bare = bounds(cx, "composer").map(|b| b.size.height);
+    let bare = bounds(cx, "composer").expect("the composer").size.height;
     drag_in(cx, msg!(1, "text"), 2., 9.);
     choose_quote(cx, msg!(1));
     cx.simulate_keystrokes("enter");
     assert_eq!(writes(&h), [], "a send needs own text");
     assert_eq!(composer_reply(&h, cx), Some(fragment_target(1, "llo bra")));
     assert!(shown(cx, "reply-bar-quote"));
+    assert!(
+        bounds(cx, "composer").expect("the composer").size.height > bare,
+        "the quote bar makes the composer taller"
+    );
 
     cx.simulate_keystrokes("escape");
     assert_eq!(composer_reply(&h, cx), None);
     // Debug bounds of an element that is no longer drawn stay in a frame that was painted with it, so
     // the bar's absence shows in the composer, drawn in every frame, being as tall as before.
-    assert_eq!(bounds(cx, "composer").map(|b| b.size.height), bare);
+    assert_eq!(
+        bounds(cx, "composer").expect("the composer").size.height,
+        bare
+    );
     assert_eq!(writes(&h), [], "cancelling sends nothing");
 }
 
