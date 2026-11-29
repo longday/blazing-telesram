@@ -49,20 +49,27 @@ if [[ -z $ldconfig_cmd && -x /sbin/ldconfig ]]; then
 fi
 
 vulkan_driver_present() {
-  local files="${VK_DRIVER_FILES:-${VK_ICD_FILENAMES:-}}" file dir
-  if [[ -n $files ]]; then
-    # The loader takes the named files instead of the directories; every one must exist.
-    local IFS=:
-    for file in $files; do
-      [[ -z $file || -e $file ]] || return 1
+  local files file dir
+  local -a named
+  # The loader takes the files named by VK_DRIVER_FILES (else VK_ICD_FILENAMES) instead of the
+  # directories, even when the variable is empty: then it sees no driver at all.
+  if [[ -n ${VK_DRIVER_FILES+set} ]]; then
+    files=$VK_DRIVER_FILES
+  elif [[ -n ${VK_ICD_FILENAMES+set} ]]; then
+    files=$VK_ICD_FILENAMES
+  else
+    files=
+    for dir in /usr/share/vulkan/icd.d /etc/vulkan/icd.d /usr/local/share/vulkan/icd.d \
+      "${HOME:-/nonexistent}/.local/share/vulkan/icd.d"; do
+      if compgen -G "$dir/*.json" >/dev/null; then
+        return 0
+      fi
     done
-    return 0
+    return 1
   fi
-  for dir in /usr/share/vulkan/icd.d /etc/vulkan/icd.d /usr/local/share/vulkan/icd.d \
-    "${HOME:-/nonexistent}/.local/share/vulkan/icd.d"; do
-    if compgen -G "$dir/*.json" >/dev/null; then
-      return 0
-    fi
+  IFS=: read -r -a named <<<"$files"
+  for file in "${named[@]}"; do
+    [[ -n $file && -e $file ]] && return 0
   done
   return 1
 }
