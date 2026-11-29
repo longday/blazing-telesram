@@ -1248,12 +1248,15 @@ fn sender_avatar(from: Option<&WireSender>, users: &HashMap<String, WireUser>) -
     })
 }
 
-fn summary(chat: &WireChat, me: &str, users: &HashMap<String, WireUser>) -> ChatSummary {
+pub(crate) fn summary(chat: &WireChat, me: &str, users: &HashMap<String, WireUser>) -> ChatSummary {
     let partner = chat.partner_guid.as_ref().and_then(|g| users.get(g));
-    let title = chat
-        .title
-        .clone()
-        .or_else(|| partner.and_then(|p| p.display_name.clone()))
+    // A private chat is named by the registry's record of the partner (what the card, the member
+    // lists and the authors show); the name the server put on the entry is the fallback. A chat
+    // without a partner keeps the entry's name.
+    let title = partner
+        .and_then(|p| p.display_name.clone())
+        .filter(|name| !blank(Some(name)))
+        .or_else(|| chat.title.clone())
         .unwrap_or_else(|| "Без названия".into());
     let avatar = chat
         .avatar_id
@@ -2643,6 +2646,92 @@ mod tests {
             (preview.author.as_deref(), preview.text.as_str()),
             (Some("Вы"), "hey")
         );
+    }
+
+    fn wire_chat(kind: WireChatKind, title: Option<&str>, partner: Option<&str>) -> WireChat {
+        WireChat {
+            id: "0/0/u1_me".into(),
+            kind,
+            title: title.map(Into::into),
+            avatar_id: None,
+            partner_guid: partner.map(Into::into),
+            last_activity: None,
+            unread: 0,
+            muted: false,
+            last_message: None,
+            pinned: None,
+            pin_action_ts: None,
+            raw: serde_json::Value::Null,
+        }
+    }
+
+    fn title_of(chat: &WireChat, users: &HashMap<String, WireUser>) -> String {
+        summary(chat, "me", users).title
+    }
+
+    #[test]
+    fn a_private_chat_is_named_by_the_registry_before_its_own_entry() {
+        let chat = wire_chat(WireChatKind::Private, Some("Unknown"), Some("u1"));
+        let users = HashMap::from([user("u1", "Иван Петров")]);
+        assert_eq!(title_of(&chat, &users), "Иван Петров");
+        // The avatar follows the same partner record.
+        assert_eq!(
+            summary(&chat, "me", &users).avatar.map(|a| a.id),
+            Some("av-u1".to_owned())
+        );
+    }
+
+    #[test]
+    fn without_a_registry_record_the_entry_names_the_chat() {
+        let chat = wire_chat(WireChatKind::Private, Some("Unknown"), Some("u1"));
+        assert_eq!(title_of(&chat, &HashMap::new()), "Unknown");
+        // A record of another person does not name this chat.
+        assert_eq!(
+            title_of(&chat, &HashMap::from([user("u2", "Другой")])),
+            "Unknown"
+        );
+    }
+
+    #[test]
+    fn a_blank_registry_name_counts_as_absent() {
+        let chat = wire_chat(WireChatKind::Private, Some("Unknown"), Some("u1"));
+        for blank_name in ["", " ", " \t\n"] {
+            let users = HashMap::from([user("u1", blank_name)]);
+            assert_eq!(title_of(&chat, &users), "Unknown", "{blank_name:?}");
+        }
+        let nameless = WireUser {
+            display_name: None,
+            ..user("u1", "x").1
+        };
+        let users = HashMap::from([("u1".to_owned(), nameless)]);
+        assert_eq!(title_of(&chat, &users), "Unknown");
+        // And with nothing else to show, the last fallback.
+        let untitled = wire_chat(WireChatKind::Private, None, Some("u1"));
+        assert_eq!(
+            title_of(&untitled, &HashMap::from([user("u1", "  ")])),
+            "Без названия"
+        );
+    }
+
+    #[test]
+    fn a_private_chat_with_no_name_anywhere_is_untitled() {
+        let chat = wire_chat(WireChatKind::Private, None, Some("u1"));
+        assert_eq!(title_of(&chat, &HashMap::new()), "Без названия");
+        assert_eq!(
+            title_of(&chat, &HashMap::from([user("u2", "Другой")])),
+            "Без названия"
+        );
+    }
+
+    #[test]
+    fn a_chat_without_a_partner_keeps_its_own_name_whatever_the_registry_holds() {
+        let users = HashMap::from([user("u1", "Иван Петров")]);
+        for kind in [WireChatKind::Group, WireChatKind::Channel] {
+            let named = wire_chat(kind.clone(), Some("Команда"), None);
+            assert_eq!(title_of(&named, &users), "Команда");
+            let unnamed = wire_chat(kind, None, None);
+            assert_eq!(title_of(&unnamed, &users), "Без названия");
+        }
     }
 
     #[test]
@@ -4758,5 +4847,68 @@ mod tests {
                 "{sentinel} in the log: {logged}"
             );
         }
+    }
+
+    /// The reply to the chat-list read: one private chat whose entry names the partner `entry_name`.
+    fn private_list_reply(entry_name: &str) -> serde_json::Value {
+        serde_json::json!({ "Chats": [{
+            "ChatId": "0/0/u1_me",
+            "PrivateChatInfo": {},
+            "PartnerInfo": { "Guid": "u1", "DisplayName": entry_name },
+        }] })
+    }
+
+    #[tokio::test]
+    async fn the_chat_list_names_a_private_chat_by_the_registry_and_a_failed_lookup_by_the_entry() {
+        let found = serde_json::json!([{ "guid": "u1", "display_name": "Иван Петров" }]);
+        let (config, seen) = registry_stub(vec![("200 OK", users_reply(found))]);
+        let (backend, sent) = backend_with_config(
+            config,
+            None,
+            vec![private_list_reply("Unknown")],
+            HashMap::new(),
+        )
+        .await;
+        let chats = backend.chat_list().await.unwrap();
+        assert_eq!(
+            chats.iter().map(|c| c.title.as_str()).collect::<Vec<_>>(),
+            ["Иван Петров"]
+        );
+        assert_eq!(sent.lock().unwrap().len(), 1, "one chat-list read");
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 1, "one lookup, for the one partner");
+            assert!(
+                seen[0].contains("get_users_data") && seen[0].contains(r#""guids":["u1"]"#),
+                "{}",
+                seen[0]
+            );
+        }
+        assert_eq!(
+            backend
+                .known
+                .lock()
+                .unwrap()
+                .titles
+                .get("0/0/u1_me")
+                .map(String::as_str),
+            Some("Иван Петров"),
+            "a search hit shows the same name"
+        );
+
+        // The lookup fails: names are cosmetic, the chat keeps the name of its entry.
+        let (config, _) = registry_stub(vec![("500 Internal Server Error", "oops".into())]);
+        let (backend, _) = backend_with_config(
+            config,
+            None,
+            vec![private_list_reply("Unknown")],
+            HashMap::new(),
+        )
+        .await;
+        let chats = backend.chat_list().await.unwrap();
+        assert_eq!(
+            chats.iter().map(|c| c.title.as_str()).collect::<Vec<_>>(),
+            ["Unknown"]
+        );
     }
 }

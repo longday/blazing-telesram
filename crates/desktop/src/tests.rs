@@ -6437,6 +6437,96 @@ fn a_person_with_a_chat_opens_that_chat_without_a_command(cx: &mut TestAppContex
     assert_eq!(creation(&h, cx), None);
 }
 
+/// The chats of the account as the adapter turns them into rows, for the registry `users`.
+fn adapted_private_chats(
+    entries: &[(&str, Option<&str>, &str)],
+    users: &[(&str, &str)],
+) -> Vec<ChatSummary> {
+    use yandex_proto::wire::{WireChat, WireChatKind, WireUser};
+    let users: std::collections::HashMap<String, WireUser> = users
+        .iter()
+        .map(|(guid, name)| {
+            let user = WireUser {
+                guid: (*guid).into(),
+                display_name: Some((*name).into()),
+                avatar_id: None,
+                uid: None,
+            };
+            ((*guid).into(), user)
+        })
+        .collect();
+    entries
+        .iter()
+        .map(|(id, title, partner)| {
+            let wire = WireChat {
+                id: (*id).into(),
+                kind: WireChatKind::Private,
+                title: title.map(Into::into),
+                avatar_id: None,
+                partner_guid: Some((*partner).into()),
+                last_activity: Some(1),
+                unread: 0,
+                muted: false,
+                last_message: None,
+                pinned: None,
+                pin_action_ts: None,
+                raw: serde_json::Value::Null,
+            };
+            crate::yandex_backend::summary(&wire, "me", &users)
+        })
+        .collect()
+}
+
+#[gpui::test]
+fn the_dialog_offers_a_person_by_the_looked_up_name_and_still_offers_one_without_a_name(
+    cx: &mut TestAppContext,
+) {
+    use crate::new_chat::candidates;
+    let chats = adapted_private_chats(
+        &[
+            ("n1", Some("Unknown"), "ivan"),
+            ("n2", None, "ghost"),
+            ("s", Some("Избранное"), "me"),
+        ],
+        &[("ivan", "Иван Петров")],
+    );
+    let (h, cx) = harness_with(
+        cx,
+        vec![
+            ClientEvent::ChatsReplaced(chats),
+            ClientEvent::Connection(ConnectionState::Online),
+        ],
+        |_, _| {},
+    );
+    open_dialog(&h, cx);
+    h.feed(cx, [ClientEvent::Profile(profile_of(Some("Я"), None))]);
+    let names: Vec<_> = h.store.read_with(cx, |s, _| {
+        candidates(s, None).into_iter().map(|c| c.name).collect()
+    });
+    assert_eq!(names, ["Без названия", "Иван Петров"]);
+    for row in ["candidate-ivan", "candidate-ghost"] {
+        assert!(shown(cx, row), "{row}");
+    }
+    assert!(!shown(cx, "candidate-me"));
+    // The row of the chat list carries the same name.
+    h.store.read_with(cx, |s, _| {
+        let titles: Vec<_> = s
+            .visible_chats("", ChatFilter::All)
+            .iter()
+            .map(|c| c.title.as_str())
+            .collect();
+        assert!(titles.contains(&"Иван Петров") && !titles.contains(&"Unknown"));
+    });
+
+    // The person has a chat: choosing opens it and creates nothing.
+    click(cx, "candidate-ivan");
+    assert!(!dialog_open(&h, cx));
+    assert_eq!(selected_chat(&h, cx), Some(ChatId("n1".into())));
+    let commands = h.commands();
+    assert_eq!(creations(&commands), 0);
+    assert_eq!(commands, [Command::OpenChat(ChatId("n1".into()))]);
+}
+
 #[gpui::test]
 fn a_chat_that_appeared_meanwhile_is_opened_instead_of_created(cx: &mut TestAppContext) {
     let (h, cx) = harness(cx);
@@ -7794,6 +7884,392 @@ fn the_more_button_asks_for_the_next_page_from_the_oldest_entry(cx: &mut TestApp
     assert!(reactors_popover_open(&h, cx));
 }
 
+// ---- fix-ui-nits 3.1: `place`, the pure placement of an overlay box ----
+
+fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
+    Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
+}
+
+/// `place` in the window (0, 0)-(1000, 560) with the area (0, 56)-(1000, 500) and margin 8.
+fn placed_in_area(anchor: (f32, f32), box_size: (f32, f32)) -> (f32, f32) {
+    let at = crate::popover::place(
+        point(px(anchor.0), px(anchor.1)),
+        size(px(box_size.0), px(box_size.1)),
+        rect(0., 56., 1000., 444.),
+        rect(0., 0., 1000., 560.),
+        px(8.),
+    );
+    (f32::from(at.x), f32::from(at.y))
+}
+
+#[test]
+fn popover_a_box_that_fits_is_exactly_at_the_anchor() {
+    assert_eq!(placed_in_area((100., 100.), (320., 200.)), (100., 100.));
+    // As low as it can be: it ends exactly at the area's bottom less the margin.
+    assert_eq!(placed_in_area((100., 292.), (320., 200.)), (100., 292.));
+}
+
+#[test]
+fn popover_an_anchor_near_the_bottom_moves_the_box_up_and_keeps_its_x() {
+    // The area ends at 500; the box must end at 492.
+    assert_eq!(placed_in_area((100., 400.), (320., 200.)), (100., 292.));
+    assert_eq!(placed_in_area((640., 499.), (320., 100.)), (640., 392.));
+}
+
+#[test]
+fn popover_a_box_as_tall_as_the_area_less_the_margins_starts_at_the_top_margin() {
+    // 444 - 16 = 428; the area starts at 56, so the box starts at 64.
+    assert_eq!(placed_in_area((100., 300.), (320., 428.)), (100., 64.));
+    assert_eq!(placed_in_area((100., 64.), (320., 428.)), (100., 64.));
+}
+
+#[test]
+fn popover_a_box_taller_than_the_area_starts_at_the_top_margin() {
+    assert_eq!(placed_in_area((100., 200.), (320., 500.)), (100., 64.));
+    assert_eq!(placed_in_area((100., 490.), (320., 1000.)), (100., 64.));
+}
+
+#[test]
+fn popover_the_horizontal_rule_is_the_windows() {
+    // Right of the window's right edge less the width: the box ends 8 px inside the window.
+    assert_eq!(placed_in_area((900., 100.), (320., 100.)), (672., 100.));
+    assert_eq!(placed_in_area((681., 100.), (320., 100.)), (672., 100.));
+    // A box that fits keeps its x, up to the window's edge.
+    assert_eq!(placed_in_area((680., 100.), (320., 100.)), (680., 100.));
+    // Left of the window's left edge: 8 px inside it.
+    assert_eq!(placed_in_area((-50., 100.), (320., 100.)), (8., 100.));
+    // Wider than the window: it starts at the left margin.
+    assert_eq!(placed_in_area((300., 100.), (1200., 100.)), (8., 100.));
+}
+
+#[test]
+fn popover_an_anchor_above_the_area_goes_to_its_top_margin() {
+    assert_eq!(placed_in_area((100., 20.), (320., 100.)), (100., 64.));
+    assert_eq!(placed_in_area((100., -30.), (320., 100.)), (100., 64.));
+}
+
+#[test]
+fn popover_an_area_equal_to_the_window_gives_the_window_only_behaviour() {
+    let window = rect(0., 0., 1000., 560.);
+    let at = |anchor: (f32, f32), box_size: (f32, f32)| {
+        let at = crate::popover::place(
+            point(px(anchor.0), px(anchor.1)),
+            size(px(box_size.0), px(box_size.1)),
+            window,
+            window,
+            px(8.),
+        );
+        (f32::from(at.x), f32::from(at.y))
+    };
+    assert_eq!(at((100., 100.), (320., 200.)), (100., 100.));
+    assert_eq!(at((100., 500.), (320., 200.)), (100., 352.));
+    assert_eq!(at((900., 500.), (320., 200.)), (672., 352.));
+    assert_eq!(at((100., 100.), (320., 900.)), (100., 8.));
+}
+
+// ---- fix-ui-nits 3.2: the reactors list stays inside the timeline ----
+
+#[test]
+fn popover_the_list_is_capped_to_the_area_less_the_margins() {
+    use crate::reactors::max_height;
+    assert_eq!(max_height(None), px(420.));
+    assert_eq!(max_height(Some(rect(0., 56., 800., 1000.))), px(420.));
+    assert_eq!(max_height(Some(rect(0., 56., 800., 436.))), px(420.));
+    assert_eq!(max_height(Some(rect(0., 56., 800., 400.))), px(384.));
+    assert_eq!(max_height(Some(rect(0., 56., 800., 10.))), px(0.));
+}
+
+/// `n` people who reacted with a like, in server order (`u0`, `u1`, ...).
+fn many_reactors(n: usize) -> Vec<Reactor> {
+    (0..n)
+        .map(|i| {
+            who(
+                &format!("u{i}"),
+                Some(&format!("Имя {i}")),
+                LIKE,
+                Some(1_700_000_000_000_000 + i as i64),
+                false,
+            )
+        })
+        .collect()
+}
+
+/// The group "g" online with messages 1 to 40 and message 41, reacted to, as the newest: it sits in the
+/// last row of the timeline, just above the composer.
+fn open_with_a_reacted_last_message(h: &Harness, cx: &mut VisualTestContext) {
+    let mut messages: Vec<Message> = (1..=40).map(|i| text("g", i)).collect();
+    messages.push(reacted(41, &[(LIKE, 20)], None));
+    open_with(h, cx, messages);
+    h.feed(cx, [ClientEvent::Connection(ConnectionState::Online)]);
+}
+
+/// The answer to `request` for message 41 with `n` people.
+fn page_of_message_41(n: usize, request: u64) -> ClientEvent {
+    ClientEvent::Reactors(ReactorsPage {
+        chat: chat_g(),
+        timestamp: ts(41),
+        request,
+        reactors: many_reactors(n),
+        skipped: 0,
+        raw: n,
+        oldest: Some(1_700_000_000_000_000),
+    })
+}
+
+/// Opens the list of message 41 through the menu and gives it `n` people as the answer to `request`.
+fn open_the_list_of_the_last_message(
+    h: &Harness,
+    cx: &mut VisualTestContext,
+    n: usize,
+    request: u64,
+) {
+    right_click(cx, msg!(41));
+    click(cx, "menu-reactors");
+    h.commands();
+    h.feed(cx, [page_of_message_41(n, request)]);
+    assert!(shown(cx, "reactors-list") && shown(cx, "reactor-u0"));
+}
+
+/// The list lies wholly inside the timeline with the 8 px margin at the top and the bottom, and so
+/// above the composer and below the header and the pin bar (a pixel of slack for the rounded offset).
+fn assert_the_list_is_in_the_timeline(cx: &mut VisualTestContext, when: &str) {
+    let timeline = bounds(cx, "timeline").expect("the timeline");
+    let composer = bounds(cx, "composer").expect("the composer");
+    let list = bounds(cx, "reactors-popover").expect("the list");
+    let slack = px(1.);
+    assert!(
+        (timeline.bottom() - composer.top()).abs() < px(0.5),
+        "{when}: the timeline ends where the composer starts"
+    );
+    assert!(
+        list.top() >= timeline.top() + px(8.) - slack,
+        "{when}: the list starts at {:?}, the timeline at {:?}",
+        list.top(),
+        timeline.top()
+    );
+    assert!(
+        list.bottom() <= composer.top() - px(8.) + slack,
+        "{when}: the list ends at {:?}, the composer starts at {:?}",
+        list.bottom(),
+        composer.top()
+    );
+    assert!(
+        list.size.height <= timeline.size.height - px(16.) + slack,
+        "{when}: the list is {:?} tall, the timeline {:?}",
+        list.size.height,
+        timeline.size.height
+    );
+}
+
+#[gpui::test]
+fn popover_a_list_opened_on_the_last_row_ends_above_the_composer(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_with_a_reacted_last_message(&h, cx);
+    let composer = bounds(cx, "composer").expect("the composer");
+    let message = bounds(cx, msg!(41)).expect("the newest message");
+    assert!(
+        composer.top() - message.bottom() < px(80.),
+        "the message is in the last row of the timeline"
+    );
+    open_the_list_of_the_last_message(&h, cx, 20, 1);
+    assert_the_list_is_in_the_timeline(cx, "at the bottom");
+    let list = bounds(cx, "reactors-popover").unwrap();
+    assert!(
+        list.bottom() <= composer.top() && list.top() >= composer.top() - px(500.),
+        "it overlaps no part of the composer"
+    );
+}
+
+#[gpui::test]
+fn popover_a_long_list_in_the_smallest_window_with_a_pin_bar_is_capped_and_scrolls(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = harness(cx);
+    open_with_a_reacted_last_message(&h, cx);
+    h.feed(
+        cx,
+        [pin_changed(
+            "g",
+            Some(pin_preview(10, Some("ALICE"), "сообщение 10")),
+        )],
+    );
+    cx.simulate_resize(size(px(850.), px(560.)));
+    cx.run_until_parked();
+    assert!(shown(cx, "pinned-message"));
+    open_the_list_of_the_last_message(&h, cx, 20, 1);
+    assert_the_list_is_in_the_timeline(cx, "850 x 560 with a pin bar");
+    let (list, bar) = (
+        bounds(cx, "reactors-popover").unwrap(),
+        bounds(cx, "pinned-message").unwrap(),
+    );
+    assert!(list.top() >= bar.bottom(), "below the pin bar");
+
+    let first = y(cx, "reactor-u0");
+    cx.simulate_event(ScrollWheelEvent {
+        position: list.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-200.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    assert!(
+        y(cx, "reactor-u0") < first - 100.,
+        "the rows scroll inside the capped list"
+    );
+}
+
+#[gpui::test]
+fn popover_a_taller_composer_pushes_the_list_up(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_with_a_reacted_last_message(&h, cx);
+    let plain = bounds(cx, "composer").expect("the composer").size.height;
+    right_click(cx, msg!(40));
+    click(cx, "menu-reply");
+    assert!(shown(cx, "reply-bar"));
+    let composer = bounds(cx, "composer").expect("the composer");
+    assert!(composer.size.height > plain, "the reply bar adds height");
+    open_the_list_of_the_last_message(&h, cx, 20, 1);
+    assert_the_list_is_in_the_timeline(cx, "with a reply bar");
+    let list = bounds(cx, "reactors-popover").unwrap();
+    assert!(list.bottom() <= composer.top() - px(7.));
+}
+
+#[gpui::test]
+fn popover_a_shrinking_window_shrinks_the_open_list_and_growing_restores_it(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = harness(cx);
+    open_with_a_reacted_last_message(&h, cx);
+    h.feed(
+        cx,
+        [pin_changed(
+            "g",
+            Some(pin_preview(10, Some("ALICE"), "сообщение 10")),
+        )],
+    );
+    // Opened at a fixed anchor in the large window, where the full height fits.
+    h.desktop.update(cx, |d, cx| {
+        d.open_reactors(chat_g(), ts(41), point(px(300.), px(200.)), cx)
+    });
+    h.commands();
+    h.feed(cx, [page_of_message_41(20, 1)]);
+    assert!(shown(cx, "reactor-u0"));
+    assert_the_list_is_in_the_timeline(cx, "1200 x 1400");
+    let large = bounds(cx, "reactors-popover").unwrap();
+    assert_eq!((large.origin.x, large.origin.y), (px(300.), px(200.)));
+    assert!(
+        large.size.height > px(400.),
+        "the full height fits: {:?}",
+        large.size.height
+    );
+
+    cx.simulate_resize(size(px(850.), px(560.)));
+    cx.run_until_parked();
+    assert!(reactors_popover_open(&h, cx), "a resize keeps the list");
+    assert_the_list_is_in_the_timeline(cx, "resized to 850 x 560");
+    let small = bounds(cx, "reactors-popover").unwrap();
+    assert!(small.size.height < large.size.height);
+
+    cx.simulate_resize(size(px(1200.), px(1400.)));
+    cx.run_until_parked();
+    assert_the_list_is_in_the_timeline(cx, "back to 1200 x 1400");
+    let again = bounds(cx, "reactors-popover").unwrap();
+    assert_eq!(
+        (again.size, again.origin),
+        (large.size, large.origin),
+        "the natural height at the anchor again"
+    );
+}
+
+#[gpui::test]
+fn popover_a_steady_open_list_causes_no_redraw_of_the_desktop(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_with_a_reacted_last_message(&h, cx);
+    open_the_list_of_the_last_message(&h, cx, 20, 1);
+    let renders = Rc::new(std::cell::Cell::new(0usize));
+    let seen = renders.clone();
+    let _watch = cx.update(|_, app| app.observe(&h.desktop, move |_, _| seen.set(seen.get() + 1)));
+    let frames = |cx: &mut VisualTestContext| {
+        for _ in 0..4 {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        }
+    };
+
+    frames(cx);
+    assert_eq!(
+        renders.get(),
+        0,
+        "the area did not change: nothing is scheduled"
+    );
+
+    // A change of the area is noticed once, and settles.
+    cx.simulate_resize(size(px(850.), px(560.)));
+    cx.run_until_parked();
+    let after_resize = renders.get();
+    assert!(after_resize >= 1, "the new area asks for a render");
+    frames(cx);
+    assert_eq!(renders.get(), after_resize, "and then it is steady again");
+}
+
+#[gpui::test]
+fn popover_the_same_list_opened_twice_is_in_the_same_place(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_with_a_reacted_last_message(&h, cx);
+    open_the_list_of_the_last_message(&h, cx, 20, 1);
+    let first = bounds(cx, "reactors-popover").unwrap();
+    cx.simulate_keystrokes("escape");
+    assert!(!reactors_popover_open(&h, cx));
+    // The second opening asks again for the first page (request 2).
+    open_the_list_of_the_last_message(&h, cx, 20, 2);
+    assert_eq!(bounds(cx, "reactors-popover").unwrap(), first);
+}
+
+#[gpui::test]
+fn popover_a_click_on_the_composer_or_the_sidebar_closes_the_list(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_with_a_reacted_last_message(&h, cx);
+    open_the_list_of_the_last_message(&h, cx, 20, 1);
+    click(cx, "composer");
+    assert!(!reactors_popover_open(&h, cx), "the composer");
+
+    open_the_list_of_the_last_message(&h, cx, 20, 2);
+    assert!(reactors_popover_open(&h, cx));
+    click(cx, row!("g"));
+    assert!(!reactors_popover_open(&h, cx), "the sidebar");
+    assert!(!reactors_list_in_store(&h, cx));
+}
+
+#[gpui::test]
+fn popover_the_context_menu_keeps_fitting_to_the_window_only(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_with_a_reacted_last_message(&h, cx);
+    let click_at = bounds(cx, msg!(41)).expect("the newest message").center();
+    right_click(cx, msg!(41));
+    let menu = bounds(cx, "message-menu").expect("the menu");
+    let window = (px(1200.), px(1400.));
+    // The window rule of `anchored()` with an 8 px margin: it is not limited to the timeline.
+    let x = if click_at.x + menu.size.width > window.0 {
+        window.0 - menu.size.width - px(8.)
+    } else {
+        click_at.x
+    };
+    let y_ = if click_at.y + menu.size.height > window.1 {
+        window.1 - menu.size.height - px(8.)
+    } else {
+        click_at.y
+    };
+    assert!(
+        (menu.origin.x - x).abs() <= px(1.),
+        "{:?} vs {x:?}",
+        menu.origin.x
+    );
+    assert!(
+        (menu.origin.y - y_).abs() <= px(1.),
+        "{:?} vs {y_:?}",
+        menu.origin.y
+    );
+}
+
 // ---- add-reaction-list 6.7: the list end to end ----
 //
 // 6.3's tests above cover the entry and the popover's place; these drive the list through the real
@@ -9082,9 +9558,29 @@ fn a_pin_without_a_resolved_text_shows_the_label_alone(cx: &mut TestAppContext) 
     assert!(!shown(cx, "pinned-message-text"));
 }
 
-/// What gpui shaped for the bar's line in the latest frame, the text that is painted; `None` without a line.
-fn pin_shaped_text() -> Option<String> {
-    crate::desktop::BAR_LINE.with(|line| line.borrow().as_ref().map(|line| line.text()))
+/// What the bar's line painted in the latest frame (`ClampedText`, recorded in test builds): the entry whose
+/// box lies inside `pinned-message-text`, the newest one; `None` without a line.
+fn pin_painted(cx: &mut VisualTestContext) -> Option<crate::timeline::painted::Painted> {
+    let line = bounds(cx, "pinned-message-text")?;
+    let inside = |b: Bounds<Pixels>| {
+        let slack = px(0.5);
+        b.origin.x >= line.origin.x - slack
+            && b.origin.y >= line.origin.y - slack
+            && b.right() <= line.right() + slack
+            && b.bottom() <= line.bottom() + slack
+    };
+    crate::timeline::painted::CLAMPED.with(|all| {
+        all.borrow()
+            .iter()
+            .rev()
+            .find(|p| inside(p.bounds))
+            .cloned()
+    })
+}
+
+/// The text the bar painted, as `pin_painted` finds it.
+fn pin_shaped_text(cx: &mut VisualTestContext) -> Option<String> {
+    pin_painted(cx).map(|p| p.text)
 }
 
 const PIN_WINDOWS: [(f32, f32); 2] = [(1200., 1400.), (850., 560.)];
@@ -9092,15 +9588,23 @@ const PIN_WINDOWS: [(f32, f32); 2] = [(1200., 1400.), (850., 560.)];
 /// The text of a pin that is longer than any line of the bar, at either window size.
 const PIN_LONG: &str = "очень длинный текст закреплённого сообщения, который не помещается в одну строку окна даже на большой ширине, и ещё много слов подряд, чтобы точно хватило на любую ширину окна приложения";
 
+/// The bar after a pin push: the painted text, its widest row, the width of the line and the bar's height.
+struct PinShown {
+    text: String,
+    painted_width: f32,
+    line_width: f32,
+    bar_height: f32,
+}
+
 /// Opens `kind` at `window` with a pin that has no text yet, then a `Pin` push brings the text: the live path
-/// of the 6.2 check (the message is in the cache, no `history` follows). Returns the painted text of the bar.
-fn pin_text_after_push(
+/// of the 6.2 check (the message is in the cache, no `history` follows). Returns what the bar painted.
+fn pin_shown_after_push(
     cx: &mut TestAppContext,
     window: (f32, f32),
     kind: ChatKind,
     author: Option<&str>,
     body: &str,
-) -> String {
+) -> PinShown {
     let mut summary = chat("g", kind, "Чат", Some(2));
     summary.pinned_message = Some(PinnedMessage {
         timestamp: ts(1),
@@ -9110,7 +9614,7 @@ fn pin_text_after_push(
     cx.simulate_resize(size(px(window.0), px(window.1)));
     h.feed(cx, [chunk("g", 1..=2, true)]);
     assert!(shown(cx, "pinned-message") && !shown(cx, "pinned-message-text"));
-    assert_eq!(pin_shaped_text(), None, "the label alone has no line");
+    assert_eq!(pin_shaped_text(cx), None, "the label alone has no line");
 
     h.feed(cx, [pin_changed("g", Some(pin_preview(1, author, body)))]);
     assert!(shown(cx, "pinned-message-text"));
@@ -9123,7 +9627,24 @@ fn pin_text_after_push(
         bar - 32.,
         "the line takes the bar's width inside its padding"
     );
-    pin_shaped_text().expect("the line was laid out")
+    let painted = pin_painted(cx).expect("the line was painted");
+    PinShown {
+        text: painted.text,
+        painted_width: f32::from(painted.width),
+        line_width: line,
+        bar_height: pin_bar_height(cx),
+    }
+}
+
+/// The painted text of `pin_shown_after_push`.
+fn pin_text_after_push(
+    cx: &mut TestAppContext,
+    window: (f32, f32),
+    kind: ChatKind,
+    author: Option<&str>,
+    body: &str,
+) -> String {
+    pin_shown_after_push(cx, window, kind, author, body).text
 }
 
 #[gpui::test]
@@ -9160,15 +9681,313 @@ fn a_cached_pin_paints_its_text_on_open_and_after_a_resize(cx: &mut TestAppConte
     let mut summary = chat("g", ChatKind::Group, "Команда", Some(2));
     summary.pinned_message = Some(pin_preview(1, Some("ALICE"), "сообщение 1"));
     let (h, cx) = pin_started(cx, summary, vec![]);
-    assert_eq!(pin_shaped_text().as_deref(), Some("ALICE: сообщение 1"));
+    assert_eq!(pin_shaped_text(cx).as_deref(), Some("ALICE: сообщение 1"));
     for window in PIN_WINDOWS.into_iter().rev().chain(PIN_WINDOWS) {
         cx.simulate_resize(size(px(window.0), px(window.1)));
         h.feed(cx, [chunk("g", 1..=2, true)]);
         assert_eq!(
-            pin_shaped_text().as_deref(),
+            pin_shaped_text(cx).as_deref(),
             Some("ALICE: сообщение 1"),
             "{window:?}"
         );
+    }
+}
+
+// ---- fix-ui-nits 1.1: the bar's line ends with an ellipsis ----
+
+/// The line is one row of `ClampedText`: nothing on a second row, the text inside the line's width.
+fn assert_one_row_inside(shown: &PinShown, context: &str) {
+    assert!(!shown.text.contains('\n'), "{context}: {}", shown.text);
+    assert!(
+        shown.painted_width <= shown.line_width + 0.01,
+        "{context}: painted {} px in a line of {} px",
+        shown.painted_width,
+        shown.line_width
+    );
+}
+
+#[gpui::test]
+fn a_pinned_text_longer_than_the_line_ends_with_an_ellipsis_inside_it(cx: &mut TestAppContext) {
+    for window in PIN_WINDOWS {
+        for (kind, author) in [(ChatKind::Group, Some("ALICE")), (ChatKind::Private, None)] {
+            let prefix = author.map(|a| format!("{a}: ")).unwrap_or_default();
+            let shown = pin_shown_after_push(cx, window, kind, author, PIN_LONG);
+            let context = format!("{window:?} {kind:?}");
+            assert!(shown.text.ends_with('…'), "{context}: {}", shown.text);
+            assert!(
+                shown.text.starts_with(&format!("{prefix}очень длинный")),
+                "{context}: {}",
+                shown.text
+            );
+            assert!(
+                shown.text.chars().count() < (prefix.clone() + PIN_LONG).chars().count(),
+                "{context}: cut"
+            );
+            assert_one_row_inside(&shown, &context);
+        }
+    }
+}
+
+#[gpui::test]
+fn a_pinned_text_that_fits_is_painted_whole_with_no_ellipsis(cx: &mut TestAppContext) {
+    for window in PIN_WINDOWS {
+        for (kind, author, expected) in [
+            (ChatKind::Group, Some("ALICE"), "ALICE: bt pin test"),
+            (ChatKind::Private, None, "bt pin test"),
+        ] {
+            let shown = pin_shown_after_push(cx, window, kind, author, "bt pin test");
+            assert_eq!(shown.text, expected, "{window:?}");
+            assert!(!shown.text.contains('…'), "{window:?}");
+            assert_one_row_inside(&shown, &format!("{window:?}"));
+        }
+    }
+}
+
+#[gpui::test]
+fn a_pinned_text_of_five_thousand_characters_is_one_row_and_does_not_grow_the_bar(
+    cx: &mut TestAppContext,
+) {
+    let huge = "слово ".repeat(834);
+    assert!(huge.chars().count() > 5000);
+    for window in PIN_WINDOWS {
+        for (kind, author) in [(ChatKind::Group, Some("ALICE")), (ChatKind::Private, None)] {
+            let short = pin_shown_after_push(cx, window, kind, author, "bt pin test");
+            let long = pin_shown_after_push(cx, window, kind, author, &huge);
+            let context = format!("{window:?} {kind:?}");
+            assert!(long.text.ends_with('…'), "{context}");
+            assert_one_row_inside(&long, &context);
+            assert_eq!(long.bar_height, short.bar_height, "{context}");
+        }
+    }
+}
+
+#[gpui::test]
+fn a_resize_cuts_the_pinned_text_again_for_the_new_width(cx: &mut TestAppContext) {
+    let mut summary = chat("g", ChatKind::Group, "Команда", Some(2));
+    summary.pinned_message = Some(pin_preview(1, Some("ALICE"), PIN_LONG));
+    let (h, cx) = pin_started(cx, summary, vec![]);
+    let mut cuts = Vec::new();
+    for window in [PIN_WINDOWS[0], PIN_WINDOWS[1], PIN_WINDOWS[0]] {
+        cx.simulate_resize(size(px(window.0), px(window.1)));
+        h.feed(cx, [chunk("g", 1..=2, true)]);
+        let painted = pin_painted(cx).expect("the line was painted");
+        assert!(painted.text.ends_with('…'), "{window:?}: {}", painted.text);
+        assert!(
+            f32::from(painted.width) <= pin_width(cx, "pinned-message-text") + 0.01,
+            "{window:?}"
+        );
+        cuts.push(painted.text);
+    }
+    let [wide, narrow, wide_again] = &cuts[..] else {
+        unreachable!("three sizes")
+    };
+    assert!(
+        narrow.chars().count() < wide.chars().count(),
+        "shorter at the narrow width: {narrow} / {wide}"
+    );
+    assert_eq!(wide, wide_again, "and the same again at the wide one");
+}
+
+/// The largest `n` for which `text_of(n)` fits `width` in one row at the bar's font, by the shaper that paints
+/// the bar (`text_of` grows by one character with `n`).
+fn pin_row_capacity(
+    cx: &mut VisualTestContext,
+    width: f32,
+    text_of: impl Fn(usize) -> String,
+) -> usize {
+    cx.update(|window, _| {
+        let mut style = window.text_style();
+        style.font_size = px(13.).into();
+        let fits = |n: usize| {
+            let text = text_of(n);
+            let lines = clamp_rows(window, &text, &style, Some(px(width)), 1);
+            lines.len() == 1 && lines[0].text == text
+        };
+        (1..).take_while(|&n| fits(n)).last().expect("one fits")
+    })
+}
+
+/// `n` characters as words of four, the last one of two to six.
+fn pin_words(n: usize) -> String {
+    let k = n.saturating_sub(2) / 5;
+    format!("{}{}", "wwww ".repeat(k), "w".repeat(n - 5 * k))
+}
+
+/// A row of `n` characters.
+type PinRow = fn(usize) -> String;
+
+#[gpui::test]
+fn the_ellipsis_takes_room_from_the_last_word_of_a_row_that_was_full(cx: &mut TestAppContext) {
+    for window in PIN_WINDOWS {
+        let mut summary = chat("g", ChatKind::Private, "Чат", Some(2));
+        summary.pinned_message = Some(PinnedMessage {
+            timestamp: ts(1),
+            preview: None,
+        });
+        let (h, cx) = pin_started(cx, summary, vec![]);
+        cx.simulate_resize(size(px(window.0), px(window.1)));
+        h.feed(cx, [chunk("g", 1..=2, true)]);
+        h.feed(cx, [pin_changed("g", Some(pin_preview(1, None, "w")))]);
+        let line_width = pin_width(cx, "pinned-message-text");
+
+        // Texts whose first row is filled exactly (it fits without `…`, not with it) and which go on after
+        // it: words ("wwww wwww ... ww") and one word as wide as the row.
+        let shapes: [(&str, PinRow); 2] = [("words", pin_words), ("one word", |n| "w".repeat(n))];
+        for (name, row_of) in shapes {
+            let capacity = pin_row_capacity(cx, line_width, row_of);
+            let row = row_of(capacity);
+            h.feed(
+                cx,
+                [pin_changed(
+                    "g",
+                    Some(pin_preview(
+                        1,
+                        None,
+                        &format!("{row} more words after that row"),
+                    )),
+                )],
+            );
+            let painted = pin_painted(cx).expect("the line was painted");
+            let shown = painted
+                .text
+                .strip_suffix('…')
+                .unwrap_or_else(|| panic!("{window:?} {name}: no ellipsis in {}", painted.text));
+            assert!(
+                row.starts_with(shown) && shown.len() < row.len(),
+                "{window:?} {name}: a shorter prefix of the row, not the row whole: {}",
+                painted.text
+            );
+            assert!(
+                f32::from(painted.width) <= line_width + 0.01,
+                "{window:?} {name}: the ellipsis is inside the line"
+            );
+            if name == "one word" {
+                let given_up = capacity - shown.chars().count();
+                assert!(
+                    (1..=3).contains(&given_up),
+                    "{window:?}: the word is shortened by a few characters: {given_up}"
+                );
+            }
+        }
+
+        // A single word longer than the line is cut inside the word.
+        h.feed(
+            cx,
+            [pin_changed(
+                "g",
+                Some(pin_preview(1, None, &"x".repeat(300))),
+            )],
+        );
+        let painted = pin_painted(cx).expect("the line was painted");
+        let x_count = painted.text.chars().filter(|&c| c == 'x').count();
+        assert!(
+            painted.text.ends_with('…') && x_count + 1 == painted.text.chars().count(),
+            "{window:?}: {}",
+            painted.text
+        );
+        assert!((10..300).contains(&x_count), "{window:?}: {x_count}");
+        assert!(f32::from(painted.width) <= line_width + 0.01, "{window:?}");
+    }
+}
+
+#[gpui::test]
+fn a_flood_of_combining_marks_paints_an_ellipsis_alone_in_a_bar_of_the_usual_height(
+    cx: &mut TestAppContext,
+) {
+    let flood = format!("a{}", "\u{301}".repeat(100_000));
+    for window in PIN_WINDOWS {
+        for (kind, author, expected) in [
+            (ChatKind::Group, Some("ALICE"), "ALICE: …"),
+            (ChatKind::Private, None, "…"),
+        ] {
+            let short = pin_shown_after_push(cx, window, kind, author, "bt pin test");
+            let shown = pin_shown_after_push(cx, window, kind, author, &flood);
+            assert_eq!(shown.text, expected, "{window:?} {kind:?}");
+            assert_one_row_inside(&shown, &format!("{window:?} {kind:?}"));
+            assert_eq!(shown.bar_height, short.bar_height, "{window:?} {kind:?}");
+        }
+    }
+}
+
+/// 1001-code-point cases of the cap: `letters` repeated, then `tail`.
+fn letters_then(n: usize, tail: &str) -> String {
+    format!("{}{tail}", "a".repeat(n))
+}
+
+#[test]
+fn the_bar_cap_keeps_a_text_within_1000_code_points_as_it_is() {
+    use crate::desktop::bar_text;
+    use std::borrow::Cow;
+    for n in [0, 1, 999, 1000] {
+        let text = "a".repeat(n);
+        assert!(
+            matches!(bar_text(&text), Cow::Borrowed(t) if t == text),
+            "{n}"
+        );
+    }
+    // 1000 code points whose last cluster is a letter with a mark: no 1001st code point, no `…`.
+    let marked = letters_then(998, "e\u{301}");
+    assert_eq!(marked.chars().count(), 1000);
+    assert_eq!(bar_text(&marked), marked.as_str());
+}
+
+#[test]
+fn the_bar_cap_cuts_at_1000_code_points_and_marks_the_cut() {
+    use crate::desktop::bar_text;
+    assert_eq!(
+        bar_text(&"a".repeat(1001)),
+        format!("{}…", "a".repeat(1000))
+    );
+    assert_eq!(
+        bar_text(&"a".repeat(5000)),
+        format!("{}…", "a".repeat(1000))
+    );
+    // The unit is code points, not bytes: 1000 Cyrillic letters (2 bytes each) are kept.
+    assert_eq!(
+        bar_text(&"я".repeat(1001)),
+        format!("{}…", "я".repeat(1000))
+    );
+    // A cluster that ends exactly at the 1000th code point stays whole; a plain letter follows it.
+    assert_eq!(
+        bar_text(&letters_then(998, "e\u{301}b")),
+        letters_then(998, "e\u{301}…")
+    );
+}
+
+#[test]
+fn the_bar_cap_never_shows_a_visible_character_in_part() {
+    use crate::desktop::bar_text;
+    // `n` letters, then `tail`, with the cut inside the last visible character: `kept` letters and `…`.
+    let cut_before = |n: usize, tail: &str, kept: usize| {
+        let text = letters_then(n, tail);
+        assert!(text.chars().count() > 1000, "{tail:?} is cut");
+        assert_eq!(bar_text(&text), letters_then(kept, "…"), "{tail:?}");
+    };
+    // The 1001st code point is the mark of the 1000th character.
+    cut_before(999, "e\u{301}", 999);
+    cut_before(1000, "\u{301}", 999);
+    // A flag is two regional indicators; the cut falls between them.
+    cut_before(999, "\u{1F1F7}\u{1F1FA}", 999);
+    // A family: the cut falls inside the ZWJ sequence.
+    cut_before(998, "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}", 998);
+    // A skin-tone modifier is part of its emoji.
+    cut_before(999, "\u{1F44D}\u{1F3FD}", 999);
+}
+
+#[test]
+fn the_bar_cap_bounds_a_flood_of_combining_marks() {
+    use crate::desktop::bar_text;
+    for marks in [100_000, 1_000_000] {
+        let flood = "\u{301}".repeat(marks);
+        // One letter that carries all the marks is one cluster, longer than the limit: `…` alone.
+        let one_letter = format!("a{flood}");
+        let one = bar_text(&one_letter);
+        assert_eq!(one, "…", "{marks}");
+        // Ten letters: the tenth carries the marks, so the nine before it are kept.
+        let ten_letters = format!("{}{flood}", "a".repeat(10));
+        let ten = bar_text(&ten_letters);
+        assert_eq!(ten, format!("{}…", "a".repeat(9)), "{marks}");
+        assert!(ten.chars().count() <= 1001 && one.chars().count() <= 1001);
     }
 }
 
@@ -9544,7 +10363,7 @@ fn the_bar_line_names_the_author_outside_private_chats_and_is_one_line(_cx: &mut
 // real `Player` and the real store with a fake output; `fake.set_position` plus the executor's clock stand for
 // the sound advancing. Debug bounds say where an element is, not which glyph, time or text it shows, so the
 // bubble also records what it puts into its elements at render (`timeline::VOICE_SHOWN`, like the pinned
-// bar's `BAR_LINE`); `rendered` clears that record before an action and reads it after, so the face asserted
+// bar's `timeline::painted::CLAMPED`); `rendered` clears that record before an action and reads it after, so the face asserted
 // is the one the row painted after the change.
 
 use crate::player::fake::Call;
@@ -13591,16 +14410,26 @@ fn a_quoted_selection_is_trimmed_and_keeps_its_inner_line_breaks(cx: &mut TestAp
 fn a_quote_bar_with_an_empty_composer_sends_nothing_and_escape_cancels_it(cx: &mut TestAppContext) {
     let (h, cx) = harness(cx);
     open_with(&h, cx, vec![plain(1, "hello brave world")]);
+    let bare = bounds(cx, "composer").expect("the composer").size.height;
     drag_in(cx, msg!(1, "text"), 2., 9.);
     choose_quote(cx, msg!(1));
     cx.simulate_keystrokes("enter");
     assert_eq!(writes(&h), [], "a send needs own text");
     assert_eq!(composer_reply(&h, cx), Some(fragment_target(1, "llo bra")));
     assert!(shown(cx, "reply-bar-quote"));
+    assert!(
+        bounds(cx, "composer").expect("the composer").size.height > bare,
+        "the quote bar makes the composer taller"
+    );
 
     cx.simulate_keystrokes("escape");
     assert_eq!(composer_reply(&h, cx), None);
-    assert!(!shown(cx, "reply-bar"));
+    // Debug bounds of an element that is no longer drawn stay in a frame that was painted with it, so
+    // the bar's absence shows in the composer, drawn in every frame, being as tall as before.
+    assert_eq!(
+        bounds(cx, "composer").expect("the composer").size.height,
+        bare
+    );
     assert_eq!(writes(&h), [], "cancelling sends nothing");
 }
 
