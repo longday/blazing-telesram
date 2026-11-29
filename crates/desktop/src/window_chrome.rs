@@ -38,14 +38,14 @@ pub struct ChromeLayout {
     pub bands: Vec<(ResizeEdge, Bounds<Pixels>)>,
 }
 
-/// `controls` is what the compositor allows: a button it does not allow is not drawn. A maximised
-/// window and a tiled side cannot be resized from there, so they get no band. Close is always
+/// `controls` is what the compositor allows: a button it does not allow is not drawn. A tiled side
+/// cannot be resized from there, so it gets no band; the backends report every side tiled for a
+/// maximised or full-screen window, which is why that one gets no band either. Close is always
 /// drawn.
 pub fn layout(
     decorations: Decorations,
     controls: WindowControls,
     viewport: Size<Pixels>,
-    maximized: bool,
 ) -> ChromeLayout {
     let Decorations::Client { tiling } = decorations else {
         return ChromeLayout {
@@ -65,45 +65,41 @@ pub fn layout(
     ChromeLayout {
         title_bar: px(TITLE_BAR_HEIGHT),
         buttons,
-        bands: if maximized {
-            Vec::new()
-        } else {
-            bands(tiling, viewport)
-        },
+        bands: bands(tiling, viewport),
     }
 }
 
-/// A corner exists when both sides that meet in it can be resized.
+/// A corner exists when both sides that meet in it can be resized; an edge strip runs between the
+/// corners, and up to the window's edge where the side at its end is tiled (no corner there).
 fn bands(tiling: Tiling, viewport: Size<Pixels>) -> Vec<(ResizeEdge, Bounds<Pixels>)> {
     let (width, height) = (viewport.width, viewport.height);
     // Never more than half the window, so a tiny window gets no negative rectangle.
     let band = px(RESIZE_BAND).min(width / 2.).min(height / 2.);
     let corner = (band * 2.).min(width / 2.).min(height / 2.);
     let rect = |x: Pixels, y: Pixels, w: Pixels, h: Pixels| Bounds::new(point(x, y), size(w, h));
+    // `(start, length)` of a strip along an axis: it starts at the window's edge where the side
+    // at that end is tiled (no corner), otherwise after the corner; likewise at its far end.
+    let run = |length: Pixels, start_tiled: bool, end_tiled: bool| {
+        let start = if start_tiled { px(0.) } else { corner };
+        let end = if end_tiled { length } else { length - corner };
+        (start, end - start)
+    };
     let mut bands = Vec::new();
     if !tiling.top {
-        bands.push((
-            ResizeEdge::Top,
-            rect(corner, px(0.), width - corner * 2., band),
-        ));
+        let (x, w) = run(width, tiling.left, tiling.right);
+        bands.push((ResizeEdge::Top, rect(x, px(0.), w, band)));
     }
     if !tiling.bottom {
-        bands.push((
-            ResizeEdge::Bottom,
-            rect(corner, height - band, width - corner * 2., band),
-        ));
+        let (x, w) = run(width, tiling.left, tiling.right);
+        bands.push((ResizeEdge::Bottom, rect(x, height - band, w, band)));
     }
     if !tiling.left {
-        bands.push((
-            ResizeEdge::Left,
-            rect(px(0.), corner, band, height - corner * 2.),
-        ));
+        let (y, h) = run(height, tiling.top, tiling.bottom);
+        bands.push((ResizeEdge::Left, rect(px(0.), y, band, h)));
     }
     if !tiling.right {
-        bands.push((
-            ResizeEdge::Right,
-            rect(width - band, corner, band, height - corner * 2.),
-        ));
+        let (y, h) = run(height, tiling.top, tiling.bottom);
+        bands.push((ResizeEdge::Right, rect(width - band, y, band, h)));
     }
     if !tiling.top && !tiling.left {
         bands.push((ResizeEdge::TopLeft, rect(px(0.), px(0.), corner, corner)));
@@ -151,7 +147,7 @@ mod view {
         }
         let controls = window.window_controls();
         let maximized = window.is_maximized();
-        let chrome = layout(decorations, controls, window.viewport_size(), maximized);
+        let chrome = layout(decorations, controls, window.viewport_size());
         let bar = title_bar(&chrome, title, controls, maximized);
         div()
             .relative()
@@ -288,8 +284,11 @@ mod view {
 
 #[cfg(test)]
 mod tests {
-    use super::{Button, layout};
-    use gpui::{Bounds, Decorations, Pixels, ResizeEdge, Size, Tiling, WindowControls, px, size};
+    use super::{Button, frame, layout};
+    use gpui::{
+        Bounds, Context, Decorations, IntoElement, Pixels, Render, ResizeEdge, Size,
+        TestAppContext, Tiling, Window, WindowControls, div, point, prelude::*, px, size,
+    };
 
     fn view(width: f32, height: f32) -> Size<Pixels> {
         size(px(width), px(height))
@@ -323,12 +322,7 @@ mod tests {
 
     #[test]
     fn server_decorations_get_nothing_drawn() {
-        let chrome = layout(
-            Decorations::Server,
-            all_controls(),
-            view(1180., 800.),
-            false,
-        );
+        let chrome = layout(Decorations::Server, all_controls(), view(1180., 800.));
         assert_eq!(chrome.title_bar, px(0.));
         assert!(chrome.buttons.is_empty());
         assert!(chrome.bands.is_empty());
@@ -336,12 +330,7 @@ mod tests {
 
     #[test]
     fn client_decorations_get_a_32_px_bar_with_every_allowed_button() {
-        let chrome = layout(
-            client(Tiling::default()),
-            all_controls(),
-            view(1180., 800.),
-            false,
-        );
+        let chrome = layout(client(Tiling::default()), all_controls(), view(1180., 800.));
         assert_eq!(chrome.title_bar, px(32.));
         assert_eq!(
             chrome.buttons,
@@ -361,7 +350,6 @@ mod tests {
                 client(Tiling::default()),
                 controls(minimize, maximize),
                 view(800., 600.),
-                false,
             )
             .buttons
         };
@@ -372,12 +360,7 @@ mod tests {
 
     #[test]
     fn the_resize_bands_are_six_pixels_along_the_edges_and_twelve_square_in_the_corners() {
-        let chrome = layout(
-            client(Tiling::default()),
-            all_controls(),
-            view(1000., 700.),
-            false,
-        );
+        let chrome = layout(client(Tiling::default()), all_controls(), view(1000., 700.));
         assert_eq!(chrome.bands.len(), 8);
         assert_eq!(band(&chrome, ResizeEdge::Top), Some((12., 0., 976., 6.)));
         assert_eq!(
@@ -405,12 +388,12 @@ mod tests {
     }
 
     #[test]
-    fn a_tiled_side_and_the_corners_on_it_are_not_resizable() {
+    fn a_tiled_side_and_the_corners_on_it_are_not_resizable_and_the_strips_reach_its_edge() {
         let tiling = Tiling {
             left: true,
             ..Tiling::default()
         };
-        let chrome = layout(client(tiling), all_controls(), view(1000., 700.), false);
+        let chrome = layout(client(tiling), all_controls(), view(1000., 700.));
         let edges: Vec<_> = chrome.bands.iter().map(|(edge, _)| *edge).collect();
         assert_eq!(chrome.bands.len(), 5);
         for gone in [
@@ -429,16 +412,34 @@ mod tests {
         ] {
             assert!(edges.contains(&kept), "{kept:?}");
         }
+        // No corner on the tiled left: the top and bottom strips start at the window's edge, no
+        // 12 x 6 hole is left there; on the right they stop at the corner as before.
+        assert_eq!(band(&chrome, ResizeEdge::Top), Some((0., 0., 988., 6.)));
+        assert_eq!(
+            band(&chrome, ResizeEdge::Bottom),
+            Some((0., 694., 988., 6.))
+        );
+        assert_eq!(
+            band(&chrome, ResizeEdge::Right),
+            Some((994., 12., 6., 676.))
+        );
     }
 
     #[test]
-    fn a_maximised_window_keeps_its_bar_and_loses_its_bands() {
-        let chrome = layout(
-            client(Tiling::default()),
-            all_controls(),
-            view(1920., 1080.),
-            true,
-        );
+    fn a_tiled_top_lets_the_side_strips_run_up_to_the_edge() {
+        let tiling = Tiling {
+            top: true,
+            ..Tiling::default()
+        };
+        let chrome = layout(client(tiling), all_controls(), view(1000., 700.));
+        assert_eq!(band(&chrome, ResizeEdge::Left), Some((0., 0., 6., 688.)));
+        assert_eq!(band(&chrome, ResizeEdge::Right), Some((994., 0., 6., 688.)));
+        assert_eq!(band(&chrome, ResizeEdge::Top), None);
+    }
+
+    #[test]
+    fn every_side_tiled_as_the_backends_report_a_maximised_window_leaves_no_band() {
+        let chrome = layout(client(Tiling::tiled()), all_controls(), view(1920., 1080.));
         assert_eq!(chrome.title_bar, px(32.));
         assert!(chrome.bands.is_empty());
     }
@@ -446,24 +447,62 @@ mod tests {
     #[test]
     fn a_window_smaller_than_its_bands_never_gets_a_negative_rectangle() {
         for (width, height) in [(10., 10.), (0., 0.), (20., 3.), (3., 20.)] {
-            let chrome = layout(
-                client(Tiling::default()),
-                all_controls(),
-                view(width, height),
-                false,
-            );
-            for (edge, bounds) in &chrome.bands {
-                let (x, y, w, h) = rect(*bounds);
-                assert!(
-                    x >= 0. && y >= 0. && w >= 0. && h >= 0.,
-                    "{edge:?} of {width}x{height}: {:?}",
-                    (x, y, w, h)
-                );
-                assert!(
-                    x + w <= width && y + h <= height,
-                    "{edge:?} of {width}x{height}"
-                );
+            for tiling in [
+                Tiling::default(),
+                Tiling {
+                    left: true,
+                    ..Tiling::default()
+                },
+                Tiling {
+                    top: true,
+                    right: true,
+                    ..Tiling::default()
+                },
+            ] {
+                let chrome = layout(client(tiling), all_controls(), view(width, height));
+                for (edge, bounds) in &chrome.bands {
+                    let (x, y, w, h) = rect(*bounds);
+                    assert!(
+                        x >= 0. && y >= 0. && w >= 0. && h >= 0.,
+                        "{edge:?} of {width}x{height}: {:?}",
+                        (x, y, w, h)
+                    );
+                    assert!(
+                        x + w <= width && y + h <= height,
+                        "{edge:?} of {width}x{height}"
+                    );
+                }
             }
         }
+    }
+
+    /// A window whose whole content is what `frame` is given.
+    struct Framed;
+
+    impl Render for Framed {
+        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            frame(
+                window,
+                "title",
+                div().debug_selector(|| "framed-content".into()).size_full(),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn under_server_decorations_the_content_is_returned_untouched(cx: &mut TestAppContext) {
+        // The test platform reports `Decorations::Server`, as macOS and an X11 window without a
+        // compositor do.
+        let (_, vcx) = cx.add_window_view(|_, _| Framed);
+        vcx.simulate_resize(size(px(640.), px(480.)));
+        assert_eq!(
+            vcx.update(|window, _| window.window_decorations()),
+            Decorations::Server
+        );
+        // No bar above it and no frame around it: it is the whole window.
+        assert_eq!(
+            vcx.debug_bounds("framed-content"),
+            Some(Bounds::new(point(px(0.), px(0.)), size(px(640.), px(480.))))
+        );
     }
 }
