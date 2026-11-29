@@ -26,19 +26,29 @@ The bar's text line (the pinned text, with the author's name before it where the
 - **WHEN** the bar is shown
 - **THEN** the line ends with `…` inside the line, after the beginning of the text shortened by as many characters as the ellipsis needs (the last word may lose characters; the shown text is always a prefix of the pinned text)
 
-### Requirement: A very long pinned text is shown as its first 1000 characters
+### Requirement: A very long pinned text is shown as its first 1000 code points
 
-The bar SHALL take at most the first 1000 characters (extended grapheme clusters) of a pinned text; when the text is longer than that, what the bar shows SHALL be those characters followed by `…`, even if the line is wide enough for all of them. The full text is not changed or lost; only the bar is limited.
+The bar SHALL take at most the first 1000 Unicode code points of a pinned text (not 1000 visible characters: an accented letter or an emoji sequence is several). A longer text SHALL be shown as those code points followed by `…`, even if the line is wide enough for all of them; a visible character that the cut would split is left out whole. The full text is not changed; only the bar is limited.
 
 #### Scenario: A text over the limit always ends with an ellipsis
-- **GIVEN** a pinned text of 1001 or more characters
+- **GIVEN** a pinned text of 1001 or more code points
 - **WHEN** the bar is shown, at any window size
-- **THEN** the line ends with `…` and shows no character beyond the first 1000
+- **THEN** the line ends with `…` and shows no code point beyond the first 1000
 
 #### Scenario: A text at the limit is not marked
-- **GIVEN** a pinned text of exactly 1000 characters that fits the line
+- **GIVEN** a pinned text of exactly 1000 code points that fits the line
 - **WHEN** the bar is shown
 - **THEN** the whole text is shown and the line has no `…`
+
+#### Scenario: The cut never splits a visible character
+- **GIVEN** a pinned text whose 1000th and 1001st code points belong to one visible character (a letter and its combining accent, a flag, a family emoji)
+- **WHEN** the bar is shown
+- **THEN** that character is not shown in part: the line shows the text before it and `…`
+
+#### Scenario: A flood of combining marks is bounded
+- **GIVEN** a pinned text of one letter followed by a hundred thousand combining marks
+- **WHEN** the bar is shown
+- **THEN** the line is `…` alone (that one visible character is longer than the limit) and the bar is as high as for a short text
 
 ### Requirement: The bar's line follows its width
 
