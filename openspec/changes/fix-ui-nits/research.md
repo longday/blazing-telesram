@@ -52,6 +52,23 @@ No cargo, VM or live account was used. Every line below is **[checked]** (read i
 | The context menu uses the same anchoring (`position(menu.position)` + `snap_to_window_with_margin(px(8.))`, 220 px wide) | `desktop/composer.rs:1089-1119` | checked; whether it covers the composer is **not observed** |
 | Existing tests that the fix must keep green: the list is drawn **exactly** at the given anchor `(300, 200)`; it covers the point the menu opened at; Escape, an outside click (header) and a click inside behave as before | `tests.rs:7650-7676, 7679-7689, 7692-7720` | checked |
 
+## Gate (task 4.1, 2026-11-29)
+
+Integration branch `integ/fix-ui-nits` at `8c81623` (units P `8762361`, N `f6f4450`, R `8c81623` merged `--no-ff`; the branch was cut from `main` `50b6db7`, and `main` has since moved only in `DEPENDENCIES.md`). Run by the Integrator in the Tart VMs from a copy of the tree (`--locked`; macOS `bt-vm` also `--offline`; `CARGO_PROFILE_DEV_DEBUG=0`, `CARGO_INCREMENTAL=0`), full output of each command in a file in the VM, totals read from the file.
+
+| Command | macOS `bt-vm` | Linux `bt-vm-linux` (`TMPDIR` on tmpfs) |
+|---------|---------------|------------------------------------------|
+| `cargo fmt --all --check` | exit 0 | not run (the same source) |
+| `cargo build --workspace --all-targets` | exit 0, 0 warnings | exit 0, 0 warnings |
+| `cargo test --workspace` | exit 0; blazing-telesram 1068, chat-core 373, bt-platform 9, yandex-proto lib 238, bt-probe 69, `probe_write_guard` 10, `wire_fixtures` 24; 0 failed | exit 0; 1065 (1 ignored), 373, 12, 238, 69, 10, 24; 0 failed |
+| `cargo clippy --workspace --all-targets` | exit 0, 9 warnings | exit 0, 9 warnings |
+| `cargo xwin check --workspace --all-targets --locked --keep-going --target x86_64-pc-windows-msvc` | exit 0, 0 warnings | not applicable |
+| `openspec validate --all --strict` (host) | 27 passed, 0 failed (25 specs + 2 changes: this one and `add-cross-platform-support`) | |
+
+- Clippy: the 9 warnings are exactly the baseline, at the same places as on `main`: `wire.rs` 231 and 336, `xiva.rs:127`, `client.rs` 72, 195 and 4984, `ws.rs:130`, `yandex_backend.rs:390`, `tests.rs:625`. None lies in a hunk of this change (the change's hunks in `yandex_backend.rs` start at line 1251, in `tests.rs` at 6439), so none is new and none is in a line this change touched.
+- No `allow(` is added by `git diff main..integ/fix-ui-nits -- '*.rs'` (read: `grep` for added lines with `allow(`, none).
+- `BAR_LINE` and `bar_line(` no longer occur in `crates/desktop/src`; `AnchoredFitMode` does not occur, and `snap_to_window_with_margin` occurs only in `desktop/composer.rs` (the message menu, not touched by this change, design D3).
+
 ## Live check
 
 (task 4.2 appends its results here)

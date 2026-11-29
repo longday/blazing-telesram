@@ -74,7 +74,7 @@ Rules every task follows (DEPENDENCIES.md): one owner per file at task granulari
 
 ## 4. Verification and closing
 
-- [ ] 4.1 Final gate on `integ/fix-ui-nits`, all units merged into it
+- [x] 4.1 Final gate on `integ/fix-ui-nits`, all units merged into it
   - **Owns:** none (a verification).
   - **Depends:** 1.1, 2.1 (2.2 if it was needed), 3.1, 3.2, all merged into `integ/fix-ui-nits`.
   - **Do (VM `bt-vm`, own `~/bt/src-nits`, `--locked --offline`, full output of each command saved to a file in the VM and the totals read from that file):** `cargo fmt --all --check`; `cargo build --workspace --all-targets` (0 warnings); `cargo test --workspace`; `cargo clippy --workspace --all-targets` (not above the baseline of 9 warnings; none in the files this change touched); `openspec validate --all --strict` (every spec and change valid; this change adds one to the count of the last archived run); no `allow(` added by the diff of the change (`git diff main..integ/fix-ui-nits -- '*.rs'` read for it).
