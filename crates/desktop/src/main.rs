@@ -21,6 +21,10 @@ mod profile;
 mod reactors;
 mod search_results;
 mod selection;
+#[cfg(not(target_os = "macos"))]
+mod signin_helper;
+#[cfg(any(not(target_os = "macos"), test))]
+mod signin_proto;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -55,6 +59,12 @@ struct WriteOnly(Option<ChatId>);
 impl Global for WriteOnly {}
 
 fn main() {
+    // The sign-in helper is this executable started with one argument; it must run before anything
+    // else, GPUI included (design D7).
+    #[cfg(not(target_os = "macos"))]
+    if signin_proto::is_helper(std::env::args()) {
+        signin_helper::run();
+    }
     // Nothing can be logged before the runtime directory and filter are known.
     let runtime = RuntimeDir::from_env().map_err(|e| e.to_string());
     let started = runtime.and_then(|runtime| {
