@@ -10,6 +10,7 @@ use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2_app_kit::{NSApplication, NSDockTile};
 use objc2_foundation::NSString;
+use raw_window_handle::RawWindowHandle;
 
 /// The badge of the app's Dock icon, for the `AlertsFactory` of the app: macOS always has one, so
 /// the platform part is `Some`. It does nothing when it is made off the main thread (AppKit allows
@@ -32,7 +33,8 @@ fn ns_label(label: Option<&str>) -> Option<Retained<NSString>> {
 }
 
 impl DockBadge for Dock {
-    fn set(&mut self, label: Option<&str>) {
+    /// The tile belongs to the app, not to a window: the handle is not used.
+    fn set(&mut self, _window: Option<RawWindowHandle>, label: Option<&str>) {
         if let Some(tile) = &self.tile {
             tile.setBadgeLabel(ns_label(label).as_deref());
         }
@@ -58,7 +60,7 @@ mod tests {
         // A test thread is not the main thread, so there is no tile to touch.
         assert!(MainThreadMarker::new().is_none());
         let mut badge = badge().expect("macOS always has a Dock badge");
-        badge.set(Some("7"));
-        badge.set(None);
+        badge.set(None, Some("7"));
+        badge.set(None, None);
     }
 }

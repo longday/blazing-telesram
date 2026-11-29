@@ -3,6 +3,8 @@ mod alerts;
 mod audio;
 #[cfg(any(not(target_os = "macos"), test))]
 mod audio_pcm;
+#[cfg(any(windows, test))]
+mod badge_windows;
 mod desktop;
 #[cfg(target_os = "macos")]
 mod dock;
@@ -101,8 +103,8 @@ fn main() {
         cx.set_global(player::AudioFactory(audio::output));
         #[cfg(not(target_os = "macos"))]
         cx.set_global(player::AudioFactory(audio_pcm::output));
-        // Before any window: `Desktop` creates its `Alerts` from it. Linux and Windows have a
-        // notifier and no badge (design D10; Windows gets a badge with XP-B 7.1).
+        // Before any window: `Desktop` creates its `Alerts` from it. Linux has a notifier and no
+        // badge (design D10); Windows has both (the badge is XP-B 7.1).
         #[cfg(target_os = "macos")]
         cx.set_global(alerts::AlertsFactory(|| alerts::Platform {
             badge: dock::badge(),
@@ -115,7 +117,7 @@ fn main() {
         }));
         #[cfg(windows)]
         cx.set_global(alerts::AlertsFactory(|| alerts::Platform {
-            badge: None,
+            badge: badge_windows::badge(),
             notifier: notifier_windows::create(),
         }));
         input::bind(cx);

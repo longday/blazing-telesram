@@ -11,6 +11,9 @@ bt-platform = { path = "../platform" }
 cookie = "=0.18.2"
 # Compile Metal shaders at runtime: building them ahead of time needs full Xcode.
 gpui = { version = "=0.2.2", features = ["runtime_shaders"] }
+# The native window handle `DockBadge::set` receives (src/alerts.rs): the version GPUI resolves,
+# so the lock gains an edge and no package.
+raw-window-handle = "=0.6.2"
 serde = { version = "=1.0.229", features = ["derive"] }
 tokio = { version = "=1.54.1", features = ["rt", "time", "sync"] }
 unicode-segmentation = "=1.13.3"
@@ -66,10 +69,12 @@ libc = "=0.2.191"
 # The sign-in helper and everything it starts form one Job Object (src/signin_proc.rs), so the pipe
 # readers end on Windows too; the toast notifier (src/notifier_windows.rs) registers the app's
 # Application User Model ID in the registry and shows WinRT toasts (`UI_Notifications`, the toast
-# text through `Data_Xml_Dom`, the click through `Foundation`). The version GPUI and `bt-platform`
-# already resolve.
+# text through `Data_Xml_Dom`, the click through `Foundation`); the taskbar badge
+# (src/badge_windows.rs) is an overlay icon on the taskbar button (`ITaskbarList3` in `Win32_UI_Shell`,
+# the icon from `Win32_Graphics_Gdi` and `Win32_UI_WindowsAndMessaging`, the object from `Win32_System_Com`). The
+# version GPUI and `bt-platform` already resolve.
 [target.'cfg(windows)'.dependencies]
-windows = { version = "=0.61.3", features = ["Data_Xml_Dom", "Foundation", "Foundation_Collections", "UI_Notifications", "Win32_Foundation", "Win32_Security", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Registry", "Win32_System_Threading"] }
+windows = { version = "=0.61.3", features = ["Data_Xml_Dom", "Foundation", "Foundation_Collections", "UI_Notifications", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_Com", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 # macOS does not link the decoder; it compiles it for the tests of the pure decode loop (design D1).
 [target.'cfg(target_os = "macos")'.dev-dependencies]

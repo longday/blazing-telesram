@@ -14,7 +14,8 @@
 
 use crate::store::{ChatStore, StoreEvent};
 use bt_chat_core::model::{ChatId, ChatKind, ChatSummary, MessagePreview, MessageTs};
-use gpui::{Context, Entity, EventEmitter, Global, Subscription};
+use gpui::{Context, Entity, EventEmitter, Global, Subscription, Window};
+use raw_window_handle::RawWindowHandle;
 use std::collections::{HashMap, HashSet};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -27,10 +28,13 @@ const BODY_MAX: usize = 140;
 /// The body of a notification whose message has no text to show.
 const EMPTY_BODY: &str = "Новое сообщение";
 
-/// The badge on the app's Dock icon, driven by `Alerts` from the UI thread.
+/// The badge on the app's icon, driven by `Alerts` from the UI thread.
 pub trait DockBadge {
-    /// Shows `label` on the icon; `None` removes the badge.
-    fn set(&mut self, label: Option<&str>);
+    /// Shows `label` on the icon; `None` removes the badge. `window` is the native handle of the
+    /// window whose `Alerts` calls (`native_window`): the Windows taskbar button belongs to a
+    /// window and cannot be reached without it; the Dock tile ignores it. `None` when the
+    /// platform has no handle to give.
+    fn set(&mut self, window: Option<RawWindowHandle>, label: Option<&str>);
 }
 
 /// One notification, as the platform shows it.
@@ -80,6 +84,23 @@ pub struct Platform {
 pub struct AlertsFactory(pub fn() -> Platform);
 
 impl Global for AlertsFactory {}
+
+/// The native handle of `window`, for a badge that is drawn on the window. Only Windows has one
+/// (the taskbar button); elsewhere, and in the tests (whose windows have no native window and
+/// panic when asked), it is `None`.
+#[cfg(all(windows, not(test)))]
+pub fn native_window(window: &Window) -> Option<RawWindowHandle> {
+    use raw_window_handle::HasWindowHandle;
+    // Not `window.window_handle()`: `Window` has a method of that name for its GPUI handle.
+    HasWindowHandle::window_handle(window)
+        .ok()
+        .map(|handle| handle.as_raw())
+}
+
+#[cfg(not(all(windows, not(test))))]
+pub fn native_window(_window: &Window) -> Option<RawWindowHandle> {
+    None
+}
 
 /// The label of the badge for `total` unread messages: `None` at 0 (no badge), the number up to
 /// 999, «999+» above.
@@ -197,6 +218,8 @@ pub struct Alerts {
     store: Entity<ChatStore>,
     /// `None` when no factory is registered.
     platform: Option<Platform>,
+    /// The native window the badge is drawn on, as `Desktop` gave it.
+    window: Option<RawWindowHandle>,
     /// The label last handed to the badge.
     label: Option<String>,
     /// The chats with a notification of ours in the notification centre.
@@ -212,7 +235,11 @@ pub struct Alerts {
 impl EventEmitter<AlertsEvent> for Alerts {}
 
 impl Alerts {
-    pub fn new(store: Entity<ChatStore>, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        store: Entity<ChatStore>,
+        window: Option<RawWindowHandle>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut platform = cx
             .try_global::<AlertsFactory>()
             .map(|factory| (factory.0)());
@@ -241,6 +268,7 @@ impl Alerts {
         let mut this = Self {
             store,
             platform,
+            window,
             label: None,
             delivered: HashSet::new(),
             notified: HashMap::new(),
@@ -287,7 +315,7 @@ impl Alerts {
         };
         let label = badge_label(self.store.read(cx).badge_count());
         if label != self.label {
-            badge.set(label.as_deref());
+            badge.set(self.window, label.as_deref());
             self.label = label;
         }
     }
@@ -406,9 +434,10 @@ impl Alerts {
 impl Drop for Alerts {
     /// The badge and the notifications never outlive the window that owns this entity.
     fn drop(&mut self) {
+        let window = self.window;
         if let Some(platform) = self.platform.as_mut() {
             if let Some(badge) = platform.badge.as_mut() {
-                badge.set(None);
+                badge.set(window, None);
             }
             if let Some(notifier) = platform.notifier.as_mut() {
                 notifier.withdraw_all();
@@ -436,6 +465,8 @@ pub(crate) mod fake {
 
     struct Script {
         calls: Vec<Option<String>>,
+        /// The window handle that came with each `set` of `calls`.
+        handles: Vec<Option<RawWindowHandle>>,
         notifier_calls: Vec<NotifierCall>,
         created: usize,
         /// Whether the factory makes a notifier.
@@ -450,6 +481,7 @@ pub(crate) mod fake {
         fn default() -> Self {
             Self {
                 calls: Vec::new(),
+                handles: Vec::new(),
                 notifier_calls: Vec::new(),
                 created: 0,
                 with_notifier: false,
@@ -519,6 +551,11 @@ pub(crate) mod fake {
             script(|s| std::mem::take(&mut s.calls))
         }
 
+        /// The window handles that came with the calls since the last take, in order.
+        pub fn take_handles(&self) -> Vec<Option<RawWindowHandle>> {
+            script(|s| std::mem::take(&mut s.handles))
+        }
+
         /// What the notifier was asked since the last take, in order.
         pub fn take_notifier_calls(&self) -> Vec<NotifierCall> {
             script(|s| std::mem::take(&mut s.notifier_calls))
@@ -544,8 +581,11 @@ pub(crate) mod fake {
     struct Badge;
 
     impl DockBadge for Badge {
-        fn set(&mut self, label: Option<&str>) {
-            script(|s| s.calls.push(label.map(str::to_owned)));
+        fn set(&mut self, window: Option<RawWindowHandle>, label: Option<&str>) {
+            script(|s| {
+                s.calls.push(label.map(str::to_owned));
+                s.handles.push(window);
+            });
         }
     }
 
@@ -889,7 +929,7 @@ mod tests {
             let (client, event_rx) = async_channel::unbounded();
             let (command_tx, _commands) = async_channel::unbounded();
             let store = cx.new(|cx| ChatStore::new(event_rx, command_tx, cx));
-            let alerts = cx.new(|cx| Alerts::new(store.clone(), cx));
+            let alerts = cx.new(|cx| Alerts::new(store.clone(), None, cx));
             let events = Rc::new(RefCell::new(Vec::new()));
             let log = events.clone();
             let subscription = cx.update(|cx| {
@@ -1042,9 +1082,31 @@ mod tests {
         rig.fake.take_calls();
 
         let store = rig.store.clone();
-        let _second = cx.new(|cx| Alerts::new(store, cx));
+        let _second = cx.new(|cx| Alerts::new(store, None, cx));
         assert_eq!(rig.fake.take_calls(), [some("4")]);
         assert_eq!(rig.fake.created(), 2);
+    }
+
+    #[gpui::test]
+    fn the_window_handle_the_alerts_got_reaches_every_call_of_the_badge(cx: &mut TestAppContext) {
+        use raw_window_handle::Win32WindowHandle;
+        let rig = Rig::new(cx);
+        rig.list(cx, vec![row("a", 4, false)]);
+        rig.fake.take_calls();
+        rig.fake.take_handles();
+
+        let handle = RawWindowHandle::Win32(Win32WindowHandle::new(
+            std::num::NonZeroIsize::new(7).unwrap(),
+        ));
+        let store = rig.store.clone();
+        let second = cx.new(|cx| Alerts::new(store, Some(handle), cx));
+        assert_eq!(rig.fake.take_calls(), [some("4")]);
+        assert_eq!(rig.fake.take_handles(), [Some(handle)]);
+
+        drop(second);
+        cx.update(|_| {});
+        assert_eq!(rig.fake.take_calls(), [None]);
+        assert_eq!(rig.fake.take_handles(), [Some(handle)]);
     }
 
     #[gpui::test]

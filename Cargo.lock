@@ -706,6 +706,7 @@ dependencies = [
  "objc2-foundation",
  "objc2-user-notifications",
  "ogg",
+ "raw-window-handle",
  "rodio",
  "ropus",
  "serde",

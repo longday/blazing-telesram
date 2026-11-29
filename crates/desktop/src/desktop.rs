@@ -3,7 +3,7 @@
 mod composer;
 mod selecting;
 
-use crate::alerts::{Alerts, AlertsEvent};
+use crate::alerts::{Alerts, AlertsEvent, native_window};
 use crate::format::{Clock, chat_time, log_time, one_line};
 use crate::info_panel;
 use crate::input::{InputEvent, TextInput};
@@ -161,7 +161,8 @@ impl Desktop {
         let search = cx.new(|cx| TextInput::single_line("Поиск", cx));
         let compose = Compose::new(cx);
         let player = cx.new(|cx| Player::new(store.clone(), cx));
-        let alerts = cx.new(|cx| Alerts::new(store.clone(), cx));
+        let native = native_window(window);
+        let alerts = cx.new(|cx| Alerts::new(store.clone(), native, cx));
         let subscriptions = vec![
             cx.observe(&search, |this, _, cx| {
                 this.search_changed(cx);
