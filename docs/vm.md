@@ -135,6 +135,8 @@ dbus-run-session -- sh -c 'Xvfb :77 -screen 0 800x600x24 & sleep 1; export DISPL
 
 `dunst` places its window at the top right (about x 490 to 790, y from 50 at 800x600). Its default left click only dismisses (`NotificationClosed` reason 2); `-config` with `mouse_left_click = do_action, close_current` makes it send `ActionInvoked("default")`. With no daemon running the bus tries to start `dunst` from its activation file and a call fails after under a second.
 
+Also added (2026-11-29, S0.3 and S0.5): `openbox` and `wmctrl` (`sudo apt-get install -y openbox wmctrl`). **A GPUI window under bare `Xvfb` stays black until some event reaches it** (no window manager sends the first focus or configure event), so an X11 screenshot or click check starts `openbox &` after `Xvfb`; `wmctrl -c <title>` closes a window the way a title-bar button does (plain `xdotool windowquit` does nothing without a window manager). A Wayland check uses headless `sway` (`WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman`, `swaymsg '[title="..."] kill'` closes a window); `weston` headless does not start GPUI. Do not hand a `mkfifo` write end (`exec 9<>fifo`) to the programs a driver script starts, or stdin never reaches EOF: start them with `9>&-`.
+
 Per-agent workflow (the same shape as section 3; the guest `tar` is GNU, `$HOME/.cargo/bin` is not on the `tart exec` `PATH`):
 
 ```bash
