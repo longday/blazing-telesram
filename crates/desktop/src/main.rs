@@ -24,6 +24,7 @@ mod notifier_linux;
 #[cfg(any(windows, test))]
 mod notifier_windows;
 mod player;
+mod popover;
 mod profile;
 mod reactors;
 mod search_results;

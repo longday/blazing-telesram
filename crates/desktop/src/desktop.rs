@@ -11,6 +11,7 @@ use crate::keys::{CURRENT, Family};
 use crate::logging::{LogBuffer, LogLine};
 use crate::new_chat::{self, Candidate, Mode, NewChat};
 use crate::player::Player;
+use crate::popover::Placed;
 use crate::profile;
 use crate::reactors;
 use crate::search_results::{self, SearchView, StatusLine};
@@ -32,7 +33,9 @@ use composer::{Compose, MessageMenu, Toast};
 use gpui::{prelude::*, *};
 pub(crate) use selecting::PickState;
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::ops::Range;
+use std::rc::Rc;
 use std::time::Duration;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -134,6 +137,8 @@ pub struct Desktop {
     picking: Entity<PickState>,
     /// The text layouts painted in the latest frame (D3), for mapping the pointer of a drag to a caret.
     texts: TextLayouts,
+    /// Where the timeline of the open chat was last drawn: the area the reactors popover stays in.
+    timeline_area: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Where the pointer of the drag in progress was last seen, for the autoscroll timer.
     drag_pointer: Option<Point<Pixels>>,
     /// The autoscroll timer; dropped when the drag ends.
@@ -265,6 +270,7 @@ impl Desktop {
             compose,
             picking,
             texts: Default::default(),
+            timeline_area: Default::default(),
             drag_pointer: None,
             autoscroll: None,
             message_menu: None,
@@ -435,6 +441,7 @@ impl Desktop {
             view,
             store,
             self.clock,
+            reactors::max_height(self.timeline_area.get()),
             move |cx| more.update(cx, |store, cx| store.load_more_reactors(cx)),
             move |cx| retry.update(cx, |store, cx| store.retry_reactors(cx)),
         );
@@ -444,17 +451,14 @@ impl Desktop {
                 .size_full()
                 .occlude()
                 .on_any_mouse_down(close)
-                .child(
-                    anchored()
-                        .position(popover.position)
-                        .snap_to_window_with_margin(px(8.))
-                        .child(
-                            div()
-                                .debug_selector(|| "reactors-popover".into())
-                                .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
-                                .child(list),
-                        ),
-                ),
+                .child(Placed::new(
+                    popover.position,
+                    self.timeline_area.clone(),
+                    div()
+                        .debug_selector(|| "reactors-popover".into())
+                        .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+                        .child(list),
+                )),
         )
     }
 
@@ -1784,6 +1788,29 @@ impl Desktop {
                     )
                     .absolute()
                     .size_0(),
+                )
+                // Records where the timeline is, for the popover that must stay inside it. The bounds
+                // go into the cell in prepaint (the popover, a later element, reads them in the same
+                // frame); the list's height cap is taken at render, so a change also asks for one more
+                // render of `Desktop` (after the draw: `Window::refresh` does nothing during it).
+                // Equal bounds do nothing.
+                .child(
+                    canvas(
+                        {
+                            let (area, desktop) = (self.timeline_area.clone(), cx.weak_entity());
+                            move |bounds, window, cx| {
+                                if area.get() != Some(bounds) {
+                                    area.set(Some(bounds));
+                                    window.defer(cx, move |_, cx| {
+                                        desktop.update(cx, |_, cx| cx.notify()).ok();
+                                    });
+                                }
+                            }
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
                 )
                 .child(
                     gpui::list(list, move |ix, _, cx| timeline::message_row(&ctx, ix, cx))
