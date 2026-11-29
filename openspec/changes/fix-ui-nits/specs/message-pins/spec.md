@@ -4,7 +4,7 @@
 
 ### Requirement: A pinned text longer than the bar's line ends with an ellipsis
 
-The bar's text line (the pinned text, with the author's name before it where the bar shows one) SHALL be one row high and SHALL show the beginning of the text as far as it fits its width. A text that does not fit SHALL end with an ellipsis `…` that lies wholly inside the line and SHALL NOT be cut at the bar's edge without it; a text that fits SHALL be shown whole, with no ellipsis. The shown text is a prefix of the pinned text; the last word of it may be shortened to make room for the ellipsis.
+The bar's text line (the pinned text, with the author's name before it where the bar shows one) SHALL be one row high and SHALL show the beginning of the text as far as it fits. A text that does not fit SHALL end with an ellipsis `…` wholly inside the line, never cut at the bar's edge without it; a text that fits SHALL be shown whole with no ellipsis, except a very long text (next requirement).
 
 #### Scenario: A long text ends with an ellipsis
 - **GIVEN** a chat whose pinned message's text is longer than the bar's line
@@ -22,9 +22,23 @@ The bar's text line (the pinned text, with the author's name before it where the
 - **THEN** the line starts with the author's name and its colon, and the cut falls in the text after them
 
 #### Scenario: The ellipsis always fits
-- **GIVEN** a pinned text whose first row is filled exactly by whole characters, so that the row fits without an ellipsis but not with one
+- **GIVEN** a pinned text whose first row is filled exactly by whole characters, and which has more text after that row (so it does not fit one row), the row fitting without an ellipsis but not with one
 - **WHEN** the bar is shown
-- **THEN** the line ends with `…` inside the line, after the text shortened by as many characters as the ellipsis needs
+- **THEN** the line ends with `…` inside the line, after the beginning of the text shortened by as many characters as the ellipsis needs (the last word may lose characters; the shown text is always a prefix of the pinned text)
+
+### Requirement: A very long pinned text is shown as its first 1000 characters
+
+The bar SHALL take at most the first 1000 characters (extended grapheme clusters) of a pinned text; when the text is longer than that, what the bar shows SHALL be those characters followed by `…`, even if the line is wide enough for all of them. The full text is not changed or lost; only the bar is limited.
+
+#### Scenario: A text over the limit always ends with an ellipsis
+- **GIVEN** a pinned text of 1001 or more characters
+- **WHEN** the bar is shown, at any window size
+- **THEN** the line ends with `…` and shows no character beyond the first 1000
+
+#### Scenario: A text at the limit is not marked
+- **GIVEN** a pinned text of exactly 1000 characters that fits the line
+- **WHEN** the bar is shown
+- **THEN** the whole text is shown and the line has no `…`
 
 ### Requirement: The bar's line follows its width
 
