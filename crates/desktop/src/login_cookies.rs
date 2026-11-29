@@ -60,6 +60,7 @@ pub fn has_session(cookies: &[LoginCookie]) -> bool {
     })
 }
 
+#[cfg(any(target_os = "macos", test))]
 /// Scheme and host only: paths and queries of sign-in URLs may carry tokens.
 pub fn origin(url: &str) -> &str {
     let after_scheme = url.find("://").map_or(0, |i| i + 3);

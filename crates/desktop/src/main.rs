@@ -11,6 +11,7 @@ mod info_panel;
 mod input;
 mod keys;
 mod logging;
+#[cfg(target_os = "macos")]
 mod login;
 mod login_cookies;
 mod new_chat;
@@ -24,7 +25,11 @@ mod selection;
 #[cfg(not(target_os = "macos"))]
 mod signin_helper;
 #[cfg(any(not(target_os = "macos"), test))]
+mod signin_proc;
+#[cfg(any(not(target_os = "macos"), test))]
 mod signin_proto;
+#[cfg(not(target_os = "macos"))]
+mod signin_wait;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -44,6 +49,7 @@ use desktop::{
 use format::Clock;
 use gpui::{prelude::*, *};
 use keys::Shortcut;
+#[cfg(target_os = "macos")]
 use login::SignInWindow;
 use login_cookies::LoginCookie;
 use player::PlayerEvent;
@@ -158,7 +164,26 @@ fn verify(
     rx
 }
 
+/// What a finished verification becomes: the session on disk, or the reason it is not.
+fn store_session(
+    runtime: &RuntimeDir,
+    cookies: Vec<SessionCookie>,
+    verified: Result<Identity, BootstrapError>,
+) -> Result<Session, String> {
+    match verified {
+        Ok(identity) => {
+            let session = Session { cookies, identity };
+            session
+                .save(runtime)
+                .map(|()| session)
+                .map_err(|e| e.to_string())
+        }
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 /// Closing this window before sign-in completes quits the app without writing anything.
+#[cfg(target_os = "macos")]
 fn open_sign_in(runtime: RuntimeDir, cx: &mut App) {
     let opened = login::open_sign_in_window(cx, move |cookies, window, cx| {
         let Some(handle) = window.window_handle().downcast::<SignInWindow>() else {
@@ -171,17 +196,7 @@ fn open_sign_in(runtime: RuntimeDir, cx: &mut App) {
                 return;
             };
             let _ = cx.update(|cx| {
-                let saved = match result {
-                    Ok(identity) => {
-                        let session = Session { cookies, identity };
-                        session
-                            .save(&runtime)
-                            .map(|()| session)
-                            .map_err(|e| e.to_string())
-                    }
-                    Err(error) => Err(error.to_string()),
-                };
-                match saved {
+                match store_session(&runtime, cookies, result) {
                     Ok(session) => {
                         tracing::info!("signed in");
                         // Open the next window first: closing the last one quits the app.
@@ -198,6 +213,16 @@ fn open_sign_in(runtime: RuntimeDir, cx: &mut App) {
         .detach();
     });
     if let Err(error) = opened {
+        tracing::error!(%error, "cannot open the sign-in window");
+        cx.quit();
+    }
+}
+
+/// Off macOS the web sign-in is a helper process (design D7); this window waits for it. Closing
+/// the window before sign-in completes quits the app without writing anything.
+#[cfg(not(target_os = "macos"))]
+fn open_sign_in(runtime: RuntimeDir, cx: &mut App) {
+    if let Err(error) = signin_wait::open(runtime, cx) {
         tracing::error!(%error, "cannot open the sign-in window");
         cx.quit();
     }
