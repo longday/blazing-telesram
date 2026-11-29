@@ -11,7 +11,9 @@ use crate::widgets::button;
 use gpui::{prelude::*, *};
 use std::io;
 use std::process::Command;
+use yandex_proto::bootstrap::BootstrapError;
 use yandex_proto::runtime::RuntimeDir;
+use yandex_proto::session::{Identity, SessionCookie};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
@@ -19,6 +21,9 @@ pub enum State {
     Waiting,
     /// The helper handed the cookies over; the server is asked who they belong to.
     Verifying,
+    /// The server did not accept the cookies, or nothing answered, or the session could not be
+    /// saved: the fixed text, Повторить and Закрыть.
+    Rejected,
     /// Web sign-in is unavailable: the text, and Закрыть.
     Failed(Failure),
 }
@@ -31,6 +36,10 @@ pub struct SignInWait {
     /// Dropping it kills the process.
     helper: Option<Running>,
 }
+
+/// What the window says when the cookies did not lead to a session: the server did not accept
+/// them, nothing answered, or the session file could not be written. Never the cause's text.
+const REJECTED_TEXT: &str = "Не удалось завершить вход. Попробуйте ещё раз.";
 
 /// Not the helper window's title: that one is «Вход в Яндекс».
 const TITLE: &str = crate::WINDOW_TITLE;
@@ -108,33 +117,45 @@ impl SignInWait {
                 let verified =
                     crate::verify(cookies.into_iter().map(crate::session_cookie).collect());
                 cx.spawn_in(window, async move |this, cx| {
-                    let reply = verified.recv().await;
-                    let _ = this.update_in(cx, |this, window, cx| match reply {
-                        Ok((cookies, result)) => {
-                            match crate::store_session(&this.runtime, cookies, result) {
-                                Ok(session) => {
-                                    tracing::info!("signed in");
-                                    // Open the next window first: closing the last one quits the app.
-                                    crate::open_chat_window(this.runtime.clone(), session, cx);
-                                    window.remove_window();
-                                }
-                                Err(error) => {
-                                    // As on macOS: back to waiting for a sign-in. The helper's
-                                    // store is fresh each time, so the user signs in again.
-                                    tracing::warn!(%error, "sign-in verification failed");
-                                    this.start(window, cx);
-                                }
-                            }
-                        }
-                        Err(_) => {
-                            tracing::warn!("sign-in verification did not answer");
-                            this.state = State::Failed(Failure::Other);
-                            cx.notify();
-                        }
-                    });
+                    let reply = verified.recv().await.ok();
+                    let _ = this.update_in(cx, |this, window, cx| this.verified(reply, window, cx));
                 })
                 .detach();
             }
+        }
+    }
+
+    /// The server's answer about the cookies, or `None` when nothing answered. Success opens the
+    /// chat window; any failure stops here: a new helper starts only when the user asks (Повторить).
+    fn verified(
+        &mut self,
+        reply: Option<(Vec<SessionCookie>, Result<Identity, BootstrapError>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let stored = match reply {
+            Some((cookies, result)) => crate::store_session(&self.runtime, cookies, result),
+            None => Err("the verification did not answer".to_owned()),
+        };
+        match stored {
+            Ok(session) => {
+                tracing::info!("signed in");
+                // Open the next window first: closing the last one quits the app.
+                crate::open_chat_window(self.runtime.clone(), session, cx);
+                window.remove_window();
+            }
+            Err(error) => {
+                tracing::warn!(%error, "sign-in verification failed");
+                self.state = State::Rejected;
+                cx.notify();
+            }
+        }
+    }
+
+    /// Повторить: one new helper, only from the failure that verification left.
+    fn retry(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.state == State::Rejected {
+            self.start(window, cx);
         }
     }
 
@@ -155,6 +176,7 @@ impl Render for SignInWait {
                 "Отмена",
             ),
             State::Verifying => ("Проверяем вход…", "", "Отмена"),
+            State::Rejected => (REJECTED_TEXT, "", "Закрыть"),
             State::Failed(failure) => (failure.text(), "", "Закрыть"),
         };
         div()
