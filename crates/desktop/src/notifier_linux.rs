@@ -29,6 +29,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
+use std::time::Duration;
 use zbus::blocking::{Connection, MessageIterator};
 use zbus::message::Type;
 use zbus::zvariant::Value;
@@ -357,11 +358,19 @@ impl Service for Bus {
     }
 }
 
+/// How long a call on the bus waits for its reply. A daemon that hangs must not keep the worker
+/// (and so every later notification) for good; one that is merely slow to start answers well
+/// within this.
+const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Connects to the session bus and subscribes to the service's two signals (before the first
 /// `Notify`, so no click is missed). The rule names the service by its well-known name: the bus
-/// matches it to whoever owns it, so a daemon that restarts keeps being heard.
+/// matches it to whoever owns it, so a daemon that restarts keeps being heard. Every call made on
+/// the connection gives up after `CALL_TIMEOUT` (the handshake with the bus itself is not timed).
 fn connect() -> Result<(Bus, impl Iterator<Item = Signal> + Send), Failure> {
-    let connection = Connection::session()?;
+    let connection = zbus::blocking::connection::Builder::session()?
+        .method_timeout(CALL_TIMEOUT)
+        .build()?;
     let rule = MatchRule::builder()
         .msg_type(Type::Signal)
         .sender(SERVICE)?
@@ -410,18 +419,17 @@ where
                     Err(_) => return,
                 }
             }
-            let probed = connect().and_then(|(service, signals)| {
-                service.server().map(|server| (service, signals, server))
-            });
-            let (service, signals, server) = match probed {
-                Ok(probed) => probed,
+            let (service, signals) = match connect() {
+                Ok(connected) => connected,
                 Err(failure) => {
                     tracing::info!(reason = %failure, "no notification service");
                     worker.set(Permission::Denied);
                     return;
                 }
             };
-            tracing::info!(name = %server.name, version = %server.version, "notification service");
+            // The reader runs before the first call: the connection hands signals to a queue of 64
+            // and holds everything up, replies too, while it is full. A probe that waits for its
+            // reply must not be what stands between the queue and the thread that empties it.
             let reader = {
                 let shared = worker.clone();
                 thread::Builder::new()
@@ -431,9 +439,19 @@ where
             if reader.is_err() {
                 tracing::warn!("cannot start the thread that reads the clicks");
             }
-            worker.set(Permission::Granted);
-            serve(&service, &received, &worker);
-            // The app dropped the notifier: closing the connection ends the signal reader.
+            match service.server() {
+                Ok(server) => {
+                    tracing::info!(name = %server.name, version = %server.version, "notification service");
+                    worker.set(Permission::Granted);
+                    serve(&service, &received, &worker);
+                }
+                Err(failure) => {
+                    tracing::info!(reason = %failure, "no notification service");
+                    worker.set(Permission::Denied);
+                }
+            }
+            // The app dropped the notifier, or there is no service: closing the connection ends
+            // the signal reader.
             service.finish();
             if let Ok(reader) = reader {
                 let _ = reader.join();
@@ -482,7 +500,8 @@ impl Notifier for Linux {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
+    use std::sync::atomic::AtomicBool;
+    use std::time::Instant;
 
     fn chat(name: &str) -> ChatId {
         ChatId(name.to_owned())
@@ -529,6 +548,8 @@ mod tests {
         refuse_notify: bool,
         /// Signals that the bus delivers while a `Notify` is still waiting for its reply.
         during_notify: Mutex<Option<(mpsc::Sender<Signal>, Vec<Signal>)>>,
+        /// The probe waits (up to two seconds) for this to be set, and is refused if it is not.
+        probe_waits_for: Option<Arc<AtomicBool>>,
     }
 
     impl Fake {
@@ -541,6 +562,7 @@ mod tests {
                 refuse_server: false,
                 refuse_notify: false,
                 during_notify: Mutex::default(),
+                probe_waits_for: None,
             };
             (fake, calls)
         }
@@ -555,6 +577,15 @@ mod tests {
     impl Service for Fake {
         fn server(&self) -> Result<Server, Failure> {
             lock(&self.calls).push(Call::Server);
+            if let Some(flag) = &self.probe_waits_for {
+                let started = Instant::now();
+                while !flag.load(Ordering::SeqCst) {
+                    if started.elapsed() > Duration::from_secs(2) {
+                        return Err(Failure("timeout".to_owned()));
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
             if self.refuse_server {
                 return Err(Failure(
                     "org.freedesktop.DBus.Error.ServiceUnknown".to_owned(),
@@ -970,6 +1001,25 @@ mod tests {
         });
     }
 
+    /// The connection holds signals in a queue of 64 and stops everything, replies too, while it is
+    /// full: the probe must not be waiting for its reply with nobody reading the signals.
+    #[test]
+    fn the_signal_reader_runs_before_the_probe() {
+        let (mut fake, _calls) = Fake::new();
+        let reading = Arc::new(AtomicBool::new(false));
+        fake.probe_waits_for = Some(reading.clone());
+        let signals = std::iter::from_fn(move || {
+            reading.store(true, Ordering::SeqCst);
+            None::<Signal>
+        });
+        let mut notifier = spawn(move || Ok((fake, signals))).expect("threads start");
+        notifier.request_permission();
+        wait_until("the probe is answered", || {
+            notifier.permission() != Permission::Undetermined
+        });
+        assert_eq!(notifier.permission(), Permission::Granted);
+    }
+
     #[test]
     fn no_service_is_a_denial_and_the_worker_ends() {
         let (mut fake, calls) = Fake::new();
@@ -980,7 +1030,12 @@ mod tests {
         // The worker is gone: asking more is harmless and reaches nothing.
         notifier.show(notification("a", 1));
         notifier.withdraw_all();
-        assert_eq!(*lock(&calls), [Call::Server]);
+        // The connection is closed after the refusal, so the reader that was started before the
+        // probe ends too.
+        wait_until("the connection is finished", || {
+            lock(&calls).contains(&Call::Finish)
+        });
+        assert_eq!(*lock(&calls), [Call::Server, Call::Finish]);
 
         let mut no_bus = spawn(|| -> Result<(Fake, std::iter::Empty<Signal>), Failure> {
             Err(Failure("io".to_owned()))
