@@ -1,5 +1,7 @@
 mod alerts;
 mod audio;
+#[cfg(any(not(target_os = "macos"), test))]
+mod audio_pcm;
 mod desktop;
 #[cfg(target_os = "macos")]
 mod dock;
