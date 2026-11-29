@@ -1,6 +1,6 @@
 # Running the project in the Tart VM
 
-Hard rule: `cargo`, `bt-probe`, the app and every check run **only inside the Tart VM `bt-vm`** (macOS guest). Never on the host, never open GUI windows on the host. `git` and `openspec` run on the host.
+Hard rule: `cargo`, `bt-probe`, the app and every check run **only inside a Tart VM**: `bt-vm` (macOS guest) for everything, `bt-vm-linux` (Ubuntu guest, section 5) for the Linux checks. Never on the host, never open GUI windows on the host. `git` and `openspec` run on the host.
 
 ## 1. Starting the VM (main session / human only)
 
@@ -108,3 +108,38 @@ Offline toggle (to test offline behaviour); always turn it back on:
 tart exec bt-vm sudo networksetup -setnetworkserviceenabled Ethernet off
 tart exec bt-vm sudo networksetup -setnetworkserviceenabled Ethernet on
 ```
+
+## 5. Linux VM `bt-vm-linux` (Linux checks of `add-cross-platform-support`)
+
+Ubuntu 24.04 LTS, **aarch64** (it runs natively on the Apple-silicon host; it is **not** x86_64, so the target is `aarch64-unknown-linux-gnu`, and what builds and passes here says nothing about a binary for `x86_64-unknown-linux-gnu`), 4 CPUs, 8 GB RAM, 40 GB disk (the guest filesystem is already grown to it: `df -h /` shows 36 GB), user `admin` with passwordless `sudo`, outbound HTTPS works. The main session created it (`tart clone ghcr.io/cirruslabs/ubuntu:latest bt-vm-linux`, `tart set bt-vm-linux --disk-size 40`) and runs it as a service; agents never start, stop or create it, same as `bt-vm`. `tart exec bt-vm-linux ...` works like for `bt-vm`.
+
+Installed once (2026-11-29; agents do not repeat it). The package line is design D4 of `add-cross-platform-support` plus the display and test tools:
+
+```bash
+sudo apt-get update
+sudo apt-get install -y build-essential pkg-config libssl-dev libwebkit2gtk-4.1-dev libgtk-3-dev libasound2-dev \
+  libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev libfontconfig1-dev \
+  libvulkan1 mesa-vulkan-drivers xdg-utils fonts-noto-core fonts-noto-color-emoji \
+  xvfb weston sway scrot grim dbus dunst libdbus-1-dev clang lld
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+rustup toolchain install 1.100.0 --profile minimal -c rustfmt -c clippy && rustup default 1.100.0   # the repo's rust-toolchain.toml
+```
+
+Versions found (pkg-config): webkit2gtk-4.1 2.52.6, gtk+-3.0 3.24.41, alsa 1.2.11, openssl 3.0.13, xkbcommon 1.6.0, wayland-client 1.22.0, fontconfig 2.15.0, dbus-1 1.14.10; weston 13.0.0, sway 1.9, dunst 1.9.2; `lavapipe` is in `mesa-vulkan-drivers` (`/usr/share/vulkan/icd.d/lvp_icd.json`). `pkg-config --modversion vulkan` has no answer (no `libvulkan-dev` is installed and none is needed). `cmake` is not installed (design D4).
+
+Per-agent workflow (the same shape as section 3; the guest `tar` is GNU, `$HOME/.cargo/bin` is not on the `tart exec` `PATH`):
+
+```bash
+cd <your worktree>                        # absolute path
+N=<YourName>
+VML="export PATH=\$HOME/.cargo/bin:\$PATH; cd ~/bt/src-$N; "
+
+tart exec bt-vm-linux sh -c "rm -rf ~/bt/src-$N && mkdir -p ~/bt/src-$N"
+git ls-files -co --exclude-standard -z | xargs -0 tar -cf - | tart exec -i bt-vm-linux sh -c "tar -xf - -C ~/bt/src-$N"
+
+tart exec bt-vm-linux sh -c "$VML cargo build --workspace --all-targets --locked"
+tart exec bt-vm-linux sh -c "$VML cargo test --workspace --locked"
+tart exec bt-vm-linux sh -c "$VML cargo clippy --workspace --all-targets --locked"
+```
+
+Remove `~/bt/src-$N` when the task is done (the `target` of the workspace is several GB; the disk is 40 GB). The Linux VM has no signed-in session and no `.runtime`: nothing that needs the live account runs here without the main session's go-ahead (one live slot at a time).
