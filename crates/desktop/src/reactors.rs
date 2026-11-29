@@ -7,6 +7,7 @@
 //! `exhausted`, `loading_more` and `more_failed`, never the total (design D5, D6).
 
 use crate::format::{Clock, clock_time, day_label};
+use crate::popover::MARGIN;
 use crate::store::{ChatStore, MESSAGE_GONE, ReactorsState, ReactorsView};
 use crate::theme::*;
 use crate::widgets::{avatar, button};
@@ -292,9 +293,18 @@ fn more_row(
     }
 }
 
-/// The list surface for the open list `view`; the host places it (a popover anchored where the menu
-/// was) and closes it. `on_retry` runs for every «Повторить» (a failed or offline list, a failed next
-/// page), `on_more` for «Показать ещё».
+/// The tallest the list may be inside `area` (the timeline, when one has been drawn): its natural
+/// maximum, or the area less the popover margin above and below when that is smaller.
+pub fn max_height(area: Option<Bounds<Pixels>>) -> Pixels {
+    let natural = px(MAX_HEIGHT);
+    area.map_or(natural, |area| {
+        natural.min((area.size.height - MARGIN * 2.).max(px(0.)))
+    })
+}
+
+/// The list surface for the open list `view`, at most `max_height` tall; the host places it (a popover
+/// placed where the menu was) and closes it. `on_retry` runs for every «Повторить» (a failed or offline
+/// list, a failed next page), `on_more` for «Показать ещё».
 /// Debug selectors: `reactors-list`, `reactors-loading`, `reactors-offline`, `reactors-gone`, `reactors-error`,
 /// `reactors-error-reason`, `reactors-retry`, `reactors-header`, `reactors-empty`, `reactors-more`,
 /// `reactors-more-error` and the row selectors of `row`.
@@ -302,6 +312,7 @@ pub fn render(
     view: &ReactorsView,
     store: &ChatStore,
     clock: Clock,
+    max_height: Pixels,
     on_more: impl Fn(&mut App) + 'static,
     on_retry: impl Fn(&mut App) + 'static,
 ) -> Div {
@@ -367,7 +378,7 @@ pub fn render(
     div()
         .debug_selector(|| "reactors-list".into())
         .w(px(WIDTH))
-        .max_h(px(MAX_HEIGHT))
+        .max_h(max_height)
         .flex()
         .flex_col()
         .rounded(px(8.))

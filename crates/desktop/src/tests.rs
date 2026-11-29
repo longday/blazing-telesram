@@ -7884,6 +7884,392 @@ fn the_more_button_asks_for_the_next_page_from_the_oldest_entry(cx: &mut TestApp
     assert!(reactors_popover_open(&h, cx));
 }
 
+// ---- fix-ui-nits 3.1: `place`, the pure placement of an overlay box ----
+
+fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
+    Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
+}
+
+/// `place` in the window (0, 0)-(1000, 560) with the area (0, 56)-(1000, 500) and margin 8.
+fn placed_in_area(anchor: (f32, f32), box_size: (f32, f32)) -> (f32, f32) {
+    let at = crate::popover::place(
+        point(px(anchor.0), px(anchor.1)),
+        size(px(box_size.0), px(box_size.1)),
+        rect(0., 56., 1000., 444.),
+        rect(0., 0., 1000., 560.),
+        px(8.),
+    );
+    (f32::from(at.x), f32::from(at.y))
+}
+
+#[test]
+fn popover_a_box_that_fits_is_exactly_at_the_anchor() {
+    assert_eq!(placed_in_area((100., 100.), (320., 200.)), (100., 100.));
+    // As low as it can be: it ends exactly at the area's bottom less the margin.
+    assert_eq!(placed_in_area((100., 292.), (320., 200.)), (100., 292.));
+}
+
+#[test]
+fn popover_an_anchor_near_the_bottom_moves_the_box_up_and_keeps_its_x() {
+    // The area ends at 500; the box must end at 492.
+    assert_eq!(placed_in_area((100., 400.), (320., 200.)), (100., 292.));
+    assert_eq!(placed_in_area((640., 499.), (320., 100.)), (640., 392.));
+}
+
+#[test]
+fn popover_a_box_as_tall_as_the_area_less_the_margins_starts_at_the_top_margin() {
+    // 444 - 16 = 428; the area starts at 56, so the box starts at 64.
+    assert_eq!(placed_in_area((100., 300.), (320., 428.)), (100., 64.));
+    assert_eq!(placed_in_area((100., 64.), (320., 428.)), (100., 64.));
+}
+
+#[test]
+fn popover_a_box_taller_than_the_area_starts_at_the_top_margin() {
+    assert_eq!(placed_in_area((100., 200.), (320., 500.)), (100., 64.));
+    assert_eq!(placed_in_area((100., 490.), (320., 1000.)), (100., 64.));
+}
+
+#[test]
+fn popover_the_horizontal_rule_is_the_windows() {
+    // Right of the window's right edge less the width: the box ends 8 px inside the window.
+    assert_eq!(placed_in_area((900., 100.), (320., 100.)), (672., 100.));
+    assert_eq!(placed_in_area((681., 100.), (320., 100.)), (672., 100.));
+    // A box that fits keeps its x, up to the window's edge.
+    assert_eq!(placed_in_area((680., 100.), (320., 100.)), (680., 100.));
+    // Left of the window's left edge: 8 px inside it.
+    assert_eq!(placed_in_area((-50., 100.), (320., 100.)), (8., 100.));
+    // Wider than the window: it starts at the left margin.
+    assert_eq!(placed_in_area((300., 100.), (1200., 100.)), (8., 100.));
+}
+
+#[test]
+fn popover_an_anchor_above_the_area_goes_to_its_top_margin() {
+    assert_eq!(placed_in_area((100., 20.), (320., 100.)), (100., 64.));
+    assert_eq!(placed_in_area((100., -30.), (320., 100.)), (100., 64.));
+}
+
+#[test]
+fn popover_an_area_equal_to_the_window_gives_the_window_only_behaviour() {
+    let window = rect(0., 0., 1000., 560.);
+    let at = |anchor: (f32, f32), box_size: (f32, f32)| {
+        let at = crate::popover::place(
+            point(px(anchor.0), px(anchor.1)),
+            size(px(box_size.0), px(box_size.1)),
+            window,
+            window,
+            px(8.),
+        );
+        (f32::from(at.x), f32::from(at.y))
+    };
+    assert_eq!(at((100., 100.), (320., 200.)), (100., 100.));
+    assert_eq!(at((100., 500.), (320., 200.)), (100., 352.));
+    assert_eq!(at((900., 500.), (320., 200.)), (672., 352.));
+    assert_eq!(at((100., 100.), (320., 900.)), (100., 8.));
+}
+
+// ---- fix-ui-nits 3.2: the reactors list stays inside the timeline ----
+
+#[test]
+fn popover_the_list_is_capped_to_the_area_less_the_margins() {
+    use crate::reactors::max_height;
+    assert_eq!(max_height(None), px(420.));
+    assert_eq!(max_height(Some(rect(0., 56., 800., 1000.))), px(420.));
+    assert_eq!(max_height(Some(rect(0., 56., 800., 436.))), px(420.));
+    assert_eq!(max_height(Some(rect(0., 56., 800., 400.))), px(384.));
+    assert_eq!(max_height(Some(rect(0., 56., 800., 10.))), px(0.));
+}
+
+/// `n` people who reacted with a like, in server order (`u0`, `u1`, ...).
+fn many_reactors(n: usize) -> Vec<Reactor> {
+    (0..n)
+        .map(|i| {
+            who(
+                &format!("u{i}"),
+                Some(&format!("Имя {i}")),
+                LIKE,
+                Some(1_700_000_000_000_000 + i as i64),
+                false,
+            )
+        })
+        .collect()
+}
+
+/// The group "g" online with messages 1 to 40 and message 41, reacted to, as the newest: it sits in the
+/// last row of the timeline, just above the composer.
+fn open_with_a_reacted_last_message(h: &Harness, cx: &mut VisualTestContext) {
+    let mut messages: Vec<Message> = (1..=40).map(|i| text("g", i)).collect();
+    messages.push(reacted(41, &[(LIKE, 20)], None));
+    open_with(h, cx, messages);
+    h.feed(cx, [ClientEvent::Connection(ConnectionState::Online)]);
+}
+
+/// The answer to `request` for message 41 with `n` people.
+fn page_of_message_41(n: usize, request: u64) -> ClientEvent {
+    ClientEvent::Reactors(ReactorsPage {
+        chat: chat_g(),
+        timestamp: ts(41),
+        request,
+        reactors: many_reactors(n),
+        skipped: 0,
+        raw: n,
+        oldest: Some(1_700_000_000_000_000),
+    })
+}
+
+/// Opens the list of message 41 through the menu and gives it `n` people as the answer to `request`.
+fn open_the_list_of_the_last_message(
+    h: &Harness,
+    cx: &mut VisualTestContext,
+    n: usize,
+    request: u64,
+) {
+    right_click(cx, msg!(41));
+    click(cx, "menu-reactors");
+    h.commands();
+    h.feed(cx, [page_of_message_41(n, request)]);
+    assert!(shown(cx, "reactors-list") && shown(cx, "reactor-u0"));
+}
+
+/// The list lies wholly inside the timeline with the 8 px margin at the top and the bottom, and so
+/// above the composer and below the header and the pin bar (a pixel of slack for the rounded offset).
+fn assert_the_list_is_in_the_timeline(cx: &mut VisualTestContext, when: &str) {
+    let timeline = bounds(cx, "timeline").expect("the timeline");
+    let composer = bounds(cx, "composer").expect("the composer");
+    let list = bounds(cx, "reactors-popover").expect("the list");
+    let slack = px(1.);
+    assert!(
+        (timeline.bottom() - composer.top()).abs() < px(0.5),
+        "{when}: the timeline ends where the composer starts"
+    );
+    assert!(
+        list.top() >= timeline.top() + px(8.) - slack,
+        "{when}: the list starts at {:?}, the timeline at {:?}",
+        list.top(),
+        timeline.top()
+    );
+    assert!(
+        list.bottom() <= composer.top() - px(8.) + slack,
+        "{when}: the list ends at {:?}, the composer starts at {:?}",
+        list.bottom(),
+        composer.top()
+    );
+    assert!(
+        list.size.height <= timeline.size.height - px(16.) + slack,
+        "{when}: the list is {:?} tall, the timeline {:?}",
+        list.size.height,
+        timeline.size.height
+    );
+}
+
+#[gpui::test]
+fn popover_a_list_opened_on_the_last_row_ends_above_the_composer(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_with_a_reacted_last_message(&h, cx);
+    let composer = bounds(cx, "composer").expect("the composer");
+    let message = bounds(cx, msg!(41)).expect("the newest message");
+    assert!(
+        composer.top() - message.bottom() < px(80.),
+        "the message is in the last row of the timeline"
+    );
+    open_the_list_of_the_last_message(&h, cx, 20, 1);
+    assert_the_list_is_in_the_timeline(cx, "at the bottom");
+    let list = bounds(cx, "reactors-popover").unwrap();
+    assert!(
+        list.bottom() <= composer.top() && list.top() >= composer.top() - px(500.),
+        "it overlaps no part of the composer"
+    );
+}
+
+#[gpui::test]
+fn popover_a_long_list_in_the_smallest_window_with_a_pin_bar_is_capped_and_scrolls(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = harness(cx);
+    open_with_a_reacted_last_message(&h, cx);
+    h.feed(
+        cx,
+        [pin_changed(
+            "g",
+            Some(pin_preview(10, Some("ALICE"), "сообщение 10")),
+        )],
+    );
+    cx.simulate_resize(size(px(850.), px(560.)));
+    cx.run_until_parked();
+    assert!(shown(cx, "pinned-message"));
+    open_the_list_of_the_last_message(&h, cx, 20, 1);
+    assert_the_list_is_in_the_timeline(cx, "850 x 560 with a pin bar");
+    let (list, bar) = (
+        bounds(cx, "reactors-popover").unwrap(),
+        bounds(cx, "pinned-message").unwrap(),
+    );
+    assert!(list.top() >= bar.bottom(), "below the pin bar");
+
+    let first = y(cx, "reactor-u0");
+    cx.simulate_event(ScrollWheelEvent {
+        position: list.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-200.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    assert!(
+        y(cx, "reactor-u0") < first - 100.,
+        "the rows scroll inside the capped list"
+    );
+}
+
+#[gpui::test]
+fn popover_a_taller_composer_pushes_the_list_up(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_with_a_reacted_last_message(&h, cx);
+    let plain = bounds(cx, "composer").expect("the composer").size.height;
+    right_click(cx, msg!(40));
+    click(cx, "menu-reply");
+    assert!(shown(cx, "reply-bar"));
+    let composer = bounds(cx, "composer").expect("the composer");
+    assert!(composer.size.height > plain, "the reply bar adds height");
+    open_the_list_of_the_last_message(&h, cx, 20, 1);
+    assert_the_list_is_in_the_timeline(cx, "with a reply bar");
+    let list = bounds(cx, "reactors-popover").unwrap();
+    assert!(list.bottom() <= composer.top() - px(7.));
+}
+
+#[gpui::test]
+fn popover_a_shrinking_window_shrinks_the_open_list_and_growing_restores_it(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = harness(cx);
+    open_with_a_reacted_last_message(&h, cx);
+    h.feed(
+        cx,
+        [pin_changed(
+            "g",
+            Some(pin_preview(10, Some("ALICE"), "сообщение 10")),
+        )],
+    );
+    // Opened at a fixed anchor in the large window, where the full height fits.
+    h.desktop.update(cx, |d, cx| {
+        d.open_reactors(chat_g(), ts(41), point(px(300.), px(200.)), cx)
+    });
+    h.commands();
+    h.feed(cx, [page_of_message_41(20, 1)]);
+    assert!(shown(cx, "reactor-u0"));
+    assert_the_list_is_in_the_timeline(cx, "1200 x 1400");
+    let large = bounds(cx, "reactors-popover").unwrap();
+    assert_eq!((large.origin.x, large.origin.y), (px(300.), px(200.)));
+    assert!(
+        large.size.height > px(400.),
+        "the full height fits: {:?}",
+        large.size.height
+    );
+
+    cx.simulate_resize(size(px(850.), px(560.)));
+    cx.run_until_parked();
+    assert!(reactors_popover_open(&h, cx), "a resize keeps the list");
+    assert_the_list_is_in_the_timeline(cx, "resized to 850 x 560");
+    let small = bounds(cx, "reactors-popover").unwrap();
+    assert!(small.size.height < large.size.height);
+
+    cx.simulate_resize(size(px(1200.), px(1400.)));
+    cx.run_until_parked();
+    assert_the_list_is_in_the_timeline(cx, "back to 1200 x 1400");
+    let again = bounds(cx, "reactors-popover").unwrap();
+    assert_eq!(
+        (again.size, again.origin),
+        (large.size, large.origin),
+        "the natural height at the anchor again"
+    );
+}
+
+#[gpui::test]
+fn popover_a_steady_open_list_causes_no_redraw_of_the_desktop(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_with_a_reacted_last_message(&h, cx);
+    open_the_list_of_the_last_message(&h, cx, 20, 1);
+    let renders = Rc::new(std::cell::Cell::new(0usize));
+    let seen = renders.clone();
+    let _watch = cx.update(|_, app| app.observe(&h.desktop, move |_, _| seen.set(seen.get() + 1)));
+    let frames = |cx: &mut VisualTestContext| {
+        for _ in 0..4 {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        }
+    };
+
+    frames(cx);
+    assert_eq!(
+        renders.get(),
+        0,
+        "the area did not change: nothing is scheduled"
+    );
+
+    // A change of the area is noticed once, and settles.
+    cx.simulate_resize(size(px(850.), px(560.)));
+    cx.run_until_parked();
+    let after_resize = renders.get();
+    assert!(after_resize >= 1, "the new area asks for a render");
+    frames(cx);
+    assert_eq!(renders.get(), after_resize, "and then it is steady again");
+}
+
+#[gpui::test]
+fn popover_the_same_list_opened_twice_is_in_the_same_place(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_with_a_reacted_last_message(&h, cx);
+    open_the_list_of_the_last_message(&h, cx, 20, 1);
+    let first = bounds(cx, "reactors-popover").unwrap();
+    cx.simulate_keystrokes("escape");
+    assert!(!reactors_popover_open(&h, cx));
+    // The second opening asks again for the first page (request 2).
+    open_the_list_of_the_last_message(&h, cx, 20, 2);
+    assert_eq!(bounds(cx, "reactors-popover").unwrap(), first);
+}
+
+#[gpui::test]
+fn popover_a_click_on_the_composer_or_the_sidebar_closes_the_list(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_with_a_reacted_last_message(&h, cx);
+    open_the_list_of_the_last_message(&h, cx, 20, 1);
+    click(cx, "composer");
+    assert!(!reactors_popover_open(&h, cx), "the composer");
+
+    open_the_list_of_the_last_message(&h, cx, 20, 2);
+    assert!(reactors_popover_open(&h, cx));
+    click(cx, row!("g"));
+    assert!(!reactors_popover_open(&h, cx), "the sidebar");
+    assert!(!reactors_list_in_store(&h, cx));
+}
+
+#[gpui::test]
+fn popover_the_context_menu_keeps_fitting_to_the_window_only(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_with_a_reacted_last_message(&h, cx);
+    let click_at = bounds(cx, msg!(41)).expect("the newest message").center();
+    right_click(cx, msg!(41));
+    let menu = bounds(cx, "message-menu").expect("the menu");
+    let window = (px(1200.), px(1400.));
+    // The window rule of `anchored()` with an 8 px margin: it is not limited to the timeline.
+    let x = if click_at.x + menu.size.width > window.0 {
+        window.0 - menu.size.width - px(8.)
+    } else {
+        click_at.x
+    };
+    let y_ = if click_at.y + menu.size.height > window.1 {
+        window.1 - menu.size.height - px(8.)
+    } else {
+        click_at.y
+    };
+    assert!(
+        (menu.origin.x - x).abs() <= px(1.),
+        "{:?} vs {x:?}",
+        menu.origin.x
+    );
+    assert!(
+        (menu.origin.y - y_).abs() <= px(1.),
+        "{:?} vs {y_:?}",
+        menu.origin.y
+    );
+}
+
 // ---- add-reaction-list 6.7: the list end to end ----
 //
 // 6.3's tests above cover the entry and the popover's place; these drive the list through the real
@@ -14024,16 +14410,26 @@ fn a_quoted_selection_is_trimmed_and_keeps_its_inner_line_breaks(cx: &mut TestAp
 fn a_quote_bar_with_an_empty_composer_sends_nothing_and_escape_cancels_it(cx: &mut TestAppContext) {
     let (h, cx) = harness(cx);
     open_with(&h, cx, vec![plain(1, "hello brave world")]);
+    let bare = bounds(cx, "composer").expect("the composer").size.height;
     drag_in(cx, msg!(1, "text"), 2., 9.);
     choose_quote(cx, msg!(1));
     cx.simulate_keystrokes("enter");
     assert_eq!(writes(&h), [], "a send needs own text");
     assert_eq!(composer_reply(&h, cx), Some(fragment_target(1, "llo bra")));
     assert!(shown(cx, "reply-bar-quote"));
+    assert!(
+        bounds(cx, "composer").expect("the composer").size.height > bare,
+        "the quote bar makes the composer taller"
+    );
 
     cx.simulate_keystrokes("escape");
     assert_eq!(composer_reply(&h, cx), None);
-    assert!(!shown(cx, "reply-bar"));
+    // Debug bounds of an element that is no longer drawn stay in a frame that was painted with it, so
+    // the bar's absence shows in the composer, drawn in every frame, being as tall as before.
+    assert_eq!(
+        bounds(cx, "composer").expect("the composer").size.height,
+        bare
+    );
     assert_eq!(writes(&h), [], "cancelling sends nothing");
 }
 
