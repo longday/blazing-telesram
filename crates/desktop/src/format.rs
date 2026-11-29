@@ -58,7 +58,21 @@ impl Clock {
     }
 }
 
+/// The pure half of the Windows offset: the local wall clock read as UTC (`_mkgmtime64` of
+/// `_localtime64_s`) minus the instant itself. The `_mkgmtime64` failure value -1 and anything
+/// beyond a day are no zone's offset, and give 0 like a failed `localtime_r`.
+#[cfg(any(windows, test))]
+fn offset_from_local_clock(local_as_utc: i64, utc: i64) -> i32 {
+    let offset = local_as_utc - utc;
+    if local_as_utc == -1 || offset.abs() >= 86_400 {
+        0
+    } else {
+        offset as i32
+    }
+}
+
 /// Mirrors `struct tm` of macOS and glibc; only `tm_gmtoff` is read.
+#[cfg(unix)]
 #[repr(C)]
 struct Tm {
     ints: [i32; 9],
@@ -66,10 +80,12 @@ struct Tm {
     tm_zone: *const std::ffi::c_char,
 }
 
+#[cfg(unix)]
 unsafe extern "C" {
     fn localtime_r(time: *const std::ffi::c_long, out: *mut Tm) -> *mut Tm;
 }
 
+#[cfg(unix)]
 fn system_utc_offset(secs: i64) -> i32 {
     let time = secs as std::ffi::c_long;
     // SAFETY: `Tm` is plain data that `localtime_r` fully initializes on success; a null result leaves it unread.
@@ -79,6 +95,32 @@ fn system_utc_offset(secs: i64) -> i32 {
             return 0;
         }
         tm.tm_gmtoff as i32
+    }
+}
+
+/// Mirrors the UCRT `struct tm`: nine `int`s, no zone offset.
+#[cfg(windows)]
+#[repr(C)]
+struct Tm {
+    ints: [i32; 9],
+}
+
+#[cfg(windows)]
+unsafe extern "C" {
+    fn _localtime64_s(out: *mut Tm, time: *const i64) -> i32;
+    fn _mkgmtime64(tm: *mut Tm) -> i64;
+}
+
+#[cfg(windows)]
+fn system_utc_offset(secs: i64) -> i32 {
+    // SAFETY: `Tm` is plain data that `_localtime64_s` fully initializes when it returns 0; any
+    // other result leaves it unread. `_mkgmtime64` only reads and normalizes that initialized `Tm`.
+    unsafe {
+        let mut tm: Tm = std::mem::zeroed();
+        if _localtime64_s(&mut tm, &secs) != 0 {
+            return 0;
+        }
+        offset_from_local_clock(_mkgmtime64(&mut tm), secs)
     }
 }
 
@@ -459,6 +501,64 @@ mod tests {
     #[test]
     fn system_offset_is_sane() {
         assert!(system_utc_offset(1_700_000_000).abs() <= 14 * 3600);
+    }
+
+    #[test]
+    fn offset_is_the_local_clock_minus_utc() {
+        let utc = 1_700_000_000;
+        assert_eq!(offset_from_local_clock(utc, utc), 0);
+        assert_eq!(offset_from_local_clock(utc + 3 * 3600, utc), 3 * 3600);
+        assert_eq!(offset_from_local_clock(utc - 5 * 3600, utc), -5 * 3600);
+        assert_eq!(offset_from_local_clock(utc + 19_800, utc), 19_800);
+        // `_mkgmtime64` reports failure as -1; a result no zone can produce is no offset.
+        assert_eq!(offset_from_local_clock(-1, utc), 0);
+        assert_eq!(offset_from_local_clock(utc + 25 * 3600, utc), 0);
+    }
+
+    const PROBE_ENV: &str = "BT_FORMAT_OFFSET_PROBE";
+
+    /// Prints the system offset; only does anything in the child process of
+    /// `known_zones_give_their_offsets`, which sets `TZ` for it.
+    #[test]
+    fn offset_probe() {
+        if std::env::var_os(PROBE_ENV).is_some() {
+            println!("OFFSET={}", system_utc_offset(1_700_000_000));
+        }
+    }
+
+    /// `TZ` is read by `localtime_r` and by the Windows CRT alike, in the POSIX form without DST
+    /// rules; each zone runs in a child process so that no other test sees the changed `TZ`.
+    #[test]
+    fn known_zones_give_their_offsets() {
+        let exe = std::env::current_exe().unwrap();
+        for (tz, want) in [
+            ("UTC0", 0),
+            ("EST5", -5 * 3600),
+            ("JST-9", 9 * 3600),
+            ("IST-5:30", 19_800),
+        ] {
+            let out = std::process::Command::new(&exe)
+                .args(["--exact", "format::tests::offset_probe", "--nocapture"])
+                .env("TZ", tz)
+                .env(PROBE_ENV, "1")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                text.lines().any(|l| l == format!("OFFSET={want}")),
+                "TZ={tz}: wanted {want}, child printed {text:?}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_offset_is_a_zone_offset_all_year() {
+        // 2000-01-01 and 2000-07-01, whole quarter hours within +-14 h.
+        for secs in [946_684_800, 962_409_600] {
+            let offset = system_utc_offset(secs);
+            assert!(offset.abs() <= 14 * 3600 && offset % 900 == 0, "{offset}");
+        }
     }
 
     #[test]

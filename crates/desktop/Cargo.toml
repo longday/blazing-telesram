@@ -6,11 +6,26 @@ license = "MIT AND Apache-2.0"
 
 [dependencies]
 async-channel = "=2.5.0"
-block2 = "=0.6.2"
 bt-chat-core = { path = "../chat-core" }
+bt-platform = { path = "../platform" }
 cookie = "=0.18.2"
 # Compile Metal shaders at runtime: building them ahead of time needs full Xcode.
 gpui = { version = "=0.2.2", features = ["runtime_shaders"] }
+# The native window handle `DockBadge::set` receives (src/alerts.rs): the version GPUI resolves,
+# so the lock gains an edge and no package.
+raw-window-handle = "=0.6.2"
+serde = { version = "=1.0.229", features = ["derive"] }
+tokio = { version = "=1.54.1", features = ["rt", "time", "sync"] }
+unicode-segmentation = "=1.13.3"
+tracing = "=0.1.44"
+tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["fmt", "ansi", "env-filter", "json", "std", "tracing-log"] }
+wry = "=0.57.3"
+yandex-proto = { path = "../yandex-proto" }
+
+# The macOS-only parts: the Dock badge, the notifier and the voice output are Objective-C
+# bindings and need no other platform.
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "=0.6.2"
 objc2 = "=0.6.5"
 # gpui 0.2.2 exposes only full display bounds; the initial window must fit the area left by the menu bar and Dock.
 # The Dock badge (src/dock.rs) adds NSApplication and NSDockTile: NSApplication::dockTile, NSDockTile::setBadgeLabel.
@@ -21,12 +36,50 @@ objc2-avf-audio = { version = "=0.3.2", default-features = false, features = ["s
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSString", "NSURL", "NSBundle", "NSArray", "NSDictionary", "NSError"] }
 # Notifications (src/notifier.rs): UNUserNotificationCenter and its delegate; the list is the exact one that compiles without warnings.
 objc2-user-notifications = { version = "=0.3.2", default-features = false, features = ["std", "block2", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationSettings", "UNNotificationSound", "UNNotificationTrigger", "UNUserNotificationCenter"] }
-tokio = { version = "=1.54.1", features = ["rt", "time", "sync"] }
-unicode-segmentation = "=1.13.3"
-tracing = "=0.1.44"
-tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["fmt", "ansi", "env-filter", "json", "std", "tracing-log"] }
-wry = "=0.57.3"
-yandex-proto = { path = "../yandex-proto" }
+
+# Off macOS: the user's Downloads folder (src/main.rs; the version wry already resolves), and the
+# voice output (src/audio_pcm.rs): Ogg Opus decoding and a `rodio` sink over `cpal` without any
+# of its decoders (design D8).
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+dirs = "=7.0.0"
+ogg = "=0.9.2"
+rodio = { version = "=0.23.0", default-features = false, features = ["playback"] }
+ropus = "=0.12.18"
+# The sign-in helper process (src/signin_helper.rs, src/signin_proto.rs, design D7): GPUI has no web
+# view off macOS, so a `tao` window with a `wry` view runs in a child of this executable and
+# prints the cookies as one JSON line. `wry` 0.57.3 goes with `tao` 0.37 (0.38 needs `wry` 0.58).
+# Without its default `dbus` feature (the portal colour-scheme watcher): it would need libdbus
+# at build time for a window that is shown for a minute.
+serde_json = "=1.0.154"
+tao = { version = "=0.37.3", default-features = false, features = ["rwh_06", "x11"] }
+
+# The helper starts GTK itself before `tao`, so a missing display is an exit code, not a panic.
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "=0.18.2"
+# The notifier (src/notifier_linux.rs): the freedesktop notification service called directly, the
+# blocking API on worker threads (design D10). The version `ashpd` and GPUI already resolve, with
+# the default features they use, so the lock gains an edge and no package.
+zbus = "=5.19.0"
+
+# The sign-in helper's pipes are read non-blockingly (src/signin_proc.rs), so a process that
+# inherited them cannot keep a reader thread blocked.
+[target.'cfg(unix)'.dependencies]
+libc = "=0.2.191"
+
+# The sign-in helper and everything it starts form one Job Object (src/signin_proc.rs), so the pipe
+# readers end on Windows too; the toast notifier (src/notifier_windows.rs) registers the app's
+# Application User Model ID in the registry and shows WinRT toasts (`UI_Notifications`, the toast
+# text through `Data_Xml_Dom`, the click through `Foundation`); the taskbar badge
+# (src/badge_windows.rs) is an overlay icon on the taskbar button (`ITaskbarList3` in `Win32_UI_Shell`,
+# the icon from `Win32_Graphics_Gdi` and `Win32_UI_WindowsAndMessaging`, the object from `Win32_System_Com`). The
+# version GPUI and `bt-platform` already resolve.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "=0.61.3", features = ["Data_Xml_Dom", "Foundation", "Foundation_Collections", "UI_Notifications", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_Com", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+# macOS does not link the decoder; it compiles it for the tests of the pure decode loop (design D1).
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+ogg = "=0.9.2"
+ropus = "=0.12.18"
 
 [dev-dependencies]
 futures = "=0.3.34"

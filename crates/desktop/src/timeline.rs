@@ -10,7 +10,7 @@ use crate::selection::{Pos, eligible, fragment_quote, snap};
 use crate::store::{ChatStore, DownloadState, UserCardSeed};
 use crate::text_lines::{caret_for, glyph_for, highlight_rects, paragraphs_of};
 use crate::theme::*;
-use crate::viewer::{Action, ActionLine, REVEAL_LABEL, action_line};
+use crate::viewer::{Action, ActionLine, action_line, reveal_label};
 use crate::widgets::avatar;
 use crate::yandex_backend::is_video_name;
 use bt_chat_core::model::{
@@ -1028,7 +1028,7 @@ fn picture(
 
 /// The file's name, size and one action line that follows its download state (design Decision 7).
 /// Debug selectors: `msg-{ts}-file`, and in the action line `-download`, `-cancel`, `-retry` for the
-/// button, `-reveal` for the «Показать в Finder» link (only while the file is saved), `-saved` for
+/// button, `-reveal` for the file manager link (only while the file is saved), `-saved` for
 /// the "saved as" text and `-status` for any other text.
 fn file_card(
     ctx: &RowContext,
@@ -1699,7 +1699,7 @@ fn action_row(ctx: &RowContext, ts: i64, original: MediaRef, name: &str, line: A
                     .flex_none()
                     .text_color(rgb(ACCENT))
                     .cursor_pointer()
-                    .child(REVEAL_LABEL)
+                    .child(reveal_label())
                     .on_click(move |_, _, cx| {
                         reveal_store
                             .update(cx, |store, cx| store.reveal_download(&reveal_original, cx));

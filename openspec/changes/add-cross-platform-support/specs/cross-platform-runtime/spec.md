@@ -145,12 +145,12 @@ The chat window and the sign-in window SHALL open fully on the display, at a siz
 - **THEN** the window fits inside the display
 
 #### Scenario: Desktop without decorations
-- **GIVEN** a Linux session whose compositor does not draw window decorations
+- **GIVEN** a Linux session whose compositor has no decoration server and never draws a frame (as GNOME's), the client having asked for client-side decorations
 - **WHEN** the chat window opens
 - **THEN** it shows a title bar with the window title and the minimise, maximise and close controls, can be moved by dragging the title bar, and can be resized from its edges
 
 #### Scenario: Desktop with decorations
-- **GIVEN** a platform that draws window decorations
+- **GIVEN** a platform that draws window decorations, or a compositor that answers the client's request for client-side decorations with server-side ones
 - **WHEN** the chat window opens
 - **THEN** the client draws no title bar of its own
 

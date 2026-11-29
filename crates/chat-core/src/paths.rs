@@ -1,9 +1,9 @@
 //! Per-account locations under the runtime directory, and safe names for saved files.
 
 use crate::model::UserId;
+use bt_platform::OpenMode;
 use std::fs::{self, File, OpenOptions};
 use std::io;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 /// Makes `raw` safe as a single path component: everything outside `[A-Za-z0-9_-]`
@@ -69,8 +69,19 @@ fn cut_on_boundary(s: &str, max: usize) -> &str {
 /// Turns the name a server announced into one safe path component: the last component
 /// after `/` and `\`, control characters and `:` replaced with `_`, whitespace and leading
 /// dots trimmed, at most 200 bytes (cut on a `char` boundary, the extension kept).
-/// Empty, `.`, `..`, only dots and `None` give `"Файл"`. Idempotent.
+/// Empty, `.`, `..`, only dots and `None` give `"Файл"`. On Windows the result also goes
+/// through [`windows_safe_name`]. Idempotent.
 pub fn sanitize_file_name(name: Option<&str>) -> String {
+    let name = sanitize_portable(name);
+    if cfg!(windows) {
+        windows_safe_name(&name)
+    } else {
+        name
+    }
+}
+
+/// The part of [`sanitize_file_name`] that every platform applies.
+fn sanitize_portable(name: Option<&str>) -> String {
     let last = name.unwrap_or("").rsplit(['/', '\\']).next().unwrap_or("");
     let replaced: String = last
         .chars()
@@ -88,6 +99,57 @@ pub fn sanitize_file_name(name: Option<&str>) -> String {
     let (stem, ext) = split_extension(trimmed);
     let stem = cut_on_boundary(stem, MAX_NAME_BYTES - ext.len()).trim_end();
     format!("{stem}{ext}")
+}
+
+/// Characters Windows refuses in a file name, besides the control characters.
+const WINDOWS_FORBIDDEN: [char; 9] = ['<', '>', ':', '"', '|', '?', '*', '/', '\\'];
+
+/// Whether `stem` (a name up to its first dot) is a DOS device name, which Windows opens as the
+/// device whatever the extension and the case: `CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`,
+/// `COM1` to `COM9` and `LPT1` to `LPT9` (the superscript digits `¹²³` included).
+fn is_windows_device(stem: &str) -> bool {
+    let upper = stem.to_ascii_uppercase();
+    let numbered = upper
+        .strip_prefix("COM")
+        .or_else(|| upper.strip_prefix("LPT"));
+    matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || matches!(
+        numbered,
+        Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+    )
+}
+
+/// Makes one file name acceptable to Windows: control characters and `<>:"|?*/\` become `_`,
+/// trailing dots and spaces are removed (Windows drops them silently, so the file would get
+/// another name), and a DOS device stem gets a leading `_` (`CON.txt` becomes `_CON.txt`). A
+/// name left empty is `"Файл"`. Pure and idempotent; [`sanitize_file_name`] applies it on Windows.
+pub fn windows_safe_name(name: &str) -> String {
+    let mapped: String = name
+        .chars()
+        .map(|c| {
+            if c.is_control() || WINDOWS_FORBIDDEN.contains(&c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = mapped.trim_end_matches(['.', ' ']);
+    if trimmed.is_empty() {
+        return FALLBACK_FILE_NAME.to_owned();
+    }
+    let stem = trimmed
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(' ');
+    if is_windows_device(stem) {
+        format!("_{trimmed}")
+    } else {
+        trimmed.to_owned()
+    }
 }
 
 /// The `n`-th candidate for a taken name: `n == 0` is `name` itself, `n == 1` is
@@ -146,26 +208,41 @@ fn no_free_name() -> io::Error {
     io::Error::new(io::ErrorKind::AlreadyExists, "no free file name")
 }
 
+/// Who may read a partial file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PartialMode {
+    /// Owner-only from the instant the file exists (`0600` on Unix, a protected ACL on
+    /// Windows): the playback copy of a voice message.
+    Private,
+    /// The file a user asked to save: plain `create_new`, so `0666 & !umask` on Unix and the
+    /// access the folder gives on Windows. Never private: other tools of the user (and a
+    /// backup) must read it.
+    Ordinary,
+}
+
+/// [`create_partial_with_mode`] for an ordinary download.
+pub fn create_partial(dir: &Path, name: &str) -> io::Result<(File, Partial)> {
+    create_partial_with_mode(dir, name, PartialMode::Ordinary)
+}
+
 /// Creates the partial file for `name` in `dir` with `create_new`, so it never opens an
 /// existing file: when `<name>.part` is taken (another download of the same name) the
 /// partial becomes `<stem> (1).<ext>.part`, and so on. `name` is sanitized again here, so
-/// no input can leave `dir`.
-pub fn create_partial(dir: &Path, name: &str) -> io::Result<(File, Partial)> {
-    create_partial_with_mode(dir, name, 0o666)
-}
-
-/// [`create_partial`] whose file is created with `mode` (before the umask), so a private file
-/// is never readable for a moment with a wider mode.
-pub fn create_partial_with_mode(dir: &Path, name: &str, mode: u32) -> io::Result<(File, Partial)> {
+/// no input can leave `dir`. A [`PartialMode::Private`] file is never readable for a moment
+/// with a wider access.
+pub fn create_partial_with_mode(
+    dir: &Path,
+    name: &str,
+    mode: PartialMode,
+) -> io::Result<(File, Partial)> {
     let name = sanitize_file_name(Some(name));
     for n in 0..MAX_ATTEMPTS {
         let path = dir.join(format!("{}.part", unique_name(&name, n)));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode)
-            .open(&path)
-        {
+        let created = match mode {
+            PartialMode::Private => bt_platform::open_private_file(&path, OpenMode::CreateNew),
+            PartialMode::Ordinary => OpenOptions::new().write(true).create_new(true).open(&path),
+        };
+        match created {
             Ok(file) => {
                 return Ok((
                     file,
@@ -183,19 +260,70 @@ pub fn create_partial_with_mode(dir: &Path, name: &str, mode: u32) -> io::Result
     Err(no_free_name())
 }
 
+/// Gives the file `from` the name `to` without ever replacing `to`: fails with `AlreadyExists`
+/// when `to` exists. `Ok(true)` when `from` itself became `to` (a rename: the name `from` is
+/// free again), `Ok(false)` when `to` is a second name of the file (a hard link: `from` still
+/// has to be removed).
+type Claim<'a> = &'a dyn Fn(&Path, &Path) -> io::Result<bool>;
+
+/// The claim of this platform. macOS: `hard_link`. Linux and Windows: the atomic
+/// `rename_no_replace`, and on Linux, where a file system (vfat, some NFS or FUSE) may not
+/// support it, `hard_link`. Never a copy: a copy would show an empty or half-written file under
+/// the final name and leave it behind when interrupted.
+#[cfg(any(target_os = "linux", windows))]
+fn claim_name(from: &Path, to: &Path) -> io::Result<bool> {
+    claim_by(
+        from,
+        to,
+        &|from, to| bt_platform::rename_no_replace(from, to),
+        &|from, to| fs::hard_link(from, to),
+    )
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn claim_name(from: &Path, to: &Path) -> io::Result<bool> {
+    fs::hard_link(from, to).map(|()| false)
+}
+
+/// [`claim_name`] over the two operations, so tests can make either fail.
+#[cfg(any(target_os = "linux", windows, test))]
+fn claim_by(
+    from: &Path,
+    to: &Path,
+    rename: &dyn Fn(&Path, &Path) -> io::Result<()>,
+    link: &dyn Fn(&Path, &Path) -> io::Result<()>,
+) -> io::Result<bool> {
+    match rename(from, to) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => link(from, to).map(|()| false),
+        Err(e) => Err(e),
+    }
+}
+
 /// Gives a finished partial its final name in `dir` and returns the path. The name is
-/// claimed with `hard_link`, which fails when the target exists: `report.pdf` taken gives
-/// `report (1).pdf`, then `report (2).pdf`; an existing file is never replaced or changed.
-/// On success the partial name is removed. On failure no final file exists and the partial
-/// is removed when `partial` drops. `name` is sanitized again here.
-pub fn commit_partial(mut partial: Partial, dir: &Path, name: &str) -> io::Result<PathBuf> {
+/// claimed by an operation that fails when the target exists (see [`claim_name`]):
+/// `report.pdf` taken gives `report (1).pdf`, then `report (2).pdf`; an existing file is never
+/// replaced or changed. On success the partial name is gone. On failure no final file exists and
+/// the partial is removed when `partial` drops. `name` is sanitized again here.
+pub fn commit_partial(partial: Partial, dir: &Path, name: &str) -> io::Result<PathBuf> {
+    commit_partial_with(partial, dir, name, &claim_name)
+}
+
+fn commit_partial_with(
+    mut partial: Partial,
+    dir: &Path,
+    name: &str,
+    claim: Claim<'_>,
+) -> io::Result<PathBuf> {
     let name = sanitize_file_name(Some(name));
     for n in 0..MAX_ATTEMPTS {
         let target = dir.join(unique_name(&name, n));
-        match fs::hard_link(&partial.path, &target) {
-            Ok(()) => {
-                // If removal fails the guard stays armed and retries on drop.
-                if fs::remove_file(&partial.path).is_ok() {
+        match claim(&partial.path, &target) {
+            Ok(renamed) => {
+                // After a rename the partial name may already belong to another download, so
+                // it must not be removed; after a link it is removed here, and if that fails
+                // the guard stays armed and retries on drop.
+                if renamed || fs::remove_file(&partial.path).is_ok() {
                     partial.committed = true;
                 }
                 return Ok(target);
@@ -351,15 +479,35 @@ mod tests {
     }
 
     #[test]
-    fn a_private_partial_has_its_mode_from_the_moment_it_exists() {
-        use std::os::unix::fs::PermissionsExt;
+    fn a_private_partial_is_private_from_the_moment_it_exists() {
         let dir = tempfile::tempdir().unwrap();
-        let (file, partial) = create_partial_with_mode(dir.path(), "a.bin", 0o600).unwrap();
-        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(partial.path()), 0o600);
+        let (file, partial) =
+            create_partial_with_mode(dir.path(), "a.bin", PartialMode::Private).unwrap();
+        assert!(bt_platform::is_owner_only(partial.path()).unwrap());
         drop(file);
         let path = commit_partial(partial, dir.path(), "a.bin").unwrap();
-        assert_eq!(mode(&path), 0o600);
+        assert!(bt_platform::is_owner_only(&path).unwrap());
+    }
+
+    /// `0666 & !umask`: what a plain `create_new` gives, which the reference file is made with.
+    #[cfg(unix)]
+    #[test]
+    fn an_ordinary_partial_has_the_usual_mode_not_a_private_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let reference = dir.path().join("reference");
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&reference)
+            .unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let (file, partial) = create_partial(dir.path(), "a.bin").unwrap();
+        assert_eq!(mode(partial.path()), mode(&reference));
+        assert_eq!(mode(partial.path()) & !0o666, 0);
+        drop(file);
+        let path = commit_partial(partial, dir.path(), "a.bin").unwrap();
+        assert_eq!(mode(&path), mode(&reference));
     }
 
     #[test]
@@ -423,6 +571,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn commit_does_not_follow_a_symlink_at_the_final_name() {
         let dir = tempfile::tempdir().unwrap();
@@ -462,5 +611,212 @@ mod tests {
         assert_eq!(fs::read(fb).unwrap(), b"B");
         assert_eq!(fs::read(fa).unwrap(), b"A");
         assert_eq!(names(dir.path()), ["x (1).bin", "x.bin"]);
+    }
+
+    #[test]
+    fn windows_safe_name_maps_forbidden_characters_to_underscores() {
+        for (raw, want) in [
+            ("a<b>c:d\"e|f?g*h", "a_b_c_d_e_f_g_h"),
+            ("a/b\\c", "a_b_c"),
+            ("tab\there\0x", "tab_here_x"),
+            ("report (1).pdf", "report (1).pdf"),
+            ("日本語.txt", "日本語.txt"),
+        ] {
+            assert_eq!(windows_safe_name(raw), want, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn windows_safe_name_strips_trailing_dots_and_spaces() {
+        assert_eq!(windows_safe_name("report.pdf. ."), "report.pdf");
+        assert_eq!(windows_safe_name("a "), "a");
+        assert_eq!(windows_safe_name("a.b. "), "a.b");
+        assert_eq!(windows_safe_name(".hidden"), ".hidden");
+    }
+
+    #[test]
+    fn windows_safe_name_prefixes_device_names_in_any_case_with_or_without_extension() {
+        for stem in [
+            "CON", "con", "Prn", "AUX", "nUL", "COM1", "com9", "LPT1", "lpt9", "COM¹", "LPT³",
+            "CONIN$", "conout$",
+        ] {
+            assert_eq!(windows_safe_name(stem), format!("_{stem}"), "{stem}");
+            assert_eq!(
+                windows_safe_name(&format!("{stem}.txt")),
+                format!("_{stem}.txt")
+            );
+            assert_eq!(
+                windows_safe_name(&format!("{stem}.tar.gz")),
+                format!("_{stem}.tar.gz")
+            );
+        }
+        // Trailing dots and spaces go first, then the stem is looked at.
+        assert_eq!(windows_safe_name("CON."), "_CON");
+        assert_eq!(windows_safe_name("CON .txt"), "_CON .txt");
+        // A name that merely starts or ends like a device is not one.
+        for fine in [
+            "COM0",
+            "COM10",
+            "CONSOLE",
+            "LPT",
+            "CON1",
+            "com",
+            "console.txt",
+            "xcon.txt",
+            "a.con",
+            "_CON",
+        ] {
+            assert_eq!(windows_safe_name(fine), fine);
+        }
+    }
+
+    #[test]
+    fn windows_safe_name_gives_the_generic_name_when_nothing_is_left() {
+        for raw in ["", ".", "...", " . "] {
+            assert_eq!(windows_safe_name(raw), FALLBACK_FILE_NAME, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn windows_safe_name_is_idempotent_and_leaves_no_forbidden_name() {
+        for raw in [
+            "CON", "con.txt", "a<b>", "x. ", "COM1.", "ok.txt", "nul ", "?", "...a...",
+        ] {
+            let once = windows_safe_name(raw);
+            assert_eq!(windows_safe_name(&once), once, "{raw:?}");
+            assert!(!once.ends_with(['.', ' ']), "{once:?}");
+            assert!(!once.contains(WINDOWS_FORBIDDEN), "{once:?}");
+        }
+    }
+
+    #[test]
+    fn sanitize_file_name_applies_the_windows_rules_only_on_windows() {
+        if cfg!(windows) {
+            assert_eq!(s("a<b>?.txt"), "a_b__.txt");
+            assert_eq!(s("NUL.txt"), "_NUL.txt");
+            assert_eq!(s("name. . "), "name");
+            assert_eq!(s(&s("NUL.txt")), "_NUL.txt");
+        } else {
+            assert_eq!(s("a<b>?.txt"), "a<b>?.txt");
+            assert_eq!(s("NUL.txt"), "NUL.txt");
+            assert_eq!(s("name."), "name.");
+        }
+    }
+
+    /// A claim that renames the partial, as `rename_no_replace` does, and refuses a taken name.
+    fn rename_claim(from: &Path, to: &Path) -> io::Result<bool> {
+        if to.symlink_metadata().is_ok() {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        fs::rename(from, to).map(|()| true)
+    }
+
+    /// A claim that links the partial, as `hard_link` does.
+    fn link_claim(from: &Path, to: &Path) -> io::Result<bool> {
+        fs::hard_link(from, to).map(|()| false)
+    }
+
+    fn written_partial(dir: &Path, name: &str, body: &[u8]) -> Partial {
+        let (mut file, partial) = create_partial(dir, name).unwrap();
+        file.write_all(body).unwrap();
+        partial
+    }
+
+    #[test]
+    fn a_taken_name_moves_on_to_the_next_one_with_either_kind_of_claim() {
+        let claims: [(&str, Claim<'_>); 2] = [("rename", &rename_claim), ("link", &link_claim)];
+        for (label, claim) in claims {
+            let dir = tempfile::tempdir().unwrap();
+            let taken = dir.path().join("report.pdf");
+            fs::write(&taken, b"old").unwrap();
+            let partial = written_partial(dir.path(), "report.pdf", b"new");
+            let path = commit_partial_with(partial, dir.path(), "report.pdf", claim).unwrap();
+            assert_eq!(path, dir.path().join("report (1).pdf"), "{label}");
+            assert_eq!(fs::read(&path).unwrap(), b"new", "{label}");
+            assert_eq!(fs::read(&taken).unwrap(), b"old", "{label}");
+            // The bytes are complete and no partial is left.
+            assert_eq!(
+                names(dir.path()),
+                ["report (1).pdf", "report.pdf"],
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn after_a_rename_the_partial_name_is_not_removed_again() {
+        // Another download may take the freed partial name before the guard drops.
+        let dir = tempfile::tempdir().unwrap();
+        let partial = written_partial(dir.path(), "a.txt", b"mine");
+        let part_name = partial.path().to_path_buf();
+        let claim = |from: &Path, to: &Path| {
+            let claimed = rename_claim(from, to)?;
+            fs::write(&part_name, b"another download")?;
+            Ok(claimed)
+        };
+        let path = commit_partial_with(partial, dir.path(), "a.txt", &claim).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"mine");
+        assert_eq!(fs::read(&part_name).unwrap(), b"another download");
+    }
+
+    #[test]
+    fn an_unsupported_rename_falls_back_to_a_link_and_a_failing_link_is_the_error() {
+        let unsupported =
+            |_: &Path, _: &Path| -> io::Result<()> { Err(io::ErrorKind::Unsupported.into()) };
+
+        let dir = tempfile::tempdir().unwrap();
+        let partial = written_partial(dir.path(), "a.txt", b"body");
+        let via_link = |from: &Path, to: &Path| {
+            claim_by(from, to, &unsupported, &|from, to| fs::hard_link(from, to))
+        };
+        let path = commit_partial_with(partial, dir.path(), "a.txt", &via_link).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"body");
+        assert_eq!(names(dir.path()), ["a.txt"]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let partial = written_partial(dir.path(), "a.txt", b"body");
+        let failing = |from: &Path, to: &Path| {
+            claim_by(from, to, &unsupported, &|_, _| {
+                Err(io::ErrorKind::PermissionDenied.into())
+            })
+        };
+        let err = commit_partial_with(partial, dir.path(), "a.txt", &failing).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        // Nothing under the final name, no copy, and the partial is removed.
+        assert!(names(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn claim_by_reports_a_rename_a_link_and_every_other_error() {
+        let from = Path::new("from");
+        let to = Path::new("to");
+        let ok = |_: &Path, _: &Path| -> io::Result<()> { Ok(()) };
+        let exists =
+            |_: &Path, _: &Path| -> io::Result<()> { Err(io::ErrorKind::AlreadyExists.into()) };
+        let unsupported =
+            |_: &Path, _: &Path| -> io::Result<()> { Err(io::ErrorKind::Unsupported.into()) };
+        let never = |_: &Path, _: &Path| -> io::Result<()> { panic!("no fallback expected") };
+        assert!(claim_by(from, to, &ok, &never).unwrap());
+        assert_eq!(
+            claim_by(from, to, &exists, &never).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert!(!claim_by(from, to, &unsupported, &ok).unwrap());
+        // A link that finds the name taken is still `AlreadyExists`, so the next name is tried.
+        assert_eq!(
+            claim_by(from, to, &unsupported, &exists)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+    }
+
+    #[test]
+    fn a_partial_dropped_before_the_claim_leaves_nothing_under_any_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let partial = written_partial(dir.path(), "report.pdf", b"half of the bo");
+        assert_eq!(names(dir.path()), ["report.pdf.part"]);
+        drop(partial);
+        assert!(names(dir.path()).is_empty());
     }
 }

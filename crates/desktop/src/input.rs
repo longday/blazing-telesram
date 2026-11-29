@@ -1,6 +1,7 @@
 // Adapted from GPUI 0.2.2 examples/input.rs (Apache-2.0). See THIRD_PARTY.md.
 use std::ops::Range;
 
+use crate::keys::{self, Shortcut};
 use crate::theme::ACCENT;
 use gpui::{
     App, AvailableSpace, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, ElementId,
@@ -1012,31 +1013,33 @@ impl Focusable for TextInput {
 }
 
 pub fn bind(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new("backspace", Backspace, Some("TextInput")),
-        KeyBinding::new("delete", Delete, Some("TextInput")),
-        KeyBinding::new("left", Left, Some("TextInput")),
-        KeyBinding::new("right", Right, Some("TextInput")),
-        KeyBinding::new("up", Up, Some("TextInput")),
-        KeyBinding::new("down", Down, Some("TextInput")),
-        KeyBinding::new("shift-left", SelectLeft, Some("TextInput")),
-        KeyBinding::new("shift-right", SelectRight, Some("TextInput")),
-        KeyBinding::new("shift-up", SelectUp, Some("TextInput")),
-        KeyBinding::new("shift-down", SelectDown, Some("TextInput")),
-        KeyBinding::new("enter", Submit, Some("TextInput")),
-        KeyBinding::new("shift-enter", Newline, Some("TextInput")),
-        KeyBinding::new("cmd-a", SelectAll, Some("TextInput")),
-        KeyBinding::new("cmd-v", Paste, Some("TextInput")),
-        KeyBinding::new("cmd-c", Copy, Some("TextInput")),
-        KeyBinding::new("cmd-x", Cut, Some("TextInput")),
-        KeyBinding::new("ctrl-a", SelectAll, Some("TextInput")),
-        KeyBinding::new("ctrl-v", Paste, Some("TextInput")),
-        KeyBinding::new("ctrl-c", Copy, Some("TextInput")),
-        KeyBinding::new("ctrl-x", Cut, Some("TextInput")),
-        KeyBinding::new("home", Home, Some("TextInput")),
-        KeyBinding::new("end", End, Some("TextInput")),
-        KeyBinding::new("cmd-left", Home, Some("TextInput")),
-        KeyBinding::new("cmd-right", End, Some("TextInput")),
-        KeyBinding::new("ctrl-cmd-space", ShowCharacterPalette, Some("TextInput")),
-    ]);
+    let ctx = Some("TextInput");
+    cx.bind_keys(
+        [
+            KeyBinding::new("backspace", Backspace, ctx),
+            KeyBinding::new("delete", Delete, ctx),
+            KeyBinding::new("left", Left, ctx),
+            KeyBinding::new("right", Right, ctx),
+            KeyBinding::new("up", Up, ctx),
+            KeyBinding::new("down", Down, ctx),
+            KeyBinding::new("shift-left", SelectLeft, ctx),
+            KeyBinding::new("shift-right", SelectRight, ctx),
+            KeyBinding::new("shift-up", SelectUp, ctx),
+            KeyBinding::new("shift-down", SelectDown, ctx),
+            KeyBinding::new("enter", Submit, ctx),
+            KeyBinding::new("shift-enter", Newline, ctx),
+        ]
+        .into_iter()
+        .chain(keys::bindings(Shortcut::SelectAll, SelectAll, ctx))
+        .chain(keys::bindings(Shortcut::Paste, Paste, ctx))
+        .chain(keys::bindings(Shortcut::Copy, Copy, ctx))
+        .chain(keys::bindings(Shortcut::Cut, Cut, ctx))
+        .chain(keys::bindings(Shortcut::Home, Home, ctx))
+        .chain(keys::bindings(Shortcut::End, End, ctx))
+        .chain(keys::bindings(
+            Shortcut::ShowCharacterPalette,
+            ShowCharacterPalette,
+            ctx,
+        )),
+    );
 }
