@@ -117,3 +117,11 @@ How many were decided by the registry: the app's lookup ran as 9 `get_users_data
 ### Left in the VM
 
 `~/bt/src-NitsLive`, the two binaries, the cache copies and the scratch files were removed; no screenshot is left on the VM or the host. The VM's `.runtime` cache now holds the after build's chat list (equal to the before one) and the logs of the four runs of this task stay in `.runtime/logs` (the registry reply bodies of the `trace` run were deleted with its log).
+
+## Open questions O1 to O5, answered (task 4.3, 2026-11-30)
+
+- **O1** (is the pin bar's clip seen only when the text is longer than the bar?): yes. Unit P's red test (a) failed on the missing ellipsis and passes now; live 4.2(a): a long line ends with `…` at the minimum window and is whole at the large one, the bar's height unchanged. The `w_full` / fallback of D1 was not needed.
+- **O2** (does the lookup name the two «Unknown» people better?): **no.** The lookup's `display_name` for those deleted accounts is the literal «Unknown» too; the rule changes no visible name on the real account (0 of 44 private chats renamed, the self chat and both bots unchanged). The specs do not promise their removal. A label for deleted accounts in the chat list and the dialog is a candidate follow-up change (DEPENDENCIES.md), not started, awaiting the user.
+- **O3** (should the context menu get the same limits?): **yes, it needs it.** Live 4.2(c): the message menu on a bottom message at the large window covered the composer's top part. Out of this change (non-goal, `message-editing`); follow-up proposal, not started.
+- **O4** (the 1000 code point cap): unchanged, a cost bound chosen by judgement; correctness does not depend on it.
+- **O5** (keep the list inside the timeline horizontally): not done; in both live windows the list lay inside the timeline, the list over the sidebar or the info panel was not seen. No follow-up needed unless it is reported.
