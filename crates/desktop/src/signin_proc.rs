@@ -126,30 +126,123 @@ pub fn outcome(ended: Result<Finished, io::ErrorKind>) -> Outcome {
     }
 }
 
+/// Everything the helper started, held together so it can be ended together. A pipe read ends
+/// when the last process that holds the pipe's write end is gone; WebView2's processes inherit
+/// the helper's pipes, so ending the helper alone would leave them (and the read) alive.
+trait Contained: Send + Sync {
+    /// Ends every process of the helper; what it already wrote stays in the pipe.
+    fn terminate(&self);
+}
+
+/// Windows: a Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` holds the helper and what it
+/// starts. `terminate` ends all of them; closing the handle (the app's exit included) does too.
+/// The helper is put in the job right after it starts, so a child it made in between would be
+/// outside; the helper makes its web view long after that. If the job cannot be made (a parent
+/// job without nesting), the helper runs as before and its readers end with its pipes.
+#[cfg(windows)]
+mod job {
+    use super::Contained;
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+    use std::sync::Arc;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, TerminateJobObject,
+    };
+    use windows::core::PCWSTR;
+
+    struct Job(HANDLE);
+
+    // SAFETY: a job handle is a kernel object handle; any thread may use or close it.
+    unsafe impl Send for Job {}
+    unsafe impl Sync for Job {}
+
+    impl Contained for Job {
+        fn terminate(&self) {
+            // SAFETY: `self.0` is the job this value owns and has not closed.
+            let _ = unsafe { TerminateJobObject(self.0, 1) };
+        }
+    }
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            // SAFETY: the owner closes the handle once; KILL_ON_JOB_CLOSE ends what is left.
+            let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    pub fn contain(child: &Child) -> Option<Arc<dyn Contained>> {
+        // SAFETY: plain calls on a job this function creates and on the live process handle
+        // `child` owns; the limit structure outlives the call that reads it.
+        unsafe {
+            let handle = CreateJobObjectW(None, PCWSTR::null()).ok()?;
+            let job = Job(handle);
+            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            SetInformationJobObject(
+                job.0,
+                JobObjectExtendedLimitInformation,
+                std::ptr::from_ref(&limits).cast::<c_void>(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+            .ok()?;
+            AssignProcessToJobObject(job.0, HANDLE(child.as_raw_handle())).ok()?;
+            Some(Arc::new(job))
+        }
+    }
+}
+
+#[cfg(windows)]
+use job::contain;
+
+/// Unix: nothing to hold the helper's descendants with; the readers end by themselves (`Collector`).
+#[cfg(not(windows))]
+fn contain(_: &Child) -> Option<Arc<dyn Contained>> {
+    None
+}
+
 /// A started helper. Dropping it kills the process, so a closed window, a cancel or a panic never
 /// leaves one behind (if the app dies without dropping it, the helper's stdin reaches its end and
 /// the helper quits by itself).
 pub struct Running {
     child: Arc<Mutex<Child>>,
+    contained: Option<Arc<dyn Contained>>,
     stdin: Option<ChildStdin>,
     ended: async_channel::Receiver<Finished>,
 }
 
 /// Starts `command` as the helper: stdin, stdout and stderr are pipes, nothing else is shared.
-pub fn start(mut command: Command) -> io::Result<Running> {
+pub fn start(command: Command) -> io::Result<Running> {
+    start_with(command, contain)
+}
+
+/// `contain` is given the started process and returns what ends it with everything it started.
+fn start_with(
+    mut command: Command,
+    contain: impl FnOnce(&Child) -> Option<Arc<dyn Contained>>,
+) -> io::Result<Running> {
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    let contained = contain(&child);
     let stdin = child.stdin.take();
     let stdout = child.stdout.take().map(Collector::start);
     let stderr = child.stderr.take().map(Collector::start);
     let child = Arc::new(Mutex::new(child));
     let (tx, ended) = async_channel::bounded(1);
     let watched = child.clone();
+    let watched_contained = contained.clone();
     thread::spawn(move || {
         let code = wait(&watched);
+        // The helper is gone: end what it left holding the pipes before they are read to the end.
+        if let Some(contained) = &watched_contained {
+            contained.terminate();
+        }
         let finished = Finished {
             code,
             stdout: stdout.map(Collector::finish).unwrap_or_default(),
@@ -159,6 +252,7 @@ pub fn start(mut command: Command) -> io::Result<Running> {
     });
     Ok(Running {
         child,
+        contained,
         stdin,
         ended,
     })
@@ -179,6 +273,10 @@ impl Drop for Running {
             // Already ended, or not killable: nothing to do either way.
             let _ = child.kill();
             let _ = child.wait();
+        }
+        // The helper's own processes go with it.
+        if let Some(contained) = &self.contained {
+            contained.terminate();
         }
         drop(self.stdin.take());
     }
@@ -203,8 +301,8 @@ fn wait(child: &Mutex<Child>) -> Option<i32> {
 /// Reads one pipe on a thread of its own. On Unix the pipe is non-blocking and the thread polls
 /// it, so it ends when told to even if a grandchild still holds the other end; a blocking read
 /// would stay in `read()` for as long as that process lives, with its thread and descriptor. On
-/// Windows the read blocks (std has no non-blocking pipe there): the thread then ends with the
-/// last process that holds the pipe, and `finish` does not wait for it.
+/// Windows the read blocks (std has no non-blocking pipe there): it ends with the last process that
+/// holds the pipe, and the Job Object (`job`) is what ends those once the helper exited.
 struct Collector {
     text: Arc<Mutex<Vec<u8>>>,
     stop: Arc<AtomicBool>,
@@ -279,8 +377,8 @@ impl Collector {
             thread::sleep(Duration::from_millis(5));
         }
         self.stop.store(true, Ordering::Release);
-        // A polling reader ends within one `READ_POLL`; a blocked Windows one is left to end with
-        // its pipe.
+        // A polling reader ends within one `READ_POLL`; on Windows the job ended every holder of
+        // the pipe, so a blocked read has reached the end of the pipe.
         let deadline = Instant::now() + STOP_WAIT;
         while !self.reader.is_finished() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(5));
@@ -461,35 +559,75 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(3));
     }
 
+    /// Kills and reaps a process when dropped, so a failing assertion leaves no `sleep` behind.
+    #[cfg(unix)]
+    struct KillOnDrop(std::process::Child);
+
+    #[cfg(unix)]
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
     /// A process that keeps the pipe open past `DRAIN` (WebKit's, a grandchild) must not keep the
-    /// reader thread in `read()`: it ends, drops its descriptor, and a retry leaks nothing.
+    /// reader thread in `read()`: while that process is still alive the reader has ended, with its
+    /// descriptor. A blocking read would still be in `read()` here (the text would have two owners).
     #[cfg(unix)]
     #[test]
     fn a_reader_ends_after_the_drain_while_a_process_still_holds_the_pipe() {
-        let mut holder = Command::new("sleep")
-            .arg("30")
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("sleep starts");
-        let collector = Collector::start(holder.stdout.take().expect("piped"));
+        let mut holder = KillOnDrop(
+            Command::new("sleep")
+                .arg("30")
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("sleep starts"),
+        );
+        let collector = Collector::start(holder.0.stdout.take().expect("piped"));
         let text = collector.text.clone();
         let started = Instant::now();
         assert_eq!(collector.finish(), "");
         let elapsed = started.elapsed();
-        let holder_alive = holder.try_wait().expect("status").is_none();
-        let _ = holder.kill();
-        let _ = holder.wait();
+        // Both checks are made with the holder alive; it is killed only when the guard drops.
         assert!(
-            holder_alive,
-            "the pipe was still held when the reader ended"
+            holder.0.try_wait().expect("status").is_none(),
+            "the holder ended: the reader may have ended by its pipe closing"
         );
-        assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
-        // The thread owned the other `Arc` of the text and the pipe: both are gone with it.
         assert_eq!(
             Arc::strong_count(&text),
             1,
-            "the reader thread is still running"
+            "the reader thread is still running while the pipe is held"
         );
+        assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+    }
+
+    /// What ends the helper's processes is asked after the helper exited (before its output is read
+    /// to the end) and again when the guard drops: the Windows Job Object hangs on this.
+    #[test]
+    fn the_helpers_processes_are_ended_when_it_exits_and_when_it_is_dropped() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct Counter(Arc<AtomicUsize>);
+        impl Contained for Counter {
+            fn terminate(&self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let ends = Arc::new(AtomicUsize::new(0));
+        let counter = Counter(ends.clone());
+        let running = start_with(script("exit 0", ""), |_| {
+            Some(Arc::new(counter) as Arc<dyn Contained>)
+        })
+        .expect("sh starts");
+        running.ended().recv_blocking().expect("the watcher ends");
+        assert_eq!(
+            ends.load(Ordering::SeqCst),
+            1,
+            "asked once the helper exited"
+        );
+        drop(running);
+        assert_eq!(ends.load(Ordering::SeqCst), 2, "and once more by the guard");
     }
 
     /// Dropping the guard (Отмена, the window closed, a panic) ends the process.
