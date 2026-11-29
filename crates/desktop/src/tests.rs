@@ -9082,9 +9082,29 @@ fn a_pin_without_a_resolved_text_shows_the_label_alone(cx: &mut TestAppContext) 
     assert!(!shown(cx, "pinned-message-text"));
 }
 
-/// What gpui shaped for the bar's line in the latest frame, the text that is painted; `None` without a line.
-fn pin_shaped_text() -> Option<String> {
-    crate::desktop::BAR_LINE.with(|line| line.borrow().as_ref().map(|line| line.text()))
+/// What the bar's line painted in the latest frame (`ClampedText`, recorded in test builds): the entry whose
+/// box lies inside `pinned-message-text`, the newest one; `None` without a line.
+fn pin_painted(cx: &mut VisualTestContext) -> Option<crate::timeline::painted::Painted> {
+    let line = bounds(cx, "pinned-message-text")?;
+    let inside = |b: Bounds<Pixels>| {
+        let slack = px(0.5);
+        b.origin.x >= line.origin.x - slack
+            && b.origin.y >= line.origin.y - slack
+            && b.right() <= line.right() + slack
+            && b.bottom() <= line.bottom() + slack
+    };
+    crate::timeline::painted::CLAMPED.with(|all| {
+        all.borrow()
+            .iter()
+            .rev()
+            .find(|p| inside(p.bounds))
+            .cloned()
+    })
+}
+
+/// The text the bar painted, as `pin_painted` finds it.
+fn pin_shaped_text(cx: &mut VisualTestContext) -> Option<String> {
+    pin_painted(cx).map(|p| p.text)
 }
 
 const PIN_WINDOWS: [(f32, f32); 2] = [(1200., 1400.), (850., 560.)];
@@ -9092,15 +9112,23 @@ const PIN_WINDOWS: [(f32, f32); 2] = [(1200., 1400.), (850., 560.)];
 /// The text of a pin that is longer than any line of the bar, at either window size.
 const PIN_LONG: &str = "очень длинный текст закреплённого сообщения, который не помещается в одну строку окна даже на большой ширине, и ещё много слов подряд, чтобы точно хватило на любую ширину окна приложения";
 
+/// The bar after a pin push: the painted text, its widest row, the width of the line and the bar's height.
+struct PinShown {
+    text: String,
+    painted_width: f32,
+    line_width: f32,
+    bar_height: f32,
+}
+
 /// Opens `kind` at `window` with a pin that has no text yet, then a `Pin` push brings the text: the live path
-/// of the 6.2 check (the message is in the cache, no `history` follows). Returns the painted text of the bar.
-fn pin_text_after_push(
+/// of the 6.2 check (the message is in the cache, no `history` follows). Returns what the bar painted.
+fn pin_shown_after_push(
     cx: &mut TestAppContext,
     window: (f32, f32),
     kind: ChatKind,
     author: Option<&str>,
     body: &str,
-) -> String {
+) -> PinShown {
     let mut summary = chat("g", kind, "Чат", Some(2));
     summary.pinned_message = Some(PinnedMessage {
         timestamp: ts(1),
@@ -9110,7 +9138,7 @@ fn pin_text_after_push(
     cx.simulate_resize(size(px(window.0), px(window.1)));
     h.feed(cx, [chunk("g", 1..=2, true)]);
     assert!(shown(cx, "pinned-message") && !shown(cx, "pinned-message-text"));
-    assert_eq!(pin_shaped_text(), None, "the label alone has no line");
+    assert_eq!(pin_shaped_text(cx), None, "the label alone has no line");
 
     h.feed(cx, [pin_changed("g", Some(pin_preview(1, author, body)))]);
     assert!(shown(cx, "pinned-message-text"));
@@ -9123,7 +9151,24 @@ fn pin_text_after_push(
         bar - 32.,
         "the line takes the bar's width inside its padding"
     );
-    pin_shaped_text().expect("the line was laid out")
+    let painted = pin_painted(cx).expect("the line was painted");
+    PinShown {
+        text: painted.text,
+        painted_width: f32::from(painted.width),
+        line_width: line,
+        bar_height: pin_bar_height(cx),
+    }
+}
+
+/// The painted text of `pin_shown_after_push`.
+fn pin_text_after_push(
+    cx: &mut TestAppContext,
+    window: (f32, f32),
+    kind: ChatKind,
+    author: Option<&str>,
+    body: &str,
+) -> String {
+    pin_shown_after_push(cx, window, kind, author, body).text
 }
 
 #[gpui::test]
@@ -9160,15 +9205,313 @@ fn a_cached_pin_paints_its_text_on_open_and_after_a_resize(cx: &mut TestAppConte
     let mut summary = chat("g", ChatKind::Group, "Команда", Some(2));
     summary.pinned_message = Some(pin_preview(1, Some("ALICE"), "сообщение 1"));
     let (h, cx) = pin_started(cx, summary, vec![]);
-    assert_eq!(pin_shaped_text().as_deref(), Some("ALICE: сообщение 1"));
+    assert_eq!(pin_shaped_text(cx).as_deref(), Some("ALICE: сообщение 1"));
     for window in PIN_WINDOWS.into_iter().rev().chain(PIN_WINDOWS) {
         cx.simulate_resize(size(px(window.0), px(window.1)));
         h.feed(cx, [chunk("g", 1..=2, true)]);
         assert_eq!(
-            pin_shaped_text().as_deref(),
+            pin_shaped_text(cx).as_deref(),
             Some("ALICE: сообщение 1"),
             "{window:?}"
         );
+    }
+}
+
+// ---- fix-ui-nits 1.1: the bar's line ends with an ellipsis ----
+
+/// The line is one row of `ClampedText`: nothing on a second row, the text inside the line's width.
+fn assert_one_row_inside(shown: &PinShown, context: &str) {
+    assert!(!shown.text.contains('\n'), "{context}: {}", shown.text);
+    assert!(
+        shown.painted_width <= shown.line_width + 0.01,
+        "{context}: painted {} px in a line of {} px",
+        shown.painted_width,
+        shown.line_width
+    );
+}
+
+#[gpui::test]
+fn a_pinned_text_longer_than_the_line_ends_with_an_ellipsis_inside_it(cx: &mut TestAppContext) {
+    for window in PIN_WINDOWS {
+        for (kind, author) in [(ChatKind::Group, Some("ALICE")), (ChatKind::Private, None)] {
+            let prefix = author.map(|a| format!("{a}: ")).unwrap_or_default();
+            let shown = pin_shown_after_push(cx, window, kind, author, PIN_LONG);
+            let context = format!("{window:?} {kind:?}");
+            assert!(shown.text.ends_with('…'), "{context}: {}", shown.text);
+            assert!(
+                shown.text.starts_with(&format!("{prefix}очень длинный")),
+                "{context}: {}",
+                shown.text
+            );
+            assert!(
+                shown.text.chars().count() < (prefix.clone() + PIN_LONG).chars().count(),
+                "{context}: cut"
+            );
+            assert_one_row_inside(&shown, &context);
+        }
+    }
+}
+
+#[gpui::test]
+fn a_pinned_text_that_fits_is_painted_whole_with_no_ellipsis(cx: &mut TestAppContext) {
+    for window in PIN_WINDOWS {
+        for (kind, author, expected) in [
+            (ChatKind::Group, Some("ALICE"), "ALICE: bt pin test"),
+            (ChatKind::Private, None, "bt pin test"),
+        ] {
+            let shown = pin_shown_after_push(cx, window, kind, author, "bt pin test");
+            assert_eq!(shown.text, expected, "{window:?}");
+            assert!(!shown.text.contains('…'), "{window:?}");
+            assert_one_row_inside(&shown, &format!("{window:?}"));
+        }
+    }
+}
+
+#[gpui::test]
+fn a_pinned_text_of_five_thousand_characters_is_one_row_and_does_not_grow_the_bar(
+    cx: &mut TestAppContext,
+) {
+    let huge = "слово ".repeat(834);
+    assert!(huge.chars().count() > 5000);
+    for window in PIN_WINDOWS {
+        for (kind, author) in [(ChatKind::Group, Some("ALICE")), (ChatKind::Private, None)] {
+            let short = pin_shown_after_push(cx, window, kind, author, "bt pin test");
+            let long = pin_shown_after_push(cx, window, kind, author, &huge);
+            let context = format!("{window:?} {kind:?}");
+            assert!(long.text.ends_with('…'), "{context}");
+            assert_one_row_inside(&long, &context);
+            assert_eq!(long.bar_height, short.bar_height, "{context}");
+        }
+    }
+}
+
+#[gpui::test]
+fn a_resize_cuts_the_pinned_text_again_for_the_new_width(cx: &mut TestAppContext) {
+    let mut summary = chat("g", ChatKind::Group, "Команда", Some(2));
+    summary.pinned_message = Some(pin_preview(1, Some("ALICE"), PIN_LONG));
+    let (h, cx) = pin_started(cx, summary, vec![]);
+    let mut cuts = Vec::new();
+    for window in [PIN_WINDOWS[0], PIN_WINDOWS[1], PIN_WINDOWS[0]] {
+        cx.simulate_resize(size(px(window.0), px(window.1)));
+        h.feed(cx, [chunk("g", 1..=2, true)]);
+        let painted = pin_painted(cx).expect("the line was painted");
+        assert!(painted.text.ends_with('…'), "{window:?}: {}", painted.text);
+        assert!(
+            f32::from(painted.width) <= pin_width(cx, "pinned-message-text") + 0.01,
+            "{window:?}"
+        );
+        cuts.push(painted.text);
+    }
+    let [wide, narrow, wide_again] = &cuts[..] else {
+        unreachable!("three sizes")
+    };
+    assert!(
+        narrow.chars().count() < wide.chars().count(),
+        "shorter at the narrow width: {narrow} / {wide}"
+    );
+    assert_eq!(wide, wide_again, "and the same again at the wide one");
+}
+
+/// The largest `n` for which `text_of(n)` fits `width` in one row at the bar's font, by the shaper that paints
+/// the bar (`text_of` grows by one character with `n`).
+fn pin_row_capacity(
+    cx: &mut VisualTestContext,
+    width: f32,
+    text_of: impl Fn(usize) -> String,
+) -> usize {
+    cx.update(|window, _| {
+        let mut style = window.text_style();
+        style.font_size = px(13.).into();
+        let fits = |n: usize| {
+            let text = text_of(n);
+            let lines = clamp_rows(window, &text, &style, Some(px(width)), 1);
+            lines.len() == 1 && lines[0].text == text
+        };
+        (1..).take_while(|&n| fits(n)).last().expect("one fits")
+    })
+}
+
+/// `n` characters as words of four, the last one of two to six.
+fn pin_words(n: usize) -> String {
+    let k = n.saturating_sub(2) / 5;
+    format!("{}{}", "wwww ".repeat(k), "w".repeat(n - 5 * k))
+}
+
+/// A row of `n` characters.
+type PinRow = fn(usize) -> String;
+
+#[gpui::test]
+fn the_ellipsis_takes_room_from_the_last_word_of_a_row_that_was_full(cx: &mut TestAppContext) {
+    for window in PIN_WINDOWS {
+        let mut summary = chat("g", ChatKind::Private, "Чат", Some(2));
+        summary.pinned_message = Some(PinnedMessage {
+            timestamp: ts(1),
+            preview: None,
+        });
+        let (h, cx) = pin_started(cx, summary, vec![]);
+        cx.simulate_resize(size(px(window.0), px(window.1)));
+        h.feed(cx, [chunk("g", 1..=2, true)]);
+        h.feed(cx, [pin_changed("g", Some(pin_preview(1, None, "w")))]);
+        let line_width = pin_width(cx, "pinned-message-text");
+
+        // Texts whose first row is filled exactly (it fits without `…`, not with it) and which go on after
+        // it: words ("wwww wwww ... ww") and one word as wide as the row.
+        let shapes: [(&str, PinRow); 2] = [("words", pin_words), ("one word", |n| "w".repeat(n))];
+        for (name, row_of) in shapes {
+            let capacity = pin_row_capacity(cx, line_width, row_of);
+            let row = row_of(capacity);
+            h.feed(
+                cx,
+                [pin_changed(
+                    "g",
+                    Some(pin_preview(
+                        1,
+                        None,
+                        &format!("{row} more words after that row"),
+                    )),
+                )],
+            );
+            let painted = pin_painted(cx).expect("the line was painted");
+            let shown = painted
+                .text
+                .strip_suffix('…')
+                .unwrap_or_else(|| panic!("{window:?} {name}: no ellipsis in {}", painted.text));
+            assert!(
+                row.starts_with(shown) && shown.len() < row.len(),
+                "{window:?} {name}: a shorter prefix of the row, not the row whole: {}",
+                painted.text
+            );
+            assert!(
+                f32::from(painted.width) <= line_width + 0.01,
+                "{window:?} {name}: the ellipsis is inside the line"
+            );
+            if name == "one word" {
+                let given_up = capacity - shown.chars().count();
+                assert!(
+                    (1..=3).contains(&given_up),
+                    "{window:?}: the word is shortened by a few characters: {given_up}"
+                );
+            }
+        }
+
+        // A single word longer than the line is cut inside the word.
+        h.feed(
+            cx,
+            [pin_changed(
+                "g",
+                Some(pin_preview(1, None, &"x".repeat(300))),
+            )],
+        );
+        let painted = pin_painted(cx).expect("the line was painted");
+        let x_count = painted.text.chars().filter(|&c| c == 'x').count();
+        assert!(
+            painted.text.ends_with('…') && x_count + 1 == painted.text.chars().count(),
+            "{window:?}: {}",
+            painted.text
+        );
+        assert!((10..300).contains(&x_count), "{window:?}: {x_count}");
+        assert!(f32::from(painted.width) <= line_width + 0.01, "{window:?}");
+    }
+}
+
+#[gpui::test]
+fn a_flood_of_combining_marks_paints_an_ellipsis_alone_in_a_bar_of_the_usual_height(
+    cx: &mut TestAppContext,
+) {
+    let flood = format!("a{}", "\u{301}".repeat(100_000));
+    for window in PIN_WINDOWS {
+        for (kind, author, expected) in [
+            (ChatKind::Group, Some("ALICE"), "ALICE: …"),
+            (ChatKind::Private, None, "…"),
+        ] {
+            let short = pin_shown_after_push(cx, window, kind, author, "bt pin test");
+            let shown = pin_shown_after_push(cx, window, kind, author, &flood);
+            assert_eq!(shown.text, expected, "{window:?} {kind:?}");
+            assert_one_row_inside(&shown, &format!("{window:?} {kind:?}"));
+            assert_eq!(shown.bar_height, short.bar_height, "{window:?} {kind:?}");
+        }
+    }
+}
+
+/// 1001-code-point cases of the cap: `letters` repeated, then `tail`.
+fn letters_then(n: usize, tail: &str) -> String {
+    format!("{}{tail}", "a".repeat(n))
+}
+
+#[test]
+fn the_bar_cap_keeps_a_text_within_1000_code_points_as_it_is() {
+    use crate::desktop::bar_text;
+    use std::borrow::Cow;
+    for n in [0, 1, 999, 1000] {
+        let text = "a".repeat(n);
+        assert!(
+            matches!(bar_text(&text), Cow::Borrowed(t) if t == text),
+            "{n}"
+        );
+    }
+    // 1000 code points whose last cluster is a letter with a mark: no 1001st code point, no `…`.
+    let marked = letters_then(998, "e\u{301}");
+    assert_eq!(marked.chars().count(), 1000);
+    assert_eq!(bar_text(&marked), marked.as_str());
+}
+
+#[test]
+fn the_bar_cap_cuts_at_1000_code_points_and_marks_the_cut() {
+    use crate::desktop::bar_text;
+    assert_eq!(
+        bar_text(&"a".repeat(1001)),
+        format!("{}…", "a".repeat(1000))
+    );
+    assert_eq!(
+        bar_text(&"a".repeat(5000)),
+        format!("{}…", "a".repeat(1000))
+    );
+    // The unit is code points, not bytes: 1000 Cyrillic letters (2 bytes each) are kept.
+    assert_eq!(
+        bar_text(&"я".repeat(1001)),
+        format!("{}…", "я".repeat(1000))
+    );
+    // A cluster that ends exactly at the 1000th code point stays whole; a plain letter follows it.
+    assert_eq!(
+        bar_text(&letters_then(998, "e\u{301}b")),
+        letters_then(998, "e\u{301}…")
+    );
+}
+
+#[test]
+fn the_bar_cap_never_shows_a_visible_character_in_part() {
+    use crate::desktop::bar_text;
+    // `n` letters, then `tail`, with the cut inside the last visible character: `kept` letters and `…`.
+    let cut_before = |n: usize, tail: &str, kept: usize| {
+        let text = letters_then(n, tail);
+        assert!(text.chars().count() > 1000, "{tail:?} is cut");
+        assert_eq!(bar_text(&text), letters_then(kept, "…"), "{tail:?}");
+    };
+    // The 1001st code point is the mark of the 1000th character.
+    cut_before(999, "e\u{301}", 999);
+    cut_before(1000, "\u{301}", 999);
+    // A flag is two regional indicators; the cut falls between them.
+    cut_before(999, "\u{1F1F7}\u{1F1FA}", 999);
+    // A family: the cut falls inside the ZWJ sequence.
+    cut_before(998, "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}", 998);
+    // A skin-tone modifier is part of its emoji.
+    cut_before(999, "\u{1F44D}\u{1F3FD}", 999);
+}
+
+#[test]
+fn the_bar_cap_bounds_a_flood_of_combining_marks() {
+    use crate::desktop::bar_text;
+    for marks in [100_000, 1_000_000] {
+        let flood = "\u{301}".repeat(marks);
+        // One letter that carries all the marks is one cluster, longer than the limit: `…` alone.
+        let one_letter = format!("a{flood}");
+        let one = bar_text(&one_letter);
+        assert_eq!(one, "…", "{marks}");
+        // Ten letters: the tenth carries the marks, so the nine before it are kept.
+        let ten_letters = format!("{}{flood}", "a".repeat(10));
+        let ten = bar_text(&ten_letters);
+        assert_eq!(ten, format!("{}…", "a".repeat(9)), "{marks}");
+        assert!(ten.chars().count() <= 1001 && one.chars().count() <= 1001);
     }
 }
 
@@ -9544,7 +9887,7 @@ fn the_bar_line_names_the_author_outside_private_chats_and_is_one_line(_cx: &mut
 // real `Player` and the real store with a fake output; `fake.set_position` plus the executor's clock stand for
 // the sound advancing. Debug bounds say where an element is, not which glyph, time or text it shows, so the
 // bubble also records what it puts into its elements at render (`timeline::VOICE_SHOWN`, like the pinned
-// bar's `BAR_LINE`); `rendered` clears that record before an action and reads it after, so the face asserted
+// bar's `timeline::painted::CLAMPED`); `rendered` clears that record before an action and reads it after, so the face asserted
 // is the one the row painted after the change.
 
 use crate::player::fake::Call;
