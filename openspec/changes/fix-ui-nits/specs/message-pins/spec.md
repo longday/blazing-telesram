@@ -4,7 +4,7 @@
 
 ### Requirement: A pinned text longer than the bar's line ends with an ellipsis
 
-The bar's text line (the pinned text, with the author's name before it where the bar shows one) SHALL be one row high and SHALL show as much of the beginning of the text as fits its width. A text that does not fit SHALL end with an ellipsis `…` that lies wholly inside the line and SHALL NOT be cut at the bar's edge without it; a text that fits SHALL be shown whole, with no ellipsis.
+The bar's text line (the pinned text, with the author's name before it where the bar shows one) SHALL be one row high and SHALL show the beginning of the text as far as it fits its width. A text that does not fit SHALL end with an ellipsis `…` that lies wholly inside the line and SHALL NOT be cut at the bar's edge without it; a text that fits SHALL be shown whole, with no ellipsis. The shown text is a prefix of the pinned text; the last word of it may be shortened to make room for the ellipsis.
 
 #### Scenario: A long text ends with an ellipsis
 - **GIVEN** a chat whose pinned message's text is longer than the bar's line
@@ -21,10 +21,10 @@ The bar's text line (the pinned text, with the author's name before it where the
 - **WHEN** the bar is shown
 - **THEN** the line starts with the author's name and its colon, and the cut falls in the text after them
 
-#### Scenario: A word is cut only when it must be
-- **GIVEN** a pinned text of several words that does not fit the line
+#### Scenario: The ellipsis always fits
+- **GIVEN** a pinned text whose first row is filled exactly by whole characters, so that the row fits without an ellipsis but not with one
 - **WHEN** the bar is shown
-- **THEN** the cut falls between words, unless the first word alone is longer than the line
+- **THEN** the line ends with `…` inside the line, after the text shortened by as many characters as the ellipsis needs
 
 ### Requirement: The bar's line follows its width
 
