@@ -116,12 +116,7 @@ fn main() {
         );
         cx.bind_keys(keys::bindings(Shortcut::Quit, Quit, None));
         cx.on_action(|_: &Quit, cx| cx.quit());
-        cx.on_window_closed(|cx| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
+        quit_when_no_window_is_left(cx, |cx| cx.quit());
         match Session::load(&runtime) {
             Ok(Some(session)) => open_chat_window(runtime, session, cx),
             Ok(None) => open_sign_in(runtime, cx),
@@ -132,6 +127,28 @@ fn main() {
         }
         cx.activate(true);
     });
+}
+
+/// Quits once the last window is gone. gpui 0.2.2's X11 client runs the close callbacks with its
+/// state borrowed, and `quit` borrows it again (`RefCell already borrowed`, exit 101), so off
+/// macOS the quit runs from a task, after the event handler has returned. macOS quits at once.
+fn quit_when_no_window_is_left(cx: &mut App, quit: impl Fn(&mut App) + Clone + 'static) {
+    cx.on_window_closed(move |cx| {
+        if !cx.windows().is_empty() {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        quit(cx);
+        #[cfg(not(target_os = "macos"))]
+        {
+            let quit = quit.clone();
+            cx.spawn(async move |cx| {
+                let _ = cx.update(|cx| quit(cx));
+            })
+            .detach();
+        }
+    })
+    .detach();
 }
 
 fn session_cookie(cookie: LoginCookie) -> SessionCookie {
@@ -519,5 +536,52 @@ mod downloads_dir_tests {
     fn windows_has_a_downloads_folder() {
         let dir = user_downloads_dir().expect("the Downloads known folder");
         assert!(dir.is_absolute(), "{dir:?}");
+    }
+}
+
+#[cfg(test)]
+mod quit_tests {
+    use super::quit_when_no_window_is_left;
+    use gpui::{Context, IntoElement, Render, TestAppContext, Window, WindowHandle, div};
+    use std::{cell::Cell, rc::Rc};
+
+    struct Blank;
+
+    impl Render for Blank {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    fn close(cx: &mut TestAppContext, window: &WindowHandle<Blank>) {
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+    }
+
+    /// Quits only when the last window goes. Off macOS the quit is not made inside the close
+    /// callback (gpui's X11 client has its state borrowed there) but by a task right after.
+    #[gpui::test]
+    fn only_the_last_window_closing_quits_and_off_macos_not_inside_the_callback(
+        cx: &mut TestAppContext,
+    ) {
+        let quits = Rc::new(Cell::new(0));
+        let counted = quits.clone();
+        cx.update(|cx| quit_when_no_window_is_left(cx, move |_| counted.set(counted.get() + 1)));
+        let first = cx.add_window(|_, _| Blank);
+        let second = cx.add_window(|_, _| Blank);
+
+        close(cx, &first);
+        cx.run_until_parked();
+        assert_eq!(quits.get(), 0, "one window is still open");
+
+        close(cx, &second);
+        assert_eq!(
+            quits.get(),
+            if cfg!(target_os = "macos") { 1 } else { 0 },
+            "the quit must not run inside the close callback off macOS"
+        );
+        cx.run_until_parked();
+        assert_eq!(quits.get(), 1);
     }
 }
