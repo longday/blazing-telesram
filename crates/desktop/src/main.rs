@@ -19,6 +19,8 @@ mod new_chat;
 mod notifier;
 #[cfg(target_os = "linux")]
 mod notifier_linux;
+#[cfg(any(windows, test))]
+mod notifier_windows;
 mod player;
 mod profile;
 mod reactors;
@@ -99,8 +101,8 @@ fn main() {
         cx.set_global(player::AudioFactory(audio::output));
         #[cfg(not(target_os = "macos"))]
         cx.set_global(player::AudioFactory(audio_pcm::output));
-        // Before any window: `Desktop` creates its `Alerts` from it. Linux has a notifier and no
-        // badge (design D10); Windows registers its `Platform` with XP-N 6.2.
+        // Before any window: `Desktop` creates its `Alerts` from it. Linux and Windows have a
+        // notifier and no badge (design D10; Windows gets a badge with XP-B 7.1).
         #[cfg(target_os = "macos")]
         cx.set_global(alerts::AlertsFactory(|| alerts::Platform {
             badge: dock::badge(),
@@ -110,6 +112,11 @@ fn main() {
         cx.set_global(alerts::AlertsFactory(|| alerts::Platform {
             badge: None,
             notifier: notifier_linux::create(),
+        }));
+        #[cfg(windows)]
+        cx.set_global(alerts::AlertsFactory(|| alerts::Platform {
+            badge: None,
+            notifier: notifier_windows::create(),
         }));
         input::bind(cx);
         let app = Some("BlazingTelesram");
