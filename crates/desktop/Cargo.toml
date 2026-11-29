@@ -19,8 +19,8 @@ tracing-subscriber = { version = "=0.3.23", default-features = false, features =
 wry = "=0.57.3"
 yandex-proto = { path = "../yandex-proto" }
 
-# The macOS-only parts: the Dock badge, the notifier and the voice output (until the backend of
-# XP-P replaces the last) are Objective-C bindings and need no other platform.
+# The macOS-only parts: the Dock badge, the notifier and the voice output are Objective-C
+# bindings and need no other platform.
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "=0.6.2"
 objc2 = "=0.6.5"
@@ -34,11 +34,13 @@ objc2-foundation = { version = "=0.3.2", default-features = false, features = ["
 # Notifications (src/notifier.rs): UNUserNotificationCenter and its delegate; the list is the exact one that compiles without warnings.
 objc2-user-notifications = { version = "=0.3.2", default-features = false, features = ["std", "block2", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationSettings", "UNNotificationSound", "UNNotificationTrigger", "UNUserNotificationCenter"] }
 
-# The user's Downloads folder off macOS (src/main.rs); the version wry already resolves.
-# Ogg Opus decoding for the voice output (src/audio_pcm.rs).
+# Off macOS: the user's Downloads folder (src/main.rs; the version wry already resolves), and the
+# voice output (src/audio_pcm.rs): Ogg Opus decoding and a `rodio` sink over `cpal` without any
+# of its decoders (design D8).
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 dirs = "=7.0.0"
 ogg = "=0.9.2"
+rodio = { version = "=0.23.0", default-features = false, features = ["playback"] }
 ropus = "=0.12.18"
 
 # macOS does not link the decoder; it compiles it for the tests of the pure decode loop (design D1).

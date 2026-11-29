@@ -1,4 +1,4 @@
-//! Voice playback off macOS, the pure half: Ogg Opus to PCM and the transport bookkeeping.
+//! Voice playback off macOS: Ogg Opus to PCM, the transport bookkeeping and the `rodio` output.
 //!
 //! Design D8 of `add-cross-platform-support`. `ogg` reads the pages and `ropus` decodes every
 //! packet; what is written here is the container bookkeeping of RFC 7845, because a bare decode
@@ -15,13 +15,25 @@
 //! - A second logical stream (a chained file) is not played.
 //!
 //! The transport (`Transport`) is the position and end bookkeeping over a clock the caller
-//! supplies, so it is tested without a sound device. Nothing here logs.
+//! supplies, so it is tested without a sound device. The output (`Device`, not compiled on macOS,
+//! which has `audio.rs`) plays the buffer through `rodio` 0.23 and `cpal`. Nothing here logs.
 
+#[cfg(not(target_os = "macos"))]
+use crate::player::AudioOutput;
 use crate::player::OpenError;
 use ogg::{OggReadError, PacketReader};
+#[cfg(not(target_os = "macos"))]
+use rodio::{
+    ChannelCount, DeviceSinkBuilder, MixerDeviceSink, Player, Sample, SampleRate,
+    buffer::SamplesBuffer,
+};
 use ropus::{Channels, DecodeMode, Decoder};
 use std::io::{Cursor, ErrorKind};
+#[cfg(not(target_os = "macos"))]
+use std::path::Path;
 use std::time::Duration;
+#[cfg(not(target_os = "macos"))]
+use std::time::Instant;
 
 /// Every Ogg Opus stream decodes at 48 kHz (RFC 7845 §5.1: the header's rate is informational).
 pub const RATE: u32 = 48_000;
@@ -197,8 +209,7 @@ impl Transport {
     }
 
     pub fn play(&mut self, now: Duration) -> PlayStep {
-        self.settle(now);
-        match self.run {
+        match self.current(now) {
             Run::Playing { .. } => PlayStep::Keep,
             Run::Paused(base) => {
                 self.run = Run::Playing { since: now, base };
@@ -215,39 +226,155 @@ impl Transport {
     }
 
     pub fn pause(&mut self, now: Duration) {
-        self.settle(now);
-        if let Run::Playing { since, base } = self.run {
-            self.run = Run::Paused((base + now.saturating_sub(since)).min(self.length));
-        }
+        self.run = match self.current(now) {
+            Run::Playing { since, base } => Run::Paused(base + now.saturating_sub(since)),
+            other => other,
+        };
     }
 
     pub fn stop(&mut self) {
         self.run = Run::Ready;
     }
 
-    pub fn position(&mut self, now: Duration) -> Duration {
-        self.settle(now);
-        match self.run {
+    pub fn position(&self, now: Duration) -> Duration {
+        match self.current(now) {
             Run::Ready => Duration::ZERO,
-            Run::Playing { since, base } => (base + now.saturating_sub(since)).min(self.length),
+            Run::Playing { since, base } => base + now.saturating_sub(since),
             Run::Paused(position) => position,
             Run::Ended => self.length,
         }
     }
 
     /// True once the end was reached after `play`, until `stop` or the next `play`.
-    pub fn finished(&mut self, now: Duration) -> bool {
-        self.settle(now);
-        self.run == Run::Ended
+    pub fn finished(&self, now: Duration) -> bool {
+        self.current(now) == Run::Ended
     }
 
-    /// Turns `Playing` into `Ended` once the clock has passed the length.
-    fn settle(&mut self, now: Duration) {
-        if let Run::Playing { since, base } = self.run
-            && base + now.saturating_sub(since) >= self.length
-        {
-            self.run = Run::Ended;
+    /// The state at `now`: `Playing` has become `Ended` once the clock has passed the length.
+    fn current(&self, now: Duration) -> Run {
+        match self.run {
+            Run::Playing { since, base } if base + now.saturating_sub(since) >= self.length => {
+                Run::Ended
+            }
+            run => run,
         }
+    }
+}
+
+/// The `AudioFactory` of the app off macOS.
+#[cfg(not(target_os = "macos"))]
+pub fn output() -> Box<dyn AudioOutput> {
+    Box::new(Device {
+        sink: None,
+        track: None,
+        clock: Instant::now(),
+    })
+}
+
+/// The decoded file with the state of its playing.
+#[cfg(not(target_os = "macos"))]
+struct Track {
+    pcm: Pcm,
+    transport: Transport,
+    /// Made by each start from the beginning; dropping it ends its sound.
+    player: Option<Player>,
+}
+
+#[cfg(not(target_os = "macos"))]
+struct Device {
+    /// Opened with the first file and kept: dropping it ends every sound and closes the stream.
+    sink: Option<MixerDeviceSink>,
+    track: Option<Track>,
+    /// The clock `Transport` reads.
+    clock: Instant,
+}
+
+/// Whole PCM as the `f32` the mixer takes.
+#[cfg(not(target_os = "macos"))]
+fn buffer(pcm: &Pcm) -> Result<SamplesBuffer, OpenError> {
+    const RATE: SampleRate = SampleRate::new(crate::audio_pcm::RATE).unwrap();
+    let channels = ChannelCount::new(pcm.channels()).ok_or(OpenError::Unsupported)?;
+    Ok(SamplesBuffer::new(channels, RATE, floats(pcm.samples())))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn floats(samples: &[i16]) -> Vec<Sample> {
+    samples
+        .iter()
+        .map(|s| Sample::from(*s) / 32_768.0)
+        .collect()
+}
+
+#[cfg(not(target_os = "macos"))]
+impl AudioOutput for Device {
+    /// Decodes first, so a file that is not readable or not Opus is `Io` or `Unsupported` also
+    /// where there is no sound device; then opens the default device once.
+    fn open(&mut self, path: &Path) -> Result<Duration, OpenError> {
+        let pcm = decode_file(path)?;
+        if self.sink.is_none() {
+            let mut sink =
+                DeviceSinkBuilder::open_default_sink().map_err(|_| OpenError::NoOutput)?;
+            sink.log_on_drop(false);
+            self.sink = Some(sink);
+        }
+        let length = pcm.duration();
+        self.track = Some(Track {
+            pcm,
+            transport: Transport::new(length),
+            player: None,
+        });
+        Ok(length)
+    }
+
+    fn play(&mut self) -> Result<(), OpenError> {
+        let now = self.clock.elapsed();
+        let (Some(track), Some(sink)) = (self.track.as_mut(), self.sink.as_ref()) else {
+            return Err(OpenError::Unsupported);
+        };
+        match track.transport.play(now) {
+            PlayStep::Keep => {}
+            PlayStep::Resume => {
+                if let Some(player) = &track.player {
+                    player.play();
+                }
+            }
+            PlayStep::Restart => {
+                let player = Player::connect_new(sink.mixer());
+                player.append(buffer(&track.pcm)?);
+                // The earlier player, if any, is dropped: its sound ends.
+                track.player = Some(player);
+            }
+        }
+        Ok(())
+    }
+
+    fn pause(&mut self) {
+        let now = self.clock.elapsed();
+        if let Some(track) = self.track.as_mut() {
+            track.transport.pause(now);
+            if let Some(player) = &track.player {
+                player.pause();
+            }
+        }
+    }
+
+    fn stop(&mut self) {
+        if let Some(track) = self.track.as_mut() {
+            track.transport.stop();
+            track.player = None;
+        }
+    }
+
+    fn position(&self) -> Duration {
+        self.track.as_ref().map_or(Duration::ZERO, |track| {
+            track.transport.position(self.clock.elapsed())
+        })
+    }
+
+    fn finished(&self) -> bool {
+        self.track
+            .as_ref()
+            .is_some_and(|track| track.transport.finished(self.clock.elapsed()))
     }
 }
 
@@ -446,5 +573,66 @@ mod tests {
         t.pause(3 * SECOND);
         assert!(t.finished(3 * SECOND));
         assert_eq!(t.position(3 * SECOND), SECOND);
+    }
+}
+
+/// The part of the output that can run without a sound device. What it plays is heard in 8.3.
+#[cfg(all(test, not(target_os = "macos")))]
+mod device_tests {
+    use super::*;
+
+    const A: &[u8] = include_bytes!("../tests/fixtures/a_preskip312.opus");
+
+    #[test]
+    fn samples_become_floats_in_minus_one_to_one() {
+        assert_eq!(
+            floats(&[0, 16_384, -32_768, 32_767]),
+            [0.0, 0.5, -1.0, 32_767.0 / 32_768.0]
+        );
+    }
+
+    #[test]
+    fn the_buffer_is_the_decoded_file_at_48_khz() {
+        use rodio::Source;
+        let pcm = decode(A).unwrap();
+        let buffer = buffer(&pcm).unwrap();
+        assert_eq!(buffer.channels().get(), 1);
+        assert_eq!(buffer.sample_rate().get(), 48_000);
+        assert_eq!(buffer.total_duration(), Some(pcm.duration()));
+    }
+
+    #[test]
+    fn a_file_that_is_not_readable_or_not_opus_fails_before_any_device_is_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = dir.path().join("text.opus");
+        std::fs::write(&text, "not audio").unwrap();
+        let mut device = output();
+        assert_eq!(
+            device.open(&dir.path().join("missing.opus")),
+            Err(OpenError::Io)
+        );
+        assert_eq!(device.open(&text), Err(OpenError::Unsupported));
+    }
+
+    #[test]
+    fn a_good_file_is_opened_or_there_is_no_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.opus");
+        std::fs::write(&path, A).unwrap();
+        // A machine with a sound device opens it, one without (the VM) says so; nothing else.
+        match output().open(&path) {
+            Ok(length) => assert_eq!(length, Duration::from_millis(500)),
+            Err(error) => assert_eq!(error, OpenError::NoOutput),
+        }
+    }
+
+    #[test]
+    fn play_before_open_is_unsupported_and_the_rest_do_nothing() {
+        let mut device = output();
+        assert_eq!(device.play(), Err(OpenError::Unsupported));
+        device.pause();
+        device.stop();
+        assert_eq!(device.position(), Duration::ZERO);
+        assert!(!device.finished());
     }
 }

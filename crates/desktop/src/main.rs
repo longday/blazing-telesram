@@ -1,4 +1,5 @@
 mod alerts;
+#[cfg(target_os = "macos")]
 mod audio;
 #[cfg(any(not(target_os = "macos"), test))]
 mod audio_pcm;
@@ -72,7 +73,10 @@ fn main() {
         cx.set_global(log);
         cx.set_global(WriteOnly(write_only));
         // Before any window: the player reads it when the first voice message is clicked.
+        #[cfg(target_os = "macos")]
         cx.set_global(player::AudioFactory(audio::output));
+        #[cfg(not(target_os = "macos"))]
+        cx.set_global(player::AudioFactory(audio_pcm::output));
         // Before any window: `Desktop` creates its `Alerts` from it. Off macOS nothing is registered
         // until XP-N registers a `Platform` there.
         #[cfg(target_os = "macos")]
