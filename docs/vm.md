@@ -127,6 +127,14 @@ rustup toolchain install 1.100.0 --profile minimal -c rustfmt -c clippy && rustu
 
 Versions found (pkg-config): webkit2gtk-4.1 2.52.6, gtk+-3.0 3.24.41, alsa 1.2.11, openssl 3.0.13, xkbcommon 1.6.0, wayland-client 1.22.0, fontconfig 2.15.0, dbus-1 1.14.10; weston 13.0.0, sway 1.9, dunst 1.9.2; `lavapipe` is in `mesa-vulkan-drivers` (`/usr/share/vulkan/icd.d/lvp_icd.json`). `pkg-config --modversion vulkan` has no answer (no `libvulkan-dev` is installed and none is needed). `cmake` is not installed (design D4).
 
+Added later (2026-11-29, `add-cross-platform-support` S0.7): `xdotool` 3.20160805 (`sudo apt-get install -y xdotool`), to click on a notification daemon's window under `Xvfb`. A notification check needs a private session bus and a display, all in one `dbus-run-session`:
+
+```bash
+dbus-run-session -- sh -c 'Xvfb :77 -screen 0 800x600x24 & sleep 1; export DISPLAY=:77; dunst & sleep 1; <the program under test>; <xdotool mousemove 600 80 click 1>'
+```
+
+`dunst` places its window at the top right (about x 490 to 790, y from 50 at 800x600). Its default left click only dismisses (`NotificationClosed` reason 2); `-config` with `mouse_left_click = do_action, close_current` makes it send `ActionInvoked("default")`. With no daemon running the bus tries to start `dunst` from its activation file and a call fails after under a second.
+
 Per-agent workflow (the same shape as section 3; the guest `tar` is GNU, `$HOME/.cargo/bin` is not on the `tart exec` `PATH`):
 
 ```bash
