@@ -53,6 +53,10 @@ tao = { version = "=0.37.3", default-features = false, features = ["rwh_06", "x1
 # The helper starts GTK itself before `tao`, so a missing display is an exit code, not a panic.
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "=0.18.2"
+# The notifier (src/notifier_linux.rs): the freedesktop notification service called directly, the
+# blocking API on worker threads (design D10). The version `ashpd` and GPUI already resolve, with
+# the default features they use, so the lock gains an edge and no package.
+zbus = "=5.19.0"
 
 # The sign-in helper's pipes are read non-blockingly (src/signin_proc.rs), so a process that
 # inherited them cannot keep a reader thread blocked.
