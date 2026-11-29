@@ -34,10 +34,10 @@ The app is built from source; there are no automatic builds or ready packages ye
 | OS | Command | Status |
 | --- | --- | --- |
 | macOS | `./run-mac.sh` (needs the Xcode Command Line Tools; full Xcode is not required) | works |
-| Linux | `./run-linux.sh` | in progress (change `add-cross-platform-support`); not supported yet |
-| Windows | `.\run-windows.ps1` | in progress (change `add-cross-platform-support`); not supported yet |
+| Linux | `./run-linux.sh` (needs system libraries and a Vulkan driver, installed by you; the script checks them first and prints the `apt` line) | builds, passes its tests and runs in an Ubuntu 24.04 aarch64 VM; not run on a real desktop |
+| Windows | `.\run-windows.ps1` | compiled with `cargo xwin check`, **never run**: no Windows machine was available |
 
-Today the desktop crate depends unconditionally on macOS frameworks (AppKit, AVFAudio, the Dock, an embedded WebKit window for sign-in), so only macOS is supported. The Linux and Windows scripts are the entry points for the port: they check rustup, install the toolchain and run cargo, but the app is not expected to work on those systems until that change lands.
+The Linux and Windows ports of the change `add-cross-platform-support` are described in [docs/platforms.md](docs/platforms.md): the prerequisites per OS, what was checked and what was not. On those systems sign-in opens a window of its own, and there is no unread badge on Linux.
 
 Each script installs the pinned toolchain, sets `BT_RUNTIME_DIR` to `.runtime/` in the repository (git-ignored; session, cache, previews and logs live there) and starts the app in release mode. To run cargo directly, set the variable yourself; the app refuses to start without it:
 
