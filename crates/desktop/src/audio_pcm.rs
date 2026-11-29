@@ -257,11 +257,13 @@ impl<S: Sound> Playback<S> {
         self.current() == Run::Ended
     }
 
-    /// `Playing` has become `Ended` when the sound has nothing left. A paused sound is not empty.
+    /// `Playing` or `Paused` has become `Ended` when the sound has nothing left. `pause` is only
+    /// a flag on the player: the queue can drain just before it takes effect, so a paused sound
+    /// can be empty too, and resuming it would play nothing.
     fn current(&self) -> Run {
         match (&self.run, &self.sound) {
-            (Run::Playing, Some(sound)) if sound.empty() => Run::Ended,
-            (Run::Playing, None) => Run::Ended,
+            (Run::Playing | Run::Paused, Some(sound)) if sound.empty() => Run::Ended,
+            (Run::Playing | Run::Paused, None) => Run::Ended,
             (run, _) => *run,
         }
     }
@@ -695,6 +697,24 @@ mod tests {
         assert!(playback.finished());
         assert!(!fake.0.paused.get(), "an ended sound is not paused");
         assert_eq!(playback.position(), SECOND);
+    }
+
+    #[test]
+    fn a_sound_that_drains_as_it_is_paused_is_finished_and_play_restarts_it() {
+        let (mut playback, first) = playing(SECOND);
+        playback.pause();
+        assert!(first.0.paused.get());
+        assert!(!playback.finished());
+        // `pause` is a flag: the queue ran dry before it took effect.
+        first.0.empty.set(true);
+        assert!(playback.finished());
+        assert_eq!(playback.position(), SECOND);
+        let second = Fake::default();
+        playback.play(|| Ok(second.clone())).unwrap();
+        assert!(!playback.finished());
+        assert_eq!(playback.position(), Duration::ZERO);
+        assert_eq!(Rc::strong_count(&first.0), 1, "restarted, not resumed");
+        assert!(!second.0.paused.get());
     }
 }
 
