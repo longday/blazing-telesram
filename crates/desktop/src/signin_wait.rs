@@ -67,7 +67,7 @@ impl SignInWait {
     fn new(
         runtime: RuntimeDir,
         launch: fn() -> io::Result<Command>,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> SignInWait {
         let mut this = SignInWait {
@@ -76,6 +76,10 @@ impl SignInWait {
             state: State::Waiting,
             helper: None,
         };
+        // The decorations and the window controls arrive from the compositor after the first frame
+        // (`window_chrome`): draw again when they do.
+        cx.observe_window_appearance(window, |_, _, cx| cx.notify())
+            .detach();
         this.start(window, cx);
         this
     }

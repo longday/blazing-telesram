@@ -174,6 +174,9 @@ impl Desktop {
                 |this, _, event: &InputEvent, _, cx| this.composer_event(*event, cx),
             ),
             cx.observe(&player, |_, _, cx| cx.notify()),
+            // The decorations and the window controls arrive from the compositor after the first
+            // frame (`window_chrome`): draw again when they do.
+            cx.observe_window_appearance(window, |_, _, cx| cx.notify()),
             cx.observe_in(&store, window, |this, _, window, cx| {
                 let before = this.open.as_ref().map(|o| o.chat.clone());
                 this.sync_open(window, cx);
