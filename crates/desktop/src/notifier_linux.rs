@@ -6,8 +6,10 @@
 //! worker thread, which owns the connection and makes every call (`GetServerInformation`, `Notify`,
 //! `CloseNotification`); one more thread reads the service's `ActionInvoked` and
 //! `NotificationClosed` signals and turns a click on the default action into the chat's id on the
-//! `clicks()` channel. The server ids the service hands out are kept in a table to find the chat of
-//! a click and the notifications of a chat to withdraw.
+//! `clicks()` channel. The server ids the service hands out are kept in a table, each with the unique
+//! bus name of the daemon that gave it (`Slot`: a daemon that restarts counts from 1 again, and its
+//! number may then be another app's), to find the chat of a click and the notifications of a chat
+//! to withdraw.
 //!
 //! `permission()` is `Undetermined` until the probe answers, `Granted` when a notification service
 //! answered `GetServerInformation`, `Denied` when it did not (no session bus, no daemon): `Alerts`
@@ -85,12 +87,22 @@ struct Server {
     version: String,
 }
 
+/// A notification as the service numbers it. The numbers count per daemon, and a daemon that
+/// restarts counts from 1 again, so an id means something only with the unique bus name of the
+/// daemon that gave it: another app's notification may carry the same number in the new daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Slot {
+    owner: String,
+    id: u32,
+}
+
 /// The calls made on the notification service.
 trait Service {
     fn server(&self) -> Result<Server, Failure>;
-    /// Shows `notification`; the service's id for it.
-    fn notify(&self, notification: &Notification) -> Result<u32, Failure>;
-    fn close(&self, id: u32) -> Result<(), Failure>;
+    /// Shows `notification`; the service's slot for it.
+    fn notify(&self, notification: &Notification) -> Result<Slot, Failure>;
+    /// Closes the notification in `slot`, asking the daemon that gave it and no other.
+    fn close(&self, slot: &Slot) -> Result<(), Failure>;
     /// Ends the connection: the signal reader ends with it.
     fn finish(self);
 }
@@ -98,22 +110,29 @@ trait Service {
 /// What the service tells about a notification of ours.
 #[derive(Debug, PartialEq, Eq)]
 enum Signal {
-    Action { id: u32, key: String },
-    Closed { id: u32 },
+    Action { slot: Slot, key: String },
+    Closed { slot: Slot },
 }
 
-/// The signal in `message`; `None` for any other message or a body of another shape.
+/// The signal in `message`; `None` for any other message or a body of another shape. The slot's
+/// owner is the unique name the signal was sent from.
 fn signal_of(message: &Message) -> Option<Signal> {
     let header = message.header();
     let body = message.body();
+    let owner = header.sender()?.to_string();
     match header.member()?.as_str() {
         "ActionInvoked" => {
             let (id, key): (u32, String) = body.deserialize().ok()?;
-            Some(Signal::Action { id, key })
+            Some(Signal::Action {
+                slot: Slot { owner, id },
+                key,
+            })
         }
         "NotificationClosed" => {
             let (id, _reason): (u32, u32) = body.deserialize().ok()?;
-            Some(Signal::Closed { id })
+            Some(Signal::Closed {
+                slot: Slot { owner, id },
+            })
         }
         _ => None,
     }
@@ -133,31 +152,38 @@ fn escape(text: &str) -> String {
     out
 }
 
-/// The service's ids of the notifications that are still on screen, with their chats.
+/// The slots of the notifications that are still on screen, with their chats.
 #[derive(Default)]
-struct Ids(HashMap<u32, ChatId>);
+struct Ids(HashMap<Slot, ChatId>);
 
 impl Ids {
-    fn chat(&self, id: u32) -> Option<ChatId> {
-        self.0.get(&id).cloned()
+    fn chat(&self, slot: &Slot) -> Option<ChatId> {
+        self.0.get(slot).cloned()
     }
 
-    /// Removes and returns the ids of `chat`.
-    fn take_chat(&mut self, chat: &ChatId) -> Vec<u32> {
-        let ids: Vec<u32> = self
+    /// Keeps `chat` for `slot`. The daemon that just answered owns the service's name now, so a
+    /// slot of any other owner is of a daemon that is gone: it is dropped.
+    fn insert(&mut self, slot: Slot, chat: ChatId) {
+        self.0.retain(|kept, _| kept.owner == slot.owner);
+        self.0.insert(slot, chat);
+    }
+
+    /// Removes and returns the slots of `chat`.
+    fn take_chat(&mut self, chat: &ChatId) -> Vec<Slot> {
+        let slots: Vec<Slot> = self
             .0
             .iter()
             .filter(|(_, owner)| *owner == chat)
-            .map(|(id, _)| *id)
+            .map(|(slot, _)| slot.clone())
             .collect();
-        for id in &ids {
-            self.0.remove(id);
+        for slot in &slots {
+            self.0.remove(slot);
         }
-        ids
+        slots
     }
 
-    fn take_all(&mut self) -> Vec<u32> {
-        self.0.drain().map(|(id, _)| id).collect()
+    fn take_all(&mut self) -> Vec<Slot> {
+        self.0.drain().map(|(slot, _)| slot).collect()
     }
 }
 
@@ -211,30 +237,29 @@ fn serve<S: Service>(service: &S, commands: &mpsc::Receiver<Command>, shared: &S
                 // delivers first. Nothing else takes the lock for long, and the UI thread never.
                 let mut ids = lock(&shared.ids);
                 match service.notify(&notification) {
-                    Ok(id) => {
-                        ids.0.insert(id, notification.chat);
-                    }
+                    Ok(slot) => ids.insert(slot, notification.chat),
                     Err(failure) => {
                         tracing::warn!(reason = %failure, "cannot show a notification");
                     }
                 }
             }
             Command::Withdraw(chat) => {
-                let ids = lock(&shared.ids).take_chat(&chat);
-                close_all(service, ids);
+                let slots = lock(&shared.ids).take_chat(&chat);
+                close_all(service, &slots);
             }
             Command::WithdrawAll => {
-                let ids = lock(&shared.ids).take_all();
-                close_all(service, ids);
+                let slots = lock(&shared.ids).take_all();
+                close_all(service, &slots);
             }
         }
     }
 }
 
-fn close_all<S: Service>(service: &S, ids: Vec<u32>) {
-    for id in ids {
-        // The user may have closed it already: the service answers with an error then.
-        if let Err(failure) = service.close(id) {
+fn close_all<S: Service>(service: &S, slots: &[Slot]) {
+    for slot in slots {
+        // The user may have closed it already, or its daemon may be gone: the bus answers with an
+        // error then, and never closes another daemon's notification.
+        if let Err(failure) = service.close(slot) {
             tracing::debug!(reason = %failure, "cannot close a notification");
         }
     }
@@ -249,16 +274,16 @@ fn dispatch(
 ) {
     for signal in signals {
         match signal {
-            Signal::Action { id, key } if key == DEFAULT_ACTION => {
-                let chat = lock(&shared.ids).chat(id);
+            Signal::Action { slot, key } if key == DEFAULT_ACTION => {
+                let chat = lock(&shared.ids).chat(&slot);
                 if let Some(chat) = chat {
                     // Unbounded: never blocks; a closed channel means the app is going away.
                     let _ = clicks.send_blocking(chat);
                 }
             }
             Signal::Action { .. } => {}
-            Signal::Closed { id } => {
-                lock(&shared.ids).0.remove(&id);
+            Signal::Closed { slot } => {
+                lock(&shared.ids).0.remove(&slot);
             }
         }
     }
@@ -281,7 +306,7 @@ impl Service for Bus {
         Ok(Server { name, version })
     }
 
-    fn notify(&self, notification: &Notification) -> Result<u32, Failure> {
+    fn notify(&self, notification: &Notification) -> Result<Slot, Failure> {
         let body = escape(&notification.body);
         let hints: HashMap<&str, Value<'_>> = HashMap::from([
             ("desktop-entry", Value::from(DESKTOP_ENTRY)),
@@ -303,12 +328,27 @@ impl Service for Bus {
                 -1i32,
             ),
         )?;
-        Ok(reply.body().deserialize()?)
+        // The reply comes from the daemon's unique name: the owner the id is good for.
+        let owner = reply
+            .header()
+            .sender()
+            .map(ToString::to_string)
+            .ok_or_else(|| Failure("bus".to_owned()))?;
+        Ok(Slot {
+            owner,
+            id: reply.body().deserialize()?,
+        })
     }
 
-    fn close(&self, id: u32) -> Result<(), Failure> {
-        self.0
-            .call_method(Some(SERVICE), PATH, Some(SERVICE), "CloseNotification", &id)?;
+    fn close(&self, slot: &Slot) -> Result<(), Failure> {
+        // To the unique name, not the service's: a daemon that took the name over is not asked.
+        self.0.call_method(
+            Some(slot.owner.as_str()),
+            PATH,
+            Some(SERVICE),
+            "CloseNotification",
+            &slot.id,
+        )?;
         Ok(())
     }
 
@@ -457,18 +497,33 @@ mod tests {
         }
     }
 
+    /// The unique name of the fake daemon until it restarts.
+    const OWNER: &str = ":1.1";
+
+    fn slot(id: u32) -> Slot {
+        slot_of(OWNER, id)
+    }
+
+    fn slot_of(owner: &str, id: u32) -> Slot {
+        Slot {
+            owner: owner.to_owned(),
+            id,
+        }
+    }
+
     /// What the fake service was asked.
     #[derive(Debug, PartialEq, Eq, Clone)]
     enum Call {
         Server,
         Notify(String),
-        Close(u32),
+        Close(Slot),
         Finish,
     }
 
     /// A service that numbers notifications from 1, can refuse, and records every call.
     struct Fake {
         calls: Arc<Mutex<Vec<Call>>>,
+        owner: Mutex<String>,
         next: Mutex<u32>,
         refuse_server: bool,
         refuse_notify: bool,
@@ -481,12 +536,19 @@ mod tests {
             let calls = Arc::new(Mutex::new(Vec::new()));
             let fake = Fake {
                 calls: calls.clone(),
+                owner: Mutex::new(OWNER.to_owned()),
                 next: Mutex::new(1),
                 refuse_server: false,
                 refuse_notify: false,
                 during_notify: Mutex::default(),
             };
             (fake, calls)
+        }
+
+        /// The daemon restarts: another unique name, and the numbering starts again.
+        fn restart(&self, owner: &str) {
+            *lock(&self.owner) = owner.to_owned();
+            *lock(&self.next) = 1;
         }
     }
 
@@ -504,7 +566,7 @@ mod tests {
             })
         }
 
-        fn notify(&self, notification: &Notification) -> Result<u32, Failure> {
+        fn notify(&self, notification: &Notification) -> Result<Slot, Failure> {
             lock(&self.calls).push(Call::Notify(notification.id.clone()));
             if let Some((signals, early)) = lock(&self.during_notify).take() {
                 for signal in early {
@@ -519,11 +581,11 @@ mod tests {
             let mut next = lock(&self.next);
             let id = *next;
             *next += 1;
-            Ok(id)
+            Ok(slot_of(&lock(&self.owner), id))
         }
 
-        fn close(&self, id: u32) -> Result<(), Failure> {
-            lock(&self.calls).push(Call::Close(id));
+        fn close(&self, slot: &Slot) -> Result<(), Failure> {
+            lock(&self.calls).push(Call::Close(slot.clone()));
             Ok(())
         }
 
@@ -549,7 +611,7 @@ mod tests {
             lock(calls)
                 .iter()
                 .filter_map(|call| match call {
-                    Call::Close(id) => Some(*id),
+                    Call::Close(slot) => Some(slot.id),
                     _ => None,
                 })
                 .collect(),
@@ -591,10 +653,19 @@ mod tests {
         member: &str,
         body: &(impl serde::Serialize + zbus::zvariant::DynamicType),
     ) -> Message {
-        Message::signal(PATH, SERVICE, member)
-            .expect("a valid signal")
-            .build(body)
-            .expect("a built message")
+        signal_message_from(Some(OWNER), member, body)
+    }
+
+    fn signal_message_from(
+        sender: Option<&str>,
+        member: &str,
+        body: &(impl serde::Serialize + zbus::zvariant::DynamicType),
+    ) -> Message {
+        let mut message = Message::signal(PATH, SERVICE, member).expect("a valid signal");
+        if let Some(sender) = sender {
+            message = message.sender(sender).expect("a unique name");
+        }
+        message.build(body).expect("a built message")
     }
 
     #[test]
@@ -602,13 +673,13 @@ mod tests {
         assert_eq!(
             signal_of(&signal_message("ActionInvoked", &(7u32, "default"))),
             Some(Signal::Action {
-                id: 7,
+                slot: slot(7),
                 key: "default".to_owned()
             })
         );
         assert_eq!(
             signal_of(&signal_message("NotificationClosed", &(7u32, 2u32))),
-            Some(Signal::Closed { id: 7 })
+            Some(Signal::Closed { slot: slot(7) })
         );
         // Another member, and a body of another shape.
         assert_eq!(
@@ -618,6 +689,25 @@ mod tests {
         assert_eq!(signal_of(&signal_message("ActionInvoked", &"seven")), None);
         assert_eq!(
             signal_of(&signal_message("NotificationClosed", &(7u32,))),
+            None
+        );
+        // The owner is the unique name the signal came from; a message with none is no signal.
+        assert_eq!(
+            signal_of(&signal_message_from(
+                Some(":1.9"),
+                "NotificationClosed",
+                &(7u32, 2u32)
+            )),
+            Some(Signal::Closed {
+                slot: slot_of(":1.9", 7)
+            })
+        );
+        assert_eq!(
+            signal_of(&signal_message_from(
+                None,
+                "NotificationClosed",
+                &(7u32, 2u32)
+            )),
             None
         );
     }
@@ -641,8 +731,8 @@ mod tests {
                 Call::Notify("b:2".to_owned())
             ]
         );
-        assert_eq!(lock(&shared.ids).chat(1), Some(chat("a")));
-        assert_eq!(lock(&shared.ids).chat(2), Some(chat("b")));
+        assert_eq!(lock(&shared.ids).chat(&slot(1)), Some(chat("a")));
+        assert_eq!(lock(&shared.ids).chat(&slot(2)), Some(chat("b")));
 
         let (mut refusing, _) = Fake::new();
         refusing.refuse_notify = true;
@@ -653,7 +743,7 @@ mod tests {
             vec![Command::Show(notification("a", 1))],
         );
         assert_eq!(
-            lock(&shared.ids).chat(1),
+            lock(&shared.ids).chat(&slot(1)),
             None,
             "no id was given, none is kept"
         );
@@ -686,7 +776,7 @@ mod tests {
 
         run(&fake, &shared, vec![Command::WithdrawAll]);
         assert_eq!(closed(&calls), [1, 2, 3]);
-        assert_eq!(lock(&shared.ids).chat(2), None);
+        assert_eq!(lock(&shared.ids).chat(&slot(2)), None);
     }
 
     /// `early` reaches the signal thread while the first `Notify` is waiting for its reply (so
@@ -714,15 +804,15 @@ mod tests {
     fn a_click_that_beats_the_reply_to_notify_is_not_lost() {
         let (shared, clicked) = show_with_early_signals(vec![action(1, "default")]);
         assert_eq!(clicked, [chat("a")]);
-        assert_eq!(lock(&shared.ids).chat(1), Some(chat("a")));
+        assert_eq!(lock(&shared.ids).chat(&slot(1)), Some(chat("a")));
     }
 
     #[test]
     fn a_close_that_beats_the_reply_to_notify_leaves_no_id() {
-        let (shared, clicked) = show_with_early_signals(vec![Signal::Closed { id: 1 }]);
+        let (shared, clicked) = show_with_early_signals(vec![Signal::Closed { slot: slot(1) }]);
         assert!(clicked.is_empty());
         assert_eq!(
-            lock(&shared.ids).chat(1),
+            lock(&shared.ids).chat(&slot(1)),
             None,
             "the notification is gone: its id must not stay"
         );
@@ -740,8 +830,12 @@ mod tests {
     }
 
     fn action(id: u32, key: &str) -> Signal {
+        action_from(OWNER, id, key)
+    }
+
+    fn action_from(owner: &str, id: u32, key: &str) -> Signal {
         Signal::Action {
-            id,
+            slot: slot_of(owner, id),
             key: key.to_owned(),
         }
     }
@@ -749,8 +843,8 @@ mod tests {
     #[test]
     fn a_click_is_its_chat_and_nothing_else_is() {
         let shared = shared();
-        lock(&shared.ids).0.insert(1, chat("a"));
-        lock(&shared.ids).0.insert(2, chat("b"));
+        lock(&shared.ids).0.insert(slot(1), chat("a"));
+        lock(&shared.ids).0.insert(slot(2), chat("b"));
         let clicked = signals_into(
             &shared,
             vec![
@@ -758,16 +852,16 @@ mod tests {
                 // Not ours, not the default action, and a close are no clicks.
                 action(9, "default"),
                 action(2, "other"),
-                Signal::Closed { id: 2 },
+                Signal::Closed { slot: slot(2) },
                 // A closed notification is forgotten: a late action for it is no click.
                 action(2, "default"),
                 action(1, "default"),
             ],
         );
         assert_eq!(clicked, [chat("a"), chat("a")]);
-        assert_eq!(lock(&shared.ids).chat(2), None);
+        assert_eq!(lock(&shared.ids).chat(&slot(2)), None);
         assert_eq!(
-            lock(&shared.ids).chat(1),
+            lock(&shared.ids).chat(&slot(1)),
             Some(chat("a")),
             "an action does not close"
         );
@@ -794,7 +888,7 @@ mod tests {
         });
         // The id is stored after the call returned: the click is made after it is known.
         wait_until("the id is kept", || {
-            lock(&notifier.shared.ids).chat(1).is_some()
+            lock(&notifier.shared.ids).chat(&slot(1)).is_some()
         });
         signal_tx
             .send(action(1, "default"))
