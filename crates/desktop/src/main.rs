@@ -59,6 +59,9 @@ use yandex_proto::bootstrap::{BootstrapError, RegistryEndpoints, bootstrap};
 use yandex_proto::runtime::RuntimeDir;
 use yandex_proto::session::{Identity, Session, SessionCookie};
 
+/// The title of the chat window and of the sign-in waiting window.
+const WINDOW_TITLE: &str = "Blazing Telesram";
+
 /// `BT_WRITE_ONLY_CHAT`, read once at startup.
 struct WriteOnly(Option<ChatId>);
 
@@ -295,12 +298,16 @@ fn open_chat_window(runtime: RuntimeDir, session: Session, cx: &mut App) {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(850.), px(560.))),
             titlebar: Some(TitlebarOptions {
-                title: Some("Blazing Telesram".into()),
+                title: Some(WINDOW_TITLE.into()),
                 ..Default::default()
             }),
             ..Default::default()
         },
-        |window, cx| cx.new(|cx| Desktop::new(window_store, Clock::system(), window, cx)),
+        |window, cx| {
+            // The title of the options alone left the title empty under sway (Wayland).
+            window.set_window_title(WINDOW_TITLE);
+            cx.new(|cx| Desktop::new(window_store, Clock::system(), window, cx))
+        },
     );
     let handle = match opened {
         Ok(handle) => handle,

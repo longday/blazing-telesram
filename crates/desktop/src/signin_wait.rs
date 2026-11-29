@@ -33,7 +33,7 @@ pub struct SignInWait {
 }
 
 /// Not the helper window's title: that one is «Вход в Яндекс».
-const TITLE: &str = "Blazing Telesram";
+const TITLE: &str = crate::WINDOW_TITLE;
 
 /// Closing this window before sign-in completes quits the app without writing anything.
 pub fn open(runtime: RuntimeDir, cx: &mut App) -> Result<WindowHandle<SignInWait>, String> {
