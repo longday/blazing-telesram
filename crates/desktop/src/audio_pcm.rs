@@ -14,9 +14,10 @@
 //!   frames than `G - pre_skip` keeps the decoded count.
 //! - A second logical stream (a chained file) is not played.
 //!
-//! The transport (`Transport`) is the position and end bookkeeping over a clock the caller
-//! supplies, so it is tested without a sound device. The output (`Device`, not compiled on macOS,
-//! which has `audio.rs`) plays the buffer through `rodio` 0.23 and `cpal`. Nothing here logs.
+//! The playback (`Playback`) is what play, pause, position and the end mean, read from the
+//! output's own player through the `Sound` trait, so it is tested without a sound device. The
+//! output (`Device`, not compiled on macOS, which has `audio.rs`) plays the buffer through
+//! `rodio` 0.23 and `cpal`. Nothing here logs.
 
 #[cfg(not(target_os = "macos"))]
 use crate::player::AudioOutput;
@@ -24,7 +25,7 @@ use crate::player::OpenError;
 use ogg::{OggReadError, PacketReader};
 #[cfg(not(target_os = "macos"))]
 use rodio::{
-    ChannelCount, DeviceSinkBuilder, MixerDeviceSink, Player, Sample, SampleRate,
+    ChannelCount, DeviceSinkBuilder, DeviceSinkError, MixerDeviceSink, Player, Sample, SampleRate,
     buffer::SamplesBuffer,
 };
 use ropus::{Channels, DecodeMode, Decoder};
@@ -32,8 +33,6 @@ use std::io::{Cursor, ErrorKind};
 #[cfg(not(target_os = "macos"))]
 use std::path::Path;
 use std::time::Duration;
-#[cfg(not(target_os = "macos"))]
-use std::time::Instant;
 
 /// Every Ogg Opus stream decodes at 48 kHz (RFC 7845 §5.1: the header's rate is informational).
 pub const RATE: u32 = 48_000;
@@ -169,124 +168,158 @@ fn next(reader: &mut PacketReader<Cursor<&[u8]>>) -> Result<Option<ogg::Packet>,
     })
 }
 
-/// What a `Transport::play` asks of the output.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PlayStep {
-    /// Already playing.
-    Keep,
-    /// Continue from the paused position.
-    Resume,
-    /// Start from frame 0 (nothing was started, or the end was reached).
-    Restart,
+/// The part of a `rodio::Player` that the playback reads and drives; a seam so that the rules
+/// below run without a sound device.
+pub trait Sound {
+    /// How far the output has played, as the player counts it.
+    fn position(&self) -> Duration;
+    /// Nothing is left to play: the whole buffer has been handed to the output.
+    fn empty(&self) -> bool;
+    fn pause(&self);
+    fn resume(&self);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Run {
     Ready,
-    /// The clock reading at which `base` was the position.
-    Playing {
-        since: Duration,
-        base: Duration,
-    },
-    Paused(Duration),
+    Playing,
+    Paused,
     Ended,
 }
 
-/// The position and the end of one playing buffer, over a monotonic clock the caller reads
-/// (`now` is any `Duration` that only grows).
-#[derive(Debug)]
-pub struct Transport {
+/// One decoded file being played: what `play`, `pause`, `stop`, `position` and `finished` mean,
+/// read from the sound and never from a clock. A clock would start before the buffer is queued
+/// and would end the file while its tail is still being played.
+pub struct Playback<S> {
     length: Duration,
+    sound: Option<S>,
     run: Run,
 }
 
-impl Transport {
-    pub fn new(length: Duration) -> Transport {
-        Transport {
+impl<S: Sound> Playback<S> {
+    pub fn new(length: Duration) -> Playback<S> {
+        Playback {
             length,
+            sound: None,
             run: Run::Ready,
         }
     }
 
-    pub fn play(&mut self, now: Duration) -> PlayStep {
-        match self.current(now) {
-            Run::Playing { .. } => PlayStep::Keep,
-            Run::Paused(base) => {
-                self.run = Run::Playing { since: now, base };
-                PlayStep::Resume
+    /// Plays on. `start` makes the sound of a start from frame 0; it runs when nothing was
+    /// started yet or the end was reached (the earlier sound, if any, is dropped), and not when
+    /// the file is playing or paused. If `start` fails the state stays as it was.
+    pub fn play(&mut self, start: impl FnOnce() -> Result<S, OpenError>) -> Result<(), OpenError> {
+        match self.current() {
+            Run::Playing => {}
+            Run::Paused => {
+                if let Some(sound) = &self.sound {
+                    sound.resume();
+                }
+                self.run = Run::Playing;
             }
             Run::Ready | Run::Ended => {
-                self.run = Run::Playing {
-                    since: now,
-                    base: Duration::ZERO,
-                };
-                PlayStep::Restart
+                self.sound = Some(start()?);
+                self.run = Run::Playing;
             }
         }
+        Ok(())
     }
 
-    pub fn pause(&mut self, now: Duration) {
-        self.run = match self.current(now) {
-            Run::Playing { since, base } => Run::Paused(base + now.saturating_sub(since)),
+    pub fn pause(&mut self) {
+        self.run = match self.current() {
+            Run::Playing => {
+                if let Some(sound) = &self.sound {
+                    sound.pause();
+                }
+                Run::Paused
+            }
             other => other,
         };
     }
 
+    /// Drops the sound; the position is 0 and the file is not finished.
     pub fn stop(&mut self) {
+        self.sound = None;
         self.run = Run::Ready;
     }
 
-    pub fn position(&self, now: Duration) -> Duration {
-        match self.current(now) {
-            Run::Ready => Duration::ZERO,
-            Run::Playing { since, base } => base + now.saturating_sub(since),
-            Run::Paused(position) => position,
-            Run::Ended => self.length,
+    /// The player's position, never past the length; the length once the end was reached.
+    pub fn position(&self) -> Duration {
+        match (self.current(), &self.sound) {
+            (Run::Ended, _) => self.length,
+            (Run::Playing | Run::Paused, Some(sound)) => sound.position().min(self.length),
+            _ => Duration::ZERO,
         }
     }
 
-    /// True once the end was reached after `play`, until `stop` or the next `play`.
-    pub fn finished(&self, now: Duration) -> bool {
-        self.current(now) == Run::Ended
+    /// True once the sound is empty after `play`, until `stop` or the next `play`.
+    pub fn finished(&self) -> bool {
+        self.current() == Run::Ended
     }
 
-    /// The state at `now`: `Playing` has become `Ended` once the clock has passed the length.
-    fn current(&self, now: Duration) -> Run {
-        match self.run {
-            Run::Playing { since, base } if base + now.saturating_sub(since) >= self.length => {
-                Run::Ended
-            }
-            run => run,
+    /// `Playing` has become `Ended` when the sound has nothing left. A paused sound is not empty.
+    fn current(&self) -> Run {
+        match (&self.run, &self.sound) {
+            (Run::Playing, Some(sound)) if sound.empty() => Run::Ended,
+            (Run::Playing, None) => Run::Ended,
+            (run, _) => *run,
         }
     }
 }
 
+#[cfg(not(target_os = "macos"))]
+impl Sound for Player {
+    fn position(&self) -> Duration {
+        self.get_pos()
+    }
+
+    fn empty(&self) -> bool {
+        Player::empty(self)
+    }
+
+    fn pause(&self) {
+        Player::pause(self);
+    }
+
+    fn resume(&self) {
+        Player::play(self);
+    }
+}
+
+/// Opens the output device; replaced in tests.
+#[cfg(not(target_os = "macos"))]
+type OpenSink = fn() -> Result<MixerDeviceSink, DeviceSinkError>;
+
 /// The `AudioFactory` of the app off macOS.
 #[cfg(not(target_os = "macos"))]
 pub fn output() -> Box<dyn AudioOutput> {
-    Box::new(Device {
-        sink: None,
-        track: None,
-        clock: Instant::now(),
-    })
+    Box::new(Device::new(DeviceSinkBuilder::open_default_sink))
 }
 
 /// The decoded file with the state of its playing.
 #[cfg(not(target_os = "macos"))]
 struct Track {
     pcm: Pcm,
-    transport: Transport,
-    /// Made by each start from the beginning; dropping it ends its sound.
-    player: Option<Player>,
+    playback: Playback<Player>,
 }
 
 #[cfg(not(target_os = "macos"))]
 struct Device {
+    open_sink: OpenSink,
     /// Opened with the first file and kept: dropping it ends every sound and closes the stream.
     sink: Option<MixerDeviceSink>,
     track: Option<Track>,
-    /// The clock `Transport` reads.
-    clock: Instant,
+}
+
+#[cfg(not(target_os = "macos"))]
+impl Device {
+    fn new(open_sink: OpenSink) -> Device {
+        Device {
+            open_sink,
+            sink: None,
+            track: None,
+        }
+    }
 }
 
 /// Whole PCM as the `f32` the mixer takes.
@@ -308,73 +341,57 @@ fn floats(samples: &[i16]) -> Vec<Sample> {
 #[cfg(not(target_os = "macos"))]
 impl AudioOutput for Device {
     /// Decodes first, so a file that is not readable or not Opus is `Io` or `Unsupported` also
-    /// where there is no sound device; then opens the default device once.
+    /// where there is no sound device; then opens the default device once. A device that cannot
+    /// be opened is `NoOutput` and the track stays as it was.
     fn open(&mut self, path: &Path) -> Result<Duration, OpenError> {
         let pcm = decode_file(path)?;
         if self.sink.is_none() {
-            let mut sink =
-                DeviceSinkBuilder::open_default_sink().map_err(|_| OpenError::NoOutput)?;
+            let mut sink = (self.open_sink)().map_err(|_| OpenError::NoOutput)?;
             sink.log_on_drop(false);
             self.sink = Some(sink);
         }
         let length = pcm.duration();
         self.track = Some(Track {
             pcm,
-            transport: Transport::new(length),
-            player: None,
+            playback: Playback::new(length),
         });
         Ok(length)
     }
 
     fn play(&mut self) -> Result<(), OpenError> {
-        let now = self.clock.elapsed();
         let (Some(track), Some(sink)) = (self.track.as_mut(), self.sink.as_ref()) else {
             return Err(OpenError::Unsupported);
         };
-        match track.transport.play(now) {
-            PlayStep::Keep => {}
-            PlayStep::Resume => {
-                if let Some(player) = &track.player {
-                    player.play();
-                }
-            }
-            PlayStep::Restart => {
-                let player = Player::connect_new(sink.mixer());
-                player.append(buffer(&track.pcm)?);
-                // The earlier player, if any, is dropped: its sound ends.
-                track.player = Some(player);
-            }
-        }
-        Ok(())
+        let pcm = &track.pcm;
+        track.playback.play(|| {
+            let player = Player::connect_new(sink.mixer());
+            player.append(buffer(pcm)?);
+            Ok(player)
+        })
     }
 
     fn pause(&mut self) {
-        let now = self.clock.elapsed();
         if let Some(track) = self.track.as_mut() {
-            track.transport.pause(now);
-            if let Some(player) = &track.player {
-                player.pause();
-            }
+            track.playback.pause();
         }
     }
 
     fn stop(&mut self) {
         if let Some(track) = self.track.as_mut() {
-            track.transport.stop();
-            track.player = None;
+            track.playback.stop();
         }
     }
 
     fn position(&self) -> Duration {
-        self.track.as_ref().map_or(Duration::ZERO, |track| {
-            track.transport.position(self.clock.elapsed())
-        })
+        self.track
+            .as_ref()
+            .map_or(Duration::ZERO, |track| track.playback.position())
     }
 
     fn finished(&self) -> bool {
         self.track
             .as_ref()
-            .is_some_and(|track| track.transport.finished(self.clock.elapsed()))
+            .is_some_and(|track| track.playback.finished())
     }
 }
 
@@ -533,46 +550,151 @@ mod tests {
         assert_eq!(decode_file(&path), decode(A));
     }
 
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    /// A `Sound` the test drives: where it is, whether it has run dry, whether it was paused.
+    #[derive(Clone, Default)]
+    struct Fake(Rc<State>);
+
+    #[derive(Default)]
+    struct State {
+        position: Cell<Duration>,
+        empty: Cell<bool>,
+        paused: Cell<bool>,
+    }
+
+    impl Sound for Fake {
+        fn position(&self) -> Duration {
+            self.0.position.get()
+        }
+        fn empty(&self) -> bool {
+            self.0.empty.get()
+        }
+        fn pause(&self) {
+            self.0.paused.set(true);
+        }
+        fn resume(&self) {
+            self.0.paused.set(false);
+        }
+    }
+
     const SECOND: Duration = Duration::from_secs(1);
 
-    #[test]
-    fn a_pause_keeps_the_position_and_a_resume_continues_from_it() {
-        let mut t = Transport::new(10 * SECOND);
-        assert_eq!(t.play(SECOND), PlayStep::Restart);
-        assert_eq!(t.position(3 * SECOND), 2 * SECOND);
-        t.pause(3 * SECOND);
-        // Time passes while paused.
-        assert_eq!(t.position(8 * SECOND), 2 * SECOND);
-        assert_eq!(t.play(8 * SECOND), PlayStep::Resume);
-        assert_eq!(t.position(9 * SECOND), 3 * SECOND);
-        assert_eq!(t.play(9 * SECOND), PlayStep::Keep);
-        assert!(!t.finished(9 * SECOND));
+    /// Plays a file of `length` on a fresh fake and returns both.
+    fn playing(length: Duration) -> (Playback<Fake>, Fake) {
+        let fake = Fake::default();
+        let mut playback = Playback::new(length);
+        playback.play(|| Ok(fake.clone())).unwrap();
+        (playback, fake)
     }
 
     #[test]
-    fn the_end_sets_finished_until_stop_or_a_new_play() {
-        let mut t = Transport::new(2 * SECOND);
-        assert!(!t.finished(Duration::ZERO), "not before play");
-        t.play(Duration::ZERO);
-        assert!(!t.finished(SECOND));
-        assert!(t.finished(2 * SECOND));
-        assert_eq!(t.position(5 * SECOND), 2 * SECOND, "never past the end");
-        assert!(t.finished(6 * SECOND), "stays");
-        assert_eq!(t.play(6 * SECOND), PlayStep::Restart);
-        assert!(!t.finished(6 * SECOND));
-        assert_eq!(t.position(7 * SECOND), SECOND);
-        t.stop();
-        assert_eq!(t.position(7 * SECOND), Duration::ZERO);
-        assert!(!t.finished(100 * SECOND));
+    fn nothing_is_finished_or_moving_before_play() {
+        let playback = Playback::<Fake>::new(2 * SECOND);
+        assert!(!playback.finished());
+        assert_eq!(playback.position(), Duration::ZERO);
+    }
+
+    #[test]
+    fn the_position_is_the_sounds_not_a_clock() {
+        let (playback, fake) = playing(10 * SECOND);
+        assert_eq!(playback.position(), Duration::ZERO);
+        fake.0.position.set(3 * SECOND);
+        assert_eq!(playback.position(), 3 * SECOND);
+        // A sound that counts past the length is shown at the length.
+        fake.0.position.set(11 * SECOND);
+        assert_eq!(playback.position(), 10 * SECOND);
+    }
+
+    #[test]
+    fn finished_only_when_the_sound_is_empty() {
+        let (playback, fake) = playing(2 * SECOND);
+        // The position has reached the length and the player still holds the tail: not finished.
+        fake.0.position.set(2 * SECOND);
+        assert!(!playback.finished());
+        fake.0.empty.set(true);
+        assert!(playback.finished());
+        assert_eq!(playback.position(), 2 * SECOND);
+    }
+
+    #[test]
+    fn a_pause_keeps_the_position_and_a_resume_continues_from_it() {
+        let (mut playback, fake) = playing(10 * SECOND);
+        fake.0.position.set(2 * SECOND);
+        playback.pause();
+        assert!(fake.0.paused.get());
+        assert_eq!(playback.position(), 2 * SECOND);
+        assert!(!playback.finished());
+        let mut starts = 0;
+        playback
+            .play(|| {
+                starts += 1;
+                Ok(Fake::default())
+            })
+            .unwrap();
+        assert_eq!(
+            (starts, fake.0.paused.get()),
+            (0, false),
+            "resumed, not restarted"
+        );
+        fake.0.position.set(3 * SECOND);
+        assert_eq!(playback.position(), 3 * SECOND);
+        // Playing already: nothing starts either.
+        playback.play(|| panic!("started while playing")).unwrap();
+    }
+
+    #[test]
+    fn after_the_end_play_starts_again_from_the_beginning_with_a_new_sound() {
+        let (mut playback, first) = playing(2 * SECOND);
+        first.0.position.set(2 * SECOND);
+        first.0.empty.set(true);
+        assert!(playback.finished());
+        let second = Fake::default();
+        playback.play(|| Ok(second.clone())).unwrap();
+        assert!(!playback.finished());
+        assert_eq!(playback.position(), Duration::ZERO);
+        // The first sound is no longer held by the playback (only by the test's handle).
+        assert_eq!(Rc::strong_count(&first.0), 1);
+    }
+
+    #[test]
+    fn a_start_that_fails_leaves_the_state() {
+        let mut playback = Playback::<Fake>::new(SECOND);
+        assert_eq!(
+            playback.play(|| Err(OpenError::NoOutput)),
+            Err(OpenError::NoOutput)
+        );
+        assert!(!playback.finished());
+        assert_eq!(playback.position(), Duration::ZERO);
+        // And it can still start.
+        playback.play(|| Ok(Fake::default())).unwrap();
+    }
+
+    #[test]
+    fn stop_drops_the_sound_and_clears_the_end() {
+        let (mut playback, fake) = playing(2 * SECOND);
+        fake.0.position.set(SECOND);
+        playback.stop();
+        assert_eq!(playback.position(), Duration::ZERO);
+        assert!(!playback.finished());
+        assert_eq!(Rc::strong_count(&fake.0), 1);
+        // A file that had ended is not finished after a stop either.
+        let (mut ended, sound) = playing(SECOND);
+        sound.0.empty.set(true);
+        assert!(ended.finished());
+        ended.stop();
+        assert!(!ended.finished());
     }
 
     #[test]
     fn a_pause_at_the_end_is_the_end() {
-        let mut t = Transport::new(SECOND);
-        t.play(Duration::ZERO);
-        t.pause(3 * SECOND);
-        assert!(t.finished(3 * SECOND));
-        assert_eq!(t.position(3 * SECOND), SECOND);
+        let (mut playback, fake) = playing(SECOND);
+        fake.0.empty.set(true);
+        playback.pause();
+        assert!(playback.finished());
+        assert!(!fake.0.paused.get(), "an ended sound is not paused");
+        assert_eq!(playback.position(), SECOND);
     }
 }
 
@@ -601,26 +723,50 @@ mod device_tests {
         assert_eq!(buffer.total_duration(), Some(pcm.duration()));
     }
 
+    /// A device opener that must not be called.
+    fn never() -> Result<MixerDeviceSink, DeviceSinkError> {
+        panic!("the device was asked for")
+    }
+
+    fn no_device() -> Result<MixerDeviceSink, DeviceSinkError> {
+        Err(DeviceSinkError::NoDevice)
+    }
+
+    fn write(dir: &tempfile::TempDir, bytes: &[u8]) -> std::path::PathBuf {
+        let path = dir.path().join("a.opus");
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
     #[test]
     fn a_file_that_is_not_readable_or_not_opus_fails_before_any_device_is_asked() {
         let dir = tempfile::tempdir().unwrap();
-        let text = dir.path().join("text.opus");
-        std::fs::write(&text, "not audio").unwrap();
-        let mut device = output();
+        let mut device = Device::new(never);
         assert_eq!(
             device.open(&dir.path().join("missing.opus")),
             Err(OpenError::Io)
         );
-        assert_eq!(device.open(&text), Err(OpenError::Unsupported));
+        assert_eq!(
+            device.open(&write(&dir, b"not audio")),
+            Err(OpenError::Unsupported)
+        );
     }
 
     #[test]
-    fn a_good_file_is_opened_or_there_is_no_output() {
+    fn a_device_that_cannot_be_opened_is_no_output_and_nothing_can_play() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("a.opus");
-        std::fs::write(&path, A).unwrap();
+        let mut device = Device::new(no_device);
+        assert_eq!(device.open(&write(&dir, A)), Err(OpenError::NoOutput));
+        assert_eq!(device.play(), Err(OpenError::Unsupported));
+        assert_eq!(device.position(), Duration::ZERO);
+        assert!(!device.finished());
+    }
+
+    #[test]
+    fn the_real_device_opens_the_file_or_says_there_is_no_output() {
+        let dir = tempfile::tempdir().unwrap();
         // A machine with a sound device opens it, one without (the VM) says so; nothing else.
-        match output().open(&path) {
+        match output().open(&write(&dir, A)) {
             Ok(length) => assert_eq!(length, Duration::from_millis(500)),
             Err(error) => assert_eq!(error, OpenError::NoOutput),
         }
@@ -628,7 +774,7 @@ mod device_tests {
 
     #[test]
     fn play_before_open_is_unsupported_and_the_rest_do_nothing() {
-        let mut device = output();
+        let mut device = Device::new(never);
         assert_eq!(device.play(), Err(OpenError::Unsupported));
         device.pause();
         device.stop();
