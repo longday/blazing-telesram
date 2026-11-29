@@ -35,19 +35,21 @@ Rules every task follows (DEPENDENCIES.md): one owner per file at task granulari
 
 ## 2. Chat names [unit N]
 
-- [ ] 2.1 `summary()` names a private chat by the looked-up name first
+- [x] 2.1 `summary()` names a private chat by the looked-up name first
   - **Owns:** `crates/desktop/src/yandex_backend.rs` (`summary()` `1251-1257` and its test module), `crates/desktop/src/tests.rs` (a section for the dialog).
   - **Depends:** 1.1 merged into `integ/fix-ui-nits` (`tests.rs`, rule 1), and the XP merge (Precondition).
   - **Tests (red first):** (a) a private chat whose entry title is "Unknown" and whose partner the registry names «Иван Петров»: the summary title is «Иван Петров»; (b) the registry has no record for the partner: the entry's title; (c) the registry name is blank or whitespace: the entry's title; (d) both absent: «Без названия»; (e) a group chat (no partner): the group's name, whatever the registry holds; (f) end to end in the adapter's scripted-server tests (the pattern of the `users_reply` tests): `chat_list()` with the two replies gives the registry name; a failed lookup gives the entry's name (as today); (g) the dialog: `candidates` over summaries produced as in (a) offers «Иван Петров» and the person is still offered for (d); choosing a person with an existing chat still opens it and sends no create request (the existing test, kept).
   - **Do:** change the order in `summary()` to registry `display_name` (non-blank), `chat.title`, «Без названия»; nothing else in the adapter, the dialog, `ChatSummary` or the wire changes. No string is compared with "Unknown".
   - **Verify (VM):** `cargo test -p blazing-telesram yandex_backend`, `cargo test -p blazing-telesram new_chat`, `cargo fmt --all --check`, `cargo build --workspace --all-targets` (0 warnings).
   - **Done when:** the tests are green and (a) was red before; a grep of the diff shows no "Unknown" literal added.
+  - **Done (2026-11-29, `nits/n` `55b9c8e`):** `summary()` takes the partner's registry `display_name` when it is not blank, then `chat.title`, then «Без названия» (`yandex_backend.rs`, no string compared). The avatar order is unchanged. `summary` is now `pub(crate)` (signature unchanged) so the dialog test in `tests.rs` builds its rows through it. Tests (a) to (g): (a) and (c) in `yandex_backend` unit tests, (b), (d), (e) likewise (the latter three already passed on the old order, as they pin unchanged behaviour), (f) `the_chat_list_names_a_private_chat_by_the_registry_and_a_failed_lookup_by_the_entry` (scripted socket plus `registry_stub`: one chat-list read, one lookup for the one partner, a search hit's title the same; a 500 from the lookup keeps the entry's name), (g) `the_dialog_offers_a_person_by_the_looked_up_name_and_still_offers_one_without_a_name` (names `["Без названия", "Иван Петров"]`, the chat-list row carries the same name, choosing the person opens `n1` with no create command). Red before: 4 tests failed on the old order ((a), (c), (f), (g)); the other new tests passed on it. The "Unknown" literal is only the fixture value in tests, none in production code. Gate in `bt-vm` (`--locked --offline`): fmt clean; build 0 warnings; tests 1052 + 373 + 9 + 238 + 69 + 10 + 24, 0 failed; clippy 9 (baseline, no new; one new `await_holding_lock` in the test was fixed before the commit). Linux `bt-vm-linux`: build 0 warnings; tests 1049 passed + 1 ignored in desktop, the rest as above (platform 12); clippy 9. `cargo xwin check --workspace --all-targets` 0 warnings; `openspec validate --all --strict` 27/27. The mass-rename check (4.2(b), live) is not run here.
 
-- [ ] 2.2 Update the fixtures that encoded the old order (only if a test fails after 2.1)
+- [x] 2.2 Update the fixtures that encoded the old order (only if a test fails after 2.1)
   - **Owns:** the failing tests' files, nothing else (state which in the commit); `tests.rs` is free for it (unit N holds it, R has not started).
   - **Depends:** 2.1.
   - **Do:** a test that expected the entry's title over the registry's is changed to the new rule, one by one, each named in the commit message; a test that fails for another reason is a defect of 2.1, not changed here.
   - **Done when:** `cargo test --workspace` is green in the VM. Skipped (nothing to do) if 2.1 breaks no test; say so.
+  - **Done (2026-11-29, skipped, nothing to do):** 2.1 broke no test (the full workspace run in `bt-vm` and `bt-vm-linux` has 0 failed), so no fixture was changed.
 
 ## 3. Popover placement [unit R, after N is merged]
 
