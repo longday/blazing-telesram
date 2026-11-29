@@ -54,6 +54,11 @@ tao = { version = "=0.37.3", default-features = false, features = ["rwh_06", "x1
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "=0.18.2"
 
+# The sign-in helper's pipes are read non-blockingly (src/signin_proc.rs), so a process that
+# inherited them cannot keep a reader thread blocked.
+[target.'cfg(unix)'.dependencies]
+libc = "=0.2.191"
+
 # macOS does not link the decoder; it compiles it for the tests of the pure decode loop (design D1).
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 ogg = "=0.9.2"

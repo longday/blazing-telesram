@@ -7,7 +7,8 @@
 use crate::login_cookies::LoginCookie;
 use crate::signin_proto::{Exit, Word, decode};
 use std::io::{self, Read};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -20,6 +21,10 @@ const WATCH_EVERY: Duration = Duration::from_millis(50);
 const DRAIN: Duration = Duration::from_secs(1);
 /// What is kept of one pipe; the rest is read and dropped so the helper never blocks on a write.
 const KEEP: usize = 1 << 20;
+/// How long a reader sleeps when its pipe has nothing to read.
+const READ_POLL: Duration = Duration::from_millis(10);
+/// How long `finish` waits for a reader it told to stop.
+const STOP_WAIT: Duration = Duration::from_millis(200);
 
 /// The helper's command line: this executable and the one argument.
 #[cfg(not(target_os = "macos"))]
@@ -195,35 +200,93 @@ fn wait(child: &Mutex<Child>) -> Option<i32> {
     }
 }
 
-/// Reads one pipe on a thread of its own.
+/// Reads one pipe on a thread of its own. On Unix the pipe is non-blocking and the thread polls
+/// it, so it ends when told to even if a grandchild still holds the other end; a blocking read
+/// would stay in `read()` for as long as that process lives, with its thread and descriptor. On
+/// Windows the read blocks (std has no non-blocking pipe there): the thread then ends with the
+/// last process that holds the pipe, and `finish` does not wait for it.
 struct Collector {
     text: Arc<Mutex<Vec<u8>>>,
+    stop: Arc<AtomicBool>,
     reader: JoinHandle<()>,
 }
 
+/// A pipe end of the helper that can be made non-blocking.
+trait Pipe: Read + Send + 'static {
+    fn make_nonblocking(&self);
+}
+
+impl Pipe for ChildStdout {
+    fn make_nonblocking(&self) {
+        nonblocking(self);
+    }
+}
+
+impl Pipe for ChildStderr {
+    fn make_nonblocking(&self) {
+        nonblocking(self);
+    }
+}
+
+#[cfg(unix)]
+fn nonblocking(fd: &impl std::os::fd::AsRawFd) {
+    let fd = fd.as_raw_fd();
+    // SAFETY: `fcntl` with F_GETFL / F_SETFL reads and writes the status flags of a descriptor
+    // this process owns (`fd` is borrowed from a live pipe end); no memory is involved.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 {
+            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn nonblocking<T>(_: &T) {}
+
 impl Collector {
-    fn start(mut pipe: impl Read + Send + 'static) -> Collector {
+    fn start(mut pipe: impl Pipe) -> Collector {
+        pipe.make_nonblocking();
         let text = Arc::new(Mutex::new(Vec::new()));
         let sink = text.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
         let reader = thread::spawn(move || {
             let mut chunk = [0u8; 4096];
-            while let Ok(n) = pipe.read(&mut chunk) {
-                if n == 0 {
-                    break;
+            while !stopped.load(Ordering::Acquire) {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let mut kept = sink.lock().unwrap_or_else(PoisonError::into_inner);
+                        let room = KEEP.saturating_sub(kept.len()).min(n);
+                        kept.extend_from_slice(&chunk[..room]);
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(READ_POLL);
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
                 }
-                let mut kept = sink.lock().unwrap_or_else(PoisonError::into_inner);
-                let room = KEEP.saturating_sub(kept.len()).min(n);
-                kept.extend_from_slice(&chunk[..room]);
             }
         });
-        Collector { text, reader }
+        Collector { text, stop, reader }
     }
 
-    /// What was read, once the pipe ended or `DRAIN` passed.
+    /// What was read, once the pipe ended or `DRAIN` passed; then the thread is told to stop.
     fn finish(self) -> String {
         let deadline = Instant::now() + DRAIN;
         while !self.reader.is_finished() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(5));
+        }
+        self.stop.store(true, Ordering::Release);
+        // A polling reader ends within one `READ_POLL`; a blocked Windows one is left to end with
+        // its pipe.
+        let deadline = Instant::now() + STOP_WAIT;
+        while !self.reader.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        if self.reader.is_finished() {
+            let _ = self.reader.join();
         }
         let text = self.text.lock().unwrap_or_else(PoisonError::into_inner);
         String::from_utf8_lossy(&text).into_owned()
