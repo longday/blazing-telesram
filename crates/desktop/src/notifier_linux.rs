@@ -4,12 +4,17 @@
 //! No D-Bus call is made on the UI thread: a notification daemon that hangs while it starts would
 //! hold a blocking call for the bus timeout. So `Linux` only sends commands over a channel to one
 //! worker thread, which owns the connection and makes every call (`GetServerInformation`, `Notify`,
-//! `CloseNotification`); one more thread reads the service's `ActionInvoked` and
-//! `NotificationClosed` signals and turns a click on the default action into the chat's id on the
-//! `clicks()` channel. The server ids the service hands out are kept in a table, each with the unique
-//! bus name of the daemon that gave it (`Slot`: a daemon that restarts counts from 1 again, and its
-//! number may then be another app's), to find the chat of a click and the notifications of a chat
-//! to withdraw.
+//! `CloseNotification`) and is the only one that touches the table of the notifications on screen.
+//! One more thread (`forward`) does nothing but hand the service's `ActionInvoked` and
+//! `NotificationClosed` signals to the worker through the same channel, and never waits for
+//! anything else: the connection stops all traffic, replies included, while its queue of signals is
+//! full, so a reader that waited for the worker (itself waiting for a reply) would stall both. The
+//! worker handles a signal only between calls, so a click that the bus delivers before the reply
+//! to `Notify` waits in the channel until the id is stored. A click on the default action becomes
+//! the chat's id on the `clicks()` channel. The server ids the service hands out are kept in the
+//! table, each with the unique bus name of the daemon that gave it (`Slot`: a daemon that restarts
+//! counts from 1 again, and its number may then be another app's), to find the chat of a click and
+//! the notifications of a chat to withdraw. No lock is held across a call on the bus.
 //!
 //! `permission()` is `Undetermined` until the probe answers, `Granted` when a notification service
 //! answered `GetServerInformation`, `Denied` when it did not (no session bus, no daemon): `Alerts`
@@ -25,9 +30,9 @@
 use crate::alerts::{Notification, Notifier, Permission};
 use bt_chat_core::model::ChatId;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 use zbus::blocking::{Connection, MessageIterator};
@@ -188,10 +193,6 @@ impl Ids {
     }
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 /// What the UI thread asks of the worker.
 enum Command {
     Probe,
@@ -200,10 +201,17 @@ enum Command {
     WithdrawAll,
 }
 
-/// What the threads share: the answer of the probe and the ids on screen.
+/// What the worker waits for: a command of the UI thread, a signal that the reader forwarded, or
+/// the end (the notifier was dropped).
+enum Event {
+    Command(Command),
+    Signal(Signal),
+    Stop,
+}
+
+/// What the threads share: the answer of the probe.
 struct Shared {
     permission: AtomicU8,
-    ids: Mutex<Ids>,
 }
 
 impl Shared {
@@ -225,33 +233,30 @@ impl Shared {
     }
 }
 
-/// The worker's loop after the probe: every call on the service, in the order asked.
-fn serve<S: Service>(service: &S, commands: &mpsc::Receiver<Command>, shared: &Shared) {
-    while let Ok(command) = commands.recv() {
-        match command {
+/// The worker's loop after the probe, on one thread: every call on the service in the order asked
+/// and every signal in the order it arrived. `ids` is touched here only, so nothing is locked
+/// while a call waits for its reply; and as a signal is handled only between calls, the id of the
+/// notification it is about is stored by then, whichever the bus delivered first.
+fn serve<S: Service>(
+    service: &S,
+    events: &mpsc::Receiver<Event>,
+    ids: &mut Ids,
+    clicks: &async_channel::Sender<ChatId>,
+) {
+    while let Ok(event) = events.recv() {
+        match event {
+            Event::Stop => break,
             // Asked once: the answer is already given.
-            Command::Probe => {}
-            Command::Show(notification) => {
-                // The table stays locked from before the call to after the id is stored: the
-                // signal thread, which takes the same lock for every signal, cannot look an id up
-                // before it is known, whichever of the reply and the first signal for it the bus
-                // delivers first. Nothing else takes the lock for long, and the UI thread never.
-                let mut ids = lock(&shared.ids);
-                match service.notify(&notification) {
-                    Ok(slot) => ids.insert(slot, notification.chat),
-                    Err(failure) => {
-                        tracing::warn!(reason = %failure, "cannot show a notification");
-                    }
+            Event::Command(Command::Probe) => {}
+            Event::Command(Command::Show(notification)) => match service.notify(&notification) {
+                Ok(slot) => ids.insert(slot, notification.chat),
+                Err(failure) => {
+                    tracing::warn!(reason = %failure, "cannot show a notification");
                 }
-            }
-            Command::Withdraw(chat) => {
-                let slots = lock(&shared.ids).take_chat(&chat);
-                close_all(service, &slots);
-            }
-            Command::WithdrawAll => {
-                let slots = lock(&shared.ids).take_all();
-                close_all(service, &slots);
-            }
+            },
+            Event::Command(Command::Withdraw(chat)) => close_all(service, &ids.take_chat(&chat)),
+            Event::Command(Command::WithdrawAll) => close_all(service, &ids.take_all()),
+            Event::Signal(signal) => react(signal, ids, clicks),
         }
     }
 }
@@ -266,26 +271,31 @@ fn close_all<S: Service>(service: &S, slots: &[Slot]) {
     }
 }
 
-/// The signal thread's loop: a click on the default action of a notification of ours is its chat's
-/// id on `clicks`; a closed notification leaves the table. Ends when the signals end.
-fn dispatch(
-    signals: impl Iterator<Item = Signal>,
-    shared: &Shared,
-    clicks: &async_channel::Sender<ChatId>,
-) {
+/// A click on the default action of a notification of ours is its chat's id on `clicks`; a closed
+/// notification leaves the table.
+fn react(signal: Signal, ids: &mut Ids, clicks: &async_channel::Sender<ChatId>) {
+    match signal {
+        Signal::Action { slot, key } if key == DEFAULT_ACTION => {
+            if let Some(chat) = ids.chat(&slot) {
+                // Unbounded: never blocks; a closed channel means the app is going away.
+                let _ = clicks.send_blocking(chat);
+            }
+        }
+        Signal::Action { .. } => {}
+        Signal::Closed { slot } => {
+            ids.0.remove(&slot);
+        }
+    }
+}
+
+/// The signal thread's loop: every signal goes to the worker and that is all. It waits for
+/// nothing but the next signal (the channel is unbounded), so the connection's queue is always
+/// being emptied, even while the worker waits for the reply to a call. Ends when the signals end
+/// or the worker is gone.
+fn forward(signals: impl Iterator<Item = Signal>, events: &mpsc::Sender<Event>) {
     for signal in signals {
-        match signal {
-            Signal::Action { slot, key } if key == DEFAULT_ACTION => {
-                let chat = lock(&shared.ids).chat(&slot);
-                if let Some(chat) = chat {
-                    // Unbounded: never blocks; a closed channel means the app is going away.
-                    let _ = clicks.send_blocking(chat);
-                }
-            }
-            Signal::Action { .. } => {}
-            Signal::Closed { slot } => {
-                lock(&shared.ids).0.remove(&slot);
-            }
+        if events.send(Event::Signal(signal)).is_err() {
+            break;
         }
     }
 }
@@ -385,9 +395,9 @@ fn connect() -> Result<(Bus, impl Iterator<Item = Signal> + Send), Failure> {
     Ok((Bus(connection), signals))
 }
 
-/// `Notifier` for the UI thread: commands to the worker, the answers in shared atomics.
+/// `Notifier` for the UI thread: events to the worker, the answers in shared atomics.
 struct Linux {
-    commands: mpsc::Sender<Command>,
+    events: mpsc::Sender<Event>,
     shared: Arc<Shared>,
     clicks: async_channel::Receiver<ChatId>,
 }
@@ -401,22 +411,22 @@ where
     S: Service + Send + 'static,
     I: Iterator<Item = Signal> + Send + 'static,
 {
-    let (commands, received) = mpsc::channel();
+    let (events, received) = mpsc::channel();
     let (click_tx, clicks) = async_channel::unbounded();
     let shared = Arc::new(Shared {
         permission: AtomicU8::new(0),
-        ids: Mutex::default(),
     });
     let worker = shared.clone();
+    let forwarded = events.clone();
     thread::Builder::new()
         .name("notifier".to_owned())
         .spawn(move || {
             // Nothing is asked of the bus before the probe is requested.
             loop {
                 match received.recv() {
-                    Ok(Command::Probe) => break,
+                    Ok(Event::Command(Command::Probe)) => break,
+                    Ok(Event::Stop) | Err(_) => return,
                     Ok(_) => {}
-                    Err(_) => return,
                 }
             }
             let (service, signals) = match connect() {
@@ -430,12 +440,9 @@ where
             // The reader runs before the first call: the connection hands signals to a queue of 64
             // and holds everything up, replies too, while it is full. A probe that waits for its
             // reply must not be what stands between the queue and the thread that empties it.
-            let reader = {
-                let shared = worker.clone();
-                thread::Builder::new()
-                    .name("notifier-signals".to_owned())
-                    .spawn(move || dispatch(signals, &shared, &click_tx))
-            };
+            let reader = thread::Builder::new()
+                .name("notifier-signals".to_owned())
+                .spawn(move || forward(signals, &forwarded));
             if reader.is_err() {
                 tracing::warn!("cannot start the thread that reads the clicks");
             }
@@ -443,7 +450,7 @@ where
                 Ok(server) => {
                     tracing::info!(name = %server.name, version = %server.version, "notification service");
                     worker.set(Permission::Granted);
-                    serve(&service, &received, &worker);
+                    serve(&service, &received, &mut Ids::default(), &click_tx);
                 }
                 Err(failure) => {
                     tracing::info!(reason = %failure, "no notification service");
@@ -458,7 +465,7 @@ where
             }
         })?;
     Ok(Linux {
-        commands,
+        events,
         shared,
         clicks,
     })
@@ -467,7 +474,14 @@ where
 impl Linux {
     fn send(&self, command: Command) {
         // The worker ended (no service): nothing to tell it.
-        let _ = self.commands.send(command);
+        let _ = self.events.send(Event::Command(command));
+    }
+}
+
+impl Drop for Linux {
+    /// The worker is not ended by the channel closing (the reader holds a sender too).
+    fn drop(&mut self) {
+        let _ = self.events.send(Event::Stop);
     }
 }
 
@@ -501,7 +515,12 @@ impl Notifier for Linux {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
+    use std::sync::{Mutex, MutexGuard, PoisonError};
     use std::time::Instant;
+
+    fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+        mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 
     fn chat(name: &str) -> ChatId {
         ChatId(name.to_owned())
@@ -546,10 +565,26 @@ mod tests {
         next: Mutex<u32>,
         refuse_server: bool,
         refuse_notify: bool,
-        /// Signals that the bus delivers while a `Notify` is still waiting for its reply.
-        during_notify: Mutex<Option<(mpsc::Sender<Signal>, Vec<Signal>)>>,
+        /// Signals that the bus delivers while a `Notify` is still waiting for its reply: they
+        /// reach the worker's channel before the call returns.
+        during_notify: Mutex<Option<(mpsc::Sender<Event>, Vec<Signal>)>>,
         /// The probe waits (up to two seconds) for this to be set, and is refused if it is not.
         probe_waits_for: Option<Arc<AtomicBool>>,
+        /// `Notify` waits (up to two seconds) for this to be set before it answers, and fails if
+        /// it is not.
+        reply_waits_for: Option<Arc<AtomicBool>>,
+    }
+
+    /// Waits for `flag` for up to two seconds; running out of time is the call's failure.
+    fn wait_for(flag: &AtomicBool) -> Result<(), Failure> {
+        let started = Instant::now();
+        while !flag.load(Ordering::SeqCst) {
+            if started.elapsed() > Duration::from_secs(2) {
+                return Err(Failure("timeout".to_owned()));
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
     }
 
     impl Fake {
@@ -563,6 +598,7 @@ mod tests {
                 refuse_notify: false,
                 during_notify: Mutex::default(),
                 probe_waits_for: None,
+                reply_waits_for: None,
             };
             (fake, calls)
         }
@@ -578,13 +614,7 @@ mod tests {
         fn server(&self) -> Result<Server, Failure> {
             lock(&self.calls).push(Call::Server);
             if let Some(flag) = &self.probe_waits_for {
-                let started = Instant::now();
-                while !flag.load(Ordering::SeqCst) {
-                    if started.elapsed() > Duration::from_secs(2) {
-                        return Err(Failure("timeout".to_owned()));
-                    }
-                    thread::sleep(Duration::from_millis(5));
-                }
+                wait_for(flag)?;
             }
             if self.refuse_server {
                 return Err(Failure(
@@ -599,12 +629,15 @@ mod tests {
 
         fn notify(&self, notification: &Notification) -> Result<Slot, Failure> {
             lock(&self.calls).push(Call::Notify(notification.id.clone()));
-            if let Some((signals, early)) = lock(&self.during_notify).take() {
+            if let Some((events, early)) = lock(&self.during_notify).take() {
                 for signal in early {
-                    signals.send(signal).expect("the reader is alive");
+                    events
+                        .send(Event::Signal(signal))
+                        .expect("the worker is alive");
                 }
-                // The reader has time to look the id up before the reply is made.
-                thread::sleep(Duration::from_millis(100));
+            }
+            if let Some(flag) = &self.reply_waits_for {
+                wait_for(flag)?;
             }
             if self.refuse_notify {
                 return Err(Failure("refused".to_owned()));
@@ -625,13 +658,6 @@ mod tests {
         }
     }
 
-    fn shared() -> Shared {
-        Shared {
-            permission: AtomicU8::new(0),
-            ids: Mutex::default(),
-        }
-    }
-
     fn sorted(mut ids: Vec<u32>) -> Vec<u32> {
         ids.sort_unstable();
         ids
@@ -649,14 +675,30 @@ mod tests {
         )
     }
 
-    /// The commands are run in order on the fake; the channel is closed so `serve` returns.
-    fn run(fake: &Fake, shared: &Shared, commands: Vec<Command>) {
+    /// The events are handled in order on the fake; the channel is closed so `serve` returns.
+    /// Returns the chats that were clicked.
+    fn run_events(fake: &Fake, ids: &mut Ids, events: Vec<Event>) -> Vec<ChatId> {
         let (tx, rx) = mpsc::channel();
-        for command in commands {
-            tx.send(command).expect("receiver is alive");
+        for event in events {
+            tx.send(event).expect("receiver is alive");
         }
         drop(tx);
-        serve(fake, &rx, shared);
+        let (click_tx, clicks) = async_channel::unbounded();
+        serve(fake, &rx, ids, &click_tx);
+        drop(click_tx);
+        let mut clicked = Vec::new();
+        while let Ok(chat) = clicks.try_recv() {
+            clicked.push(chat);
+        }
+        clicked
+    }
+
+    fn run(fake: &Fake, ids: &mut Ids, commands: Vec<Command>) {
+        run_events(
+            fake,
+            ids,
+            commands.into_iter().map(Event::Command).collect(),
+        );
     }
 
     fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
@@ -746,10 +788,10 @@ mod tests {
     #[test]
     fn shown_notifications_are_numbered_by_the_service_and_a_refusal_leaves_no_id() {
         let (fake, calls) = Fake::new();
-        let shared = shared();
+        let mut ids = Ids::default();
         run(
             &fake,
-            &shared,
+            &mut ids,
             vec![
                 Command::Show(notification("a", 1)),
                 Command::Show(notification("b", 2)),
@@ -762,31 +804,27 @@ mod tests {
                 Call::Notify("b:2".to_owned())
             ]
         );
-        assert_eq!(lock(&shared.ids).chat(&slot(1)), Some(chat("a")));
-        assert_eq!(lock(&shared.ids).chat(&slot(2)), Some(chat("b")));
+        assert_eq!(ids.chat(&slot(1)), Some(chat("a")));
+        assert_eq!(ids.chat(&slot(2)), Some(chat("b")));
 
         let (mut refusing, _) = Fake::new();
         refusing.refuse_notify = true;
-        let shared = self::shared();
+        let mut ids = Ids::default();
         run(
             &refusing,
-            &shared,
+            &mut ids,
             vec![Command::Show(notification("a", 1))],
         );
-        assert_eq!(
-            lock(&shared.ids).chat(&slot(1)),
-            None,
-            "no id was given, none is kept"
-        );
+        assert_eq!(ids.chat(&slot(1)), None, "no id was given, none is kept");
     }
 
     #[test]
     fn withdraw_closes_the_notifications_of_that_chat_only_and_withdraw_all_every_one() {
         let (fake, calls) = Fake::new();
-        let shared = shared();
+        let mut ids = Ids::default();
         run(
             &fake,
-            &shared,
+            &mut ids,
             vec![
                 Command::Show(notification("a", 1)), // id 1
                 Command::Show(notification("b", 2)), // id 2
@@ -795,73 +833,65 @@ mod tests {
             ],
         );
         assert_eq!(closed(&calls), [1, 3]);
-        assert_eq!(
-            lock(&shared.ids).chat(&slot(2)),
-            Some(chat("b")),
-            "b is untouched"
-        );
-        assert_eq!(lock(&shared.ids).chat(&slot(1)), None);
+        assert_eq!(ids.chat(&slot(2)), Some(chat("b")), "b is untouched");
+        assert_eq!(ids.chat(&slot(1)), None);
 
-        run(&fake, &shared, vec![Command::Withdraw(chat("a"))]);
+        run(&fake, &mut ids, vec![Command::Withdraw(chat("a"))]);
         assert_eq!(
             closed(&calls),
             [1, 3],
             "a second withdraw has nothing to close"
         );
 
-        run(&fake, &shared, vec![Command::WithdrawAll]);
+        run(&fake, &mut ids, vec![Command::WithdrawAll]);
         assert_eq!(closed(&calls), [1, 2, 3]);
-        assert_eq!(lock(&shared.ids).chat(&slot(2)), None);
+        assert_eq!(ids.chat(&slot(2)), None);
     }
 
-    /// `early` reaches the signal thread while the first `Notify` is waiting for its reply (so
-    /// before the table knows its id, 1). Returns the table and the clicks once both threads are done.
-    fn show_with_early_signals(early: Vec<Signal>) -> (Arc<Shared>, Vec<ChatId>) {
+    /// `early` is in the worker's channel while the first `Notify` waits for its reply (so before
+    /// the table knows its id, 1). Returns the table and the clicks.
+    fn show_with_early_signals(early: Vec<Signal>) -> (Ids, Vec<ChatId>) {
         let (fake, _calls) = Fake::new();
-        let (signal_tx, signal_rx) = mpsc::channel();
-        *lock(&fake.during_notify) = Some((signal_tx, early));
-        let shared = Arc::new(shared());
+        let (tx, rx) = mpsc::channel();
+        *lock(&fake.during_notify) = Some((tx.clone(), early));
+        tx.send(Event::Command(Command::Show(notification("a", 1))))
+            .expect("receiver is alive");
+        drop(tx);
         let (click_tx, clicks) = async_channel::unbounded();
-        let reader = {
-            let shared = shared.clone();
-            thread::spawn(move || dispatch(signal_rx.into_iter(), &shared, &click_tx))
-        };
-        run(&fake, &shared, vec![Command::Show(notification("a", 1))]);
-        reader.join().expect("the reader ends with its signals");
+        let mut ids = Ids::default();
+        serve(&fake, &rx, &mut ids, &click_tx);
+        drop(click_tx);
         let mut clicked = Vec::new();
         while let Ok(chat) = clicks.try_recv() {
             clicked.push(chat);
         }
-        (shared, clicked)
+        (ids, clicked)
     }
 
     #[test]
     fn a_click_that_beats_the_reply_to_notify_is_not_lost() {
-        let (shared, clicked) = show_with_early_signals(vec![action(1, "default")]);
+        let (ids, clicked) = show_with_early_signals(vec![action(1, "default")]);
         assert_eq!(clicked, [chat("a")]);
-        assert_eq!(lock(&shared.ids).chat(&slot(1)), Some(chat("a")));
+        assert_eq!(ids.chat(&slot(1)), Some(chat("a")));
     }
 
     #[test]
     fn a_close_that_beats_the_reply_to_notify_leaves_no_id() {
-        let (shared, clicked) = show_with_early_signals(vec![Signal::Closed { slot: slot(1) }]);
+        let (ids, clicked) = show_with_early_signals(vec![Signal::Closed { slot: slot(1) }]);
         assert!(clicked.is_empty());
         assert_eq!(
-            lock(&shared.ids).chat(&slot(1)),
+            ids.chat(&slot(1)),
             None,
             "the notification is gone: its id must not stay"
         );
     }
 
-    fn signals_into(shared: &Shared, signals: Vec<Signal>) -> Vec<ChatId> {
-        let (tx, rx) = async_channel::unbounded();
-        dispatch(signals.into_iter(), shared, &tx);
-        drop(tx);
-        let mut clicked = Vec::new();
-        while let Ok(chat) = rx.try_recv() {
-            clicked.push(chat);
-        }
-        clicked
+    fn signals_into(ids: &mut Ids, signals: Vec<Signal>) -> Vec<ChatId> {
+        run_events(
+            &Fake::new().0,
+            ids,
+            signals.into_iter().map(Event::Signal).collect(),
+        )
     }
 
     fn action(id: u32, key: &str) -> Signal {
@@ -877,11 +907,11 @@ mod tests {
 
     #[test]
     fn a_click_is_its_chat_and_nothing_else_is() {
-        let shared = shared();
-        lock(&shared.ids).0.insert(slot(1), chat("a"));
-        lock(&shared.ids).0.insert(slot(2), chat("b"));
+        let mut ids = Ids::default();
+        ids.0.insert(slot(1), chat("a"));
+        ids.0.insert(slot(2), chat("b"));
         let clicked = signals_into(
-            &shared,
+            &mut ids,
             vec![
                 action(1, "default"),
                 // Not ours, not the default action, and a close are no clicks.
@@ -894,9 +924,9 @@ mod tests {
             ],
         );
         assert_eq!(clicked, [chat("a"), chat("a")]);
-        assert_eq!(lock(&shared.ids).chat(&slot(2)), None);
+        assert_eq!(ids.chat(&slot(2)), None);
         assert_eq!(
-            lock(&shared.ids).chat(&slot(1)),
+            ids.chat(&slot(1)),
             Some(chat("a")),
             "an action does not close"
         );
@@ -913,12 +943,12 @@ mod tests {
     #[test]
     fn after_a_daemon_restart_another_owners_ids_are_not_ours() {
         let (fake, calls) = Fake::new();
-        let shared = shared();
-        run(&fake, &shared, vec![Command::Show(notification("a", 1))]);
+        let mut ids = Ids::default();
+        run(&fake, &mut ids, vec![Command::Show(notification("a", 1))]);
         // The daemon restarts and counts from 1 again: its notification 1 is another app's.
         fake.restart(":1.2");
         let clicked = signals_into(
-            &shared,
+            &mut ids,
             vec![
                 action_from(":1.2", 1, "default"),
                 Signal::Closed {
@@ -928,28 +958,28 @@ mod tests {
         );
         assert!(clicked.is_empty(), "a click on another app's notification");
         assert_eq!(
-            lock(&shared.ids).chat(&slot(1)),
+            ids.chat(&slot(1)),
             Some(chat("a")),
             "its closing is not ours"
         );
 
         // Withdrawing asks the old unique name, which the bus no longer has: never the new daemon.
-        run(&fake, &shared, vec![Command::Withdraw(chat("a"))]);
+        run(&fake, &mut ids, vec![Command::Withdraw(chat("a"))]);
         assert_eq!(closes(&calls), [Call::Close(slot(1))]);
     }
 
     #[test]
     fn the_first_answer_of_a_new_owner_drops_the_slots_of_the_old_one() {
         let (fake, calls) = Fake::new();
-        let shared = shared();
-        run(&fake, &shared, vec![Command::Show(notification("a", 1))]);
+        let mut ids = Ids::default();
+        run(&fake, &mut ids, vec![Command::Show(notification("a", 1))]);
         fake.restart(":1.2");
-        run(&fake, &shared, vec![Command::Show(notification("b", 2))]);
+        run(&fake, &mut ids, vec![Command::Show(notification("b", 2))]);
 
-        assert_eq!(lock(&shared.ids).chat(&slot(1)), None);
-        assert_eq!(lock(&shared.ids).chat(&slot_of(":1.2", 1)), Some(chat("b")));
+        assert_eq!(ids.chat(&slot(1)), None);
+        assert_eq!(ids.chat(&slot_of(":1.2", 1)), Some(chat("b")));
         let clicked = signals_into(
-            &shared,
+            &mut ids,
             vec![
                 action_from(OWNER, 1, "default"),
                 action_from(":1.2", 1, "default"),
@@ -957,7 +987,7 @@ mod tests {
         );
         assert_eq!(clicked, [chat("b")]);
 
-        run(&fake, &shared, vec![Command::WithdrawAll]);
+        run(&fake, &mut ids, vec![Command::WithdrawAll]);
         assert_eq!(closes(&calls), [Call::Close(slot_of(":1.2", 1))]);
     }
 
@@ -980,10 +1010,8 @@ mod tests {
         wait_until("the notification reaches the service", || {
             lock(&calls).contains(&Call::Notify("a:1".to_owned()))
         });
-        // The id is stored after the call returned: the click is made after it is known.
-        wait_until("the id is kept", || {
-            lock(&notifier.shared.ids).chat(&slot(1)).is_some()
-        });
+        // The worker handles the click after the call it was in returned and stored the id, so
+        // there is nothing more to wait for before sending it.
         signal_tx
             .send(action(1, "default"))
             .expect("the reader is alive");
@@ -1018,6 +1046,46 @@ mod tests {
             notifier.permission() != Permission::Undetermined
         });
         assert_eq!(notifier.permission(), Permission::Granted);
+    }
+
+    /// The connection's queue of signals is small and stops everything while it is full, the
+    /// reply to `Notify` included. Here it holds 2 and the bus delivers 10 signals while `Notify`
+    /// waits: the reply is given only once the bus has got all of them through. A reader that does
+    /// not empty the queue (one that waits for the worker, which waits for the reply) means no
+    /// reply, a failed call and a lost id.
+    #[test]
+    fn a_full_signal_queue_does_not_hold_back_the_reply_to_notify() {
+        let (mut fake, calls) = Fake::new();
+        let delivered = Arc::new(AtomicBool::new(false));
+        fake.reply_waits_for = Some(delivered.clone());
+        let (bus, queue) = mpsc::sync_channel(2);
+        let mut notifier = spawn(move || Ok((fake, queue.into_iter()))).expect("threads start");
+        notifier.request_permission();
+        wait_until("granted", || notifier.permission() == Permission::Granted);
+        notifier.show(notification("a", 1));
+        wait_until("the call waits for its reply", || {
+            lock(&calls).contains(&Call::Notify("a:1".to_owned()))
+        });
+
+        let bus = thread::spawn(move || {
+            for n in 0..10 {
+                bus.send(action(100 + n, "other"))
+                    .expect("the reader is alive");
+            }
+            delivered.store(true, Ordering::SeqCst);
+            // The click on the notification whose reply the bus held back.
+            bus.send(action(1, "default")).expect("the reader is alive");
+        });
+        let clicks = notifier.clicks();
+        let mut clicked = Vec::new();
+        wait_until("the click on the notification is delivered", || {
+            if let Ok(chat) = clicks.try_recv() {
+                clicked.push(chat);
+            }
+            !clicked.is_empty()
+        });
+        assert_eq!(clicked, [chat("a")]);
+        bus.join().expect("the bus thread ends");
     }
 
     #[test]
