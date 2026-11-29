@@ -608,6 +608,26 @@ pub(crate) fn clamp_rows(
     }
 }
 
+/// What `ClampedText` painted, recorded in test builds (the pinned bar's line is one of them): the text
+/// that was shown, the box it was painted in and the width of its widest row. A test picks the entry whose
+/// box lies inside the element it asks about; `Desktop::chat_pane` clears the record at every render.
+#[cfg(test)]
+pub(crate) mod painted {
+    use gpui::{Bounds, Pixels};
+    use std::cell::RefCell;
+
+    #[derive(Clone, Debug)]
+    pub(crate) struct Painted {
+        pub text: String,
+        pub bounds: Bounds<Pixels>,
+        pub width: Pixels,
+    }
+
+    thread_local! {
+        pub(crate) static CLAMPED: RefCell<Vec<Painted>> = const { RefCell::new(Vec::new()) };
+    }
+}
+
 /// Text of at most `max` rows with line breaks kept (D10), measured and painted with `clamp_rows`.
 struct ClampedText {
     text: SharedString,
@@ -690,6 +710,18 @@ impl Element for ClampedText {
             Some(bounds.size.width),
             self.max,
         );
+        #[cfg(test)]
+        painted::CLAMPED.with(|all| {
+            all.borrow_mut().push(painted::Painted {
+                text: lines
+                    .iter()
+                    .map(|l| l.text.to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                bounds,
+                width: lines.iter().map(|l| l.width()).fold(px(0.), Pixels::max),
+            })
+        });
         let mut origin = bounds.origin;
         for line in &lines {
             line.paint(origin, line_height, TextAlign::Left, None, window, cx)
@@ -1372,7 +1404,7 @@ fn voice_has_player(m: &Message) -> bool {
 }
 
 /// What the voice bubble hands to its elements, recorded at the construction sites in test builds (as the
-/// pinned bar's `BAR_LINE` does for its text): every value passes through one of these functions on its
+/// pinned bar's `painted::CLAMPED` does for its text): every value passes through one of these functions on its
 /// way into the element tree, so a test reads what was actually put there, not what was computed.
 #[cfg(test)]
 pub(crate) mod probe {

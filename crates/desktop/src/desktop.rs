@@ -31,8 +31,10 @@ use bt_chat_core::model::{
 use composer::{Compose, MessageMenu, Toast};
 use gpui::{prelude::*, *};
 pub(crate) use selecting::PickState;
+use std::borrow::Cow;
 use std::ops::Range;
 use std::time::Duration;
+use unicode_segmentation::UnicodeSegmentation;
 
 actions!(
     bt,
@@ -1694,7 +1696,7 @@ impl Desktop {
         let loading_older = timeline.is_some_and(|t| t.loading_older);
 
         #[cfg(test)]
-        BAR_LINE.with(|shaped| shaped.borrow_mut().take());
+        timeline::painted::CLAMPED.with(|all| all.borrow_mut().clear());
         // Author only outside private chats; no preview yet leaves the label alone.
         let pinned_bar = summary.and_then(|c| {
             let pinned = c.pinned_message.as_ref()?;
@@ -1722,15 +1724,15 @@ impl Desktop {
                     )
                     .when_some(line, |d, text| {
                         d.child(
-                            // No `min_w_0` here: `truncate` already clips the line at the bar's width, and with
-                            // `min_w_0` taffy first measures the text at an available width of 0, which gpui
-                            // keeps for a text that does not wrap: the line then paints as a bare "…".
+                            // One row of `ClampedText`: it is shaped at the width it is painted at, on every
+                            // frame, so the cut and the `…` follow the bar (gpui's own line for text that does
+                            // not wrap is measured once at whatever width taffy offers first and keeps it).
                             div()
                                 .debug_selector(|| "pinned-message-text".into())
-                                .truncate()
+                                .overflow_hidden()
                                 .text_size(px(13.))
                                 .text_color(rgb(MUTED))
-                                .child(bar_line(text)),
+                                .child(timeline::fragment_lines(&bar_text(&text), 1)),
                         )
                     }),
             )
@@ -1971,22 +1973,6 @@ fn connection_text(state: ConnectionState) -> Option<&'static str> {
     }
 }
 
-/// The one text line of the pinned-message bar. In tests it also remembers gpui's layout of the line, so
-/// a test can read the text that was shaped for painting (`BAR_LINE`), not only that the line exists.
-fn bar_line(text: String) -> StyledText {
-    let line = StyledText::new(text);
-    #[cfg(test)]
-    BAR_LINE.with(|shaped| *shaped.borrow_mut() = Some(line.layout().clone()));
-    line
-}
-
-#[cfg(test)]
-thread_local! {
-    /// The layout of the bar's line from the latest pane render that had one; cleared at the start of every render.
-    pub(crate) static BAR_LINE: std::cell::RefCell<Option<TextLayout>> =
-        const { std::cell::RefCell::new(None) };
-}
-
 /// The line of the pinned-message bar under its label: the author only outside private chats, then the
 /// text on one line. `None` while the text of the pinned message is not known: the label stays alone.
 pub(crate) fn pinned_message_text(
@@ -1997,6 +1983,30 @@ pub(crate) fn pinned_message_text(
         Some(author) if kind != ChatKind::Private => format!("{author}: {}", one_line(&p.text)),
         _ => one_line(&p.text),
     })
+}
+
+/// How many Unicode code points of a pinned text the bar takes (the spec: «first 1000 code points»). The
+/// bar is rebuilt every frame and `clamp_rows` shapes the whole text, so this bounds that work for any text:
+/// a count of visible characters would not, as one of them can be made of any number of code points.
+const BAR_TEXT_CODE_POINTS: usize = 1000;
+
+/// The text the bar's line is given: `text` itself when it has at most `BAR_TEXT_CODE_POINTS` code points,
+/// otherwise its first ones followed by `…`, so a cut text never looks whole. The cut backs off to the start
+/// of the visible character (extended grapheme cluster) it would split, and a character longer than the
+/// limit that starts the text is left out whole: no character is ever shown in part.
+pub(crate) fn bar_text(text: &str) -> Cow<'_, str> {
+    // The byte offset where the code point after the limit starts; none: within the limit.
+    let Some((cut, next)) = text.char_indices().nth(BAR_TEXT_CODE_POINTS) else {
+        return Cow::Borrowed(text);
+    };
+    // Whether `cut` is a boundary depends only on the code points up to `next` (the one at `cut`), so the
+    // last cluster of that prefix starts at `cut` if it is, and otherwise where the cluster `next` belongs
+    // to starts: one walk back over at most the 1001 code points of the prefix.
+    let end = text[..cut + next.len_utf8()]
+        .grapheme_indices(true)
+        .next_back()
+        .map_or(0, |(start, _)| start);
+    Cow::Owned(format!("{}…", &text[..end]))
 }
 
 /// What a chat row shows under the title.
