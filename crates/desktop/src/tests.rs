@@ -6437,6 +6437,96 @@ fn a_person_with_a_chat_opens_that_chat_without_a_command(cx: &mut TestAppContex
     assert_eq!(creation(&h, cx), None);
 }
 
+/// The chats of the account as the adapter turns them into rows, for the registry `users`.
+fn adapted_private_chats(
+    entries: &[(&str, Option<&str>, &str)],
+    users: &[(&str, &str)],
+) -> Vec<ChatSummary> {
+    use yandex_proto::wire::{WireChat, WireChatKind, WireUser};
+    let users: std::collections::HashMap<String, WireUser> = users
+        .iter()
+        .map(|(guid, name)| {
+            let user = WireUser {
+                guid: (*guid).into(),
+                display_name: Some((*name).into()),
+                avatar_id: None,
+                uid: None,
+            };
+            ((*guid).into(), user)
+        })
+        .collect();
+    entries
+        .iter()
+        .map(|(id, title, partner)| {
+            let wire = WireChat {
+                id: (*id).into(),
+                kind: WireChatKind::Private,
+                title: title.map(Into::into),
+                avatar_id: None,
+                partner_guid: Some((*partner).into()),
+                last_activity: Some(1),
+                unread: 0,
+                muted: false,
+                last_message: None,
+                pinned: None,
+                pin_action_ts: None,
+                raw: serde_json::Value::Null,
+            };
+            crate::yandex_backend::summary(&wire, "me", &users)
+        })
+        .collect()
+}
+
+#[gpui::test]
+fn the_dialog_offers_a_person_by_the_looked_up_name_and_still_offers_one_without_a_name(
+    cx: &mut TestAppContext,
+) {
+    use crate::new_chat::candidates;
+    let chats = adapted_private_chats(
+        &[
+            ("n1", Some("Unknown"), "ivan"),
+            ("n2", None, "ghost"),
+            ("s", Some("Избранное"), "me"),
+        ],
+        &[("ivan", "Иван Петров")],
+    );
+    let (h, cx) = harness_with(
+        cx,
+        vec![
+            ClientEvent::ChatsReplaced(chats),
+            ClientEvent::Connection(ConnectionState::Online),
+        ],
+        |_, _| {},
+    );
+    open_dialog(&h, cx);
+    h.feed(cx, [ClientEvent::Profile(profile_of(Some("Я"), None))]);
+    let names: Vec<_> = h.store.read_with(cx, |s, _| {
+        candidates(s, None).into_iter().map(|c| c.name).collect()
+    });
+    assert_eq!(names, ["Без названия", "Иван Петров"]);
+    for row in ["candidate-ivan", "candidate-ghost"] {
+        assert!(shown(cx, row), "{row}");
+    }
+    assert!(!shown(cx, "candidate-me"));
+    // The row of the chat list carries the same name.
+    h.store.read_with(cx, |s, _| {
+        let titles: Vec<_> = s
+            .visible_chats("", ChatFilter::All)
+            .iter()
+            .map(|c| c.title.as_str())
+            .collect();
+        assert!(titles.contains(&"Иван Петров") && !titles.contains(&"Unknown"));
+    });
+
+    // The person has a chat: choosing opens it and creates nothing.
+    click(cx, "candidate-ivan");
+    assert!(!dialog_open(&h, cx));
+    assert_eq!(selected_chat(&h, cx), Some(ChatId("n1".into())));
+    let commands = h.commands();
+    assert_eq!(creations(&commands), 0);
+    assert_eq!(commands, [Command::OpenChat(ChatId("n1".into()))]);
+}
+
 #[gpui::test]
 fn a_chat_that_appeared_meanwhile_is_opened_instead_of_created(cx: &mut TestAppContext) {
     let (h, cx) = harness(cx);
