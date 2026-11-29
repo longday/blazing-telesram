@@ -39,6 +39,7 @@ mod timeline;
 mod user_card;
 mod viewer;
 mod widgets;
+mod window_chrome;
 mod yandex_backend;
 
 use bt_chat_core::model::{ChatId, UserId};

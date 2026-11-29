@@ -168,7 +168,7 @@ impl SignInWait {
 }
 
 impl Render for SignInWait {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (title, note, action) = match self.state {
             State::Waiting => (
                 "Ожидание входа в браузере…",
@@ -179,42 +179,42 @@ impl Render for SignInWait {
             State::Rejected => (REJECTED_TEXT, "", "Закрыть"),
             State::Failed(failure) => (failure.text(), "", "Закрыть"),
         };
-        div()
-            .size_full()
-            .bg(rgb(BG))
-            .text_color(rgb(INK))
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap_4()
-            .p_6()
-            .child(div().text_size(px(17.)).text_center().child(title))
-            .when(!note.is_empty(), |d| {
-                d.child(
+        let root =
+            div()
+                .size_full()
+                .bg(rgb(BG))
+                .text_color(rgb(INK))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_4()
+                .p_6()
+                .child(div().text_size(px(17.)).text_center().child(title))
+                .when(!note.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(rgb(MUTED))
+                            .text_center()
+                            .child(note),
+                    )
+                })
+                .child(
                     div()
-                        .text_size(px(13.))
-                        .text_color(rgb(MUTED))
-                        .text_center()
-                        .child(note),
-                )
-            })
-            .child(
-                div()
-                    .flex()
-                    .gap_3()
-                    .when(self.state == State::Rejected, |row| {
-                        row.child(
-                            button("sign-in-wait-retry", "Повторить").on_click(
+                        .flex()
+                        .gap_3()
+                        .when(self.state == State::Rejected, |row| {
+                            row.child(button("sign-in-wait-retry", "Повторить").on_click(
                                 cx.listener(|this, _, window, cx| this.retry(window, cx)),
-                            ),
-                        )
-                    })
-                    .child(
-                        button("sign-in-wait-action", action)
-                            .on_click(cx.listener(|this, _, _, cx| this.quit(cx))),
-                    ),
-            )
+                            ))
+                        })
+                        .child(
+                            button("sign-in-wait-action", action)
+                                .on_click(cx.listener(|this, _, _, cx| this.quit(cx))),
+                        ),
+                );
+        crate::window_chrome::frame(window, TITLE, root)
     }
 }
 

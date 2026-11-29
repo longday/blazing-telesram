@@ -2086,7 +2086,7 @@ impl Render for Desktop {
         let viewer = self.viewer_view(window, cx);
         let delete = self.delete_dialog(cx);
 
-        div()
+        let root = div()
             .key_context("BlazingTelesram")
             .track_focus(&self.focus)
             .relative()
@@ -2163,7 +2163,9 @@ impl Render for Desktop {
                     "Данные сессии удалены.",
                     vec![],
                 ))
-            })
+            });
+        // A window the compositor does not decorate gets a title bar and resize bands (D6).
+        crate::window_chrome::frame(window, crate::WINDOW_TITLE, root)
     }
 }
 
