@@ -85,11 +85,12 @@ At the time of writing (2026-11-30) no active claim holds `user_card.rs`. `deskt
   - **Done when:** green; fmt, build 0 warnings, clippy not over the baseline.
   - **Done** (2026-12-01, `uca/u11b`; `user_card.rs`, `tests.rs`): the label cell holds an invisible zero-line-height copy of every label of the card, so its width is that of the widest label whatever the font, and the label itself is `nowrap`; the new tests `no_label_of_the_card_breaks_in_the_middle_of_a_word` and `no_label_breaks_in_a_window_narrower_than_the_card` failed first (label 45.5 px tall against a 22.5 px value) and pass. `a_card_that_fits_does_not_scroll` now allows the half-pixel rounding of the layout (the shorter «Подразделение» row moved the rounding by 0.5 px). Gate in `bt-vm`: fmt OK, build 0 warnings, tests 1137 + 381 + 9 + 253 + 87 + 16 + 25, clippy 9 (baseline), `openspec validate --all --strict` 34/34.
 
-- [ ] 1.2 Gate and live app check
+- [x] 1.2 Gate and live app check
   - **Owns:** `research-card-layout.md` (new), nothing else.
   - **Depends:** 1.1 merged to the integration branch; the live slot.
   - **Do:** gate (fmt, build 0 warnings, `cargo test --workspace`, clippy over the baseline, `openspec validate --all --strict`); in the release app: the card of a colleague, of a person without a department, of the current user, with a short window: header, scroll, label, close, Escape. Booleans only.
   - **Done when:** recorded; unit A merged to `main`.
+  - **Done** (2026-12-01): gate on `main` `35d39da` green (1135 + 381 + 9 + 253 + 87 + 16 + 25, clippy 9, validate 34/34); live reads-only check in `research-card-layout.md` "R-app" (`uca/app12` `5ccfb57`, merged `cd4686d`); defect label wrap -> fixed by 1.1b (merged `9a29ca3`), rechecked live on the release build of `main` `9a29ca3`: «Подразделение» whole on one line and the values aligned on 4 of 4 openings (2 persons, wide and minimum window); 0 account writes.
 
 ## 2. Presence [unit R, gated by 0.2, 0.3, 0.5]
 
