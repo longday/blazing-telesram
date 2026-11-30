@@ -23,6 +23,11 @@ A reply that arrives live in a thread SHALL appear at the end of that thread's v
 - **WHEN** a reply arrives in a thread that is not in the cached list
 - **THEN** the thread list is refreshed from the server and the thread appears if it is returned
 
+#### Scenario: Thread outside the returned list
+- **GIVEN** a list refresh was requested for a reply in a thread and the server's list did not hold that thread
+- **WHEN** more replies arrive in that thread
+- **THEN** no further list refresh is requested for it until the connection is restored again
+
 ### Requirement: Threads recover after a reconnect
 After the connection is restored the client SHALL refresh the thread list and the newest replies of the open thread, so that replies sent during the outage appear without reopening anything.
 
