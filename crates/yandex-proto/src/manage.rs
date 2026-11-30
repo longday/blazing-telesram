@@ -17,8 +17,9 @@ use crate::error::ProtoError;
 /// Every method name `ManageRequest` can put on the wire, sorted.
 pub const MANAGE_METHODS: [&str; 2] = ["create_chat", "create_private_chat"];
 
-/// The longest group title the web client lets a user type (`maxChatTitle` of the page's server
-/// config); `create-chat` of the probe refuses a longer one instead of sending it.
+/// The longest chat title (group or channel) the web client lets a user type (`maxChatTitle` of
+/// the page's server config); `create-chat` and `create-channel` of the probe refuse a longer one
+/// instead of sending it.
 pub const MAX_CHAT_TITLE: usize = 250;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,6 +31,12 @@ pub enum ManageRequest {
     /// from the client's code and is not confirmed against the server yet. The caller's own guid
     /// is not listed, the web client does not add it either.
     CreateChat { title: String, users: Vec<String> },
+    /// Creates a channel named `title`: the group's body with `channel: true`, no participants,
+    /// no description and `is_public: true`, the value the web client's wizard starts with and
+    /// never changes for a channel (`design.md`, D8, static result of 0.4). The server's
+    /// acceptance of this body is confirmed by the one live creation of task 2.2, not before.
+    /// Same wire method as [`ManageRequest::CreateChat`], so `MANAGE_METHODS` is unchanged.
+    CreateChannel { title: String },
 }
 
 impl ManageRequest {
@@ -37,6 +44,7 @@ impl ManageRequest {
         match self {
             Self::CreatePrivateChat { .. } => "create_private_chat",
             Self::CreateChat { .. } => "create_chat",
+            Self::CreateChannel { .. } => "create_chat",
         }
     }
 
@@ -56,6 +64,15 @@ impl ManageRequest {
                 "group_refs": [],
                 "department_refs": [],
                 "channel": false,
+                "is_public": true,
+            }),
+            Self::CreateChannel { title } => json!({
+                "name": title,
+                "description": "",
+                "permissions": { "users": [] },
+                "group_refs": [],
+                "department_refs": [],
+                "channel": true,
                 "is_public": true,
             }),
         };
@@ -141,13 +158,68 @@ mod tests {
                 title: "T".into(),
                 users: vec!["g-1".into()],
             },
+            ManageRequest::CreateChannel { title: "T".into() },
         ];
         for request in &all {
             match request {
-                ManageRequest::CreatePrivateChat { .. } | ManageRequest::CreateChat { .. } => {}
+                ManageRequest::CreatePrivateChat { .. }
+                | ManageRequest::CreateChat { .. }
+                | ManageRequest::CreateChannel { .. } => {}
             }
         }
         all
+    }
+
+    /// The body fixed by `design.md` D8 (0.4): the group's body with `channel: true`, no people
+    /// and `is_public: true`, in the flag-on form the web client's wizard sends.
+    #[test]
+    fn create_channel_has_the_fixed_body_and_the_create_chat_method() {
+        let request = ManageRequest::CreateChannel {
+            title: "Test channel".into(),
+        };
+        assert_eq!(request.method(), "create_chat");
+        let body: Json = serde_json::from_str(&request.registry_body()).unwrap();
+        let fixed: Json = serde_json::from_str(
+            r#"{"method":"create_chat","params":{"name":"Test channel","description":"","permissions":{"users":[]},"group_refs":[],"department_refs":[],"channel":true,"is_public":true}}"#,
+        )
+        .unwrap();
+        assert_eq!(body, fixed);
+        let text = request.registry_body();
+        for absent in [
+            "onetime_user_token",
+            "wait_for_update",
+            "alias",
+            "avatar_id",
+            "\"key\"",
+            "\"groups\"",
+            "\"departments\"",
+        ] {
+            assert!(!text.contains(absent), "{absent} in {text}");
+        }
+    }
+
+    #[test]
+    fn create_channel_escapes_the_title_and_a_group_is_still_not_a_channel() {
+        let title = "Q \"1\" \\ \u{43f}\u{440}\u{438}\u{432}\u{435}\u{442}\n";
+        let channel: Json = serde_json::from_str(
+            &ManageRequest::CreateChannel {
+                title: title.into(),
+            }
+            .registry_body(),
+        )
+        .unwrap();
+        assert_eq!(channel["params"]["name"], title);
+        assert_eq!(channel["params"]["channel"], json!(true));
+        let group: Json = serde_json::from_str(
+            &ManageRequest::CreateChat {
+                title: title.into(),
+                users: vec![],
+            }
+            .registry_body(),
+        )
+        .unwrap();
+        assert_eq!(group["params"]["channel"], json!(false));
+        assert_eq!(group["method"], channel["method"]);
     }
 
     #[test]

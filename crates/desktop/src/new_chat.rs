@@ -1,10 +1,10 @@
 //! The new chat dialog: pick who the chat is with, review it, create it.
 //!
-//! Two variants share the dialog (`Mode`). Private: choose one known person; someone who already has a private
-//! chat with the account is not created again, choosing them opens that chat (`existing_chat`). Group: a title
-//! and any number of known people (a click toggles, "✕" takes one out); no existing chat is looked for, a group
-//! is always new. "Создать" is enabled for a group only with a usable title (`title_ok`) and at least one
-//! participant.
+//! The dialog opens in one variant (`Mode`), chosen by the menu entry that opened it, and keeps it: nothing
+//! switches it. Private: choose one known person; someone who already has a private chat with the account is
+//! not created again, choosing them opens that chat (`existing_chat`). Group: a title and any number of known
+//! people (a click toggles, "✕" takes one out); no existing chat is looked for, a group is always new.
+//! "Создать" is enabled for a group only with a usable title (`title_ok`) and at least one participant.
 //!
 //! The people on offer are a pure function of the store (`candidates`): the other persons of the account's
 //! private chats, named by the chat title, plus the members of the chat whose info panel is open, never the
@@ -38,7 +38,8 @@ pub struct Candidate {
     pub avatar: Option<MediaRef>,
 }
 
-/// What the dialog creates: a private chat with one person, or a group with a title and several people.
+/// What the dialog creates: a private chat with one person, or a group with a title and several people. The
+/// variant is fixed when the dialog opens.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
     #[default]
@@ -46,8 +47,18 @@ pub enum Mode {
     Group,
 }
 
+impl Mode {
+    /// The heading of the dialog: the name of the entry that opens it.
+    pub fn heading(self) -> &'static str {
+        match self {
+            Mode::Private => "Новый чат",
+            Mode::Group => "Новая группа",
+        }
+    }
+}
+
 /// The open dialog: the filter field, the group title field, what is chosen so far (kept across
-/// failures and mode switches): one person for a private chat, the participants for a group.
+/// failures): one person for a private chat, the participants for a group.
 pub struct NewChat {
     pub search: Entity<TextInput>,
     pub title: Entity<TextInput>,
@@ -59,7 +70,7 @@ pub struct NewChat {
 }
 
 impl NewChat {
-    pub fn new(cx: &mut Context<Desktop>) -> Self {
+    pub fn new(mode: Mode, cx: &mut Context<Desktop>) -> Self {
         let search = cx.new(|cx| TextInput::single_line("Поиск людей", cx));
         let title = cx.new(|cx| TextInput::single_line("Название группы", cx));
         let repaint = vec![
@@ -69,10 +80,18 @@ impl NewChat {
         Self {
             search,
             title,
-            mode: Mode::Private,
+            mode,
             chosen: None,
             members: Vec::new(),
             _repaint: repaint,
+        }
+    }
+
+    /// The field that has the focus when the dialog opens: the title of a group, the search of a private chat.
+    pub fn first_field(&self) -> &Entity<TextInput> {
+        match self.mode {
+            Mode::Private => &self.search,
+            Mode::Group => &self.title,
         }
     }
 
@@ -285,13 +304,13 @@ fn note(selector: &'static str, text: impl Into<SharedString>) -> Div {
         .child(text.into())
 }
 
-/// The modal. Debug selectors: `new-chat-view`, `new-chat-mode-private` / `new-chat-mode-group`,
-/// `new-chat-title` (group), `new-chat-search`, `candidate-<guid>` (+ `-avatar`, group: `-check` when
-/// selected), `new-chat-empty`, `new-chat-identity`, `new-chat-nomatch`, `new-chat-participant` (+ `-avatar`;
-/// private), `new-chat-members` with `new-chat-members-empty`, `new-chat-member-<guid>` (+ `-avatar`) and
-/// `new-chat-remove-<guid>` (group), `new-chat-title-long`, `new-chat-sending`, `new-chat-error`,
-/// `new-chat-unknown`, `new-chat-unverified`, `new-chat-cancel`, `new-chat-create`; `new-chat-card` is the
-/// panel (never taller than the window) and `new-chat-body` its scrolling middle.
+/// The modal. Debug selectors: `new-chat-view`, `new-chat-heading`, `new-chat-title` (group),
+/// `new-chat-search`, `candidate-<guid>` (+ `-avatar`, group: `-check` when selected), `new-chat-empty`,
+/// `new-chat-identity`, `new-chat-nomatch`, `new-chat-participant` (+ `-avatar`; private), `new-chat-members`
+/// with `new-chat-members-empty`, `new-chat-member-<guid>` (+ `-avatar`) and `new-chat-remove-<guid>`
+/// (group), `new-chat-title-long`, `new-chat-sending`, `new-chat-error`, `new-chat-unknown`,
+/// `new-chat-unverified`, `new-chat-cancel`, `new-chat-create`; `new-chat-card` is the panel (never taller
+/// than the window) and `new-chat-body` its scrolling middle.
 pub fn render(
     state: &NewChat,
     panel: Option<ChatId>,
@@ -529,37 +548,6 @@ pub fn render(
         ),
     };
 
-    let mode_button =
-        |mode: Mode, id: &'static str, label: &'static str| {
-            let selected = state.mode == mode;
-            div()
-                .id(id)
-                .px(px(14.))
-                .py(px(8.))
-                .rounded(px(8.))
-                .text_size(px(14.))
-                .cursor_pointer()
-                .bg(rgb(if selected { ROW_SELECTED } else { FIELD }))
-                .hover(|s| s.bg(rgb(if selected { ROW_SELECTED } else { ROW_HOVER })))
-                .child(label)
-                .debug_selector(move || id.into())
-                .when(sending, |b| b.text_color(rgb(MUTED)).cursor_default())
-                .when(!sending, |b| {
-                    b.on_click(cx.listener(move |this, _, window, cx| {
-                        this.set_new_chat_mode(mode, window, cx)
-                    }))
-                })
-        };
-    let modes = div()
-        .flex()
-        .gap(px(8.))
-        .child(mode_button(
-            Mode::Private,
-            "new-chat-mode-private",
-            "Личный чат",
-        ))
-        .child(mode_button(Mode::Group, "new-chat-mode-group", "Группа"));
-
     let cancel = button("new-chat-cancel", "Отмена")
         .debug_selector(|| "new-chat-cancel".into())
         .when(sending, |b| b.text_color(rgb(MUTED)).cursor_default())
@@ -574,10 +562,10 @@ pub fn render(
                 .on_click(cx.listener(|this, _, _, cx| this.confirm_new_chat(cx)))
         });
 
-    // The card never outgrows the window. The heading, the variant buttons and the input fields (title,
-    // search) stay on top and the buttons at the bottom, so a field that has the focus is never scrolled out
-    // of sight; the people, participants and notices between them scroll. Without that a group with a few
-    // participants is taller than the smallest window and "Создать" is out of reach.
+    // The card never outgrows the window. The heading and the input fields (title, search) stay on top and
+    // the buttons at the bottom, so a field that has the focus is never scrolled out of sight; the people,
+    // participants and notices between them scroll. Without that a group with a few participants is taller
+    // than the smallest window and "Создать" is out of reach.
     div()
         .debug_selector(|| "new-chat-view".into())
         .absolute()
@@ -607,11 +595,11 @@ pub fn render(
                         .gap(px(12.))
                         .child(
                             div()
+                                .debug_selector(|| "new-chat-heading".into())
                                 .text_size(px(17.))
                                 .font_weight(FontWeight::MEDIUM)
-                                .child("Новый чат"),
+                                .child(state.mode.heading()),
                         )
-                        .child(modes)
                         .children(title_field)
                         .child(
                             div()

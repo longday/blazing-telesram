@@ -314,7 +314,7 @@ impl Desktop {
         if !covered && self.open.is_some() && !self.in_mode(cx) {
             window.focus(&self.compose.input.focus_handle(cx));
         } else if let Some(dialog) = self.new_chat.as_ref() {
-            window.focus(&dialog.search.focus_handle(cx));
+            window.focus(&dialog.first_field().focus_handle(cx));
         } else {
             window.focus(&self.focus);
         }
@@ -558,6 +558,7 @@ impl Desktop {
         };
         self.close_user_card(cx);
         self.open_new_chat(
+            Mode::Private,
             Some(Candidate {
                 user: view.seed.user,
                 name: name.unwrap_or_else(|| "Без имени".into()),
@@ -590,22 +591,37 @@ impl Desktop {
         }
     }
 
-    /// "Новый чат" is offered only while the client is online.
+    /// The creation entries of the menu ("Новый чат", "Новая группа") work only while the client is online.
     fn new_chat_available(&self, cx: &App) -> bool {
         self.store.read(cx).connection() == ConnectionState::Online
     }
 
-    /// Opens the new chat dialog, with `person` already chosen when it comes from "Написать" (a member row
-    /// or a user card): the person is passed in, so one who is in none of the dialog's lists is not lost.
-    /// A person who already has a private chat with the account gets that chat opened instead; the current
-    /// user is ignored. Ignored while something else covers the chat. The dialog needs the own guid to leave
-    /// the current user out, so it asks for the profile (a read) unless one is loaded.
-    pub(crate) fn open_new_chat(&mut self, person: Option<Candidate>, cx: &mut Context<Self>) {
+    /// A creation entry of the menu was pressed: the menu closes and the dialog opens in the entry's
+    /// variant. Checked again here, so a press in the frame of a connection drop does nothing.
+    fn choose_creation_entry(&mut self, mode: Mode, cx: &mut Context<Self>) {
+        if self.new_chat_available(cx) {
+            self.open_new_chat(mode, None, cx);
+        }
+    }
+
+    /// Opens the new chat dialog in the variant `mode`; it keeps that variant for its whole life. `person` is
+    /// the one «Написать» (a member row or a user card) passes for a private chat, already chosen: the person
+    /// is passed in, so one who is in none of the dialog's lists is not lost. A person who already has a
+    /// private chat with the account gets that chat opened instead; the current user is ignored. A group
+    /// starts empty and takes no person. Ignored while something else covers the chat. The dialog needs the
+    /// own guid to leave the current user out, so it asks for the profile (a read) unless one is loaded.
+    pub(crate) fn open_new_chat(
+        &mut self,
+        mode: Mode,
+        person: Option<Candidate>,
+        cx: &mut Context<Self>,
+    ) {
         self.menu = AccountMenu::Closed;
         if self.blocked(cx) || self.new_chat.is_some() {
             cx.notify();
             return;
         }
+        let person = person.filter(|_| mode == Mode::Private);
         if let Some(chat) = person
             .as_ref()
             .and_then(|p| new_chat::existing_chat(self.store.read(cx), &p.user))
@@ -629,7 +645,7 @@ impl Desktop {
                 store.load_profile(cx);
             }
         });
-        let mut dialog = NewChat::new(cx);
+        let mut dialog = NewChat::new(mode, cx);
         dialog.chosen = person;
         self.new_chat = Some(dialog);
         cx.notify();
@@ -698,31 +714,6 @@ impl Desktop {
             return;
         };
         dialog.members.retain(|m| m.user != user);
-        self.store
-            .update(cx, |store, cx| store.dismiss_creation(cx));
-        cx.notify();
-    }
-
-    /// Switches between the private and the group variant, keeping what was chosen in each. Locked while a
-    /// creation is in flight. The field of the variant gets the focus.
-    pub(crate) fn set_new_chat_mode(
-        &mut self,
-        mode: Mode,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.creation_in_flight(cx) {
-            return;
-        }
-        let Some(dialog) = self.new_chat.as_mut().filter(|d| d.mode != mode) else {
-            return;
-        };
-        dialog.mode = mode;
-        let field = match mode {
-            Mode::Private => &dialog.search,
-            Mode::Group => &dialog.title,
-        };
-        window.focus(&field.focus_handle(cx));
         self.store
             .update(cx, |store, cx| store.dismiss_creation(cx));
         cx.notify();
@@ -1314,7 +1305,6 @@ impl Desktop {
             .map(|view| search_results::render(&view, &self.store, cx));
 
         div()
-            .relative()
             .w(px(SIDEBAR_WIDTH))
             .flex_none()
             .h_full()
@@ -1335,199 +1325,213 @@ impl Desktop {
                         .child(text),
                 )
             })
+            // The panel is anchored to this body, which starts below the connection banner: the banner moves
+            // the header down, and the panel moves with it instead of covering «≡».
             .child(
                 div()
-                    .flex_none()
-                    .p(px(8.))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .id("menu-button")
-                            .debug_selector(|| "menu-button".into())
-                            .size(px(40.))
-                            .flex_none()
-                            .rounded_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(20.))
-                            .text_color(rgb(MUTED))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgb(ROW_HOVER)))
-                            .child("≡")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.menu = if this.menu == AccountMenu::Closed {
-                                    AccountMenu::Open
-                                } else {
-                                    AccountMenu::Closed
-                                };
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        div()
-                            .debug_selector(|| "search".into())
-                            .flex_1()
-                            .min_w_0()
-                            .px(px(12.))
-                            .py(px(7.))
-                            .rounded(px(20.))
-                            .bg(rgb(FIELD))
-                            .key_context("Search")
-                            .child(self.search.clone()),
-                    )
-                    .child({
-                        let online = connection == ConnectionState::Online;
-                        div()
-                            .id("new-chat-button")
-                            .debug_selector(|| "new-chat-button".into())
-                            .flex_none()
-                            .px(px(10.))
-                            .py(px(7.))
-                            .rounded(px(20.))
-                            .text_size(px(13.))
-                            .when(online, |d| {
-                                d.cursor_pointer()
-                                    .text_color(rgb(ACCENT))
-                                    .hover(|s| s.bg(rgb(ROW_HOVER)))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if this.new_chat_available(cx) {
-                                            this.open_new_chat(None, cx);
-                                        }
-                                    }))
-                            })
-                            .when(!online, |d| d.text_color(rgb(MUTED)))
-                            .child("Новый чат")
-                    })
-                    .child(
-                        div()
-                            .id("log-button")
-                            .debug_selector(|| "log-button".into())
-                            .size(px(40.))
-                            .flex_none()
-                            .rounded_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(16.))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgb(ROW_HOVER)))
-                            .child("🐞")
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_log(cx))),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .px(px(8.))
-                    .pb(px(6.))
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(4.))
-                    .children(FILTERS.into_iter().map(|(id, label, filter)| {
-                        let active = self.filter == filter;
-                        div()
-                            .id(id)
-                            .debug_selector(move || id.to_string())
-                            .px(px(10.))
-                            .py(px(4.))
-                            .rounded_full()
-                            .text_size(px(13.))
-                            .cursor_pointer()
-                            .when(active, |d| d.bg(rgb(ROW_SELECTED)).text_color(rgb(INK)))
-                            .when(!active, |d| {
-                                d.text_color(rgb(MUTED)).hover(|s| s.bg(rgb(ROW_HOVER)))
-                            })
-                            .child(label)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.filter = filter;
-                                cx.notify();
-                            }))
-                    })),
-            )
-            .child(match (results, empty) {
-                // Server results below the local rows: one scrolling column, the rows themselves unchanged.
-                (Some(results), empty) => {
-                    let local = match empty {
-                        Some(text) => div()
-                            .debug_selector(|| "chat-list-empty".into())
-                            .flex()
-                            .justify_center()
-                            .py(px(12.))
-                            .text_color(rgb(MUTED))
-                            .child(text),
-                        None => div()
-                            .debug_selector(|| "chat-list".into())
-                            .flex()
-                            .flex_col()
-                            .children(rows.iter().map(|id| self.chat_row(id, cx))),
-                    };
-                    div()
-                        .id("search-scroll")
-                        .debug_selector(|| "search-scroll".into())
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .child(local)
-                        .child(div().border_t_1().border_color(rgb(DIVIDER)).child(results))
-                        .into_any_element()
-                }
-                (None, Some(text)) => div()
-                    .debug_selector(|| "chat-list-empty".into())
-                    .flex_1()
-                    .flex()
-                    .justify_center()
-                    .pt(px(40.))
-                    .text_color(rgb(MUTED))
-                    .child(text)
-                    .into_any_element(),
-                (None, None) => div()
-                    .debug_selector(|| "chat-list".into())
+                    .relative()
                     .flex_1()
                     .min_h_0()
+                    .flex()
+                    .flex_col()
                     .child(
-                        uniform_list(
-                            "chat-list",
-                            count,
-                            cx.processor(move |this, range: Range<usize>, _, cx| {
-                                range
-                                    .filter_map(|ix| rows.get(ix))
-                                    .map(|id| this.chat_row(id, cx))
-                                    .collect::<Vec<_>>()
-                            }),
-                        )
-                        .size_full(),
+                        div()
+                            .flex_none()
+                            .p(px(8.))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .id("menu-button")
+                                    .debug_selector(|| "menu-button".into())
+                                    .size(px(40.))
+                                    .flex_none()
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(20.))
+                                    .text_color(rgb(MUTED))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(ROW_HOVER)))
+                                    .child("≡")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.menu = if this.menu == AccountMenu::Closed {
+                                            AccountMenu::Open
+                                        } else {
+                                            AccountMenu::Closed
+                                        };
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .debug_selector(|| "search".into())
+                                    .flex_1()
+                                    .min_w_0()
+                                    .px(px(12.))
+                                    .py(px(7.))
+                                    .rounded(px(20.))
+                                    .bg(rgb(FIELD))
+                                    .key_context("Search")
+                                    .child(self.search.clone()),
+                            )
+                            .child(
+                                div()
+                                    .id("log-button")
+                                    .debug_selector(|| "log-button".into())
+                                    .size(px(40.))
+                                    .flex_none()
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(16.))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(ROW_HOVER)))
+                                    .child("🐞")
+                                    .on_click(cx.listener(|this, _, _, cx| this.toggle_log(cx))),
+                            ),
                     )
-                    .into_any_element(),
-            })
-            .when(self.menu == AccountMenu::Open, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .top(px(52.))
-                        .left(px(8.))
-                        .w(px(220.))
-                        .occlude()
-                        .p(px(6.))
-                        .rounded(px(10.))
-                        .bg(rgb(FIELD))
-                        .child(
-                            button("menu-profile", "Профиль")
-                                .debug_selector(|| "menu-profile".into())
-                                .on_click(cx.listener(|this, _, _, cx| this.open_profile(cx))),
+                    .child(
+                        div()
+                            .flex_none()
+                            .px(px(8.))
+                            .pb(px(6.))
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(4.))
+                            .children(FILTERS.into_iter().map(|(id, label, filter)| {
+                                let active = self.filter == filter;
+                                div()
+                                    .id(id)
+                                    .debug_selector(move || id.to_string())
+                                    .px(px(10.))
+                                    .py(px(4.))
+                                    .rounded_full()
+                                    .text_size(px(13.))
+                                    .cursor_pointer()
+                                    .when(active, |d| d.bg(rgb(ROW_SELECTED)).text_color(rgb(INK)))
+                                    .when(!active, |d| {
+                                        d.text_color(rgb(MUTED)).hover(|s| s.bg(rgb(ROW_HOVER)))
+                                    })
+                                    .child(label)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.filter = filter;
+                                        cx.notify();
+                                    }))
+                            })),
+                    )
+                    .child(match (results, empty) {
+                        // Server results below the local rows: one scrolling column, the rows themselves unchanged.
+                        (Some(results), empty) => {
+                            let local = match empty {
+                                Some(text) => div()
+                                    .debug_selector(|| "chat-list-empty".into())
+                                    .flex()
+                                    .justify_center()
+                                    .py(px(12.))
+                                    .text_color(rgb(MUTED))
+                                    .child(text),
+                                None => div()
+                                    .debug_selector(|| "chat-list".into())
+                                    .flex()
+                                    .flex_col()
+                                    .children(rows.iter().map(|id| self.chat_row(id, cx))),
+                            };
+                            div()
+                                .id("search-scroll")
+                                .debug_selector(|| "search-scroll".into())
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .child(local)
+                                .child(div().border_t_1().border_color(rgb(DIVIDER)).child(results))
+                                .into_any_element()
+                        }
+                        (None, Some(text)) => div()
+                            .debug_selector(|| "chat-list-empty".into())
+                            .flex_1()
+                            .flex()
+                            .justify_center()
+                            .pt(px(40.))
+                            .text_color(rgb(MUTED))
+                            .child(text)
+                            .into_any_element(),
+                        (None, None) => div()
+                            .debug_selector(|| "chat-list".into())
+                            .flex_1()
+                            .min_h_0()
+                            .child(
+                                uniform_list(
+                                    "chat-list",
+                                    count,
+                                    cx.processor(move |this, range: Range<usize>, _, cx| {
+                                        range
+                                            .filter_map(|ix| rows.get(ix))
+                                            .map(|id| this.chat_row(id, cx))
+                                            .collect::<Vec<_>>()
+                                    }),
+                                )
+                                .size_full(),
+                            )
+                            .into_any_element(),
+                    })
+                    .when(self.menu == AccountMenu::Open, |d| {
+                        let online = connection == ConnectionState::Online;
+                        d.child(
+                            div()
+                                .absolute()
+                                .top(px(52.))
+                                .left(px(8.))
+                                .w(px(220.))
+                                .occlude()
+                                .p(px(6.))
+                                .rounded(px(10.))
+                                .bg(rgb(FIELD))
+                                .child(menu_entry("menu-new-chat", "Новый чат", online).when(
+                                    online,
+                                    |entry| {
+                                        entry.on_click(cx.listener(|this, _, _, cx| {
+                                            this.choose_creation_entry(Mode::Private, cx)
+                                        }))
+                                    },
+                                ))
+                                .child(menu_entry("menu-new-group", "Новая группа", online).when(
+                                    online,
+                                    |entry| {
+                                        entry.on_click(cx.listener(|this, _, _, cx| {
+                                            this.choose_creation_entry(Mode::Group, cx)
+                                        }))
+                                    },
+                                ))
+                                .child(
+                                    div()
+                                        .debug_selector(|| "menu-separator".into())
+                                        .h(px(1.))
+                                        .mx(px(8.))
+                                        .my(px(6.))
+                                        .bg(rgb(DIVIDER)),
+                                )
+                                .child(
+                                    button("menu-profile", "Профиль")
+                                        .debug_selector(|| "menu-profile".into())
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.open_profile(cx)),
+                                        ),
+                                )
+                                .child(
+                                    button("menu-sign-out", "Выйти из аккаунта")
+                                        .debug_selector(|| "menu-sign-out".into())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.menu = AccountMenu::ConfirmSignOut;
+                                            cx.notify();
+                                        })),
+                                ),
                         )
-                        .child(
-                            button("menu-sign-out", "Выйти из аккаунта")
-                                .debug_selector(|| "menu-sign-out".into())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.menu = AccountMenu::ConfirmSignOut;
-                                    cx.notify();
-                                })),
-                        ),
-                )
-            })
+                    }),
+            )
     }
 
     fn chat_row(&self, id: &ChatId, cx: &mut Context<Self>) -> AnyElement {
@@ -1998,6 +2002,40 @@ fn connection_text(state: ConnectionState) -> Option<&'static str> {
         ConnectionState::Connecting => Some("Подключение…"),
         ConnectionState::Offline => Some("Нет сети · переподключение…"),
     }
+}
+
+/// How a creation entry of the menu looks. An enabled entry is the menu's usual button; a disabled one is
+/// muted and loses the hover and the pointer cursor, because it does nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MenuEntryStyle {
+    pub(crate) muted: bool,
+    pub(crate) interactive: bool,
+}
+
+pub(crate) fn menu_entry_style(enabled: bool) -> MenuEntryStyle {
+    MenuEntryStyle {
+        muted: !enabled,
+        interactive: enabled,
+    }
+}
+
+/// A creation row of the menu (`widgets::button` always has the hover and the pointer, which a disabled row
+/// must not have). The caller adds the click handler to an enabled one only.
+fn menu_entry(id: &'static str, label: &'static str, enabled: bool) -> Stateful<Div> {
+    let style = menu_entry_style(enabled);
+    div()
+        .id(id)
+        .debug_selector(|| id.into())
+        .px(px(14.))
+        .py(px(8.))
+        .rounded(px(8.))
+        .text_size(px(14.))
+        .bg(rgb(FIELD))
+        .when(style.muted, |d| d.text_color(rgb(MUTED)))
+        .when(style.interactive, |d| {
+            d.cursor_pointer().hover(|s| s.bg(rgb(ROW_HOVER)))
+        })
+        .child(label)
 }
 
 /// The line of the pinned-message bar under its label: the author only outside private chats, then the
