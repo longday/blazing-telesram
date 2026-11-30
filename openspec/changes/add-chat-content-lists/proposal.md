@@ -32,7 +32,7 @@ None. (`message-search` keeps its global scope; `message-importance` keeps «Imp
 
 - Unit S: `crates/yandex-proto/src/request.rs` (a new `ReadRequest::SearchInChat`, the exact-list tests of `ALLOWED_METHODS` unchanged because `search` is already on it), `search.rs` (the request body and the reuse of the message-hit parser), `client.rs`, `bin/bt-probe.rs` (`search-chat`), `tests/wire_fixtures.rs`, a sanitised fixture, `README.md`; `crates/chat-core` (`backend.rs`, `client.rs`, `model.rs`: an in-chat search state), `crates/desktop` (`store.rs`, `yandex_backend.rs`, `info_panel.rs` for the row and the view, `desktop.rs`, `tests.rs`).
 - Unit I: `info_panel.rs`, `desktop.rs`, `tests.rs` only.
-- Unit M: `request.rs` (`get_media_messages` added to `ALLOWED_METHODS` **on purpose**, with its exact-list test), a new `media.rs` in `yandex-proto`, `client.rs`, `bin/bt-probe.rs` (`media`), fixtures; `chat-core` and `desktop` as for S.
+- Unit M: `request.rs` (`get_media_messages` added to `ALLOWED_METHODS` **on purpose**, with its exact-list test), a new `media_list.rs` in `yandex-proto` (and its module line in `lib.rs`; `media.rs` already exists for transfers), `client.rs`, `bin/bt-probe.rs` (`media`), fixtures; `chat-core` and `desktop` as for S.
 - **File overlaps:** `info_panel.rs`, `desktop.rs`, `tests.rs`, `store.rs`, `backend.rs`, `client.rs`, `model.rs` are also edited by `restructure-chat-info-panel` (unit P adds the first view and `InfoView`) and by `add-user-card-actions`. Tasks "Precondition" and "Order": unit P first; this change's units after it; none starts on a file another claim holds (rule 1). This proposal does not edit `DEPENDENCIES.md`: the Integrator adds the section when it is merged.
 
 ## Non-goals

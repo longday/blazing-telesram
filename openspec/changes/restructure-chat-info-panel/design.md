@@ -41,7 +41,7 @@ A tile is a 3-column cell of the first view, a label under a text glyph (no icon
 
 ### D5. Rights and version
 
-A new read model, parsed from the chat-list entry (research 0.5 fixes the key names; the web client's own view model is `canLeaveChat`, `canOpenSettings`): `ChatRights { leave: bool, edit: bool }` and the chat's `version` for `leave`, added to `ChatSummary` with `#[serde(default)]`, so a cache written before loads with both false and tiles stay hidden until the next list refresh (the way `partner` and `pinned_message` were added, `model.rs:88-95`). Hidden is the safe default: no tile for unknown rights.
+A new read model, parsed from the chat-list entry (research 0.5 and 0.6 fix the key names; the web client's own view model is `canLeaveChat`, `canOpenSettings`): `ChatRights { leave: bool, edit: bool }` (unit E adds `edit`, unit L adds `leave`) and the chat's `version` where the request needs it, added to `ChatSummary` with `#[serde(default)]`, so a cache written before loads with both false and tiles stay hidden until the next list refresh (the way `partner` and `pinned_message` were added, `model.rs:88-95`). Hidden is the safe default: no tile for unknown rights.
 
 The version is **not** a cache field the app trusts: before sending `leave` or the edit, the backend re-reads the chat entry (the chat-list read it already has) and uses the version it gets (research 0.5 checks that a re-read exists inside the read allowlist; `get_chats_info` is outside it and stays so).
 
@@ -57,7 +57,7 @@ State comes from `ChatSummary.muted`, which already updates from the chat list a
 
 ### D8. Leave (unit L)
 
-Click opens a confirmation (the same dialog style as sign-out, `desktop.rs`): «Выйти из чата «<title>»?» (a channel: «Отписаться от канала «<title>»?»), «Выйти» and «Остаться». Only the confirmation sends. After success the chat disappears from the list when the server says so (push or list refresh), the panel closes, and if it was the open chat the chat pane returns to what it shows when no chat is open (task 3.4 checks what a chat removed by a push does today and follows it). A conflict (`409` in the web client) re-reads the entry and shows the confirmation again once; a second conflict is shown as an error. The request is never repeated by itself.
+Click opens a confirmation (the same dialog style as sign-out, `desktop.rs`): «Выйти из чата «<title>»?» (a channel: «Отписаться от канала «<title>»?»), «Выйти» and «Остаться». Only the confirmation sends. After success the chat disappears from the list when the server says so (push or list refresh), the panel closes, and if it was the open chat the chat pane returns to what it shows when no chat is open (task 4.4 checks what a chat removed by a push does today and follows it). A conflict (`409` in the web client) re-reads the entry and shows the confirmation again once; a second conflict is shown as an error. The request is never repeated by itself.
 
 ### D9. Settings (unit E)
 

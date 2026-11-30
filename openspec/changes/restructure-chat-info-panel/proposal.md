@@ -26,7 +26,7 @@ Four units, so that the part that needs no server knowledge ships first and each
 
 **Unit E: «Настройки» (gated).** A tile, shown only when the rights allow, that opens a small dialog to change the chat's **title** and **description** (title ≤ 250 and description ≤ 500 characters, the web client's limits). The avatar upload is out (open question O3).
 
-All writes of units S, L, E go through the same developer guard as a message: `BT_WRITE_ONLY_CHAT` set to another chat refuses them without a request (design D6).
+The units merge in the order P, S, E, L. All writes of units S, E, L go through the same developer guard as a message: `BT_WRITE_ONLY_CHAT` set to another chat refuses them without a request (design D6).
 
 ## Capabilities
 
@@ -66,7 +66,7 @@ Decided here, with the reason; the user may overturn any of them (see Open Quest
 2. **«Участники» is a row that opens a view inside the panel.** Why: it is the web client's structure, it makes room for the other rows without making the list scroll under them, and it keeps the existing list code. The list view is the old panel body, so no member behaviour changes.
 3. **The count comes only from the loaded list.** Why: the server sends no total (spec `chat-members`, «Partial lists are never shown as complete»); the row would otherwise show a number the app cannot stand behind.
 4. **Writes after research, one at a time.** Why: none of the three wire forms is known (research R2.4); the rule of the creation changes applies: a unit's app code starts after its live check passed.
-5. **One throwaway group serves every live check.** Why: no real conversation is touched. The user creates it in the web client (no app write), names it, and approves each write; «Выйти» runs last because it removes the target.
+5. **Disposable groups, one per target that a write destroys.** Why: no real conversation is touched. The user creates them in the web client (no app write) and approves each write by naming the group: G1 takes the sound and settings writes, G2 and G3 take the two leaves (leaving removes the target, so the probe's leave and the app's leave need separate groups, or a re-add by the user in the web client between them). «Выйти» runs last.
 6. **The tile is absent, not disabled, when the rights do not allow it.** Why: the web client does the same (`canOpenSettings`, `canLeaveChat`); a disabled tile invites a click that can only fail. Offline, the tiles are drawn disabled, as the creation entries are (the connection returns without the layout moving).
 
 ## Open Questions
@@ -77,4 +77,4 @@ For the user; the same numbers are used in `design.md`.
 - **O2** «Звук»: on/off only (default), or also a duration («на час», «на день»)? The web client's panel has only the toggle.
 - **O3** «Настройки» without the avatar upload (default). The upload is an HTTP multipart request with a file picker the app does not have; wanted later?
 - **O4** Should a channel's panel get «Выйти» worded «Отписаться» (the web client's word)? Default: yes, same unit.
-- **O5** May the live checks use a throwaway group created in the web client (default), or should the app create it (a write the user approves too)?
+- **O5** May the live checks use disposable groups created in the web client (default: three, G1-G3 of `tasks.md`; or one group that the user re-adds the account to between the two leaves), or should the app create them (a write the user approves too)?
