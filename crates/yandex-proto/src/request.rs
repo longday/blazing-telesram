@@ -3,11 +3,11 @@
 //! There is deliberately no "call any method" entry point: every read is a variant of
 //! [`ReadRequest`], its wire method comes from [`ReadRequest::method`], and
 //! [`ALLOWED_METHODS`] lists every name it can put on the wire. Writes (messages, edits,
-//! deletions, read markers, typing, reactions; all the socket method `push`) are a separate closed
-//! set in [`crate::write`]; presence heartbeats, pins and every other mutating variant are not
-//! representable at all. Reading who reacted is a read, not a write: [`ReadRequest::ListReactions`]
-//! (socket `list_reactions`) only ever sends `Mode: 0` (reactions, no read markers) and has no
-//! invite hash.
+//! deletions, read markers, typing, reactions, the account's own status; all the socket method
+//! `push`) are a separate closed set in [`crate::write`]; presence heartbeats, pins and every
+//! other mutating variant are not representable at all. Reading who reacted is a read, not a
+//! write: [`ReadRequest::ListReactions`] (socket `list_reactions`) only ever sends `Mode: 0`
+//! (reactions, no read markers) and has no invite hash.
 
 use serde_json::{Value, json};
 

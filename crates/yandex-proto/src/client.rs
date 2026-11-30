@@ -116,6 +116,13 @@ impl Client {
         self.xiva.push(request).await
     }
 
+    /// `push` for a caller that classifies the acknowledgement itself (`bt-probe status-set`):
+    /// the reply body as sent, even when its `Status` is absent or `9`. Fails like `push` while
+    /// the push socket is not subscribed.
+    pub async fn push_raw(&self, request: WriteRequest) -> Result<serde_json::Value, ProtoError> {
+        self.xiva.push_raw(request).await
+    }
+
     pub async fn users(&self, guids: &[String]) -> Result<Vec<WireUser>, ProtoError> {
         self.registry.users(guids).await
     }
