@@ -7824,8 +7824,9 @@ fn the_channel_dialog_has_a_title_and_the_access_line_and_no_people(cx: &mut Tes
 
 #[test]
 fn the_access_line_states_the_value_the_channel_request_carries() {
-    use crate::new_chat::{CHANNEL_PUBLIC, access_text};
-    assert_eq!(access_text(CHANNEL_PUBLIC), "Публичный канал");
+    use crate::new_chat::access_text;
+    use yandex_proto::manage::CHANNEL_IS_PUBLIC;
+    assert_eq!(access_text(CHANNEL_IS_PUBLIC), "Публичный канал");
     assert_ne!(access_text(true), access_text(false));
 }
 
@@ -7949,6 +7950,12 @@ fn a_channel_created_without_a_named_chat_closes_the_dialog_with_the_toast(
     assert!(!dialog_open(&h, cx));
     assert_eq!(selected_chat(&h, cx), Some(chat_g()), "nothing to open yet");
     assert!(shown(cx, "toast"));
+    assert_eq!(
+        h.desktop
+            .read_with(cx, |d, _| d.toast_text().map(str::to_string))
+            .as_deref(),
+        Some("Канал создан, он появится в списке")
+    );
     assert!(h.commands().is_empty());
 }
 

@@ -767,13 +767,18 @@ impl Desktop {
     }
 
     /// A creation ended in a chat (the store selects it): the dialog is done. A chat the answer and the
-    /// refreshed list do not name cannot be opened; the user is told it will show up in the list.
+    /// refreshed list do not name cannot be opened; the user is told it will show up in the list (a channel
+    /// by that word).
     fn new_chat_created(&mut self, unopened: bool, cx: &mut Context<Self>) {
-        if self.new_chat.take().is_none() {
+        let Some(dialog) = self.new_chat.take() else {
             return;
-        }
+        };
         if unopened {
-            self.show_toast("Чат создан, он появится в списке".into(), cx);
+            let toast = match dialog.mode {
+                Mode::Channel => "Канал создан, он появится в списке",
+                Mode::Private | Mode::Group => "Чат создан, он появится в списке",
+            };
+            self.show_toast(toast.into(), cx);
         }
         cx.notify();
     }

@@ -4,7 +4,7 @@
 //! switches it. Private: choose one known person; someone who already has a private chat with the account is
 //! not created again, choosing them opens that chat (`existing_chat`). Group: a title and any number of known
 //! people (a click toggles, "✕" takes one out); no existing chat is looked for, a group is always new.
-//! Channel: only a title and the access line (`CHANNEL_PUBLIC`, `access_text`); no people, no search, no
+//! Channel: only a title and the access line (`CHANNEL_IS_PUBLIC`, `access_text`); no people, no search, no
 //! description. "Создать" is enabled for a group only with a usable title (`title_ok`) and at least one
 //! participant, for a channel with a usable title alone.
 //!
@@ -22,7 +22,7 @@ use bt_chat_core::model::{ChatId, ChatKind, ChatSummary, MediaRef, UserId};
 use gpui::{prelude::*, *};
 use std::collections::HashSet;
 use std::ops::Range;
-use yandex_proto::manage::MAX_CHAT_TITLE;
+use yandex_proto::manage::{CHANNEL_IS_PUBLIC, MAX_CHAT_TITLE};
 
 const ROW_HEIGHT: f32 = 48.;
 const LIST_HEIGHT: f32 = 240.;
@@ -255,11 +255,6 @@ pub fn title_ok(title: &str) -> bool {
 pub fn can_create_group(title: &str, members: usize, state: Option<&CreationState>) -> bool {
     title_ok(title) && members > 0 && state != Some(&CreationState::InFlight)
 }
-
-/// Whether the channel the dialog creates is public. The request makes a public channel (`is_public: true`,
-/// the value the web client's wizard sends and never changes for a channel; the live creation of MENU 2.2
-/// answered with an invite link), so the dialog states exactly this.
-pub const CHANNEL_PUBLIC: bool = true;
 
 /// The access line under the channel's title.
 pub fn access_text(public: bool) -> &'static str {
@@ -543,7 +538,7 @@ pub fn render(
                     .child(state.title.clone()),
             )
             .when(channel, |d| {
-                d.child(note("new-chat-access", access_text(CHANNEL_PUBLIC)).text_size(px(13.)))
+                d.child(note("new-chat-access", access_text(CHANNEL_IS_PUBLIC)).text_size(px(13.)))
             })
             .when(title_chars(&title) > MAX_CHAT_TITLE, |d| {
                 d.child(
