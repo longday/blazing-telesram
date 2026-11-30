@@ -2910,6 +2910,138 @@ fn escape_closes_the_log_before_touching_the_reply(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn escape_closes_the_account_menu_and_changes_nothing_else(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_with(&h, cx, vec![text("g", 1), text("g", 2)]);
+    choose_reply_to_2(cx);
+    h.commands();
+    click(cx, "menu-button");
+    assert_eq!(account_menu(&h, cx), AccountMenu::Open);
+    cx.simulate_keystrokes("escape");
+    assert_eq!(account_menu(&h, cx), AccountMenu::Closed);
+    assert!(!dialog_open(&h, cx) && !profile_open(&h, cx));
+    assert!(h.commands().is_empty(), "closing the menu sends nothing");
+    assert_eq!(selected_chat(&h, cx), Some(chat_g()));
+    assert_eq!(
+        composer_reply(&h, cx),
+        Some(reply_target_2()),
+        "the reply is not touched by the Escape that closed the menu"
+    );
+
+    cx.simulate_keystrokes("escape");
+    assert_eq!(
+        composer_reply(&h, cx),
+        None,
+        "the next Escape is the old one"
+    );
+}
+
+#[gpui::test]
+fn escape_with_the_menu_closed_still_cancels_the_reply_first(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_with(&h, cx, vec![text("g", 1), text("g", 2)]);
+    choose_reply_to_2(cx);
+    cx.simulate_keystrokes("escape");
+    assert_eq!(composer_reply(&h, cx), None);
+    assert_eq!(account_menu(&h, cx), AccountMenu::Closed);
+    assert_eq!(selected_chat(&h, cx), Some(chat_g()));
+}
+
+#[gpui::test]
+fn escape_closes_the_sign_out_confirmation_and_sends_nothing(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_with(&h, cx, vec![text("g", 1)]);
+    h.commands();
+    click(cx, "menu-button");
+    click(cx, "menu-sign-out");
+    assert_eq!(account_menu(&h, cx), AccountMenu::ConfirmSignOut);
+    cx.simulate_keystrokes("escape");
+    assert_eq!(account_menu(&h, cx), AccountMenu::Closed);
+    assert!(h.commands().is_empty());
+}
+
+#[gpui::test]
+fn escape_closes_a_modal_and_never_reopens_the_account_menu(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    go_online(&h, cx);
+    // The dialog, opened from the menu: the menu is already closed by the choice.
+    press_creation_entry(cx, Mode::Group);
+    assert!(dialog_open(&h, cx));
+    cx.simulate_keystrokes("escape");
+    assert!(!dialog_open(&h, cx));
+    assert_eq!(account_menu(&h, cx), AccountMenu::Closed);
+
+    // The profile.
+    h.commands();
+    click(cx, "menu-button");
+    click(cx, "menu-profile");
+    assert!(profile_open(&h, cx));
+    cx.simulate_keystrokes("escape");
+    assert!(!profile_open(&h, cx));
+    assert_eq!(account_menu(&h, cx), AccountMenu::Closed);
+
+    // The user card.
+    h.commands();
+    click(cx, "menu-button");
+    open_card(&h, cx, "anna", "Анна");
+    assert_eq!(
+        account_menu(&h, cx),
+        AccountMenu::Closed,
+        "opening it closed the menu"
+    );
+    assert!(card_is_open(&h, cx));
+    cx.simulate_keystrokes("escape");
+    assert!(!card_is_open(&h, cx));
+    assert_eq!(account_menu(&h, cx), AccountMenu::Closed);
+}
+
+#[gpui::test]
+fn escape_closes_the_delete_confirmation_before_an_account_menu_left_open(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_with(&h, cx, vec![own("g", 2, "мой")]);
+    click(cx, "menu-button");
+    right_click(cx, msg!(2));
+    click(cx, "menu-delete");
+    let pending = |h: &Harness, cx: &mut VisualTestContext| {
+        h.desktop.read_with(cx, |d, _| d.delete_is_pending())
+    };
+    assert!(pending(&h, cx));
+    cx.simulate_keystrokes("escape");
+    assert!(
+        !pending(&h, cx),
+        "the confirmation is on top, it closes first"
+    );
+    assert_eq!(account_menu(&h, cx), AccountMenu::Open);
+    cx.simulate_keystrokes("escape");
+    assert_eq!(account_menu(&h, cx), AccountMenu::Closed);
+}
+
+#[gpui::test]
+fn a_click_on_the_menu_button_closes_the_message_menu_and_opens_no_account_menu(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = harness(cx);
+    open_with(&h, cx, vec![text("g", 1)]);
+    right_click(cx, msg!(1));
+    assert!(menu_is_open(&h, cx));
+    click(cx, "menu-button");
+    assert!(!menu_is_open(&h, cx));
+    assert_eq!(account_menu(&h, cx), AccountMenu::Closed);
+}
+
+#[gpui::test]
+fn a_click_on_the_menu_button_closes_the_reactor_list_and_opens_no_account_menu(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = harness(cx);
+    open_reactors_popover(&h, cx);
+    assert!(reactors_popover_open(&h, cx));
+    click(cx, "menu-button");
+    assert!(!reactors_popover_open(&h, cx));
+    assert_eq!(account_menu(&h, cx), AccountMenu::Closed);
+}
+
+#[gpui::test]
 fn confirmation_dialogs_take_the_keyboard_from_the_composer(cx: &mut TestAppContext) {
     let (h, cx) = harness(cx);
     open_with(&h, cx, vec![own("g", 2, "мой")]);

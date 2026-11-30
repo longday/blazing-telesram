@@ -657,6 +657,10 @@ impl Desktop {
             self.close_new_chat(cx);
         } else if self.blocked(cx) {
             // The session dialogs offer only sign-out.
+        } else if self.menu == AccountMenu::Open {
+            // The sidebar menu closes after every modal and before the popups and modes beneath it.
+            self.menu = AccountMenu::Closed;
+            cx.notify();
         } else if self.reactors_popover.is_some() {
             self.close_reactors(cx);
         } else if self.message_menu.take().is_some() {
