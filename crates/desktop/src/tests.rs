@@ -16481,7 +16481,11 @@ fn a_card_that_fits_does_not_scroll(cx: &mut TestAppContext) {
     let first = y(cx, "user-card-position");
     let header = y(cx, "user-card-header");
     wheel_card(cx, -80.);
-    assert_eq!(y(cx, "user-card-position"), first, "nothing to scroll");
+    // The layout rounds line heights to half pixels, so a card that fits may still move by half a pixel.
+    assert!(
+        (y(cx, "user-card-position") - first).abs() < 1.,
+        "nothing to scroll"
+    );
     assert_eq!(y(cx, "user-card-header"), header);
     let body = bounds(cx, "user-card-scroll").unwrap();
     let nickname = bounds(cx, "user-card-nickname").unwrap();
@@ -16532,6 +16536,55 @@ fn the_department_line_is_labelled_podrazdelenie_and_the_header_says_polzovatel(
         "no department, no line and no label"
     );
     assert!(Body::Loading.lines().is_empty());
+}
+
+/// The value selector and the label selector of every line of the full card.
+const CARD_LINES: [(&str, &str); 4] = [
+    ("user-card-position", "user-card-position-label"),
+    ("user-card-department", "user-card-department-label"),
+    ("user-card-email", "user-card-email-label"),
+    ("user-card-nickname", "user-card-nickname-label"),
+];
+
+/// No label of the card breaks inside a word (a label as tall as its one-line value is on one line) and
+/// the values start in one column to the right of the labels.
+fn assert_labels_whole_and_values_aligned(cx: &mut VisualTestContext) {
+    let mut value_left = Vec::new();
+    let mut label_width = Vec::new();
+    for (value, label) in CARD_LINES {
+        let (value, label) = (bounds(cx, value).unwrap(), bounds(cx, label).unwrap());
+        assert_eq!(
+            label.size.height, value.size.height,
+            "the label at x {:?} is on one line, as tall as its value",
+            label.origin.x
+        );
+        assert!(
+            label.right() <= value.left(),
+            "the label ends before its value"
+        );
+        value_left.push(value.left());
+        label_width.push(label.size.width);
+    }
+    assert!(
+        value_left.iter().all(|left| *left == value_left[0]),
+        "the values start in one column: {value_left:?}"
+    );
+    assert!(
+        label_width.iter().all(|width| *width == label_width[0]),
+        "the labels share one column width: {label_width:?}"
+    );
+}
+
+#[gpui::test]
+fn no_label_of_the_card_breaks_in_the_middle_of_a_word(cx: &mut TestAppContext) {
+    let (_h, cx) = loaded_card_in(cx, (850., 700.));
+    assert_labels_whole_and_values_aligned(cx);
+}
+
+#[gpui::test]
+fn no_label_breaks_in_a_window_narrower_than_the_card(cx: &mut TestAppContext) {
+    let (_h, cx) = loaded_card_in(cx, (330., 700.));
+    assert_labels_whole_and_values_aligned(cx);
 }
 
 // ---- read marker with seq (SEEN 1.1) ----

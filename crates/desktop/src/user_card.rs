@@ -126,7 +126,16 @@ fn retry(cx: &mut Context<Desktop>) -> Stateful<Div> {
 }
 
 /// One labelled line. Debug selectors: `<selector>` on the value, `<selector>-label` on the label.
-fn line(selector: &'static str, label: &'static str, value: String) -> Div {
+///
+/// The label column is as wide as the widest label of the card (`labels`) and no label wraps, whatever
+/// the font: an invisible copy of every label with a line height of zero gives the cell that width and
+/// no height, so the values of all lines start in one column.
+fn line(
+    selector: &'static str,
+    label: &'static str,
+    value: String,
+    labels: &[&'static str],
+) -> Div {
     div()
         .flex()
         .items_center()
@@ -134,9 +143,17 @@ fn line(selector: &'static str, label: &'static str, value: String) -> Div {
         .child(
             div()
                 .debug_selector(move || format!("{selector}-label"))
-                .w(px(88.))
                 .flex_none()
+                .flex()
+                .flex_col()
+                .whitespace_nowrap()
                 .text_color(rgb(MUTED))
+                .child(
+                    div()
+                        .invisible()
+                        .line_height(px(0.))
+                        .children(labels.iter().map(|label| div().child(*label))),
+                )
                 .child(label),
         )
         .child(
@@ -220,6 +237,7 @@ pub fn render(store: &Entity<ChatStore>, cx: &mut Context<Desktop>) -> Div {
         );
     let write = shown.can_write();
     let lines = shown.lines();
+    let labels: Vec<&'static str> = lines.iter().map(|(_, label, _)| *label).collect();
     let content = match shown {
         Body::Loading => notice("user-card-loading", "Загрузка…").into_any_element(),
         Body::Offline => div()
@@ -269,7 +287,7 @@ pub fn render(store: &Entity<ChatStore>, cx: &mut Context<Desktop>) -> Div {
                             .on_click(cx.listener(|this, _, _, cx| this.copy_user_card_email(cx)))
                             .into_any_element()
                     });
-                    [line(selector, label, value).into_any_element()]
+                    [line(selector, label, value, &labels).into_any_element()]
                         .into_iter()
                         .chain(copy_email)
                 }),
