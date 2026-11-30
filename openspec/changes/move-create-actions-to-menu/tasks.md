@@ -170,11 +170,12 @@ Rules every task follows (DEPENDENCIES.md): one owner per file at task granulari
   - **Done when:** each result is recorded with its totals under "Gate C".
   - **Done (2026-11-30, `IntegrateUnitC`, integ `203c2f3`):** `bt-vm`, `~/bt/src-IntegrateUnitC`, `--locked --offline`: fmt clean; build 0 warnings; `cargo test --workspace` desktop 1119, chat-core 381, platform 9, yandex-proto lib 244, bt-probe 72, `probe_write_guard` 12, `wire_fixtures` 25 passed, 0 failed; clippy 9 warnings at the baseline places; `openspec validate --all --strict` 28 passed; no added `allow(`; `git diff main..HEAD -- crates/yandex-proto/src/request.rs` empty; `MANAGE_METHODS` unchanged. **Linux not run: VM stopped.** Totals under "Gate C" in `research-channel.md`.
 
-- [ ] 3.5 [live, reads only] App check of the refusal path (the guard set)
+- [x] 3.5 [live, reads only] App check of the refusal path (the guard set)
   - **Owns:** `research-channel.md` (section "App check C"), screenshots under `.runtime/vm/`.
   - **Depends:** 3.4; the live slot free.
   - **Do:** release app from the integration branch in the VM with `BT_WRITE_ONLY_CHAT` **set** to an id matching no chat. Open «Новый канал», type a title, press «Создать»: the dialog shows the guard's reason and the log has **no** `create_chat` request line (screenshot); the new channel dialog shows no people and the access line. **No real creation is made from the app** (design D9: the one real creation is 2.2; the success path of the dialog is covered by the scripted tests of 3.1-3.3 on the 2.2 fixture). Booleans, counts and screenshot paths only.
   - **Done when:** the refusal and the absent request line are recorded; the live slot is released.
+  - **Done (2026-11-30, `MenuC35`, `menu/c5` from integ `9cee814`):** release build of `9cee814` in `bt-vm`, `BT_WRITE_ONLY_CHAT=00000000-0000-0000-0000-000000000000` (matches no chat). Menu order «Новый чат», «Новая группа», «Новый канал», separator, «Профиль», «Выйти» true; channel dialog without any people control and with the access line «Публичный канал» true; title typed and «Создать» pressed: the dialog shows the guard's reason «создание чатов запрещено BT_WRITE_ONLY_CHAT» true; `create_chat` request lines 0 (one guard `WARN`), writes sent 0; nothing created. Screenshots deleted after reading (real names); the live slot is released. Recorded in `research-channel.md` "App check C".
 
 - [ ] 3.6 Merge unit C into `main` (the Integrator)
   - **Owns:** none (the Integrator writes `DEPENDENCIES.md`).

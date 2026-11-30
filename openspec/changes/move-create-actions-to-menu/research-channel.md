@@ -152,3 +152,25 @@ Notes:
 - Test totals against Gate M (unit M): desktop 1079 -> 1119 (+40), chat-core 373 -> 381 (+8, 3.1); yandex-proto lib 238 -> 244, bt-probe 69 -> 72, `probe_write_guard` 10 -> 12, `wire_fixtures` 24 -> 25: of these only one test is unit C's (3.3b's `the_channel_body_carries_the_exported_access_constant`, in the yandex-proto lib); the rest comes from 2.1 and 2.2, which are on `main` before the cut point and were not in the branch Gate M ran on (`git diff main...HEAD --stat` touches no probe, `request.rs` or fixture file).
 - The `dead_code` warning that 3.1 and 3.2 had on their own (no caller) is gone in the whole unit: build 0 warnings.
 - Not run here: the Windows `cargo xwin check` (not part of the 1.4 command list). The live check of the refusal path is 3.5.
+
+## App check C (task 3.5)
+
+Live app check of the refusal path, reads only, 2026-11-30, agent `MenuC35` (branch `menu/c5` from `integ/move-create-actions-to-menu-c` `9cee814`; the code is that of `203c2f3`, the commits after it touch `.md` only). Release build of `9cee814` in `bt-vm` (`~/bt/src-MenuC35`, `--locked --offline`, 1 min 19 s, exit 0), run from `target/release/blazing-telesram` with `BT_LOG=debug`, `BT_RUNTIME_DIR=$HOME/bt/.runtime` and **`BT_WRITE_ONLY_CHAT=00000000-0000-0000-0000-000000000000`** (matches no chat), the VM's signed-in session. The window was about 1180 x 795 pt on a 1440 x 900 screen; clicks by the VM's `click.js`, text by `type.js`. **No account write was made and nothing was created.** Names, texts and ids are not recorded here.
+
+| | Check | Result |
+|---|---|---|
+| (a) | «≡» opens the menu; the order of the entries (screenshot read) | **true**: «Новый чат», «Новая группа», «Новый канал», a thin separator line, «Профиль», «Выйти из аккаунта»; five entries and one separator |
+| (b) | «Новый канал» opens a dialog headed «Новый канал», the caret in the title field (placeholder «Название канала»), «Создать» dimmed while the title is blank | **true** |
+| (c) | the channel dialog shows no people controls | **true**: only the title field, one access line, «Отмена» and «Создать»; no search field, no list of people, no member chips, no participant line, no tabs |
+| (d) | the access line | **true**: «Публичный канал» under the title field, before and after the press |
+| (e) | a title typed (one throwaway string, 14 characters), «Создать» enabled and pressed | **true**: the dialog stays open and shows the guard's reason, the red line «создание чатов запрещено BT_WRITE_ONLY_CHAT» above the buttons; the title and the access line stay |
+| (f) | no `create_chat` request line in the log | **true**: the only `create_chat` occurrence in the log is the `WARN` line `creation blocked by BT_WRITE_ONLY_CHAT` (`kind: create_chat`, target `yandex_backend`), followed by one `WARN` `chat creation failed` (`kind: channel`, `error: rejected`, target `bt_chat_core::client`); `is_public` occurs 0 times in the log |
+| (g) | «Отмена» closes the dialog | **true**: the chat list is back, no new row |
+
+Log counts (the whole run, 361 lines at the end): `socket request` 21, all `history`; `registry exchange` 11; `create_chat` lines 1 (the guard's warning), **`create_chat` request lines 0**; `WARN` 3 (the two above and one other, not looked at), `ERROR` 0. **Writes attempted: 1 (the channel creation), writes sent: 0** (the `socket request` lines are `history` only); creations refused by `BT_WRITE_ONLY_CHAT`: 1.
+
+Notes:
+
+- The pressed «Создать» used the dialog's own path (`Command::CreateChannel` through the engine to `YandexBackend::create_channel`, refused by the guard before any request); the dialog's reading of the reason is the one the tests of 3.3 pin.
+- Screenshots were read and **deleted at once** (they show real chat names and message texts: the standing rule); none is kept under `.runtime/vm/`. They were `c35-0` to `c35-5` (the window, the open menu, the channel dialog before and after the title, the refusal, the window after «Отмена»).
+- The live slot is released; the app was stopped, `~/bt/src-MenuC35` and its output files were removed.
