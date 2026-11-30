@@ -72,9 +72,10 @@ bt-probe members <chat>                          # get_chat_members, first page 
 Three more read-only commands inspect the account's threads (the web client's «Треды»); they are socket `history` reads, so `BT_WRITE_ONLY_CHAT` does not apply. They print key paths and value kinds only, never a value, a number or an id (a map key that is not a plain field name prints as `<key>`), with or without `--keys`, which is accepted and changes nothing:
 
 ```sh
-bt-probe threads [--keys] [--min-ts <micros>] [--drop-parent]   # every thread chat entry of the account
+bt-probe threads [--keys] [--min-ts <micros> | --since-newest] [--drop-parent]   # every thread chat entry of the account; --since-newest reads again from the newest LastTsMcs (counts only)
 bt-probe thread-parents <id>...                                # the parent messages of the listed threads
-bt-probe thread-history <id> [--before <micros>] [--limit <n>] [--keys]   # one history page of a thread (its id is the chat id)
+bt-probe thread-history <id> | --thread <n> [--before <micros> | --next-page] [--limit <n>] [--keys]   # one history page of a thread (its id is the chat id; --thread takes a list position, --next-page reads the second page)
+bt-probe thread-derived refused|no-thread <n>                  # one read of a thread id derived inside the command (never printed)
 ```
 
 The output is `entries=<n>` and one `path<TAB>kinds` line per key path of the reply.
