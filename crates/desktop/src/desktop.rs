@@ -591,7 +591,8 @@ impl Desktop {
         }
     }
 
-    /// The creation entries of the menu ("Новый чат", "Новая группа") work only while the client is online.
+    /// The creation entries of the menu ("Новый чат", "Новая группа", "Новый канал") work only while the
+    /// client is online.
     fn new_chat_available(&self, cx: &App) -> bool {
         self.store.read(cx).connection() == ConnectionState::Online
     }
@@ -609,7 +610,8 @@ impl Desktop {
     /// is passed in, so one who is in none of the dialog's lists is not lost. A person who already has a
     /// private chat with the account gets that chat opened instead; the current user is ignored. A group
     /// starts empty and takes no person. Ignored while something else covers the chat. The dialog needs the
-    /// own guid to leave the current user out, so it asks for the profile (a read) unless one is loaded.
+    /// own guid to leave the current user out, so it asks for the profile (a read) unless one is loaded; a
+    /// channel offers no people and reads nothing.
     pub(crate) fn open_new_chat(
         &mut self,
         mode: Mode,
@@ -641,7 +643,9 @@ impl Desktop {
         self.close_reactors(cx);
         self.store.update(cx, |store, cx| {
             store.dismiss_creation(cx);
-            if !matches!(store.profile_state(), Some(ProfileState::Ready(_))) {
+            if mode != Mode::Channel
+                && !matches!(store.profile_state(), Some(ProfileState::Ready(_)))
+            {
                 store.load_profile(cx);
             }
         });
@@ -721,7 +725,8 @@ impl Desktop {
 
     /// "Создать": the only call that creates a chat. A private chat with the person that appeared meanwhile
     /// is opened instead; a group is always created, with the trimmed title and the participants in the order
-    /// they were picked. While a creation is in flight nothing is sent again.
+    /// they were picked; a channel with the trimmed title alone. While a creation is in flight nothing is
+    /// sent again.
     pub(crate) fn confirm_new_chat(&mut self, cx: &mut Context<Self>) {
         if self.creation_in_flight(cx) {
             return;
@@ -729,6 +734,16 @@ impl Desktop {
         let Some(dialog) = self.new_chat.as_ref() else {
             return;
         };
+        if dialog.mode == Mode::Channel {
+            let title = dialog.title.read(cx).content.to_string();
+            if !new_chat::title_ok(&title) {
+                return;
+            }
+            self.store.update(cx, |store, cx| {
+                store.create_channel(title.trim().to_owned(), cx)
+            });
+            return;
+        }
         if dialog.mode == Mode::Group {
             let title = dialog.title.read(cx).content.to_string();
             if !new_chat::title_ok(&title) || dialog.members.is_empty() {
@@ -781,6 +796,12 @@ impl Desktop {
         self.new_chat
             .as_ref()
             .is_some_and(|d| d.mode == Mode::Group)
+    }
+
+    /// The variant of the open dialog.
+    #[cfg(test)]
+    pub(crate) fn new_chat_mode(&self) -> Option<Mode> {
+        self.new_chat.as_ref().map(|d| d.mode)
     }
 
     /// Whether `user` is selected in the open dialog's current variant.
@@ -1503,6 +1524,14 @@ impl Desktop {
                                     |entry| {
                                         entry.on_click(cx.listener(|this, _, _, cx| {
                                             this.choose_creation_entry(Mode::Group, cx)
+                                        }))
+                                    },
+                                ))
+                                .child(menu_entry("menu-new-channel", "Новый канал", online).when(
+                                    online,
+                                    |entry| {
+                                        entry.on_click(cx.listener(|this, _, _, cx| {
+                                            this.choose_creation_entry(Mode::Channel, cx)
                                         }))
                                     },
                                 ))

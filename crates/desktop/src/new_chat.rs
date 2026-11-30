@@ -4,7 +4,9 @@
 //! switches it. Private: choose one known person; someone who already has a private chat with the account is
 //! not created again, choosing them opens that chat (`existing_chat`). Group: a title and any number of known
 //! people (a click toggles, "✕" takes one out); no existing chat is looked for, a group is always new.
-//! "Создать" is enabled for a group only with a usable title (`title_ok`) and at least one participant.
+//! Channel: only a title and the access line (`CHANNEL_PUBLIC`, `access_text`); no people, no search, no
+//! description. "Создать" is enabled for a group only with a usable title (`title_ok`) and at least one
+//! participant, for a channel with a usable title alone.
 //!
 //! The people on offer are a pure function of the store (`candidates`): the other persons of the account's
 //! private chats, named by the chat title, plus the members of the chat whose info panel is open, never the
@@ -38,13 +40,14 @@ pub struct Candidate {
     pub avatar: Option<MediaRef>,
 }
 
-/// What the dialog creates: a private chat with one person, or a group with a title and several people. The
-/// variant is fixed when the dialog opens.
+/// What the dialog creates: a private chat with one person, a group with a title and several people, or a
+/// channel with a title alone. The variant is fixed when the dialog opens.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
     #[default]
     Private,
     Group,
+    Channel,
 }
 
 impl Mode {
@@ -53,6 +56,7 @@ impl Mode {
         match self {
             Mode::Private => "Новый чат",
             Mode::Group => "Новая группа",
+            Mode::Channel => "Новый канал",
         }
     }
 }
@@ -72,7 +76,11 @@ pub struct NewChat {
 impl NewChat {
     pub fn new(mode: Mode, cx: &mut Context<Desktop>) -> Self {
         let search = cx.new(|cx| TextInput::single_line("Поиск людей", cx));
-        let title = cx.new(|cx| TextInput::single_line("Название группы", cx));
+        let placeholder = match mode {
+            Mode::Channel => "Название канала",
+            Mode::Private | Mode::Group => "Название группы",
+        };
+        let title = cx.new(|cx| TextInput::single_line(placeholder, cx));
         let repaint = vec![
             cx.observe(&search, |_, _, cx| cx.notify()),
             cx.observe(&title, |_, _, cx| cx.notify()),
@@ -91,7 +99,7 @@ impl NewChat {
     pub fn first_field(&self) -> &Entity<TextInput> {
         match self.mode {
             Mode::Private => &self.search,
-            Mode::Group => &self.title,
+            Mode::Group | Mode::Channel => &self.title,
         }
     }
 
@@ -100,6 +108,7 @@ impl NewChat {
         match self.mode {
             Mode::Private => self.chosen.as_ref().is_some_and(|c| c.user == *user),
             Mode::Group => self.members.iter().any(|m| m.user == *user),
+            Mode::Channel => false,
         }
     }
 
@@ -247,6 +256,41 @@ pub fn can_create_group(title: &str, members: usize, state: Option<&CreationStat
     title_ok(title) && members > 0 && state != Some(&CreationState::InFlight)
 }
 
+/// Whether the channel the dialog creates is public. The request makes a public channel (`is_public: true`,
+/// the value the web client's wizard sends and never changes for a channel; the live creation of MENU 2.2
+/// answered with an invite link), so the dialog states exactly this.
+pub const CHANNEL_PUBLIC: bool = true;
+
+/// The access line under the channel's title.
+pub fn access_text(public: bool) -> &'static str {
+    if public {
+        "Публичный канал"
+    } else {
+        "Закрытый канал"
+    }
+}
+
+/// "Создать" for a channel works with a usable title and no creation in flight; nobody has to be chosen.
+pub fn can_create_channel(title: &str, state: Option<&CreationState>) -> bool {
+    title_ok(title) && state != Some(&CreationState::InFlight)
+}
+
+/// The people the dialog offers and what to say while there are none yet. The identity is needed to leave
+/// the current user out of them.
+fn people_on_offer(
+    store: &ChatStore,
+    panel: Option<&ChatId>,
+) -> (Vec<Candidate>, Option<&'static str>) {
+    let identity = match (identity_known(store), store.profile_state()) {
+        (true, _) => None,
+        (false, Some(ProfileState::Failed { .. })) => {
+            Some("Не удалось определить вашу учётную запись. Закройте окно и откройте его снова.")
+        }
+        (false, _) => Some("Загрузка…"),
+    };
+    (candidates(store, panel), identity)
+}
+
 /// `multi` is the group variant: a mark shows who is in, a second click takes them out.
 fn candidate_row(
     store: &ChatStore,
@@ -304,8 +348,9 @@ fn note(selector: &'static str, text: impl Into<SharedString>) -> Div {
         .child(text.into())
 }
 
-/// The modal. Debug selectors: `new-chat-view`, `new-chat-heading`, `new-chat-title` (group),
-/// `new-chat-search`, `candidate-<guid>` (+ `-avatar`, group: `-check` when selected), `new-chat-empty`,
+/// The modal. Debug selectors: `new-chat-view`, `new-chat-heading`, `new-chat-title` (group, channel),
+/// `new-chat-access` (channel), `new-chat-search` (private, group),
+/// `candidate-<guid>` (+ `-avatar`, group: `-check` when selected), `new-chat-empty`,
 /// `new-chat-identity`, `new-chat-nomatch`, `new-chat-participant` (+ `-avatar`; private), `new-chat-members`
 /// with `new-chat-members-empty`, `new-chat-member-<guid>` (+ `-avatar`) and `new-chat-remove-<guid>`
 /// (group), `new-chat-title-long`, `new-chat-sending`, `new-chat-error`, `new-chat-unknown`,
@@ -320,39 +365,34 @@ pub fn render(
     let query = state.search.read(cx).content.to_string();
     let title = state.title.read(cx).content.to_string();
     let group = state.mode == Mode::Group;
-    let (all, creation, identity) = {
-        let store = store.read(cx);
-        let identity = match (identity_known(store), store.profile_state()) {
-            (true, _) => None,
-            (false, Some(ProfileState::Failed { .. })) => Some(
-                "Не удалось определить вашу учётную запись. Закройте окно и откройте его снова.",
-            ),
-            (false, _) => Some("Загрузка…"),
-        };
-        (
-            candidates(store, panel.as_ref()),
-            store.creation_state().cloned(),
-            identity,
-        )
+    let channel = state.mode == Mode::Channel;
+    let creation = store.read(cx).creation_state().cloned();
+    // A channel has no people: nothing is read for them.
+    let (all, identity) = if channel {
+        (Vec::new(), None)
+    } else {
+        people_on_offer(store.read(cx), panel.as_ref())
     };
     let shown = matching(&all, &query).len();
     let notice = notice(creation.as_ref());
     let sending = notice == Notice::Sending;
-    let enabled = if group {
-        can_create_group(&title, state.members.len(), creation.as_ref())
-    } else {
-        can_create(state.chosen.is_some(), creation.as_ref())
+    let enabled = match state.mode {
+        Mode::Private => can_create(state.chosen.is_some(), creation.as_ref()),
+        Mode::Group => can_create_group(&title, state.members.len(), creation.as_ref()),
+        Mode::Channel => can_create_channel(&title, creation.as_ref()),
     };
 
-    let list = if let (true, Some(text)) = (all.is_empty(), identity) {
-        note("new-chat-identity", text).into_any_element()
+    let list = if channel {
+        None
+    } else if let (true, Some(text)) = (all.is_empty(), identity) {
+        Some(note("new-chat-identity", text).into_any_element())
     } else if all.is_empty() {
-        note("new-chat-empty", "Нет известных людей").into_any_element()
+        Some(note("new-chat-empty", "Нет известных людей").into_any_element())
     } else if shown == 0 {
-        note("new-chat-nomatch", "Никого не найдено").into_any_element()
+        Some(note("new-chat-nomatch", "Никого не найдено").into_any_element())
     } else {
         let (store, search) = (store.clone(), state.search.clone());
-        div()
+        let rows = div()
             .h(px(if group {
                 GROUP_LIST_HEIGHT
             } else {
@@ -379,7 +419,8 @@ pub fn render(
                 )
                 .size_full(),
             )
-            .into_any_element()
+            .into_any_element();
+        Some(rows)
     };
 
     let participant = state.chosen.as_ref().filter(|_| !group).map(|chosen| {
@@ -487,7 +528,7 @@ pub fn render(
             })
     });
 
-    let title_field = group.then(|| {
+    let title_field = (group || channel).then(|| {
         div()
             .flex()
             .flex_col()
@@ -501,6 +542,9 @@ pub fn render(
                     .bg(rgb(FIELD))
                     .child(state.title.clone()),
             )
+            .when(channel, |d| {
+                d.child(note("new-chat-access", access_text(CHANNEL_PUBLIC)).text_size(px(13.)))
+            })
             .when(title_chars(&title) > MAX_CHAT_TITLE, |d| {
                 d.child(
                     note(
@@ -601,15 +645,15 @@ pub fn render(
                                 .child(state.mode.heading()),
                         )
                         .children(title_field)
-                        .child(
+                        .children((!channel).then(|| {
                             div()
                                 .debug_selector(|| "new-chat-search".into())
                                 .px(px(12.))
                                 .py(px(7.))
                                 .rounded(px(20.))
                                 .bg(rgb(FIELD))
-                                .child(state.search.clone()),
-                        ),
+                                .child(state.search.clone())
+                        })),
                 )
                 .child(
                     div()
@@ -623,7 +667,7 @@ pub fn render(
                                 .flex()
                                 .flex_col()
                                 .gap(px(12.))
-                                .child(list)
+                                .children(list)
                                 .children(participant)
                                 .children(members)
                                 .children(message),
