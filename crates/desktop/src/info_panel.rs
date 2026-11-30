@@ -15,6 +15,8 @@ use std::ops::Range;
 
 pub const WIDTH: f32 = 320.;
 const ROW_HEIGHT: f32 = 52.;
+/// The header holds the 56 px avatar (design D1) with 8 px above and below.
+const HEADER_HEIGHT: f32 = 72.;
 
 /// What the panel shows below its header.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -364,7 +366,7 @@ pub fn render(
             summary.and_then(|c| c.avatar.as_ref()),
             &chat.0,
             &title,
-            40.,
+            56.,
             "info-avatar".into(),
         );
         let rows = summary.map_or_else(Vec::new, |c| {
@@ -400,7 +402,7 @@ pub fn render(
         .border_color(rgb(DIVIDER))
         .child(
             div()
-                .h(px(56.))
+                .h(px(HEADER_HEIGHT))
                 .flex_none()
                 .px(px(16.))
                 .flex()

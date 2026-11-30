@@ -16868,6 +16868,17 @@ fn a_groups_panel_opens_on_its_first_view_and_not_on_the_list(cx: &mut TestAppCo
     h.feed(cx, [alice_list("Алиса")]);
     assert!(shown(cx, "info-panel"));
     assert!(shown(cx, "info-avatar"), "the header shows the avatar");
+    let avatar = bounds(cx, "info-avatar").expect("the avatar is painted");
+    let panel = bounds(cx, "info-panel").expect("the panel is painted");
+    assert_eq!(
+        (f32::from(avatar.size.width), f32::from(avatar.size.height)),
+        (56., 56.),
+        "design D1: a 56 px avatar"
+    );
+    assert!(
+        avatar.top() >= panel.top() && avatar.left() >= panel.left(),
+        "the avatar lies inside the panel, the header grew to hold it"
+    );
     assert!(shown(cx, "info-title"));
     assert!(shown(cx, "info-row-members"));
     assert!(shown(cx, "info-row-members-count"), "the list has loaded");

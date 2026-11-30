@@ -3,7 +3,7 @@
 ## MODIFIED Requirements
 
 ### Requirement: Chat info panel
-The client SHALL show a chat info panel for the open chat, opened from the chat header (except by the avatar of a private chat with a named partner, which opens that partner's user card) and closed by the user. The panel's header SHALL show the chat's avatar (or initials) and title. For a group chat the panel SHALL open on a first view with a row «Участники» (requirement "Participants row"); choosing it SHALL open the list of the server's member list users inside the panel. Each user row SHALL show the avatar (or initials) and the name; clicking either SHALL open that person's user card.
+The client SHALL show a chat info panel for the open chat, opened from the chat header (except by the avatar of a private chat with a named partner, which opens that partner's user card) and closed by the user. The panel's header SHALL show the chat's avatar (or initials) and title. For a group chat or a channel the panel SHALL open on a first view with a row «Участники» (requirement "Participants row"); choosing it SHALL open the list of the server's member list users inside the panel. Each user row SHALL show the avatar (or initials) and the name; clicking either SHALL open that person's user card.
 
 #### Scenario: Open the panel of a group
 - **WHEN** the user opens the info panel of a group chat
@@ -35,7 +35,7 @@ Opening the info panel or the profile SHALL send only read requests; it SHALL NO
 ## ADDED Requirements
 
 ### Requirement: Participants row
-In a group chat the first view of the panel SHALL show the row «Участники» with the number of users of the loaded member list, followed by «+» when the list may be incomplete (requirement "Partial lists are never shown as complete"), and nothing in place of the number while the list is loading, failed or unavailable offline. The row SHALL be shown in every state, so that the states of the list can be reached.
+In a group chat or a channel the first view of the panel SHALL show the row «Участники» with the number of users of the loaded member list, followed by «+» when the list may be incomplete (requirement "Partial lists are never shown as complete"), and nothing in place of the number while the list is loading, failed or unavailable offline. The row SHALL be shown in every state, so that the states of the list can be reached.
 
 #### Scenario: Complete list
 - **GIVEN** the member list of a group has loaded and is complete
@@ -50,6 +50,11 @@ In a group chat the first view of the panel SHALL show the row «Участни�
 #### Scenario: Loading, failed or offline
 - **WHEN** the list is loading, its request failed or the client is offline
 - **THEN** the row shows no number, and choosing it shows the loading, error or offline state of the member list
+
+#### Scenario: A channel whose member list is refused
+- **GIVEN** the server refuses the member list of a channel
+- **WHEN** the user chooses the row «Участники»
+- **THEN** the panel shows the list view with the refusal and its reason, not an empty list, and the control that returns to the first view
 
 #### Scenario: Back to the first view
 - **GIVEN** the member list is open
