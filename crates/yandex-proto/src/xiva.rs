@@ -204,14 +204,18 @@ impl XivaHandle {
     /// subscription id; it fails when the connection ends first or after the request timeout.
     /// Fails fast while offline; the caller retries after `XivaEvent::Connected`.
     pub async fn push(&self, request: WriteRequest) -> Result<Committed, ProtoError> {
+        parse_commit(&self.push_raw(request).await?)
+    }
+
+    /// `push` without reading the acknowledgement: its body as the server sent it, whatever its
+    /// `Status`, for a caller that classifies it itself. The same waits and failures as `push`.
+    pub async fn push_raw(&self, request: WriteRequest) -> Result<Json, ProtoError> {
         let (reply, rx) = oneshot::channel();
         self.commands
             .send(Command::Push { request, reply })
             .map_err(|_| ProtoError::Network("connection task stopped".into()))?;
-        parse_commit(
-            &rx.await
-                .map_err(|_| ProtoError::Network("connection task stopped".into()))??,
-        )
+        rx.await
+            .map_err(|_| ProtoError::Network("connection task stopped".into()))?
     }
 
     pub async fn chat_list(
@@ -1838,6 +1842,37 @@ mod tests {
 
         let h = handle.clone();
         let task = tokio::spawn(async move { h.push(typing("c")).await });
+        let (req_id, _, _) = server.next_request().await;
+        server.proxy_status(req_id, 7);
+        assert!(matches!(task.await.unwrap(), Err(ProtoError::Network(_))));
+    }
+
+    /// `push` refuses an absent `Status` and `9`, which the web client takes for success;
+    /// `push_raw` hands the body over as the server sent it for the caller to classify.
+    #[tokio::test(start_paused = true)]
+    async fn push_raw_returns_the_ack_whatever_its_status() {
+        let connector = FakeConnector::default();
+        let mut server = connector.accept();
+        let (handle, mut events) = start_with_uid(&connector);
+        connected(&server, &mut events, "sub-1").await;
+        for ack in [
+            json!({}),
+            json!({ "Status": 9 }),
+            json!({ "Status": 15 }),
+            json!({ "Status": 1, "MessageInfo": { "TimestampMcs": 5 } }),
+        ] {
+            let h = handle.clone();
+            let task = tokio::spawn(async move { h.push_raw(typing("c")).await });
+            let (req_id, method, body) = server.next_request().await;
+            assert_eq!(method, "push");
+            let mut reply = ack.clone();
+            reply["RequestId"] = body["RequestId"].clone();
+            server.reply(req_id, "push", reply.clone());
+            assert_eq!(task.await.unwrap(), Ok(reply), "{ack}");
+        }
+
+        let h = handle.clone();
+        let task = tokio::spawn(async move { h.push_raw(typing("c")).await });
         let (req_id, _, _) = server.next_request().await;
         server.proxy_status(req_id, 7);
         assert!(matches!(task.await.unwrap(), Err(ProtoError::Network(_))));

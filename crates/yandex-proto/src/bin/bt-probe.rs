@@ -84,7 +84,7 @@ the *-self commands refuse any chat but the account's own self chat
 seen reports the message with timestamp <micros> and its own sequence number <n> (both from one history row) as read: the server moves the chat's read position to it. A report without --seq is not accepted: a timestamp-only marker is answered DUPLICATE and moves nothing
 delete removes the message <micros> of <chat> (a write, guarded by BT_WRITE_ONLY_CHAT like seen; it exists to clean up disposable test messages). chat-counters is a read (BT_WRITE_ONLY_CHAT does not apply): it prints `unread` and the numeric and boolean top-level keys of the chat's list entry and of its ChatInfo / PrivateChatInfo object as `path<TAB>value`, then the 14 newest history rows as `msg<TAB>timestamp<TAB>seq<TAB>kind` (seq `-` when absent, kind the body's variant name); never a title, an id or a text
 BT_WRITE_ONLY_CHAT limits every write command to the chat it names: a write to another chat, a set but empty value, and create-private / create-chat / create-channel (a new chat is never the named one) are refused with exit code 2 before any connection or request
-status-set changes the status the account's colleagues see, on the real account, once and never retried. <availability> is default (the plain «В сети»), away, busy or dnd («Не беспокоить», which also turns notifications off); --minutes <n> ends the status after n minutes (at least 1), --until-midnight at the next local midnight by the local UTC offset of now (the offset comes from `date +%z`; across a clock change the end can be an hour off), neither means no end. Without --confirm-status it prints what it would send and exits with code 2 without any request. With --confirm-status the BT_WRITE_ONLY_CHAT guard runs first: set to any value (even an id that matches no chat) it refuses the change with exit code 2 and no connection, because a status has no chat that could match it. It has no text or emoji option. It prints the same status line as the other writes
+status-set changes the status the account's colleagues see, on the real account, once and never retried. <availability> is default (the plain «В сети»), away, busy or dnd («Не беспокоить», which also turns notifications off); --minutes <n> ends the status after n minutes (at least 1), --until-midnight at the next local midnight by the local UTC offset of now (the offset comes from `date +%z`; across a clock change the end can be an hour off), neither means no end. Without --confirm-status it prints what it would send and exits with code 2 without any request. With --confirm-status the BT_WRITE_ONLY_CHAT guard runs first: set to any value (even an id that matches no chat) it refuses the change with exit code 2 and no connection, because a status has no chat that could match it. It has no text or emoji option. It reads the acknowledgement itself and prints one line, ack status=<absent|1|8|9|other> message-info=<true|false> timestamp-mcs=<true|false>, no value from the reply; an absent Status and 9 are reported, not errors, and only other exits with code 1
 send-reply sends a text reply to the message <micros> of <chat> and is a write guarded by BT_WRITE_ONLY_CHAT: it is refused with exit code 2 unless the variable is set and equals <chat> (the chat is required and never defaulted). Without --quote the reply carries no quote (a whole-message reply: the reply refs only, no ForwardedMessageStyles key); the same holds for the --reply of send-self and edit-self. --quote is sent verbatim, uncut, may exceed 200 characters and need not be a substring of the original, so only the private chat of the live check is meant for it
 download takes the file, voice message or the N-th (from 1) image of the message with that timestamp, saves it
 into <dir> (default: the current directory) and refuses to overwrite an existing file
@@ -2738,8 +2738,87 @@ fn status_duration(end: StatusEnd) -> Result<Option<NonZeroU32>, Failure> {
     Ok(end.seconds(now, offset))
 }
 
+/// The class of the `Status` an acknowledgement carries. The web client takes an absent `Status`
+/// and `9` for success; the shared push parser refuses both, so the status probe reads the
+/// acknowledgement itself and prints what it holds, for the live record to settle the rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AckStatus {
+    Absent,
+    Committed,
+    Duplicate,
+    PostprocCommitted,
+    Other,
+}
+
+impl AckStatus {
+    fn word(self) -> &'static str {
+        match self {
+            Self::Absent => "absent",
+            Self::Committed => "1",
+            Self::Duplicate => "8",
+            Self::PostprocCommitted => "9",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// What an acknowledgement holds, as closed words and booleans only: no reply value is kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AckReport {
+    status: AckStatus,
+    message_info: bool,
+    timestamp_mcs: bool,
+}
+
+fn ack_report(ack: &serde_json::Value) -> AckReport {
+    let status = match ack.get("Status") {
+        None | Some(serde_json::Value::Null) => AckStatus::Absent,
+        Some(value) => match value.as_i64() {
+            Some(1) => AckStatus::Committed,
+            Some(8) => AckStatus::Duplicate,
+            Some(9) => AckStatus::PostprocCommitted,
+            _ => AckStatus::Other,
+        },
+    };
+    let timestamp_mcs = ack
+        .pointer("/MessageInfo/TimestampMcs")
+        .is_some_and(|v| v.is_i64() || v.is_u64());
+    AckReport {
+        status,
+        message_info: ack
+            .get("MessageInfo")
+            .is_some_and(serde_json::Value::is_object),
+        timestamp_mcs,
+    }
+}
+
+impl AckReport {
+    fn line(&self) -> String {
+        format!(
+            "ack status={} message-info={} timestamp-mcs={}",
+            self.status.word(),
+            self.message_info,
+            self.timestamp_mcs
+        )
+    }
+
+    /// Only a `Status` that is neither absent nor 1, 8 or 9 is a refusal; the class `other`
+    /// stands for every other code, whose value is not printed.
+    fn outcome(&self) -> Result<(), Failure> {
+        match self.status {
+            AckStatus::Other => Err((
+                1,
+                "the server refused the status change (Status other); nothing else is known"
+                    .to_owned(),
+            )),
+            _ => Ok(()),
+        }
+    }
+}
+
 /// One `UserStatus` push, sent once and never retried. Reached only with `--confirm-status`; the
-/// guard runs before the clock, the session or any connection.
+/// guard runs before the clock, the session or any connection. The acknowledgement is classified
+/// here, not by `Client::push`: see [`AckStatus`].
 async fn status_set(plan: StatusPlan) -> Result<(), Failure> {
     status_guard(write_only()?.as_deref())?;
     let duration = status_duration(plan.end)?;
@@ -2750,8 +2829,9 @@ async fn status_set(plan: StatusPlan) -> Result<(), Failure> {
         duration.map_or_else(|| "none".to_owned(), |s| format!("{s} s"))
     );
     let request = WriteRequest::SetStatus(StatusChange::builtin(plan.availability, duration));
-    print_committed(&client.push(request).await.map_err(fail)?);
-    Ok(())
+    let report = ack_report(&client.push_raw(request).await.map_err(fail)?);
+    println!("{}", report.line());
+    report.outcome()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4137,6 +4217,103 @@ mod tests {
         for text in ["", "0300", "+03", "+0360", "+2400", "UTC", "+03:00"] {
             assert_eq!(parse_utc_offset(text), None, "{text:?}");
         }
+    }
+
+    /// The web client treats an absent `Status` and `9` as success; the shared push parser does
+    /// not, so the status probe reports what the acknowledgement holds and leaves the rule to the
+    /// caller that reads the record.
+    #[test]
+    fn the_ack_report_names_the_status_class_and_which_fields_are_present() {
+        use serde_json::json;
+        let cases = [
+            (
+                json!({ "Status": 1, "MessageInfo": { "TimestampMcs": 5 } }),
+                "ack status=1 message-info=true timestamp-mcs=true",
+            ),
+            (
+                json!({ "Status": 8, "MessageInfo": { "TimestampMcs": 5 } }),
+                "ack status=8 message-info=true timestamp-mcs=true",
+            ),
+            (
+                json!({ "MessageInfo": { "TimestampMcs": 5 } }),
+                "ack status=absent message-info=true timestamp-mcs=true",
+            ),
+            (
+                json!({ "Status": null }),
+                "ack status=absent message-info=false timestamp-mcs=false",
+            ),
+            (
+                json!({ "Status": 9 }),
+                "ack status=9 message-info=false timestamp-mcs=false",
+            ),
+            (
+                json!({ "Status": 1 }),
+                "ack status=1 message-info=false timestamp-mcs=false",
+            ),
+            (
+                json!({ "Status": 1, "MessageInfo": { "SeqNo": 3 } }),
+                "ack status=1 message-info=true timestamp-mcs=false",
+            ),
+            (
+                json!({ "Status": 1, "MessageInfo": { "TimestampMcs": "5" } }),
+                "ack status=1 message-info=true timestamp-mcs=false",
+            ),
+            (
+                json!({ "Status": 1, "MessageInfo": 7 }),
+                "ack status=1 message-info=false timestamp-mcs=false",
+            ),
+            (
+                json!({ "Status": 15 }),
+                "ack status=other message-info=false timestamp-mcs=false",
+            ),
+            (
+                json!({ "Status": "1" }),
+                "ack status=other message-info=false timestamp-mcs=false",
+            ),
+            (
+                json!({}),
+                "ack status=absent message-info=false timestamp-mcs=false",
+            ),
+        ];
+        for (body, line) in cases {
+            assert_eq!(ack_report(&body).line(), line, "{body}");
+        }
+    }
+
+    #[test]
+    fn only_an_other_status_makes_the_status_probe_fail() {
+        use serde_json::json;
+        for body in [
+            json!({ "Status": 1, "MessageInfo": { "TimestampMcs": 5 } }),
+            json!({ "Status": 8 }),
+            json!({ "Status": 9 }),
+            json!({ "MessageInfo": { "TimestampMcs": 5 } }),
+            json!({}),
+        ] {
+            assert_eq!(ack_report(&body).outcome(), Ok(()), "{body}");
+        }
+        let (code, message) = ack_report(&json!({ "Status": 15 })).outcome().unwrap_err();
+        assert_eq!(code, 1);
+        assert!(message.contains("refused"), "{message}");
+    }
+
+    #[test]
+    fn the_ack_report_prints_no_value_from_the_reply() {
+        let body = serde_json::json!({
+            "Status": 1,
+            "RequestId": "sentinel-request",
+            "Detail": "sentinel-detail",
+            "MessageInfo": { "TimestampMcs": 1_795_444_073_973_086_i64, "SeqNo": 777_001 },
+        });
+        let line = ack_report(&body).line();
+        for sentinel in ["sentinel", "1795444073973086", "777001"] {
+            assert!(!line.contains(sentinel), "{line}");
+        }
+        let (_, message) =
+            ack_report(&serde_json::json!({ "Status": 15, "Detail": "sentinel-detail" }))
+                .outcome()
+                .unwrap_err();
+        assert!(!message.contains("sentinel"), "{message}");
     }
 
     /// A status has no chat that could match the variable, so any value refuses it.
