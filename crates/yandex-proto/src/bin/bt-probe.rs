@@ -1852,9 +1852,17 @@ fn answer_kind(reply: &Result<serde_json::Value, ProtoError>) -> String {
         "unknown",
     ];
     match reply {
-        Ok(reply) => match message_stamps(reply).0 {
-            0 => "answers without messages".to_owned(),
-            count => format!("answers with data messages={count}"),
+        // `history` can refuse one chat inside a fine envelope (`Chats[].Status`), as
+        // `wire::parse_history` reads it.
+        Ok(reply) => match chat_entries(reply)
+            .iter()
+            .find_map(|entry| check_status(entry).err())
+        {
+            Some(refusal) => answer_kind(&Err(refusal)),
+            None => match message_stamps(reply).0 {
+                0 => "answers without messages".to_owned(),
+                count => format!("answers with data messages={count}"),
+            },
         },
         Err(ProtoError::Protocol(text)) => {
             let status = without_refusal_reason(text)
@@ -5199,6 +5207,22 @@ mod thread_chain_tests {
             answer_kind(&Err(ProtoError::Network("MARKER".into()))),
             "network error"
         );
+    }
+
+    #[test]
+    fn a_refusal_carried_by_the_chat_entry_is_a_refusal_not_an_empty_answer() {
+        // `history` errors can be per chat: the envelope is fine and the entry says 4.
+        let entry = |status: i64| {
+            Ok(json!({ "Status": 0, "Chats": [{
+                "ChatId": "100/0/MARKER_1784117592261029",
+                "Status": status,
+                "ErrorInfo": { "Message": "MARKER reason" },
+            }] }))
+        };
+        assert_eq!(answer_kind(&entry(4)), "refused status 4 ENTITY_NOT_FOUND");
+        assert_eq!(answer_kind(&entry(2)), "refused status 2 ACCESS_DENIED");
+        assert_eq!(answer_kind(&entry(5)), "network error");
+        assert_eq!(answer_kind(&entry(0)), "answers without messages");
     }
 
     #[test]
