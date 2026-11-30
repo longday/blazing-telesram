@@ -111,7 +111,7 @@ chats --keys also prints `thread ids: shaped=<n> other=<n> parent-hidden=<yes|no
 thread-derived is read-only (a history read, BT_WRITE_ONLY_CHAT does not apply) and reads one thread id built inside the command, never typed or printed: `refused <n>` takes the thread at position <n> among the account's listed threads whose parent namespace has a digit other than 0 and 1 (the namespace the web client's radix-2 derivation refuses), checks that deriving the id again from its parent by radix 10 gives the same id (`derivation-matches=<true|false>`) and reads it; `no-thread <n>` takes the chat at position <n> among the chats whose newest message has a derivable thread id that the account's thread list does not name and whose message does not carry ThreadState.LastSeqNo above 0 (a message with replies has a thread even when the list does not name it). The candidates whose message says LastSeqNo is 0 come first, then those whose message says nothing usable about it; `thread-state: known=<n> unknown=<n>` counts the two. It derives the id by radix 10 and reads it only when the chosen candidate's message says LastSeqNo is 0; otherwise it prints `answer: unknown` and reads nothing. It prints `candidates=<n>` and `answer: <words>`, one of: `answers with data messages=<n>`, `answers without messages`, `refused status <n> <NAME>` (also when only the chat entry of the reply carries the status), `refused (other protocol error)`, `network error`, `other error`, `unknown` (the thread state of the chosen candidate is not known) or `unavailable` (no candidate at all, exit 0); the server's reason is never printed
 buckets is read-only (one registry get_buckets for every bucket, so BT_WRITE_ONLY_CHAT does not apply) and prints shapes, never values: `get_buckets buckets=<n>` (the number of buckets), `buckets: <names>` (the bucket names, sorted, each a plain word or <other>), for custom_user_statuses and preferences whether the bucket is present (and, for the saved statuses, how many entries it holds), then the key paths and value kinds of the reply's envelope and, for each of those two buckets, one `path<TAB>kinds` line per key path (kinds: string, number, bool, object, array[n], null; array elements merged under `path[]`; a map key that is not a plain field name prints as <key>). Any other bucket is named and nothing more: its keys may be ids. No text, emoji, name or id is printed; --keys is accepted and changes nothing
 status-watch is read-only (a socket subscribe to the statuses of the account's own guid, so BT_WRITE_ONLY_CHAT does not apply): it keeps the connection for --seconds <n> (1 to 3600, default 30), subscribing again every 50 s because a subscription lives 60 s, and prints per subscription `subscribe <k> entries=<n>` and one `status own=<bool> availability=<default|away|busy|dnd> notifications=<on|off> duration=<bool> custom=<bool> set-at=<bool>` line per entry: kinds and booleans only, never a guid, text, emoji or time, and no push (a status push is dropped by the transport; it is visible only in the log)
-call-entries is read-only (socket history reads of the account's chats, so BT_WRITE_ONLY_CHAT does not apply) and prints shapes and counts, never a value: it reads the newest history page of the first <n> chats of the list (--chats <n>, at least 1; default every chat) and counts the call and meeting entries in them, the system bodies CallInfo, MeetingStartedMessage, MeetingEndedMessage and PersonalMeetingEndedMessage. The first line is `call-entries chats=<n> unreadable=<n> messages=<n>` (the pages asked for, the pages that could not be read, the history rows seen). Per body kind it prints `<kind> entries=<n> chats=<n>`; for a kind that occurs `<kind> author own=<n> other=<n> none=<n>` (whether the row's sender is the signed-in account, another person or absent: what decides a call's direction), one `<kind><TAB><path><TAB><k>/<n><TAB><kinds>` line per key path of the system message (present in k of the n entries; kinds: string, number, bool, object, array[n], null; a map key that is not a plain field name prints as <key>) and per enum field a line `<kind> Reason|Status|CallType: <word>=<n> ...`, a word being absent, number:<0 to 99> or string:<ENUM_NAME> (anything else <other>: whether the server writes the enums as numbers or as names). For MeetingStartedMessage the last line is `<kind> unmatched=<n> of <m> no-id=<k>`: the started entries whose MeetingId has no MeetingEndedMessage with the same MeetingId in the same page, and those without a MeetingId. No id, name, time or text is printed
+call-entries is read-only (socket history reads of the account's chats, so BT_WRITE_ONLY_CHAT does not apply) and prints shapes and counts, never a value: it reads the newest history page of the first <n> chats of the list (--chats <n>, at least 1; default every chat) and counts the call and meeting entries in them, the system bodies CallInfo, MeetingStartedMessage, MeetingEndedMessage and PersonalMeetingEndedMessage. The first line is `call-entries chats=<n> unreadable=<n> messages=<n>` (the pages asked for, the pages that could not be read, the history rows seen). Per body kind it prints `<kind> entries=<n> chats=<n>`; for a kind that occurs `<kind> author own=<n> other=<n> none=<n>` (whether the row's sender is the signed-in account, another person or absent: what decides a call's direction), one `<kind><TAB><path><TAB><k>/<n><TAB><kinds>` line per key path of the system message (present in k of the n entries; kinds: string, number, bool, object, array[n], null; a map key that is not a plain field name prints as <key>) and per enum field a line `<kind> Reason|Status|CallType: <word>=<n> ...`, a word being absent, number:<0 to 99> or string:<ENUM_NAME> (anything else <other>: whether the server writes the enums as numbers or as names). For MeetingStartedMessage the last line is `<kind> unmatched=<n> of <m> no-id=<k>`: the started entries whose MeetingId has no MeetingEndedMessage with the same MeetingId and a later time in the same page (the times are compared inside the command and never printed), and those without a MeetingId. No id, name, time or text is printed
 create-channel creates a channel named <title> on the real account, once and never retried; the payload is the group's with channel true and no participants (description empty, is_public true: a public channel), the web client's own, not yet confirmed against the server. Without --confirm-create it prints the title and the payload values it would send and exits with code 2 without any request; the title must be non-blank and at most 250 characters, and nothing else may follow it except --confirm-create. With --confirm-create the BT_WRITE_ONLY_CHAT guard runs first: set to any value (even an id that matches no chat) it refuses the creation with exit code 2 and no request. Same exit codes as create-private; the channel stays on the account: the user removes or leaves it in the web client";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -3221,7 +3221,9 @@ impl CallReport {
                 .and_then(Value::as_array)
                 .map_or(&[][..], Vec::as_slice);
             self.messages += rows.len();
-            let (mut started, mut ended) = (Vec::new(), BTreeSet::new());
+            // Started entries and ended entries as (MeetingId, time). The time stays inside this
+            // function: it only orders a start against an end.
+            let (mut started, mut ended) = (Vec::new(), Vec::new());
             for row in rows {
                 let Some((index, system)) = call_system_message(row) else {
                     continue;
@@ -3232,9 +3234,14 @@ impl CallReport {
                     .and_then(|body| body.get("MeetingId"))
                     .and_then(Value::as_str)
                     .filter(|id| !id.is_empty());
+                let at = row
+                    .get("ServerMessage")
+                    .and_then(|message| message.get("ServerMessageInfo"))
+                    .and_then(|info| info.get("Timestamp"))
+                    .and_then(json_micros);
                 match index {
-                    CALL_STARTED => started.push(meeting),
-                    CALL_ENDED => ended.extend(meeting),
+                    CALL_STARTED => started.push((meeting, at)),
+                    CALL_ENDED => ended.extend(meeting.map(|id| (id, at))),
                     _ => {}
                 }
                 let from = row
@@ -3245,11 +3252,21 @@ impl CallReport {
                     .and_then(Value::as_str);
                 self.kinds[index].add(system, body, from.map(|guid| guid == own_guid));
             }
-            for meeting in started {
+            // A start is closed by an ended entry of its MeetingId that is later than it. When
+            // either row has no time the order is unknown and the id alone closes it.
+            for (meeting, started_at) in started {
                 match meeting {
                     None => self.started_without_id += 1,
-                    Some(id) if !ended.contains(id) => self.started_unmatched += 1,
-                    Some(_) => {}
+                    Some(id) => {
+                        let closed = ended.iter().any(|&(ended_id, ended_at)| {
+                            ended_id == id
+                                && match (started_at, ended_at) {
+                                    (Some(started), Some(ended)) => ended > started,
+                                    _ => true,
+                                }
+                        });
+                        self.started_unmatched += usize::from(!closed);
+                    }
                 }
             }
         }
@@ -7267,10 +7284,10 @@ mod call_entries_tests {
     const OWN: &str = "own-guid";
     const OTHER: &str = "other-guid";
 
-    /// A history row whose system message is `system`, sent by `from` (a guid, none for a row
-    /// without a sender).
-    fn call_row(from: Option<&str>, system: Value) -> Value {
-        let mut info = json!({ "Timestamp": 1_000_000_i64 });
+    /// A history row at `timestamp` whose system message is `system`, sent by `from` (a guid,
+    /// none for a row without a sender).
+    fn call_row_at(timestamp: i64, from: Option<&str>, system: Value) -> Value {
+        let mut info = json!({ "Timestamp": timestamp });
         if let Some(guid) = from {
             info["From"] = json!({ "Guid": guid, "DisplayName": SENTINEL });
         }
@@ -7278,6 +7295,11 @@ mod call_entries_tests {
             "ClientMessage": { "SystemMessage": system },
             "ServerMessageInfo": info,
         } })
+    }
+
+    /// `call_row_at` at a fixed time, for rows whose order does not matter.
+    fn call_row(from: Option<&str>, system: Value) -> Value {
+        call_row_at(1_000_000, from, system)
     }
 
     /// A history reply of one chat.
@@ -7371,7 +7393,8 @@ mod call_entries_tests {
         let lines = report(&[page(vec![
             started(Some("g-1"), Some(OTHER)),
             started(Some("g-2"), Some(OWN)),
-            call_row(
+            call_row_at(
+                2_000_000,
                 None,
                 json!({ "MeetingEndedMessage": { "MeetingId": "g-2" } }),
             ),
@@ -7419,6 +7442,36 @@ mod call_entries_tests {
         assert!(lines.contains(&"call-entries chats=2 unreadable=0 messages=2".to_owned()));
         assert!(lines.contains(&"MeetingStartedMessage entries=1 chats=1".to_owned()));
         assert!(lines.contains(&"MeetingEndedMessage entries=1 chats=1".to_owned()));
+    }
+
+    #[test]
+    fn only_an_ended_entry_later_than_the_start_closes_it_whatever_the_row_order() {
+        let id = json!({ "MeetingId": "g-1" });
+        let started = |at| call_row_at(at, Some(OTHER), json!({ "MeetingStartedMessage": id }));
+        let ended = |at| call_row_at(at, None, json!({ "MeetingEndedMessage": id }));
+        let unmatched = |rows: Vec<Value>| {
+            let lines = report(&[page(rows)]);
+            lines
+                .into_iter()
+                .find(|line| line.starts_with("MeetingStartedMessage unmatched="))
+                .unwrap()
+        };
+        // An older end of the same id does not close a newer start (a server that sends the
+        // newest row first or last gives the same answer).
+        let open = "MeetingStartedMessage unmatched=1 of 1 no-id=0";
+        assert_eq!(unmatched(vec![ended(1), started(2)]), open);
+        assert_eq!(unmatched(vec![started(2), ended(1)]), open);
+        // A later end closes it.
+        let closed = "MeetingStartedMessage unmatched=0 of 1 no-id=0";
+        assert_eq!(unmatched(vec![started(1), ended(2)]), closed);
+        assert_eq!(unmatched(vec![ended(2), started(1)]), closed);
+        // An end at the very time of the start is not later.
+        assert_eq!(unmatched(vec![started(3), ended(3)]), open);
+        // The same id started again after an end: the second start is open, the first closed.
+        assert_eq!(
+            unmatched(vec![started(1), ended(2), started(3)]),
+            "MeetingStartedMessage unmatched=1 of 2 no-id=0"
+        );
     }
 
     #[test]
