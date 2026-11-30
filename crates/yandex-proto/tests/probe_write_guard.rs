@@ -494,3 +494,42 @@ fn thread_usage_errors_exit_with_code_2_before_the_session_or_a_connection() {
         assert_eq!(run.connections, 0, "{args:?}");
     }
 }
+
+#[test]
+fn the_buckets_read_is_not_gated_by_the_write_limit_and_sends_nothing_without_a_session() {
+    if !sandbox_ready() {
+        return;
+    }
+    // A read: a limit that names another chat does not refuse it (no `refusing`, no exit 2); with
+    // no stored session it stops at loading it, before any connection or request.
+    for args in [vec!["buckets"], vec!["buckets", "--keys"]] {
+        let run = probe(&args, OTHER_CHAT, false);
+        let stderr = run.stderr();
+        assert_eq!(run.output.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains("no stored session") && !stderr.contains("refusing"),
+            "{args:?}: {stderr}"
+        );
+        assert!(run.output.stdout.is_empty(), "{args:?}");
+        assert_eq!(run.connections, 0, "{args:?}");
+    }
+}
+
+#[test]
+fn buckets_usage_errors_exit_with_code_2_before_the_session_or_a_connection() {
+    if !sandbox_ready() {
+        return;
+    }
+    for args in [
+        vec!["buckets", "--keys", "--keys"],
+        vec!["buckets", "stray"],
+        vec!["buckets", "--version", "3"],
+    ] {
+        let run = probe(&args, &own_chat(), true);
+        let stderr = run.stderr();
+        assert_eq!(run.output.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(stderr.contains("usage: bt-probe"), "{args:?}: {stderr}");
+        assert!(run.output.stdout.is_empty(), "{args:?}");
+        assert_eq!(run.connections, 0, "{args:?}");
+    }
+}

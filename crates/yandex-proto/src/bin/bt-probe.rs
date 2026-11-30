@@ -9,6 +9,8 @@
 //! the account outside the self chat, and they send nothing without `--confirm-create`.
 //! `threads`, `thread-parents` and `thread-history` are reads (socket `history`, so no write
 //! guard applies); they print key paths and value kinds only, never a value or an id.
+//! `buckets` is a read too (registry `get_buckets`, no write guard) and prints counts, bucket
+//! names, key paths and value kinds only, never a value.
 //! Every command that sends a write (`send-self`, `send-reply`, `edit-self`, `delete-self`,
 //! `react-self`, `typing-self`, `seen`, `delete`, `typing`, `create-private`, `create-chat`,
 //! `create-channel`) obeys
@@ -63,6 +65,7 @@ const USAGE: &str = "usage: bt-probe me | chats [--keys] | history <chat> [--bef
        bt-probe thread-parents <id>...
        bt-probe thread-history <id> [--before <micros>] [--limit <n>] [--keys]
        bt-probe user-keys <guid> | --partner <private chat id> [--whoami] [--unknown]
+       bt-probe buckets [--keys]
        bt-probe create-private <guid> --confirm-create
        bt-probe create-chat <title> <guid>... --confirm-create
        bt-probe create-channel <title> --confirm-create
@@ -86,6 +89,7 @@ edit-self rewrites the whole message: --important adds `IsImportant: true` to it
 create-private opens (creating it when missing) the private chat with the user <guid> on the real account, once and never retried; without --confirm-create it prints the target and exits with code 2 without any request. Exit codes: 0 created, 1 not sent or rejected (nothing was created), 3 outcome unknown (the chat may exist: check the web client before repeating)
 create-chat creates a group chat named <title> with the listed participants (guids, not your own) on the real account, once and never retried; the payload is the web client's own (description empty, not a channel, is_public true), not yet confirmed against the server. Without --confirm-create it prints the title and participants it would send and exits with code 2 without any request; the title must be non-blank and at most 250 characters, every guid distinct. Same exit codes as create-private; a created group whose reply lists participants the server could not add still exits 0 and names them
 threads, thread-parents and thread-history are read-only (socket history reads, so BT_WRITE_ONLY_CHAT does not apply) and, like user-keys, print shapes, never values: no id, title, text or number, with or without --keys (--keys is accepted and changes nothing). The output is `entries=<n>` (the length of the reply's Chats) and one `path<TAB>kinds` line per key path of the reply (kinds: string, number, bool, object, array[n], null; array elements merged under `path[]`; a map key that is not a plain field name prints as <key>). threads asks for every thread chat entry of the account (`Threads: true`): --min-ts <micros> sends MinTimestamp (entries newer than it), --drop-parent sends DropThreadParentMessage true (the parent message is left out of the entries). thread-parents asks for the parent messages of the listed thread ids. thread-history reads one history page of a thread (its id is the chat id; --before <micros> is the exclusive MaxTimestamp cursor, --limit <n> the page size, at least 1, default 50)
+buckets is read-only (one registry get_buckets for every bucket, so BT_WRITE_ONLY_CHAT does not apply) and prints shapes, never values: `get_buckets buckets=<n>` (the number of buckets), `buckets: <names>` (the bucket names, sorted, each a plain word or <other>), for custom_user_statuses and preferences whether the bucket is present (and, for the saved statuses, how many entries it holds), then the key paths and value kinds of the reply's envelope and, for each of those two buckets, one `path<TAB>kinds` line per key path (kinds: string, number, bool, object, array[n], null; array elements merged under `path[]`; a map key that is not a plain field name prints as <key>). Any other bucket is named and nothing more: its keys may be ids. No text, emoji, name or id is printed; --keys is accepted and changes nothing
 create-channel creates a channel named <title> on the real account, once and never retried; the payload is the group's with channel true and no participants (description empty, is_public true: a public channel), the web client's own, not yet confirmed against the server. Without --confirm-create it prints the title and the payload values it would send and exits with code 2 without any request; the title must be non-blank and at most 250 characters, and nothing else may follow it except --confirm-create. With --confirm-create the BT_WRITE_ONLY_CHAT guard runs first: set to any value (even an id that matches no chat) it refuses the creation with exit code 2 and no request. Same exit codes as create-private; the channel stays on the account: the user removes or leaves it in the web client";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -218,6 +222,13 @@ fn main() -> ExitCode {
             Some(args) => block_on(thread_history(args)),
             None => return usage(),
         },
+        ["buckets", flags @ ..] => {
+            if buckets_args(flags) {
+                block_on(buckets())
+            } else {
+                return usage();
+            }
+        }
         ["create-private", guid, flags @ ..] => match create_private_args(guid, flags) {
             Some(CreatePrivate::Send(guid)) => block_on(create_private(guid)),
             Some(CreatePrivate::Refuse(guid)) => {
@@ -1567,6 +1578,109 @@ async fn thread_history(args: ThreadHistoryArgs) -> Result<(), Failure> {
         .await
         .map_err(fail)?;
     print_thread_report(&reply);
+    Ok(())
+}
+
+/// The arguments after `buckets`: none, or `--keys` once (the form the task names; the output is
+/// always the key report). Anything else is a usage error.
+fn buckets_args(flags: &[&str]) -> bool {
+    matches!(flags, [] | ["--keys"])
+}
+
+/// The buckets whose key paths `buckets` prints: the two the change reads. Any other bucket is
+/// named and nothing more, because its keys may be ids (`chat_mutings` is keyed by chat id).
+const DETAIL_BUCKETS: [&str; 2] = ["custom_user_statuses", "preferences"];
+
+/// How many saved statuses a bucket record holds: the length of its `statuses` array, under
+/// `data` or `bucket_value` (the key that carries the value is one of the things the probe
+/// reports).
+fn saved_statuses_count(record: &serde_json::Value) -> Option<usize> {
+    ["data", "bucket_value"].iter().find_map(|key| {
+        record
+            .get(key)?
+            .get("statuses")?
+            .as_array()
+            .map(|statuses| statuses.len())
+    })
+}
+
+/// The report of a `get_buckets` reply (`data` object `{buckets: [...]}`): `get_buckets
+/// buckets=<n>`, the bucket names (a closed vocabulary: a name that is not a plain word prints as
+/// `<other>`, a record without one as `<unnamed>`), whether the two detail buckets are present
+/// (and how many saved statuses the first holds), the key paths of the reply's envelope, then the
+/// key paths of each detail bucket's records. Only counts, names and shapes: no string value, and
+/// a map key that is not a plain field name appears as `<key>`.
+fn buckets_report(data: &serde_json::Value) -> Vec<String> {
+    use serde_json::Value;
+    let records = data.get("buckets").and_then(Value::as_array);
+    let mut envelope = Shape::scrubbed();
+    match data {
+        Value::Object(map) => {
+            for (key, value) in map {
+                if key == "buckets" {
+                    envelope.note(key, value);
+                } else {
+                    let key = envelope.key(key);
+                    envelope.add(&key, value);
+                }
+            }
+        }
+        other => envelope.add("(root)", other),
+    }
+    let mut names = BTreeSet::new();
+    let mut details: BTreeMap<&str, Shape> = BTreeMap::new();
+    let mut saved = None;
+    for record in records.into_iter().flatten() {
+        let name = record.get("bucket_name").and_then(Value::as_str);
+        names.insert(name.map_or_else(|| "<unnamed>".to_owned(), type_word));
+        if let Some(detail) = DETAIL_BUCKETS.iter().find(|d| Some(**d) == name) {
+            details
+                .entry(*detail)
+                .or_insert_with(Shape::scrubbed)
+                .add_root(record);
+            if *detail == "custom_user_statuses" {
+                saved = saved_statuses_count(record).or(saved);
+            }
+        }
+    }
+    let count = records.map_or_else(|| "-".to_owned(), |records| records.len().to_string());
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let names = if names.is_empty() {
+        "-".to_owned()
+    } else {
+        names.join(",")
+    };
+    let mut lines = vec![
+        format!("get_buckets buckets={count}"),
+        format!("buckets: {names}"),
+    ];
+    for name in DETAIL_BUCKETS {
+        let mut line = format!("{name}: present={}", details.contains_key(name));
+        if name == "custom_user_statuses" {
+            let saved = saved.map_or_else(|| "-".to_owned(), |n| n.to_string());
+            line.push_str(&format!(" statuses={saved}"));
+        }
+        lines.push(line);
+    }
+    lines.push("get_buckets envelope".to_owned());
+    lines.extend(envelope.lines());
+    for (name, shape) in &details {
+        lines.push(format!("bucket {name}"));
+        lines.extend(shape.lines());
+    }
+    lines
+}
+
+/// The account's buckets (`buckets`): one registry `get_buckets` read for every bucket, over the
+/// raw layer. A read: nothing is written and no push socket is opened; nothing but the report
+/// reaches stdout (no connection banner).
+async fn buckets() -> Result<(), Failure> {
+    let (client, _events) =
+        Client::start(&load_session()?, ClientConfig::production()).map_err(fail)?;
+    let data = client.buckets_raw(0).await.map_err(fail)?;
+    for line in buckets_report(&data) {
+        println!("{line}");
+    }
     Ok(())
 }
 
@@ -4234,6 +4348,152 @@ mod threads_tests {
             "bt-probe thread-parents <id>...",
             "bt-probe thread-history <id> [--before <micros>] [--limit <n>] [--keys]",
             "threads, thread-parents and thread-history are read-only",
+        ] {
+            assert!(USAGE.contains(needle), "{needle}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod buckets_tests {
+    use super::*;
+    use serde_json::json;
+
+    const SENTINEL: &str = "SENTINEL-VALUE";
+
+    /// A `get_buckets` reply with sentinel strings wherever a real account holds user data: the
+    /// saved statuses' text and emoji, a preference's value, a chat id as a map key, a bucket
+    /// named by free text and an envelope string.
+    fn marked_reply() -> serde_json::Value {
+        json!({
+            "buckets": [
+                {
+                    "bucket_name": "custom_user_statuses",
+                    "data": { "statuses": [
+                        { "text": SENTINEL, "emoji": SENTINEL, "availability": 1, "notification_mode": 0 },
+                        { "text": SENTINEL, "emoji": SENTINEL, "availability": 3, "notification_mode": "DISABLED" },
+                    ] },
+                    "version": 5,
+                },
+                {
+                    "bucket_name": "preferences",
+                    "data": { "telemost_auto_status": true, "theme": SENTINEL },
+                    "version": 2,
+                },
+                {
+                    "bucket_name": "chat_mutings",
+                    "data": { "0/0/SENTINEL-CHAT": { "mute": true } },
+                    "version": 1,
+                },
+                { "bucket_name": "Free text SENTINEL", "data": {}, "version": 1 },
+            ],
+            "max_version": 5,
+            "note": SENTINEL,
+        })
+    }
+
+    #[test]
+    fn buckets_takes_no_argument_but_the_keys_flag_which_changes_nothing() {
+        assert!(buckets_args(&[]));
+        assert!(buckets_args(&["--keys"]));
+        for bad in [
+            &["--keys", "--keys"][..],
+            &["--version", "3"],
+            &["--set"],
+            &["stray"],
+            &["--keys", "stray"],
+        ] {
+            assert!(!buckets_args(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_report_counts_the_buckets_names_them_and_shows_the_two_the_change_reads() {
+        assert_eq!(
+            buckets_report(&marked_reply()),
+            [
+                "get_buckets buckets=4",
+                "buckets: <other>,chat_mutings,custom_user_statuses,preferences",
+                "custom_user_statuses: present=true statuses=2",
+                "preferences: present=true",
+                "get_buckets envelope",
+                "buckets\tarray[4]",
+                "max_version\tnumber",
+                "note\tstring",
+                "bucket custom_user_statuses",
+                "bucket_name\tstring",
+                "data\tobject",
+                "data.statuses\tarray[2]",
+                "data.statuses[]\tobject",
+                "data.statuses[].availability\tnumber",
+                "data.statuses[].emoji\tstring",
+                "data.statuses[].notification_mode\tnumber|string",
+                "data.statuses[].text\tstring",
+                "version\tnumber",
+                "bucket preferences",
+                "bucket_name\tstring",
+                "data\tobject",
+                "data.telemost_auto_status\tbool",
+                "data.theme\tstring",
+                "version\tnumber",
+            ]
+        );
+    }
+
+    #[test]
+    fn no_string_value_status_text_emoji_preference_or_chat_id_reaches_the_output() {
+        let text = buckets_report(&marked_reply()).join("\n");
+        assert!(!text.to_lowercase().contains("sentinel"), "{text}");
+        assert!(!text.contains("0/0/"), "{text}");
+        // A bucket that is not one of the two is named and nothing more: its keys may be ids.
+        assert!(!text.contains("bucket chat_mutings"), "{text}");
+        assert!(!text.contains("mute"), "{text}");
+    }
+
+    #[test]
+    fn a_reply_without_the_buckets_says_so_and_a_bucket_without_statuses_prints_a_dash() {
+        assert_eq!(
+            buckets_report(&json!({ "max_version": 0 })),
+            [
+                "get_buckets buckets=-",
+                "buckets: -",
+                "custom_user_statuses: present=false statuses=-",
+                "preferences: present=false",
+                "get_buckets envelope",
+                "max_version\tnumber",
+            ]
+        );
+        let lines = buckets_report(&json!({ "buckets": [
+            { "bucket_name": "custom_user_statuses", "bucket_value": {}, "version": 1 },
+            { "data": {}, "version": 1 },
+        ] }));
+        assert_eq!(lines[0], "get_buckets buckets=2");
+        assert_eq!(lines[1], "buckets: <unnamed>,custom_user_statuses");
+        assert_eq!(lines[2], "custom_user_statuses: present=true statuses=-");
+    }
+
+    #[test]
+    fn the_statuses_count_is_read_from_the_data_or_the_bucket_value_key() {
+        for key in ["data", "bucket_value"] {
+            let reply = json!({ "buckets": [{
+                "bucket_name": "custom_user_statuses",
+                key: { "statuses": [{}, {}, {}] },
+                "version": 1,
+            }] });
+            assert_eq!(
+                buckets_report(&reply)[2],
+                "custom_user_statuses: present=true statuses=3",
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_usage_text_lists_buckets_as_a_shapes_only_read_the_write_limit_does_not_gate() {
+        for needle in [
+            "bt-probe buckets [--keys]",
+            "buckets is read-only",
+            "BT_WRITE_ONLY_CHAT does not apply",
         ] {
             assert!(USAGE.contains(needle), "{needle}");
         }

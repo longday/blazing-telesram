@@ -788,7 +788,8 @@ mod tests {
                 "search",
                 "whoami",
                 "get_chat_members",
-                "list_reactions"
+                "list_reactions",
+                "get_buckets"
             ]
         );
     }

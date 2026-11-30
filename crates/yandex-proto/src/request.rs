@@ -17,7 +17,7 @@ use crate::frame::RequestFrame;
 pub const HISTORY_CHUNK: u32 = 50;
 
 /// Every method name `ReadRequest` can put on the wire.
-pub const ALLOWED_METHODS: [&str; 8] = [
+pub const ALLOWED_METHODS: [&str; 9] = [
     "request_user",
     "get_users_data",
     "history",
@@ -26,6 +26,7 @@ pub const ALLOWED_METHODS: [&str; 8] = [
     "whoami",
     "get_chat_members",
     "list_reactions",
+    "get_buckets",
 ];
 
 /// Reactor entries per `list_reactions` page: the web client's `2 x 15`. Provisional until the
@@ -101,6 +102,11 @@ pub enum ReadRequest {
     /// Socket `history` for the parent messages of the listed threads (`Threads: true`,
     /// `ChatIds`): the lazy batch the web client asks for as rows become visible.
     ThreadParents { threads: Vec<String> },
+    /// Registry `get_buckets`; works on the bare cookie. The account's settings buckets (saved
+    /// statuses, preferences, mutes, ...) newer than `version`, the highest bucket version the
+    /// caller knows (0 before any was read); the per-bucket `versions` map the web client sends
+    /// is empty for the same reason. A read: the bucket write `set_bucket` is not representable.
+    GetBuckets { version: u64 },
 }
 
 /// Role names `get_chat_members` accepts in `roles` (any other value is `bad_request`).
@@ -159,6 +165,7 @@ impl ReadRequest {
         match self {
             Self::RequestUser => "request_user",
             Self::GetUsersData { .. } => "get_users_data",
+            Self::GetBuckets { .. } => "get_buckets",
             Self::ChatList
             | Self::History { .. }
             | Self::ThreadList { .. }
@@ -174,9 +181,10 @@ impl ReadRequest {
     pub fn route(&self) -> Route {
         match self {
             Self::RequestUser => Route::Registry { csrf: true },
-            Self::GetUsersData { .. } | Self::Search { .. } | Self::ChatMembers { .. } => {
-                Route::Registry { csrf: false }
-            }
+            Self::GetUsersData { .. }
+            | Self::Search { .. }
+            | Self::ChatMembers { .. }
+            | Self::GetBuckets { .. } => Route::Registry { csrf: false },
             Self::ChatList
             | Self::History { .. }
             | Self::SubscribeChat { .. }
@@ -192,6 +200,7 @@ impl ReadRequest {
         let params = match self {
             Self::RequestUser => json!({ "bind_phone_number": false }),
             Self::GetUsersData { guids } => json!({ "guids": guids }),
+            Self::GetBuckets { version } => json!({ "version": version, "versions": {} }),
             Self::Search {
                 query,
                 limit,
@@ -290,7 +299,8 @@ impl ReadRequest {
             Self::RequestUser
             | Self::GetUsersData { .. }
             | Self::Search { .. }
-            | Self::ChatMembers { .. } => return None,
+            | Self::ChatMembers { .. }
+            | Self::GetBuckets { .. } => return None,
         };
         body["RequestId"] = Value::from(ctx.request_id);
         Some(RequestFrame {
@@ -340,6 +350,8 @@ mod tests {
             ReadRequest::Whoami {
                 guid: "g-self".into(),
             },
+            ReadRequest::GetBuckets { version: 0 },
+            ReadRequest::GetBuckets { version: 17 },
             ReadRequest::ChatMembers {
                 chat: "0/0/c".into(),
                 limit: MEMBERS_PAGE,
@@ -385,6 +397,7 @@ mod tests {
                 | ReadRequest::SubscribeChat { .. }
                 | ReadRequest::Search { .. }
                 | ReadRequest::Whoami { .. }
+                | ReadRequest::GetBuckets { .. }
                 | ReadRequest::ChatMembers { .. }
                 | ReadRequest::ListReactions { .. }
                 | ReadRequest::ThreadList { .. }
@@ -478,6 +491,7 @@ mod tests {
             "kick_user",
             "join_chat",
             "set_status",
+            "set_bucket",
             "update_chat",
             "push",
             "heartbeat",
@@ -504,10 +518,15 @@ mod tests {
                 "search",
                 "whoami",
                 "get_chat_members",
-                "list_reactions"
+                "list_reactions",
+                "get_buckets"
             ]
         );
-        assert_eq!(ALLOWED_METHODS.len(), 8);
+        assert_eq!(ALLOWED_METHODS.len(), 9);
+        assert!(
+            !ALLOWED_METHODS.contains(&"set_bucket"),
+            "the bucket write is not a read (a closed write set of its own, unit E)"
+        );
         assert!(
             !ALLOWED_METHODS.contains(&"get_group_members"),
             "answers bad_request for every shape"
@@ -853,6 +872,58 @@ mod thread_request_tests {
         ] {
             assert!(request.registry_body().is_none());
             assert!(ALLOWED_METHODS.contains(&request.method()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod bucket_request_tests {
+    use super::*;
+
+    fn registry_call(request: &ReadRequest) -> Value {
+        serde_json::from_str(&request.registry_body().expect("a registry request")).unwrap()
+    }
+
+    #[test]
+    fn get_buckets_is_a_cookie_only_registry_read_with_the_web_clients_version_and_versions() {
+        let request = ReadRequest::GetBuckets { version: 0 };
+        assert_eq!(request.method(), "get_buckets");
+        assert_eq!(request.route(), Route::Registry { csrf: false });
+        // The web client's first sync: `version` is the highest version known (0 before any
+        // bucket was read), `versions` the per-bucket map (empty before any bucket was read).
+        assert_eq!(
+            registry_call(&request),
+            json!({ "method": "get_buckets", "params": { "version": 0, "versions": {} } })
+        );
+        assert_eq!(
+            registry_call(&ReadRequest::GetBuckets { version: 17 })["params"]["version"],
+            17
+        );
+        let ctx = SocketContext {
+            req_id: 1,
+            request_id: "rid",
+            subscription_id: Some("sub"),
+        };
+        assert!(request.socket_frame(&ctx).is_none());
+    }
+
+    #[test]
+    fn the_read_set_gains_get_buckets_and_no_name_of_the_creation_or_bucket_write_sets() {
+        assert!(ALLOWED_METHODS.contains(&"get_buckets"));
+        assert!(!ALLOWED_METHODS.contains(&"set_bucket"));
+        for method in crate::manage::MANAGE_METHODS {
+            assert!(!ALLOWED_METHODS.contains(&method), "{method}");
+            assert_ne!(method, "set_bucket");
+            assert_ne!(method, "get_buckets");
+        }
+        // No request of the read set encodes the bucket write.
+        for request in [
+            ReadRequest::GetBuckets { version: 0 },
+            ReadRequest::GetBuckets { version: u64::MAX },
+        ] {
+            assert_ne!(request.method(), "set_bucket");
+            assert!(!request.registry_body().unwrap().contains("set_bucket"));
+            assert!(!request.registry_body().unwrap().contains("bucket_value"));
         }
     }
 }

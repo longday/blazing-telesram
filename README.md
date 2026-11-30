@@ -79,6 +79,12 @@ bt-probe thread-history <id> [--before <micros>] [--limit <n>] [--keys]   # one 
 
 The output is `entries=<n>` and one `path<TAB>kinds` line per key path of the reply.
 
+One more read-only command inspects the account's settings buckets (saved statuses, preferences and others); it is one registry `get_buckets` read, so `BT_WRITE_ONLY_CHAT` does not apply, and it prints counts, bucket names, key paths and value kinds only, never a value (no status text, emoji or id; only `custom_user_statuses` and `preferences` get their key paths, any other bucket is named and nothing more); `--keys` is accepted and changes nothing:
+
+```sh
+bt-probe buckets [--keys]                        # get_buckets: the number of buckets, their names, the saved statuses' count and key paths
+```
+
 One command changes the real account outside the self chat: `bt-probe create-private <guid> --confirm-create` opens (creating it when missing) the private chat with that user, through the CSRF-guarded `create_private_chat` call, once and never retried. Without `--confirm-create` it prints the target and exits with code 2 without any request. Exit codes: 0 created (the chat id is printed when the reply names one), 1 not sent or rejected (nothing was created), 3 outcome unknown (the chat may exist: check the web client before repeating). The raw reply is logged only at `BT_LOG=yandex_proto::registry=trace`; share it with care.
 
 ```sh
