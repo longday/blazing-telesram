@@ -11,7 +11,7 @@ The client SHALL show the threads of the account in a list opened from the «Т�
 
 #### Scenario: Open the list
 - **WHEN** the user opens «Треды» while online
-- **THEN** the cached rows are shown at once and are replaced by the server's list when it arrives
+- **THEN** the cached rows are shown at once and are updated from the server's list when it arrives
 
 #### Scenario: Row content
 - **GIVEN** a thread with three replies, the last at 14:05
@@ -21,6 +21,16 @@ The client SHALL show the threads of the account in a list opened from the «Т�
 #### Scenario: Ordering
 - **WHEN** a thread receives a newer reply than the thread above it
 - **THEN** its row moves above that thread
+
+#### Scenario: Answer at the server's limit
+- **GIVEN** the server's answer holds 300 threads, the most it was seen to return, and the cache holds a thread that the answer does not mention
+- **WHEN** the list is shown
+- **THEN** every thread of the answer is listed and the cached thread stays in the list with its last known state; threads beyond the server's limit are not listed
+
+#### Scenario: Answer below the limit
+- **GIVEN** the server's answer holds fewer than 300 threads and every entry was read, and the cache holds a thread that the answer does not mention
+- **WHEN** the list is shown
+- **THEN** that thread is no longer listed
 
 ### Requirement: Thread list states and filter
 The thread list SHALL show an empty state when the account has no threads, a loading state until the first list is known, an error state with a retry when the first load fails, and a «Непрочитанные» filter that keeps only threads with unread replies. Typing in the search field SHALL filter the rows locally by parent chat name, parent author and parent text.
@@ -51,9 +61,14 @@ Opening a thread SHALL show, in the main area, a header naming the parent chat a
 - **THEN** the next older page is loaded and the scroll position is kept
 
 #### Scenario: Parent message unavailable
-- **GIVEN** the parent message was deleted or cannot be loaded
+- **GIVEN** the parent message was deleted or cannot be loaded and no earlier copy of it is cached
 - **WHEN** the thread is opened
 - **THEN** a placeholder stands in the place of the parent and the replies are still shown
+
+#### Scenario: Parent kept from the cache
+- **GIVEN** the parent message was cached and the server's later list entry for the thread carries no parent
+- **WHEN** the thread is opened
+- **THEN** the cached parent is shown, not a placeholder
 
 #### Scenario: Close
 - **WHEN** the user closes the thread view
@@ -80,12 +95,22 @@ In this version the thread view SHALL NOT allow any change: it SHALL show a noti
 - **THEN** nothing is sent and the reaction is unchanged
 
 ### Requirement: Thread unread state
-A thread SHALL be unread when its newest reply number is greater than the number the account has read up to. The sidebar entry SHALL show the number of unread threads and SHALL hide the number at zero.
+A thread SHALL be unread when its newest reply number is greater than the number the account has read up to. The sidebar entry SHALL show the number of unread threads that are not muted and SHALL hide the number at zero; a muted thread keeps its unread mark in the list. A thread is muted when the server's entry says so; an entry without that flag is not muted.
 
 #### Scenario: Count of threads, not replies
 - **GIVEN** two threads, one with five unread replies and one with one
 - **WHEN** the sidebar is shown
 - **THEN** the «Треды» entry shows 2
+
+#### Scenario: Muted thread
+- **GIVEN** two unread threads, one of them muted
+- **WHEN** the sidebar is shown
+- **THEN** the «Треды» entry shows 1 and the muted thread's row still shows its unread mark
+
+#### Scenario: No mute flag
+- **GIVEN** an unread thread whose entry carries no mute flag
+- **WHEN** the sidebar is shown
+- **THEN** the thread is counted in the entry's number
 
 #### Scenario: Nothing unread
 - **WHEN** no thread has unread replies
