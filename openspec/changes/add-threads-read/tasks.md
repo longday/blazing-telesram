@@ -77,11 +77,12 @@ One signed-in live slot at a time (rule 5). In order: 2.1, 2.2, the live part of
   - **Done when:** R3.3, R3.7 and Q7 carry the observed answers; the live slot is released.
   - **Done:** 2.2: R6 in `research-live.md`, `threads/live22` `d43f0cc`. `thread-history --thread 0` at limits 1, 5 and 20: parent inline, no `ThreadState` on replies, exclusive cursor, an empty page ends paging, page size honoured. `thread-derived refused 0`: no candidate among the returned 300 entries. `thread-derived no-thread 0`: unknown, no derived-id read. R3.3 answered for a listed thread only, R3.7 and Q7 not observed. Reads only; the live slot is released.
 
-- [ ] 2.3 [live, reads only, optional, non-gating] Passive observation of live thread events
+- [x] 2.3 [live, reads only, optional, non-gating] Passive observation of live thread events
   - **Owns:** `research-live.md` (section "R7 live events").
   - **Depends:** 2.2; the live slot.
   - **Do:** `bt-probe listen` (read-only) for a bounded time while the account's own threads are active (nothing is sent by this run): are `PLAIN` pushes with a thread-shaped `ChatId` delivered without a per-thread subscribe; key paths of any `StateSync` push that names a thread. If no thread activity happens in the window, record "not observed"; 3.7 settles it with an approved reply.
   - **Done when:** R3.5 carries what was seen or "not observed"; the live slot is released.
+  - **Skipped (main session, 2026-12-01):** not run. It is the only passive `bt-probe listen` run (do pushes for thread-shaped chat ids arrive without a per-thread subscribe; key paths of a state-sync push naming a thread, R3.5), but it depends on thread activity in its window and can end as "not observed"; 3.7 (e), with an approved reply sent from the web client, settles the same question for `live-updates`, and 3.1 does not need the `ThreadsChanged` decode now. R3.5 stays "not observed"; no live slot is used.
 
 - [ ] 2.1b [probe + live, reads only] The web client's exact resync body and the 300-entry limit
   - **Owns:** `crates/yandex-proto/src/bin/bt-probe.rs`, `crates/yandex-proto/src/request.rs` (the `ThreadList` body), `crates/yandex-proto/tests/probe_write_guard.rs`, `README.md`, and `research-live.md` (new section "R5b"). Added by the main session (2026-12-01) after 2.1: **in the probe-file chain right after OS 1.1** (one claim at a time).
