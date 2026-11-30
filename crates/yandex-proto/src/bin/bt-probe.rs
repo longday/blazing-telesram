@@ -7,6 +7,8 @@
 //! request, never its query. `reactors` lists who reacted to one message (a read, covered by no
 //! write guard). `create-private`, `create-chat` and `create-channel` are the commands that change
 //! the account outside the self chat, and they send nothing without `--confirm-create`.
+//! `threads`, `thread-parents` and `thread-history` are reads (socket `history`, so no write
+//! guard applies); they print key paths and value kinds only, never a value or an id.
 //! Every command that sends a write (`send-self`, `send-reply`, `edit-self`, `delete-self`,
 //! `react-self`, `typing-self`, `seen`, `delete`, `typing`, `create-private`, `create-chat`,
 //! `create-channel`) obeys
@@ -32,7 +34,9 @@ use tracing_subscriber::util::SubscriberInitExt;
 
 use yandex_proto::bootstrap::{RegistryEndpoints, bootstrap};
 use yandex_proto::media::{Exchange, MediaClient, MediaConfig, MediaTarget};
-use yandex_proto::request::{MEMBERS_PAGE, REACTORS_PAGE, SEARCH_LIMIT, SearchEntity};
+use yandex_proto::request::{
+    HISTORY_CHUNK, MEMBERS_PAGE, REACTORS_PAGE, SEARCH_LIMIT, SearchEntity,
+};
 use yandex_proto::runtime::RuntimeDir;
 use yandex_proto::search::SearchSet;
 use yandex_proto::session::Session;
@@ -55,6 +59,9 @@ const USAGE: &str = "usage: bt-probe me | chats [--keys] | history <chat> [--bef
        bt-probe search <query> [--entities messages,users,chats] [--limit <n>]
        bt-probe whoami | members <chat>
        bt-probe reactors <chat> <micros> [--before <micros>] [--limit <n>]
+       bt-probe threads [--keys] [--min-ts <micros>] [--drop-parent]
+       bt-probe thread-parents <id>...
+       bt-probe thread-history <id> [--before <micros>] [--limit <n>] [--keys]
        bt-probe user-keys <guid> | --partner <private chat id> [--whoami] [--unknown]
        bt-probe create-private <guid> --confirm-create
        bt-probe create-chat <title> <guid>... --confirm-create
@@ -78,6 +85,7 @@ user-keys is read-only (get_users_data over the registry and, with --whoami, a s
 edit-self rewrites the whole message: --important adds `IsImportant: true` to it (off by default, so the default frame is the plain edit's) for a message that is marked important, to check whether an edit without the flag clears it; it never marks a message by itself
 create-private opens (creating it when missing) the private chat with the user <guid> on the real account, once and never retried; without --confirm-create it prints the target and exits with code 2 without any request. Exit codes: 0 created, 1 not sent or rejected (nothing was created), 3 outcome unknown (the chat may exist: check the web client before repeating)
 create-chat creates a group chat named <title> with the listed participants (guids, not your own) on the real account, once and never retried; the payload is the web client's own (description empty, not a channel, is_public true), not yet confirmed against the server. Without --confirm-create it prints the title and participants it would send and exits with code 2 without any request; the title must be non-blank and at most 250 characters, every guid distinct. Same exit codes as create-private; a created group whose reply lists participants the server could not add still exits 0 and names them
+threads, thread-parents and thread-history are read-only (socket history reads, so BT_WRITE_ONLY_CHAT does not apply) and, like user-keys, print shapes, never values: no id, title, text or number, with or without --keys (--keys is accepted and changes nothing). The output is `entries=<n>` (the length of the reply's Chats) and one `path<TAB>kinds` line per key path of the reply (kinds: string, number, bool, object, array[n], null; array elements merged under `path[]`; a map key that is not a plain field name prints as <key>). threads asks for every thread chat entry of the account (`Threads: true`): --min-ts <micros> sends MinTimestamp (entries newer than it), --drop-parent sends DropThreadParentMessage true (the parent message is left out of the entries). thread-parents asks for the parent messages of the listed thread ids. thread-history reads one history page of a thread (its id is the chat id; --before <micros> is the exclusive MaxTimestamp cursor, --limit <n> the page size, at least 1, default 50)
 create-channel creates a channel named <title> on the real account, once and never retried; the payload is the group's with channel true and no participants (description empty, is_public true: a public channel), the web client's own, not yet confirmed against the server. Without --confirm-create it prints the title and the payload values it would send and exits with code 2 without any request; the title must be non-blank and at most 250 characters, and nothing else may follow it except --confirm-create. With --confirm-create the BT_WRITE_ONLY_CHAT guard runs first: set to any value (even an id that matches no chat) it refuses the creation with exit code 2 and no request. Same exit codes as create-private; the channel stays on the account: the user removes or leaves it in the web client";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -196,6 +204,18 @@ fn main() -> ExitCode {
         ["members", chat] => block_on(members(chat)),
         ["reactors", rest @ ..] => match reactors_args(rest) {
             Some(args) => block_on(reactors(args)),
+            None => return usage(),
+        },
+        ["threads", flags @ ..] => match threads_args(flags) {
+            Some(args) => block_on(threads(args)),
+            None => return usage(),
+        },
+        ["thread-parents", ids @ ..] => match thread_parents_args(ids) {
+            Some(ids) => block_on(thread_parents(ids)),
+            None => return usage(),
+        },
+        ["thread-history", rest @ ..] => match thread_history_args(rest) {
+            Some(args) => block_on(thread_history(args)),
             None => return usage(),
         },
         ["create-private", guid, flags @ ..] => match create_private_args(guid, flags) {
@@ -1116,9 +1136,31 @@ fn type_word(word: &str) -> String {
 struct Shape {
     kinds: BTreeMap<String, BTreeSet<String>>,
     words: BTreeSet<String>,
+    /// Prints a map key that is not a plain field name as `<key>` (see [`Shape::key`]).
+    scrub: bool,
 }
 
 impl Shape {
+    /// A shape that never prints a key which could be an id: the thread replies carry maps whose
+    /// keys are not fixed field names.
+    fn scrubbed() -> Self {
+        Self {
+            scrub: true,
+            ..Self::default()
+        }
+    }
+
+    /// `key` as it is printed: itself, or `<key>` when this shape scrubs and `key` is not a plain
+    /// field name (an ASCII letter then at most 47 letters, digits or `_`, and not a long run of
+    /// hex digits, which an id without dashes would be).
+    fn key(&self, key: &str) -> String {
+        if !self.scrub || is_field_name(key) {
+            key.to_owned()
+        } else {
+            "<key>".to_owned()
+        }
+    }
+
     /// Records the kind of `value` at `path` without looking inside it.
     fn note(&mut self, path: &str, value: &serde_json::Value) {
         self.kinds
@@ -1133,6 +1175,7 @@ impl Shape {
         match value {
             Value::Object(map) => {
                 for (key, child) in map {
+                    let key = self.key(key);
                     self.add(&format!("{path}.{key}"), child);
                 }
             }
@@ -1154,7 +1197,8 @@ impl Shape {
         match value {
             serde_json::Value::Object(map) => {
                 for (key, child) in map {
-                    self.add(key, child);
+                    let key = self.key(key);
+                    self.add(&key, child);
                 }
             }
             other => self.add("(root)", other),
@@ -1379,6 +1423,150 @@ async fn reactors(args: ReactorsArgs) -> Result<(), Failure> {
             .await
             .map_err(fail)?
     );
+    Ok(())
+}
+
+/// Whether `key` looks like a fixed field name of the protocol and not like data used as a key.
+fn is_field_name(key: &str) -> bool {
+    key.len() <= 48
+        && key.starts_with(|c: char| c.is_ascii_alphabetic())
+        && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !(key.len() >= 16 && key.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// A timestamp argument: microseconds, not negative.
+fn micros(value: &str) -> Option<i64> {
+    value.parse::<i64>().ok().filter(|t| *t >= 0)
+}
+
+/// A chat or thread id argument: not blank and not a flag.
+fn id_arg(id: &str) -> bool {
+    !id.trim().is_empty() && !id.starts_with('-')
+}
+
+/// What `threads [flags]` asks for. The output is always the key report, so there is no output
+/// mode: `--keys` is accepted for the form the task names and changes nothing.
+#[derive(Debug, PartialEq, Eq)]
+struct ThreadsArgs {
+    min_timestamp: Option<i64>,
+    drop_parent: bool,
+}
+
+/// The arguments after `threads`: `[--keys] [--min-ts <micros>] [--drop-parent]` in any order,
+/// each at most once; the timestamp is a non-negative integer. Anything else is a usage error.
+fn threads_args(flags: &[&str]) -> Option<ThreadsArgs> {
+    let mut parsed = ThreadsArgs {
+        min_timestamp: None,
+        drop_parent: false,
+    };
+    let mut keys = false;
+    let mut flags = flags.iter().copied();
+    while let Some(flag) = flags.next() {
+        match flag {
+            "--keys" if !keys => keys = true,
+            "--drop-parent" if !parsed.drop_parent => parsed.drop_parent = true,
+            "--min-ts" if parsed.min_timestamp.is_none() => {
+                parsed.min_timestamp = Some(micros(flags.next()?)?);
+            }
+            _ => return None,
+        }
+    }
+    Some(parsed)
+}
+
+/// The arguments after `thread-parents`: one or more thread ids, no flag.
+fn thread_parents_args(ids: &[&str]) -> Option<Vec<String>> {
+    (!ids.is_empty() && ids.iter().all(|id| id_arg(id)))
+        .then(|| ids.iter().map(|id| (*id).to_owned()).collect())
+}
+
+/// What `thread-history <id> [flags]` asks for: the fields of one `history` request, the thread
+/// id being the chat id. The output is always the key report (`--keys` changes nothing).
+#[derive(Debug, PartialEq, Eq)]
+struct ThreadHistoryArgs {
+    chat: String,
+    before: Option<i64>,
+    limit: u32,
+}
+
+/// The arguments after `thread-history`: `<id> [--before <micros>] [--limit <n>] [--keys]`, the
+/// flags in any order and each at most once; a limit is at least 1 (default one history page).
+fn thread_history_args(args: &[&str]) -> Option<ThreadHistoryArgs> {
+    let [chat, flags @ ..] = args else {
+        return None;
+    };
+    if !id_arg(chat) {
+        return None;
+    }
+    let (mut before, mut limit, mut keys) = (None, None, false);
+    let mut flags = flags.iter().copied();
+    while let Some(flag) = flags.next() {
+        match flag {
+            "--keys" if !keys => keys = true,
+            "--before" if before.is_none() => before = Some(micros(flags.next()?)?),
+            "--limit" if limit.is_none() => {
+                limit = Some(flags.next()?.parse::<u32>().ok().filter(|n| *n > 0)?);
+            }
+            _ => return None,
+        }
+    }
+    Some(ThreadHistoryArgs {
+        chat: (*chat).to_owned(),
+        before,
+        limit: limit.unwrap_or(HISTORY_CHUNK),
+    })
+}
+
+/// The report of a `history` reply, the only output of the thread commands: `entries=<n>` (the
+/// length of `Chats`, `-` when the reply has none), then one `path<TAB>kinds` line per key path.
+/// Only kinds are printed, never a value or an id, and a map key that is not a plain field name
+/// appears as `<key>`.
+fn threads_key_report(reply: &serde_json::Value) -> Vec<String> {
+    let entries = reply
+        .get("Chats")
+        .and_then(serde_json::Value::as_array)
+        .map_or_else(|| "-".to_owned(), |chats| chats.len().to_string());
+    let mut shape = Shape::scrubbed();
+    shape.add_root(reply);
+    let mut lines = vec![format!("entries={entries}")];
+    lines.extend(shape.lines());
+    lines
+}
+
+fn print_thread_report(reply: &serde_json::Value) {
+    for line in threads_key_report(reply) {
+        println!("{line}");
+    }
+}
+
+/// The account's thread entries (`threads`): a read over the raw layer. Nothing but the report
+/// reaches stdout (no connection banner).
+async fn threads(args: ThreadsArgs) -> Result<(), Failure> {
+    let (client, _events, _) = connect_silent(&load_session()?, ClientConfig::production()).await?;
+    let reply = client
+        .threads_raw(args.min_timestamp, args.drop_parent)
+        .await
+        .map_err(fail)?;
+    print_thread_report(&reply);
+    Ok(())
+}
+
+/// The parent messages of the listed threads (`thread-parents`): the key report of the raw reply.
+async fn thread_parents(ids: Vec<String>) -> Result<(), Failure> {
+    let (client, _events, _) = connect_silent(&load_session()?, ClientConfig::production()).await?;
+    let reply = client.thread_parents_raw(&ids).await.map_err(fail)?;
+    print_thread_report(&reply);
+    Ok(())
+}
+
+/// One history page of a thread (`thread-history`): the key report of the raw reply.
+async fn thread_history(args: ThreadHistoryArgs) -> Result<(), Failure> {
+    let (client, _events, _) = connect_silent(&load_session()?, ClientConfig::production()).await?;
+    let reply = client
+        .history_raw(&args.chat, args.before, args.limit)
+        .await
+        .map_err(fail)?;
+    print_thread_report(&reply);
     Ok(())
 }
 
@@ -3828,5 +4016,226 @@ mod user_keys_tests {
         ));
         assert!(USAGE.contains("user-keys is read-only"));
         assert!(USAGE.contains("never values"));
+    }
+}
+
+#[cfg(test)]
+mod threads_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn threads_flags_parse_into_the_request_fields_in_any_order() {
+        let plain = ThreadsArgs {
+            min_timestamp: None,
+            drop_parent: false,
+        };
+        assert_eq!(threads_args(&[]), Some(plain));
+        assert_eq!(
+            threads_args(&["--keys", "--min-ts", "1784117592261029", "--drop-parent"]),
+            Some(ThreadsArgs {
+                min_timestamp: Some(1_784_117_592_261_029),
+                drop_parent: true,
+            })
+        );
+        assert_eq!(
+            threads_args(&["--drop-parent", "--min-ts", "0"]),
+            Some(ThreadsArgs {
+                min_timestamp: Some(0),
+                drop_parent: true,
+            })
+        );
+    }
+
+    #[test]
+    fn threads_rejects_a_non_numeric_value_and_unknown_or_repeated_flags() {
+        for bad in [
+            &["--min-ts"][..],
+            &["--min-ts", "x"],
+            &["--min-ts", "1.5"],
+            &["--min-ts", "-3"],
+            &["--min-ts", "1", "--min-ts", "2"],
+            &["--keys", "--keys"],
+            &["--drop-parent", "--drop-parent"],
+            &["--before", "5"],
+            &["stray"],
+        ] {
+            assert_eq!(threads_args(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn thread_parents_takes_one_or_more_ids_and_no_flag() {
+        assert_eq!(
+            thread_parents_args(&["a_1", "0/0/b_2"]),
+            Some(vec!["a_1".to_owned(), "0/0/b_2".to_owned()])
+        );
+        for bad in [&[][..], &["--keys"], &["a_1", "-x"], &["a_1", " "], &[""]] {
+            assert_eq!(thread_parents_args(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn thread_history_flags_become_the_history_request_fields() {
+        assert_eq!(
+            thread_history_args(&["0/0/c_5"]),
+            Some(ThreadHistoryArgs {
+                chat: "0/0/c_5".to_owned(),
+                before: None,
+                limit: HISTORY_CHUNK,
+            })
+        );
+        let expected = Some(ThreadHistoryArgs {
+            chat: "0/0/c_5".to_owned(),
+            before: Some(1_784_117_592_261_029),
+            limit: 7,
+        });
+        assert_eq!(
+            thread_history_args(&[
+                "0/0/c_5",
+                "--before",
+                "1784117592261029",
+                "--limit",
+                "7",
+                "--keys"
+            ]),
+            expected
+        );
+        assert_eq!(
+            thread_history_args(&[
+                "0/0/c_5",
+                "--keys",
+                "--limit",
+                "7",
+                "--before",
+                "1784117592261029"
+            ]),
+            expected
+        );
+    }
+
+    #[test]
+    fn thread_history_rejects_a_missing_id_bad_numbers_and_unknown_or_repeated_flags() {
+        for bad in [
+            &[][..],
+            &["--keys"],
+            &["c", "--before"],
+            &["c", "--before", "x"],
+            &["c", "--limit", "0"],
+            &["c", "--limit", "-1"],
+            &["c", "--limit", "x"],
+            &["c", "--limit", "1", "--limit", "2"],
+            &["c", "--before", "1", "--before", "2"],
+            &["c", "--keys", "--keys"],
+            &["c", "--mode", "1"],
+            &["c", "d"],
+            &[" "],
+        ] {
+            assert_eq!(thread_history_args(bad), None, "{bad:?}");
+        }
+    }
+
+    /// A reply shaped like a thread list, with marker strings where a real one has an id, a
+    /// title or a text, and ids as the keys of a map.
+    fn marked_reply() -> serde_json::Value {
+        json!({
+            "Chats": [
+                {
+                    "ChatId": "0/0/MARKER-ID_1784117592261029",
+                    "LastTsMcs": 1784117592261029_i64,
+                    "Muted": false,
+                    "ThreadParentMessage": { "Text": "MARKER-TEXT", "From": { "Guid": "MARKER-GUID" } },
+                    "ByChat": { "0/0/MARKER-KEY": 1, "c9a71201-70b5-992e-61f2-b27e2d3fc8fb": 2 },
+                },
+                { "ChatId": "0/0/other", "LastTsMcs": 5, "Title": "MARKER-TITLE" },
+            ],
+            "Status": 0,
+        })
+    }
+
+    #[test]
+    fn the_keys_report_has_paths_and_kinds_and_no_string_value_or_id_key() {
+        let lines = threads_key_report(&marked_reply());
+        let text = lines.join("\n");
+        assert!(!text.contains("MARKER"), "{text}");
+        assert!(!text.contains("c9a71201"), "{text}");
+        assert_eq!(lines[0], "entries=2");
+        for wanted in [
+            "Chats\tarray[2]",
+            "Chats[].ChatId\tstring",
+            "Chats[].LastTsMcs\tnumber",
+            "Chats[].Muted\tbool",
+            "Chats[].ThreadParentMessage.Text\tstring",
+            "Chats[].ThreadParentMessage.From.Guid\tstring",
+            "Chats[].ByChat.<key>\tnumber",
+        ] {
+            assert!(lines.iter().any(|l| l == wanted), "{wanted}: {text}");
+        }
+    }
+
+    #[test]
+    fn the_keys_report_of_a_reply_without_chats_says_so() {
+        assert_eq!(threads_key_report(&json!({ "Status": 0 }))[0], "entries=-");
+        assert_eq!(threads_key_report(&json!({ "Chats": [] }))[0], "entries=0");
+    }
+
+    /// A `history` reply of a thread: marker strings where a real one has a text, an author, a
+    /// file name or an id.
+    fn marked_history_reply() -> serde_json::Value {
+        json!({
+            "Messages": [{
+                "ChatId": "0/0/MARKER-THREAD",
+                "Timestamp": 1784117592261029_i64,
+                "Text": "MARKER-TEXT",
+                "From": { "Guid": "MARKER-GUID", "DisplayName": "MARKER-AUTHOR" },
+                "File": { "Name": "MARKER-FILE.png", "Size": 3 },
+            }],
+            "Status": 0,
+        })
+    }
+
+    #[test]
+    fn the_output_has_one_mode_with_or_without_keys_and_prints_no_value_or_number() {
+        // `--keys` is not an input of the output: the parsed arguments are the same without it,
+        // and the commands print `threads_key_report` and nothing else.
+        assert_eq!(threads_args(&["--keys"]), threads_args(&[]));
+        assert_eq!(
+            thread_history_args(&["c", "--keys"]),
+            thread_history_args(&["c"])
+        );
+        for reply in [marked_reply(), marked_history_reply()] {
+            let text = threads_key_report(&reply).join("\n");
+            for secret in [
+                "MARKER",
+                "c9a71201",
+                "1784117592261029",
+                "0/0/",
+                "false",
+                "true",
+            ] {
+                assert!(!text.contains(secret), "{secret}: {text}");
+            }
+        }
+        let lines = threads_key_report(&marked_history_reply());
+        for wanted in [
+            "Messages\tarray[1]",
+            "Messages[].Text\tstring",
+            "Messages[].From.DisplayName\tstring",
+            "Messages[].File.Size\tnumber",
+        ] {
+            assert!(lines.iter().any(|l| l == wanted), "{wanted}: {lines:?}");
+        }
+    }
+
+    #[test]
+    fn the_usage_text_lists_the_thread_commands_as_reads_the_write_limit_does_not_gate() {
+        for needle in [
+            "bt-probe threads [--keys] [--min-ts <micros>] [--drop-parent]",
+            "bt-probe thread-parents <id>...",
+            "bt-probe thread-history <id> [--before <micros>] [--limit <n>] [--keys]",
+            "threads, thread-parents and thread-history are read-only",
+        ] {
+            assert!(USAGE.contains(needle), "{needle}");
+        }
     }
 }

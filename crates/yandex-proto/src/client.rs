@@ -183,6 +183,53 @@ impl Client {
             .await
     }
 
+    /// The unparsed reply to the thread-list read (`ReadRequest::ThreadList`, socket `history`
+    /// with `Threads: true`): every thread chat entry the account has, or those newer than
+    /// `min_timestamp` (microseconds). `drop_parent` is `MessageDataFilter.DropThreadParentMessage`.
+    /// For the probe's shape research (`bt-probe threads`), which stays on this layer; a refused
+    /// status is the usual `ProtoError`, the body is returned as received.
+    pub async fn threads_raw(
+        &self,
+        min_timestamp: Option<i64>,
+        drop_parent: bool,
+    ) -> Result<Json, ProtoError> {
+        self.xiva
+            .request(ReadRequest::ThreadList {
+                min_timestamp,
+                drop_parent,
+            })
+            .await
+    }
+
+    /// The unparsed reply to the parent-message read of the listed threads
+    /// (`ReadRequest::ThreadParents`, socket `history`), for the probe
+    /// (`bt-probe thread-parents`); same rules as [`Client::threads_raw`].
+    pub async fn thread_parents_raw(&self, threads: &[String]) -> Result<Json, ProtoError> {
+        self.xiva
+            .request(ReadRequest::ThreadParents {
+                threads: threads.to_vec(),
+            })
+            .await
+    }
+
+    /// The unparsed reply to one `history` page of `chat` (`limit` rows older than `before`, the
+    /// newest page when `None`): a thread's pages use its id as `chat`. For the probe
+    /// (`bt-probe thread-history`); same rules as [`Client::threads_raw`].
+    pub async fn history_raw(
+        &self,
+        chat: &str,
+        before: Option<i64>,
+        limit: u32,
+    ) -> Result<Json, ProtoError> {
+        self.xiva
+            .request(ReadRequest::History {
+                chat: chat.to_owned(),
+                before,
+                limit,
+            })
+            .await
+    }
+
     /// One page of up to `limit` members of a **group** chat (`get_chat_members`): the first page
     /// when `guid_offset` is `None`, else the users after that guid. The server sends no paging
     /// marker, so a page shorter than `limit` is the last. Private chats, the self chat and
@@ -824,6 +871,80 @@ mod tests {
         ));
         assert_eq!(
             client.reactors("0/0/c", 1, None, 30).await,
+            Err(ProtoError::SessionExpired)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_raw_thread_reads_send_one_history_frame_each_and_return_the_reply_unparsed() {
+        let reply = json!({ "Chats": [{ "ChatId": "x", "Unexpected": [1, 2] }] });
+        let (client, sent) = client_with_replies(vec![reply.clone(); 4]).await;
+
+        for raw in [
+            client.threads_raw(None, false).await.unwrap(),
+            client.threads_raw(Some(77), true).await.unwrap(),
+            client
+                .thread_parents_raw(&["a".to_owned(), "b".to_owned()])
+                .await
+                .unwrap(),
+            client.history_raw("t", Some(9), 5).await.unwrap(),
+        ] {
+            assert_eq!(
+                raw["Chats"], reply["Chats"],
+                "the reply comes back as received"
+            );
+        }
+
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 4, "one frame per call, nothing else");
+        assert!(
+            sent.iter().all(|(method, _)| method == "history"),
+            "{sent:?}"
+        );
+        let body = |i: usize| {
+            let mut body = sent[i].1.clone();
+            body.as_object_mut().unwrap().remove("RequestId");
+            body
+        };
+        assert_eq!(
+            body(0),
+            json!({"Threads": true, "Limit": 0, "ChatDataFilter": {},
+                   "MessageDataFilter": {"DropThreadParentMessage": false}})
+        );
+        assert_eq!(
+            body(1),
+            json!({"Threads": true, "Limit": 0, "ChatDataFilter": {},
+                   "MessageDataFilter": {"DropThreadParentMessage": true}, "MinTimestamp": 77})
+        );
+        assert_eq!(
+            body(2),
+            json!({"Threads": true, "ChatIds": ["a", "b"], "ChatDataFilter": {}, "Limit": 0})
+        );
+        assert_eq!(
+            body(3),
+            json!({"ChatId": "t", "Limit": 5, "MaxTimestamp": 9})
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_raw_thread_read_is_the_usual_proto_error() {
+        let (client, _) = client_with_replies(vec![
+            json!({ "Status": 4, "Details": "gone" }),
+            json!({ "Status": 2 }),
+            json!({ "Status": 6 }),
+        ])
+        .await;
+        let err = client.threads_raw(None, false).await.unwrap_err();
+        assert!(
+            matches!(&err, ProtoError::Protocol(m) if m.contains("ENTITY_NOT_FOUND")),
+            "{err:?}"
+        );
+        assert!(matches!(
+            client.history_raw("t", None, 1).await,
+            Err(ProtoError::Protocol(m)) if m.contains("ACCESS_DENIED")
+        ));
+        assert_eq!(
+            client.thread_parents_raw(&["a".to_owned()]).await,
             Err(ProtoError::SessionExpired)
         );
     }
