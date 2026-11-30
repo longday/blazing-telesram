@@ -245,6 +245,14 @@ pub trait Backend: Send + Sync + 'static {
         users: &[UserId],
     ) -> impl Future<Output = Result<Option<ChatId>, CreateError>> + Send;
 
+    /// Creates a channel named `title` with no participants (the creator is its only member):
+    /// one request, never retried. Returns the chat id when the reply names one. A guard refusal
+    /// (developer limit on writes) is `Failed(Rejected { permanent: true })` and sends nothing.
+    fn create_channel(
+        &self,
+        title: &str,
+    ) -> impl Future<Output = Result<Option<ChatId>, CreateError>> + Send;
+
     /// The one-line preview of the message `(chat, timestamp)`, or `Ok(None)` when the server
     /// no longer has it. One read request, never a push; offline fails fast with `Network`.
     /// Nothing is persisted.
