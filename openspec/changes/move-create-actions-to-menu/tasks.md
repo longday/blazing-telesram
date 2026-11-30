@@ -163,11 +163,12 @@ Rules every task follows (DEPENDENCIES.md): one owner per file at task granulari
   - **Done when:** all green and (a) to (g) were red before.
   - **Done (2026-11-30, `MenuC33`, `menu/c3` `4ea4d29`, merged into the integration branch as `203c2f3`):** `Mode::Channel` and the channel body (`new-chat-title`, `new-chat-access`, no people), the third menu entry `menu-new-channel`, `confirm_new_chat`'s channel arm sending `Command::CreateChannel` with the trimmed title, the channel toast; the access line and the request body read one constant, `CHANNEL_IS_PUBLIC` (claim `MENU-3.3b`, extra owned file `crates/yandex-proto/src/manage.rs`, a test that the body carries it). `bt-vm`, `--locked --offline`: `cargo test -p blazing-telesram` 1119 passed, 0 failed; `cargo build --workspace --all-targets` 0 warnings; `cargo clippy --workspace --all-targets` at the baseline places. Red before: the new tests did not compile on the old code (11 errors). **Deviation (h):** no test drives backend -> engine -> dialog in one run; the layers are covered one by one (the dialog sends the command in `tests.rs`, the engine path in 3.1's `chat-core` tests, the backend in 3.2's tests on the 2.2 fixture); the reviewer (`ReviewUnitC`) accepted the layered coverage.
 
-- [ ] 3.4 Gate on `integ/move-create-actions-to-menu-c`, 3.1-3.3 merged into it
+- [x] 3.4 Gate on `integ/move-create-actions-to-menu-c`, 3.1-3.3 merged into it
   - **Owns:** `research-channel.md` (section "Gate C").
   - **Depends:** 3.1, 3.2, 3.3 merged into the integration branch.
   - **Do:** the commands of 1.4 on this branch; `git diff main..HEAD -- crates/yandex-proto/src/request.rs` is empty (no allowlist change) and `MANAGE_METHODS` is unchanged.
   - **Done when:** each result is recorded with its totals under "Gate C".
+  - **Done (2026-11-30, `IntegrateUnitC`, integ `203c2f3`):** `bt-vm`, `~/bt/src-IntegrateUnitC`, `--locked --offline`: fmt clean; build 0 warnings; `cargo test --workspace` desktop 1119, chat-core 381, platform 9, yandex-proto lib 244, bt-probe 72, `probe_write_guard` 12, `wire_fixtures` 25 passed, 0 failed; clippy 9 warnings at the baseline places; `openspec validate --all --strict` 28 passed; no added `allow(`; `git diff main..HEAD -- crates/yandex-proto/src/request.rs` empty; `MANAGE_METHODS` unchanged. **Linux not run: VM stopped.** Totals under "Gate C" in `research-channel.md`.
 
 - [ ] 3.5 [live, reads only] App check of the refusal path (the guard set)
   - **Owns:** `research-channel.md` (section "App check C"), screenshots under `.runtime/vm/`.

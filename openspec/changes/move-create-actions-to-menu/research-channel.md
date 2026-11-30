@@ -130,3 +130,25 @@ Marks as above. VM `bt-vm`, release `bt-probe` built from `main` `d167954` (`--l
 2. **Access wording (O2).** `is_public: true` produced `public: true` and an invite link. The line «Публичный канал» describes that result; it is the user's decision (O2) whether the default stays `true`; `false` was not tried.
 3. **Unverified, and why:** `is_public: false`; the list latency in seconds; the creator's first post; the web client's «Внешние чаты» placement; the organisation `Rights`.
 4. **Cleanup.** The VM's `~/bt/src-MenuProbeChannel2` and `~/bt/MenuProbeChannel2-*` are removed; no probe or app process is left; the live slot is released. **The channel stays on the account; the user removes it by leaving it in the web client.**
+
+## Gate C (task 3.4, 2026-11-30)
+
+Run on `integ/move-create-actions-to-menu-c` `203c2f3` (3.1 `039d139` = `menu/c1`; 3.2 `menu/c2` `2cd9d50` merged as `1cd1290`; 3.3 and 3.3b `menu/c3` `4ea4d29` merged as `203c2f3`; the commits after it touch `.md` only), cut from `main` `24b7b7d`. Agent `IntegrateUnitC`, `bt-vm`, own copy `~/bt/src-IntegrateUnitC` (tracked and untracked files, no ignored ones), `--locked --offline`, full output of each command saved to a file and the totals read from it; the copy and the files are removed afterwards.
+
+| Check | Where | Result |
+|---|---|---|
+| `cargo fmt --all --check` | `bt-vm` | clean (exit 0, no output) |
+| `cargo build --workspace --all-targets` | `bt-vm` | 0 warnings (exit 0) |
+| `cargo test --workspace` | `bt-vm` (macOS) | desktop 1119, chat-core 381, platform 9, yandex-proto lib 244, bt-probe 72, `probe_write_guard` 12, `wire_fixtures` 25 passed; 0 failed, 0 ignored (the doc-test targets run 0) |
+| `cargo clippy --workspace --all-targets` | `bt-vm` | 9 warnings, the baseline places (the line numbers moved only by added lines): `yandex-proto` `wire.rs:231`, `wire.rs:336`, `xiva.rs:127`, `ws.rs:130`; `bt-chat-core` `client.rs:72`, `client.rs:197` (was 195), `client.rs:5004` (was 4984); `desktop` `yandex_backend.rs:407` (was 390), `tests.rs:626`. None in `new_chat.rs`, `desktop.rs`, `store.rs`; the three moved ones are old warnings shifted by 3.1 and 3.2 |
+| `openspec validate --all --strict` | host, integration worktree | 28 passed, 0 failed |
+| no `allow(` added | `git diff main...HEAD -- '*.rs'` (the merge base `24b7b7d`, so what `main` gained since does not show) read | 0 added lines with `allow(` |
+| `git diff main..HEAD -- crates/yandex-proto/src/request.rs` | host | empty: `request.rs` (the allowlist) is untouched |
+| `MANAGE_METHODS` unchanged | `git diff main..HEAD -- crates/yandex-proto/src/manage.rs` read | no `MANAGE_METHODS` line in the diff: still `["create_chat", "create_private_chat"]`; the only `manage.rs` change is 3.3b: the constant `CHANNEL_IS_PUBLIC` and the request body reading it, with a test |
+| Linux, `bt-vm-linux` | n/a | **Linux not run: VM stopped** (the VM is not started by an agent) |
+
+Notes:
+
+- Test totals against Gate M (unit M): desktop 1079 -> 1119 (+40), chat-core 373 -> 381 (+8, 3.1); yandex-proto lib 238 -> 244, bt-probe 69 -> 72, `probe_write_guard` 10 -> 12, `wire_fixtures` 24 -> 25: of these only one test is unit C's (3.3b's `the_channel_body_carries_the_exported_access_constant`, in the yandex-proto lib); the rest comes from 2.1 and 2.2, which are on `main` before the cut point and were not in the branch Gate M ran on (`git diff main...HEAD --stat` touches no probe, `request.rs` or fixture file).
+- The `dead_code` warning that 3.1 and 3.2 had on their own (no caller) is gone in the whole unit: build 0 warnings.
+- Not run here: the Windows `cargo xwin check` (not part of the 1.4 command list). The live check of the refusal path is 3.5.
