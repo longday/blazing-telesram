@@ -8,13 +8,13 @@ Agents never start, stop or restart the VM. The main session or a human owns it.
 
 ```bash
 mkdir -p .runtime/vm
-tart run bt-vm --no-graphics --net-bridged=en0 > .runtime/vm/bt-vm-run.log 2>&1
+tart run bt-vm --no-graphics --net-bridged=<host interface> > .runtime/vm/bt-vm-run.log 2>&1
 ```
 
-- `en0` is the host Wi-Fi; `tart run bt-vm --net-bridged=list` shows the available interfaces.
+- `<host interface>` is the host network interface that carries the internet (the Wi-Fi or Ethernet one); `tart run bt-vm --net-bridged=list` shows the available interfaces.
 - Run it as a long-lived process owned by something that outlives the shell (a supervised service, `launchd`, a dedicated terminal). A `tart run ... &` from a short-lived agent shell dies with that shell and SIGTERMs the VM.
-- Why bridged: with the default shared NAT the VM resolved DNS but had no outbound TCP while the host ran a full-tunnel VPN (AmneziaVPN). After a restart with the command above, outbound HTTPS worked (`curl` to `https://yandex.ru` returned 302, to `1.1.1.1` 301).
-- Unconfirmed: `tart ip bt-vm` still reported `192.168.64.2` (a shared-NAT address) after that restart, so it is not known whether bridging took effect or the restart alone fixed the network. If the network breaks again, retry the same restart before digging further.
+- Why bridged: with the default shared NAT the VM resolved DNS but had no outbound TCP while the host ran a full-tunnel VPN. After a restart with the command above, outbound HTTPS worked (`curl` to `https://yandex.ru` returned 302, to `1.1.1.1` 301).
+- Unconfirmed: `tart ip bt-vm` still reported a shared-NAT address after that restart, so it is not known whether bridging took effect or the restart alone fixed the network. If the network breaks again, retry the same restart before digging further.
 
 ## 2. Checks
 
@@ -92,14 +92,14 @@ tart exec bt-vm sh -c 'pkill -f Contents/MacOS/blazing-telesram'
 
 Run the binary built in your own `~/bt/src-$N`. Do not use `.runtime/vm/launch.sh`: it deploys a host-built binary.
 
-osascript helpers live in `/Users/admin/bt/*.js` inside the VM (check each script's arguments):
+osascript helpers live in `~/bt/*.js` inside the VM (check each script's arguments). `tart exec` starts the command directly, with no shell, so a `~` would be expanded by the host's shell; the commands therefore go through `sh -c` and use `$HOME` of the guest user, the arguments follow the script text:
 
 ```bash
-tart exec bt-vm osascript -l JavaScript /Users/admin/bt/click.js X Y
-tart exec bt-vm osascript -l JavaScript /Users/admin/bt/rclick.js X Y            # right click
-tart exec bt-vm osascript -l JavaScript /Users/admin/bt/scroll.js X Y LINES TIMES
-tart exec bt-vm osascript -l JavaScript /Users/admin/bt/type.js 'текст' [return] # unicode text
-tart exec bt-vm osascript -l JavaScript /Users/admin/bt/typek.js text 0.05       # key codes, a-z only
+tart exec bt-vm sh -c 'osascript -l JavaScript "$HOME/bt/click.js" "$@"' sh X Y
+tart exec bt-vm sh -c 'osascript -l JavaScript "$HOME/bt/rclick.js" "$@"' sh X Y            # right click
+tart exec bt-vm sh -c 'osascript -l JavaScript "$HOME/bt/scroll.js" "$@"' sh X Y LINES TIMES
+tart exec bt-vm sh -c 'osascript -l JavaScript "$HOME/bt/type.js" "$@"' sh 'текст' [return] # unicode text
+tart exec bt-vm sh -c 'osascript -l JavaScript "$HOME/bt/typek.js" "$@"' sh text 0.05       # key codes, a-z only
 ```
 
 Offline toggle (to test offline behaviour); always turn it back on:
