@@ -3016,6 +3016,42 @@ fn escape_closes_the_delete_confirmation_before_an_account_menu_left_open(cx: &m
     assert_eq!(account_menu(&h, cx), AccountMenu::Closed);
 }
 
+/// A right click passes through the sidebar menu's panel (it covers only the sidebar), so the message menu
+/// opens over an account menu that stays open; the popup is drawn above it and closes first.
+#[gpui::test]
+fn escape_closes_a_message_menu_over_the_account_menu_first(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_with(&h, cx, vec![text("g", 1)]);
+    click(cx, "menu-button");
+    right_click(cx, msg!(1));
+    assert!(menu_is_open(&h, cx));
+    assert_eq!(account_menu(&h, cx), AccountMenu::Open);
+    cx.simulate_keystrokes("escape");
+    assert!(!menu_is_open(&h, cx), "the topmost layer closes first");
+    assert_eq!(account_menu(&h, cx), AccountMenu::Open);
+    cx.simulate_keystrokes("escape");
+    assert_eq!(account_menu(&h, cx), AccountMenu::Closed);
+}
+
+#[gpui::test]
+fn escape_closes_the_reactor_list_over_the_account_menu_first(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_with(&h, cx, vec![reacted(1, &[(LIKE, 2)], None)]);
+    click(cx, "menu-button");
+    right_click(cx, msg!(1));
+    click(cx, "menu-reactors");
+    assert!(reactors_popover_open(&h, cx));
+    assert_eq!(account_menu(&h, cx), AccountMenu::Open);
+    cx.simulate_keystrokes("escape");
+    assert!(
+        !reactors_popover_open(&h, cx),
+        "the topmost layer closes first"
+    );
+    assert_eq!(account_menu(&h, cx), AccountMenu::Open);
+    cx.simulate_keystrokes("escape");
+    assert_eq!(account_menu(&h, cx), AccountMenu::Closed);
+}
+
 #[gpui::test]
 fn a_click_on_the_menu_button_closes_the_message_menu_and_opens_no_account_menu(
     cx: &mut TestAppContext,
