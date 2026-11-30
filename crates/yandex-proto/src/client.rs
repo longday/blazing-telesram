@@ -414,10 +414,14 @@ impl Client {
     }
 }
 
-/// The typed form of a thread-list or parent-lookup answer. An absent (or null) `Chats` is an
-/// account without threads; any other non-array is a protocol error, because reading it as an
-/// empty list would let the caller treat the list as complete.
+/// The typed form of a thread-list or parent-lookup answer. A body that is not an object (an
+/// empty reply decodes as `Json::Null`) and a `Chats` that is not an array are protocol errors,
+/// because reading either as an empty list would let the caller treat the list as complete and
+/// prune. An object without `Chats` (or with a null one) is an account without threads.
 fn thread_rows(body: &Json) -> Result<(Vec<WireThread>, usize), ProtoError> {
+    if !body.is_object() {
+        return Err(ProtoError::Protocol("thread reply is not an object".into()));
+    }
     match body.get("Chats") {
         None | Some(Json::Null | Json::Array(_)) => Ok(parse_threads(body)),
         Some(_) => Err(ProtoError::Protocol("Chats is not an array".into())),
@@ -1180,6 +1184,27 @@ mod tests {
             Ok((Vec::new(), 0))
         );
         assert_eq!(client.threads().await, Err(ProtoError::SessionExpired));
+    }
+
+    /// An empty reply body decodes as `Json::Null` (`frame.rs`): it is no list, so it must not
+    /// read as a complete empty one either. (The scripted socket cannot send such a body: it
+    /// writes `RequestId` into every reply, so the shared reader is called directly.)
+    #[test]
+    fn a_thread_reply_that_is_not_an_object_is_a_proto_error_never_an_empty_list() {
+        for body in [
+            Json::Null,
+            json!([]),
+            json!([{ "ChatId": "t" }]),
+            json!(5),
+            json!("x"),
+        ] {
+            let err = thread_rows(&body).unwrap_err();
+            assert!(
+                matches!(&err, ProtoError::Protocol(m) if m.contains("not an object")),
+                "{body}: {err:?}"
+            );
+        }
+        assert_eq!(thread_rows(&json!({})), Ok((Vec::new(), 0)));
     }
 
     #[tokio::test(start_paused = true)]
