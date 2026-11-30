@@ -2815,12 +2815,14 @@ impl AckReport {
 
 /// One `UserStatus` push, sent once and never retried. Reached only with `--confirm-status`; the
 /// guard runs before the clock, the session or any connection. The acknowledgement is classified
-/// here, not by `Client::push`: see [`AckStatus`].
+/// here, not by `Client::push`: see [`AckStatus`]. The one stdout line is the ack report: the
+/// connection's subscription id is a server value and is discarded, not printed.
 async fn status_set(plan: StatusPlan) -> Result<(), Failure> {
     status_guard(write_only()?.as_deref())?;
     let duration = status_duration(plan.end)?;
     let session = load_session()?;
-    let (client, _events) = connect(&session, ClientConfig::production()).await?;
+    let (client, _events, _subscription) =
+        connect_silent(&session, ClientConfig::production()).await?;
     eprintln!(
         "changing the status, duration: {}",
         duration.map_or_else(|| "none".to_owned(), |s| format!("{s} s"))
