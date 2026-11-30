@@ -120,7 +120,9 @@ Marks as above. VM `bt-vm`, release `bt-probe` built from `main` `d167954` (`--l
 
 ### History of the new channel
 
-`bt-probe history <channel>`: one message, `reached_start=true`, `skipped=0`; the row's kind is `System { kind: "ChatCreatedInfo", text: None }` with a timestamp, no text (the web's «Канал «{name}» создан» is built by the client from it). The probe prints the parsed row, not raw key paths **[checked]**; the same row is the channel's last message in the list.
+`bt-probe history <channel>`: one message, `reached_start=true`, `skipped=0`; the row's kind is `System { kind: "ChatCreatedInfo", text: None }` with a timestamp, no text (the web's «Канал «{name}» создан» is built by the client from it); the same row is the channel's last message in the list **[checked]**.
+
+**Key paths of the raw reply** (a second, read-only `bt-probe history <channel>` with `BT_LOG=yandex_proto::xiva=trace`, the guard set to an id matching no chat; the one `history` reply frame; key names and JSON types only, no value) **[checked]**: `Chats[].{ApprovedByMe: bool, ApproximateOnlineUserCount: int, ChatId: str, Counters.{HiddenMessageCount, TotalMessageCount}: int, LastModeratedRange.{Min, Max}: int, LastTsMcs: int}`; the one message is `Chats[].Messages[].ServerMessage.{ClientMessage.SystemMessage.{ChatCreatedInfo.InitialInfo.Name: str, ChatId: str, PayloadId: str}, ServerMessageInfo.{From.{DisplayName: str, Guid: str, Version: int}, Timestamp: int, Version: int}}`; top level `RequestId: str`. The creation row has **no `SeqNo`** in `ServerMessageInfo` (as the `system` row of an existing channel in R7), and the reply carries no `ChatInfo`. `ChatCreatedInfo.InitialInfo` holds only `Name` (no description, no `IsPublic`).
 
 ### What R8 settles for D8 and the tasks
 
