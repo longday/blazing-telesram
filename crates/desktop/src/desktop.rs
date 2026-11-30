@@ -5,7 +5,7 @@ mod selecting;
 
 use crate::alerts::{Alerts, AlertsEvent, native_window};
 use crate::format::{Clock, chat_time, log_time, one_line};
-use crate::info_panel;
+use crate::info_panel::{self, InfoView};
 use crate::input::{InputEvent, TextInput};
 use crate::keys::{CURRENT, Family};
 use crate::logging::{LogBuffer, LogLine};
@@ -125,6 +125,8 @@ pub struct Desktop {
     open: Option<OpenTimeline>,
     /// The chat whose info panel is open; always the open chat, or `None`.
     info: Option<ChatId>,
+    /// Which view of the panel is open; `Root` whenever the panel opens, closes or the chat changes.
+    info_view: InfoView,
     /// Whether the read-only profile modal is open.
     profile: bool,
     /// Whether the user card modal is open; the card itself is the store's.
@@ -263,6 +265,7 @@ impl Desktop {
             filter: ChatFilter::All,
             open: None,
             info: None,
+            info_view: InfoView::Root,
             profile: false,
             user_card: false,
             new_chat: None,
@@ -335,6 +338,7 @@ impl Desktop {
             return;
         }
         self.info = Some(chat.clone());
+        self.info_view = InfoView::Root;
         self.store
             .update(cx, |store, cx| store.load_members(chat, cx));
         cx.notify();
@@ -342,6 +346,24 @@ impl Desktop {
 
     pub(crate) fn close_info(&mut self, cx: &mut Context<Self>) {
         if self.info.take().is_some() {
+            self.info_view = InfoView::Root;
+            cx.notify();
+        }
+    }
+
+    /// The first view's row «Участники»: shows the list of people in the panel.
+    pub(crate) fn show_info_members(&mut self, cx: &mut Context<Self>) {
+        self.set_info_view(InfoView::Members, cx);
+    }
+
+    /// The list view's back control: shows the first view again; the list state is the store's and stays.
+    pub(crate) fn show_info_root(&mut self, cx: &mut Context<Self>) {
+        self.set_info_view(InfoView::Root, cx);
+    }
+
+    fn set_info_view(&mut self, view: InfoView, cx: &mut Context<Self>) {
+        if self.info_chat().is_some() && self.info_view != view {
+            self.info_view = view;
             cx.notify();
         }
     }
@@ -364,12 +386,18 @@ impl Desktop {
     fn sync_info(&mut self) {
         if self.info_chat().is_none() {
             self.info = None;
+            self.info_view = InfoView::Root;
         }
     }
 
     #[cfg(test)]
     pub(crate) fn info_is_open(&self) -> bool {
         self.info.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn info_view(&self) -> InfoView {
+        self.info_view
     }
 
     #[cfg(test)]
@@ -2185,7 +2213,7 @@ impl Render for Desktop {
         let pane = self.chat_pane(cx);
         let info = self
             .info_chat()
-            .map(|chat| info_panel::render(&chat, &self.store, cx));
+            .map(|chat| info_panel::render(&chat, self.info_view, &self.store, cx));
         let profile = self.profile.then(|| profile::render(&self.store, cx));
         let user_card = self.user_card.then(|| user_card::render(&self.store, cx));
         let new_chat = self

@@ -15,6 +15,8 @@ use std::ops::Range;
 
 pub const WIDTH: f32 = 320.;
 const ROW_HEIGHT: f32 = 52.;
+/// The header holds the 56 px avatar (design D1) with 8 px above and below.
+const HEADER_HEIGHT: f32 = 72.;
 
 /// What the panel shows below its header.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,6 +54,52 @@ pub fn count_text(shown: usize, partial: bool) -> String {
         format!("Показано участников: {shown}. Список может быть неполным")
     } else {
         format!("Участников: {shown}")
+    }
+}
+
+/// Which view of the panel is open: the first view (`Root`), or the list of people (`Members`). The panel
+/// of a chat that has no first view shows its list whatever this says.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InfoView {
+    #[default]
+    Root,
+    Members,
+}
+
+/// One row of the first view. The rows of `add-chat-content-lists` join this enum.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RootRow {
+    /// «Участники»; `count` is the number to show beside it, when there is one.
+    Members { count: Option<String> },
+}
+
+/// The number beside the row «Участники»: the people of a loaded list while the client is online, followed
+/// by «+» when the list may be incomplete; nothing while the list is loading, failed or unavailable offline.
+pub fn members_count_text(
+    state: Option<&MembersState>,
+    connection: ConnectionState,
+) -> Option<String> {
+    match state {
+        Some(MembersState::Ready(members)) if connection == ConnectionState::Online => {
+            let more = if members.partial { "+" } else { "" };
+            Some(format!("{}{more}", members.users.len()))
+        }
+        _ => None,
+    }
+}
+
+/// The rows of the first view of a `kind` chat; none for a private chat, whose panel is its partner row.
+/// A row is shown in every state of the list, because it is how the user reaches that state.
+pub fn root_rows(
+    kind: ChatKind,
+    state: Option<&MembersState>,
+    connection: ConnectionState,
+) -> Vec<RootRow> {
+    match kind {
+        ChatKind::Private => Vec::new(),
+        ChatKind::Group | ChatKind::Channel => vec![RootRow::Members {
+            count: members_count_text(state, connection),
+        }],
     }
 }
 
@@ -172,25 +220,9 @@ fn rows(store: &ChatStore, chat: &ChatId, range: Range<usize>, cx: &Context<Desk
         .collect()
 }
 
-/// The panel of `chat`. Debug selectors: `info-panel`, `info-close`, `info-loading`, `info-offline`,
-/// `info-error`, `info-error-reason`, `info-retry`, `info-count`, `info-partial`, `info-empty`, `info-members`.
-pub fn render(chat: &ChatId, store: &Entity<ChatStore>, cx: &mut Context<Desktop>) -> Div {
-    let (title, kind, body) = {
-        let state = store.read(cx);
-        let summary = state.chat(chat);
-        let title = summary.map_or_else(|| "Чат".to_string(), |c| c.title.clone());
-        let kind = summary.map_or("", |c| match c.kind {
-            ChatKind::Private => "Личный чат",
-            ChatKind::Group => "Группа",
-            ChatKind::Channel => "Канал",
-        });
-        (
-            title,
-            kind,
-            body(state.members_state(chat), state.connection()),
-        )
-    };
-    let content = match body {
+/// The list view's body for `body`; the rows are the loaded list of `chat`.
+fn list(chat: &ChatId, body: Body, cx: &mut Context<Desktop>) -> AnyElement {
+    match body {
         Body::Loading => notice("info-loading", "Загрузка участников…").into_any_element(),
         Body::Offline => div()
             .flex()
@@ -260,7 +292,104 @@ pub fn render(chat: &ChatId, store: &Entity<ChatStore>, cx: &mut Context<Desktop
                 })
                 .into_any_element()
         }
+    }
+}
+
+/// One line of the first view: the label at the left, the count (when there is one) and «›» at the right.
+/// Debug selectors: `info-row-members`, `info-row-members-count`.
+fn root_row(row: RootRow, cx: &mut Context<Desktop>) -> Stateful<Div> {
+    match row {
+        RootRow::Members { count } => div()
+            .id("info-row-members")
+            .debug_selector(|| "info-row-members".into())
+            .h(px(ROW_HEIGHT))
+            .flex_none()
+            .px(px(16.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(ROW_HOVER)))
+            .child(div().flex_1().child("Участники"))
+            .when_some(count, |d, count| {
+                d.child(
+                    div()
+                        .debug_selector(|| "info-row-members-count".into())
+                        .text_color(rgb(MUTED))
+                        .child(count),
+                )
+            })
+            .child(div().text_color(rgb(MUTED)).child("›"))
+            .on_click(cx.listener(|this, _, _, cx| this.show_info_members(cx))),
+    }
+}
+
+/// A round header control with a text glyph: `id` is also its debug selector.
+fn header_control(id: &'static str, glyph: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .debug_selector(move || id.into())
+        .size(px(32.))
+        .flex_none()
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_color(rgb(MUTED))
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(ROW_HOVER)))
+        .child(glyph)
+}
+
+/// The panel of `chat` in `view`. A group or a channel opens on its first view (`root_rows`), the list of
+/// people is one row away; a chat with no rows (a private chat) shows its list at once and ignores `view`.
+/// Debug selectors: `info-panel`, `info-avatar` (with `-image` or `-initials`), `info-title`, `info-back`,
+/// `info-close`, `info-row-members`, `info-row-members-count`, `info-loading`, `info-offline`,
+/// `info-error`, `info-error-reason`, `info-retry`, `info-count`, `info-partial`, `info-empty`, `info-members`.
+pub fn render(
+    chat: &ChatId,
+    view: InfoView,
+    store: &Entity<ChatStore>,
+    cx: &mut Context<Desktop>,
+) -> Div {
+    let (header_avatar, title, kind, rows) = {
+        let state = store.read(cx);
+        let summary = state.chat(chat);
+        let title = summary.map_or_else(|| "Чат".to_string(), |c| c.title.clone());
+        let kind = summary.map_or("", |c| match c.kind {
+            ChatKind::Private => "Личный чат",
+            ChatKind::Group => "Группа",
+            ChatKind::Channel => "Канал",
+        });
+        let header_avatar = avatar(
+            state,
+            summary.and_then(|c| c.avatar.as_ref()),
+            &chat.0,
+            &title,
+            56.,
+            "info-avatar".into(),
+        );
+        let rows = summary.map_or_else(Vec::new, |c| {
+            root_rows(c.kind, state.members_state(chat), state.connection())
+        });
+        (header_avatar, title, kind, rows)
     };
+    let has_first_view = !rows.is_empty();
+    let content = if has_first_view && view == InfoView::Root {
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .children(rows.into_iter().map(|row| root_row(row, cx)))
+            .into_any_element()
+    } else {
+        let body = {
+            let state = store.read(cx);
+            body(state.members_state(chat), state.connection())
+        };
+        list(chat, body, cx)
+    };
+    let show_back = has_first_view && view == InfoView::Members;
     div()
         .debug_selector(|| "info-panel".into())
         .w(px(WIDTH))
@@ -273,7 +402,7 @@ pub fn render(chat: &ChatId, store: &Entity<ChatStore>, cx: &mut Context<Desktop
         .border_color(rgb(DIVIDER))
         .child(
             div()
-                .h(px(56.))
+                .h(px(HEADER_HEIGHT))
                 .flex_none()
                 .px(px(16.))
                 .flex()
@@ -281,6 +410,11 @@ pub fn render(chat: &ChatId, store: &Entity<ChatStore>, cx: &mut Context<Desktop
                 .gap(px(8.))
                 .border_b_1()
                 .border_color(rgb(DIVIDER))
+                .children(show_back.then(|| {
+                    header_control("info-back", "‹")
+                        .on_click(cx.listener(|this, _, _, cx| this.show_info_root(cx)))
+                }))
+                .child(header_avatar)
                 .child(
                     div()
                         .flex_1()
@@ -289,6 +423,7 @@ pub fn render(chat: &ChatId, store: &Entity<ChatStore>, cx: &mut Context<Desktop
                         .flex_col()
                         .child(
                             div()
+                                .debug_selector(|| "info-title".into())
                                 .truncate()
                                 .font_weight(FontWeight::MEDIUM)
                                 .child(title),
@@ -296,19 +431,7 @@ pub fn render(chat: &ChatId, store: &Entity<ChatStore>, cx: &mut Context<Desktop
                         .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child(kind)),
                 )
                 .child(
-                    div()
-                        .id("info-close")
-                        .debug_selector(|| "info-close".into())
-                        .size(px(32.))
-                        .flex_none()
-                        .rounded_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_color(rgb(MUTED))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgb(ROW_HOVER)))
-                        .child("✕")
+                    header_control("info-close", "✕")
                         .on_click(cx.listener(|this, _, _, cx| this.close_info(cx))),
                 ),
         )
