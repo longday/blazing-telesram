@@ -2,19 +2,19 @@
 
 ### Requirement: A one-line quote and the reply bar end with an ellipsis
 
-A reply quote's author line, a whole-message quote's one-line text, the reply bar's title and a whole-message reply bar's one-line text SHALL each be one line. A text that does not fit SHALL end with an ellipsis `…` wholly inside its line and be cut again when its room changes; a room narrower than `…` SHALL get nothing painted outside its box. A text that fits SHALL be whole. Only whole-message texts read line breaks as spaces; a fragment quote keeps them.
+A reply quote's author line, a whole-message quote's text, the reply bar's title and a whole-message reply bar's text SHALL each be one line. When a text does not fit and its box is at least as wide as `…`, it SHALL end with `…` wholly inside the box; when the box is narrower than `…`, nothing SHALL be painted outside the box, the box SHALL NOT grow and nothing SHALL overflow. A text that fits SHALL be whole. Line breaks read as spaces only in whole-message texts.
 
 #### Scenario: A long quoted text ends with an ellipsis
 
-- **GIVEN** a reply to a whole message whose text is longer than the quote block's line
+- **GIVEN** a reply to a whole message whose text is longer than the quote block's line, a line at least as wide as `…`
 - **WHEN** the timeline is shown
 - **THEN** the quote's text and, if it is longer than the block, the author's name each end with `…` inside the block
 
 #### Scenario: A change of room cuts the quote again
 
-- **GIVEN** a whole-message reply whose quote ends with `…`
-- **WHEN** the block's room shrinks because the window is made narrower, and then grows again
-- **THEN** the quote is cut shorter and still ends with `…` inside the block, and then longer again, never wider than the block
+- **GIVEN** a whole-message reply whose quote does not fit its block
+- **WHEN** the block's room changes because the window is resized
+- **THEN** where the box is at least as wide as `…` the quote is cut shorter when the room shrank and longer when it grew, and ends with `…` inside the block; where the box is narrower than `…` nothing is painted outside the block, the block does not grow and nothing overflows; where the room does not change the quote keeps its cut
 
 #### Scenario: A multi-line original reads on one line
 
@@ -24,7 +24,7 @@ A reply quote's author line, a whole-message quote's one-line text, the reply ba
 
 #### Scenario: The reply bar ends with an ellipsis
 
-- **GIVEN** the reply bar is open for a whole message whose author's name or text is longer than the bar's line
+- **GIVEN** the reply bar is open for a whole message whose author's name or text is longer than the bar's line, a line at least as wide as `…`
 - **WHEN** the bar is shown
 - **THEN** the title and the text each end with `…` inside the bar, and the close control stays in place
 

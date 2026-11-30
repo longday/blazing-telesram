@@ -2,17 +2,17 @@
 
 ### Requirement: A file card's name and status end with an ellipsis
 
-A file card's name and its status line SHALL each be one line. A text that does not fit its line SHALL end with an ellipsis `…` wholly inside the line and be cut again when its room changes; a room narrower than `…` (a status with no room beside the controls) SHALL get nothing painted outside its box. A text that fits SHALL be whole, with no ellipsis. The action button and the reveal control SHALL stay in place.
+A file card's name and its status line SHALL each be one line. When a text does not fit and its box is at least as wide as `…`, it SHALL end with `…` wholly inside the box; when the box is narrower than `…`, nothing SHALL be painted outside the box, the box SHALL NOT grow and nothing SHALL overflow. A text that fits SHALL be whole. The action button and the reveal control SHALL stay in place.
 
 #### Scenario: A long file name ends with an ellipsis
 
-- **GIVEN** a file card whose file name is longer than the card's name line
+- **GIVEN** a file card whose file name is longer than the card's name line, a line at least as wide as `…`
 - **WHEN** the timeline is shown
 - **THEN** the name ends with `…` inside the card, and the size and the action row are shown
 
 #### Scenario: A long status ends with an ellipsis
 
-- **GIVEN** a file card whose status text is longer than the room the action row leaves it, and that room is wide enough for some of the text and `…`
+- **GIVEN** a file card whose status text is longer than the room the action row leaves it, a room at least as wide as `…`
 - **WHEN** the card is shown
 - **THEN** the status is one line and ends with `…` inside its box, and the action button and the reveal control are shown
 
@@ -24,9 +24,9 @@ A file card's name and its status line SHALL each be one line. A text that does 
 
 #### Scenario: A change of room cuts the name again
 
-- **GIVEN** a file card whose name ends with `…`
+- **GIVEN** a file card whose name does not fit its box
 - **WHEN** the room for the name changes (the window is resized and the card's width follows it)
-- **THEN** the name is cut shorter when the room shrank and longer when it grew, and ends with `…` inside the card while it does not fit; where the card's width does not change with the window, the name keeps its cut
+- **THEN** where the box is at least as wide as `…` the name is cut shorter when the room shrank and longer when it grew, and ends with `…` inside the box; where the box is narrower than `…` nothing is painted outside the box, the box does not grow and nothing overflows; where the room does not change the name keeps its cut
 
 #### Scenario: A name that fits is whole
 

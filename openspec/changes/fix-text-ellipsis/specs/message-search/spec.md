@@ -2,25 +2,25 @@
 
 ### Requirement: A search result's title and author line end with an ellipsis
 
-A search result's title and its one-row author or kind line SHALL each be one line. A text that does not fit its line SHALL end with an ellipsis `…` wholly inside the line, never cut at the row's edge without one, and SHALL be cut again when its room changes; a room narrower than `…` SHALL get nothing painted outside its box. A text that fits SHALL be shown whole with no ellipsis. The time beside the title SHALL stay in place. The message text of a result stays as specified.
+A search result's title and its one-row author or kind line SHALL each be one line. When a text does not fit and its box is at least as wide as `…`, it SHALL end with `…` wholly inside the box; when the box is narrower than `…`, nothing SHALL be painted outside the box, the box SHALL NOT grow and nothing SHALL overflow. A text that fits SHALL be whole, and a text SHALL be cut again when its room changes. The time beside the title SHALL stay in place.
 
 #### Scenario: A long title ends with an ellipsis
 
-- **GIVEN** a result whose chat or person name is longer than the title field
+- **GIVEN** a result whose chat or person name is longer than the title field, a field at least as wide as `…`
 - **WHEN** the results are shown
 - **THEN** the title ends with `…` inside the row, and the time is shown
 
 #### Scenario: A long author name ends with an ellipsis
 
-- **GIVEN** a message result whose author's name is longer than the row
+- **GIVEN** a message result whose author's name is longer than the row, a row at least as wide as `…`
 - **WHEN** the results are shown
 - **THEN** the author line is one row and ends with `…` inside the row
 
 #### Scenario: A change of room cuts the text again
 
-- **GIVEN** a result whose title ends with `…`
+- **GIVEN** a result whose title does not fit its box
 - **WHEN** the room for it changes (the window is resized and the results' width follows it)
-- **THEN** the title is cut shorter when the room shrank and longer when it grew, and ends with `…` inside the row while it does not fit; where the results' width does not change with the window, the title keeps its cut
+- **THEN** where the box is at least as wide as `…` the title is cut shorter when the room shrank and longer when it grew, and ends with `…` inside the box; where the box is narrower than `…` nothing is painted outside the box, the box does not grow and nothing overflows; where the room does not change the title keeps its cut
 
 #### Scenario: A title that fits is whole
 

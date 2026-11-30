@@ -39,7 +39,7 @@ Isolated structures (same text): OK are a plain block cell, a block in `w(300)` 
 
 ## R3. The fix, verified in scratch
 
-Replacing every `.truncate()` at all 22 sites with `.overflow_hidden().text_ellipsis().line_clamp(1)` (that is, dropping `whitespace_nowrap`) made every site `ellipsis_ok` at every window size (`text_w ≤ parent_w`, ends with «…»): the quote sites narrowed to 154 / 0, the reply bar, the card, the loading status (`text_w` 244.8 in 246). The four `clamp1_*` isolated structures (flex row, chat-row shape, fixed width in a flex row, centred column) were ok at 1200…400.
+Replacing every `.truncate()` at all 22 sites with `.overflow_hidden().text_ellipsis().line_clamp(1)` (that is, dropping `whitespace_nowrap`) made every site `ellipsis_ok` as the survey scored it at every window size (painted width `text_w ≤ parent_w`, and the text ends with «…» where the box can hold it): the quote sites narrowed to 154 / 0, the reply bar, the card, the loading status (`text_w` 244.8 in 246). What gpui keeps in a box narrower than «…» was not recorded; task 1.1 records it, and the spec's room rule asks only for containment there. The four `clamp1_*` isolated structures (flex row, chat-row shape, fixed width in a flex row, centred column) were ok at 1200…400.
 
 Why it works: without nowrap, `wrap_width = Some(avail)` for a Definite measure, so the early-return check `wrap_width == cached.wrap_width` fails for a different Definite width and the line is cut again; a MinContent measure still returns `wrap_width = None`, which changes nothing. `line_clamp(1)` implies `overflow_hidden` and bounds `truncate_width` to `avail * 1` (`:359-362`).
 

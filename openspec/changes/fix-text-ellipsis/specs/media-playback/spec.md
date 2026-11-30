@@ -2,25 +2,25 @@
 
 ### Requirement: A video card's name and status end with an ellipsis
 
-A video card's name and its status line (the size, the loading progress or the failure text) SHALL each be one line. A text that does not fit its line SHALL end with an ellipsis `…` wholly inside the line, never cut at the card's edge without one, and SHALL be cut again when its room changes; a room narrower than `…` SHALL get nothing painted outside its box. A text that fits SHALL be shown whole with no ellipsis. The play control SHALL stay in place.
+A video card's name and its status line SHALL each be one line. When a text does not fit and its box is at least as wide as `…`, it SHALL end with `…` wholly inside the box; when the box is narrower than `…`, nothing SHALL be painted outside the box, the box SHALL NOT grow and nothing SHALL overflow. A text that fits SHALL be whole. The play control SHALL stay in place.
 
 #### Scenario: A long video name ends with an ellipsis
 
-- **GIVEN** a video card whose file name is longer than the card's name line
+- **GIVEN** a video card whose file name is longer than the card's name line, a line at least as wide as `…`
 - **WHEN** the timeline is shown
 - **THEN** the name ends with `…` inside the card, and the play control is shown
 
 #### Scenario: A long status ends with an ellipsis
 
-- **GIVEN** a video card that is loading, whose status text is longer than the card's status line
+- **GIVEN** a video card that is loading, whose status text is longer than the card's status line, a line at least as wide as `…`
 - **WHEN** the card is shown
 - **THEN** the status is one line and ends with `…` inside the card
 
 #### Scenario: A change of room cuts the text again
 
-- **GIVEN** a video card whose name ends with `…`
+- **GIVEN** a video card whose name does not fit its box
 - **WHEN** the room for it changes (the window is resized and the card's width follows it)
-- **THEN** the name is cut shorter when the room shrank and longer when it grew, and ends with `…` inside the card while it does not fit; where the card's width does not change with the window, the name keeps its cut
+- **THEN** where the box is at least as wide as `…` the name is cut shorter when the room shrank and longer when it grew, and ends with `…` inside the box; where the box is narrower than `…` nothing is painted outside the box, the box does not grow and nothing overflows; where the room does not change the name keeps its cut
 
 #### Scenario: A name and status that fit are whole
 
