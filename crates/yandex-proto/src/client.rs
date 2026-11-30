@@ -257,6 +257,18 @@ impl Client {
         Ok(parse_created_chat(&self.registry.manage(&request).await?))
     }
 
+    /// Creates a channel named `title` (no participants, `is_public: true`, see
+    /// [`ManageRequest::CreateChannel`]): one CSRF-guarded registry mutation, sent at most once
+    /// and never retried. `Ok` is the server's `ok` answer; `CreatedChat::chat` is the id of the
+    /// channel when the reply names one. A failure says whether a repeat could duplicate the
+    /// channel, see [`ManageError`]. The payload is the web client's, not yet confirmed live.
+    pub async fn create_channel(&self, title: &str) -> Result<CreatedChat, ManageError> {
+        let request = ManageRequest::CreateChannel {
+            title: title.to_owned(),
+        };
+        Ok(parse_created_chat(&self.registry.manage(&request).await?))
+    }
+
     pub async fn fetch_media(&self, target: &MediaTarget) -> Result<Vec<u8>, ProtoError> {
         self.media.fetch(target).await
     }
@@ -577,6 +589,63 @@ mod tests {
         ));
         assert!(matches!(
             client.create_chat("T", &users).await,
+            Err(ManageError::Unknown(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn create_channel_sends_one_guarded_request_with_the_channel_payload() {
+        use crate::registry::stub::{json_response, serve};
+        let (base, seen) = serve(vec![
+            json_response("200 OK", r#"{"token":"t0k"}"#),
+            json_response("200 OK", r#"{"status":"ok","data":{"chat_id":"1/0/c"}}"#),
+        ]);
+        let created = client_with_registry(&base)
+            .await
+            .create_channel("Test channel")
+            .await
+            .unwrap();
+        assert_eq!(created.chat.as_deref(), Some("1/0/c"));
+        assert!(created.refused.is_empty());
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "one CSRF exchange and one creation");
+        let request = seen[1].to_lowercase();
+        assert!(request.contains("x-csrf-token: t0k"), "{request}");
+        assert!(
+            request.contains("create_chat") && request.contains("test channel"),
+            "{request}"
+        );
+        assert!(
+            request.contains(r#""users":[]"#)
+                && request.contains(r#""channel":true"#)
+                && request.contains(r#""is_public":true"#),
+            "{request}"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_channel_success_without_an_id_and_failures_keep_their_class() {
+        use crate::registry::stub::{json_response, serve};
+        let csrf = || json_response("200 OK", r#"{"token":"t0k"}"#);
+        let (base, _) = serve(vec![
+            csrf(),
+            json_response("200 OK", r#"{"status":"ok"}"#),
+            csrf(),
+            json_response(
+                "200 OK",
+                r#"{"status":"error","data":{"code":"validation_error"}}"#,
+            ),
+            csrf(),
+            json_response("503 Service Unavailable", "{}"),
+        ]);
+        let client = client_with_registry(&base).await;
+        assert_eq!(client.create_channel("T").await, Ok(CreatedChat::default()));
+        assert!(matches!(
+            client.create_channel("T").await,
+            Err(ManageError::Rejected(_))
+        ));
+        assert!(matches!(
+            client.create_channel("T").await,
             Err(ManageError::Unknown(_))
         ));
     }

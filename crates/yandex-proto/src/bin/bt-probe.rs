@@ -5,10 +5,11 @@
 //! reactions of a message after its text. `download` saves one file, image or voice message
 //! of any chat into a local directory (never overwriting) and prints host and path of the
 //! request, never its query. `reactors` lists who reacted to one message (a read, covered by no
-//! write guard). `create-private` and `create-chat` are the commands that change the
-//! account outside the self chat, and they send nothing without `--confirm-create`.
+//! write guard). `create-private`, `create-chat` and `create-channel` are the commands that change
+//! the account outside the self chat, and they send nothing without `--confirm-create`.
 //! Every command that sends a write (`send-self`, `send-reply`, `edit-self`, `delete-self`,
-//! `react-self`, `typing-self`, `seen`, `delete`, `typing`, `create-private`, `create-chat`) obeys
+//! `react-self`, `typing-self`, `seen`, `delete`, `typing`, `create-private`, `create-chat`,
+//! `create-channel`) obeys
 //! `BT_WRITE_ONLY_CHAT` like the desktop app: set, it limits writes to the chat it names, and it
 //! refuses every creation. `send-reply` is stricter: it refuses unless the variable is set and
 //! names its `<chat>`; without `--quote` its reply carries no quote (a whole-message reply), and
@@ -57,10 +58,11 @@ const USAGE: &str = "usage: bt-probe me | chats [--keys] | history <chat> [--bef
        bt-probe user-keys <guid> | --partner <private chat id> [--whoami] [--unknown]
        bt-probe create-private <guid> --confirm-create
        bt-probe create-chat <title> <guid>... --confirm-create
+       bt-probe create-channel <title> --confirm-create
 the *-self commands refuse any chat but the account's own self chat
 seen reports the message with timestamp <micros> and its own sequence number <n> (both from one history row) as read: the server moves the chat's read position to it. A report without --seq is not accepted: a timestamp-only marker is answered DUPLICATE and moves nothing
 delete removes the message <micros> of <chat> (a write, guarded by BT_WRITE_ONLY_CHAT like seen; it exists to clean up disposable test messages). chat-counters is a read (BT_WRITE_ONLY_CHAT does not apply): it prints `unread` and the numeric and boolean top-level keys of the chat's list entry and of its ChatInfo / PrivateChatInfo object as `path<TAB>value`, then the 14 newest history rows as `msg<TAB>timestamp<TAB>seq<TAB>kind` (seq `-` when absent, kind the body's variant name); never a title, an id or a text
-BT_WRITE_ONLY_CHAT limits every write command to the chat it names: a write to another chat, a set but empty value, and create-private / create-chat (a new chat is never the named one) are refused with exit code 2 before any connection or request
+BT_WRITE_ONLY_CHAT limits every write command to the chat it names: a write to another chat, a set but empty value, and create-private / create-chat / create-channel (a new chat is never the named one) are refused with exit code 2 before any connection or request
 send-reply sends a text reply to the message <micros> of <chat> and is a write guarded by BT_WRITE_ONLY_CHAT: it is refused with exit code 2 unless the variable is set and equals <chat> (the chat is required and never defaulted). Without --quote the reply carries no quote (a whole-message reply: the reply refs only, no ForwardedMessageStyles key); the same holds for the --reply of send-self and edit-self. --quote is sent verbatim, uncut, may exceed 200 characters and need not be a substring of the original, so only the private chat of the live check is meant for it
 download takes the file, voice message or the N-th (from 1) image of the message with that timestamp, saves it
 into <dir> (default: the current directory) and refuses to overwrite an existing file
@@ -75,7 +77,8 @@ chats --keys prints, instead of the list, `entries=<n>` and then one `name<TAB>c
 user-keys is read-only (get_users_data over the registry and, with --whoami, a socket whoami; BT_WRITE_ONLY_CHAT does not apply) and prints shapes, never values: for the user <guid>, or for the partner named by a private chat id `<partner>_<own>` (--partner, so no guid is typed or printed; the own part must be the signed-in account), `get_users_data users=<n>`, then one `path<TAB>kinds` line per key path of the user records (kinds: string, number, bool, object, array[n], null; the elements of an array are merged under `path[]`, e.g. `contacts[].type`), the line `contacts[].type words: ...` (the only values printed: the type words of the contacts, sorted; a word that is not 1 to 32 characters of a-z, 0-9, _ or - prints as <other>), then `get_users_data envelope` and the key paths of the reply around the records. --whoami asks the socket whoami for that guid and prints `whoami`, `UserInfo.Guid == asked: true|false` and the key paths of the reply; a refusal prints `whoami refused: ...` and the run goes on. --unknown asks get_users_data for a random UUID (it needs no guid) and prints `unknown users=<n>` and the envelope paths in the same form; a refusal prints `unknown refused: ...`
 edit-self rewrites the whole message: --important adds `IsImportant: true` to it (off by default, so the default frame is the plain edit's) for a message that is marked important, to check whether an edit without the flag clears it; it never marks a message by itself
 create-private opens (creating it when missing) the private chat with the user <guid> on the real account, once and never retried; without --confirm-create it prints the target and exits with code 2 without any request. Exit codes: 0 created, 1 not sent or rejected (nothing was created), 3 outcome unknown (the chat may exist: check the web client before repeating)
-create-chat creates a group chat named <title> with the listed participants (guids, not your own) on the real account, once and never retried; the payload is the web client's own (description empty, not a channel, is_public true), not yet confirmed against the server. Without --confirm-create it prints the title and participants it would send and exits with code 2 without any request; the title must be non-blank and at most 250 characters, every guid distinct. Same exit codes as create-private; a created group whose reply lists participants the server could not add still exits 0 and names them";
+create-chat creates a group chat named <title> with the listed participants (guids, not your own) on the real account, once and never retried; the payload is the web client's own (description empty, not a channel, is_public true), not yet confirmed against the server. Without --confirm-create it prints the title and participants it would send and exits with code 2 without any request; the title must be non-blank and at most 250 characters, every guid distinct. Same exit codes as create-private; a created group whose reply lists participants the server could not add still exits 0 and names them
+create-channel creates a channel named <title> on the real account, once and never retried; the payload is the group's with channel true and no participants (description empty, is_public true: a public channel), the web client's own, not yet confirmed against the server. Without --confirm-create it prints the title and the payload values it would send and exits with code 2 without any request; the title must be non-blank and at most 250 characters, and nothing else may follow it except --confirm-create. With --confirm-create the BT_WRITE_ONLY_CHAT guard runs first: set to any value (even an id that matches no chat) it refuses the creation with exit code 2 and no request. Same exit codes as create-private; the channel stays on the account: the user removes or leaves it in the web client";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
 type Failure = (u8, String);
@@ -207,6 +210,14 @@ fn main() -> ExitCode {
             Some(plan) if plan.confirmed => block_on(create_chat(plan)),
             Some(plan) => {
                 eprintln!("{}", group_refusal(&plan));
+                return ExitCode::from(2);
+            }
+            None => return usage(),
+        },
+        ["create-channel", title, flags @ ..] => match create_channel_args(title, flags) {
+            Some(plan) if plan.confirmed => block_on(create_channel(plan)),
+            Some(plan) => {
+                eprintln!("{}", channel_refusal(&plan));
                 return ExitCode::from(2);
             }
             None => return usage(),
@@ -1516,6 +1527,67 @@ async fn create_chat(plan: GroupPlan<'_>) -> Result<(), Failure> {
     Ok(())
 }
 
+/// What `create-channel <title> [--confirm-create]` asks for.
+#[derive(Debug, PartialEq, Eq)]
+struct ChannelPlan<'a> {
+    title: &'a str,
+    /// `--confirm-create` was given: send the request.
+    confirmed: bool,
+}
+
+/// A blank or over-long title, anything but `--confirm-create` after it (a channel has no
+/// participants here, so a guid is an error), or a repeated flag is a usage error (`None`).
+fn create_channel_args<'a>(title: &'a str, flags: &[&str]) -> Option<ChannelPlan<'a>> {
+    if title.trim().is_empty() || title.chars().count() > MAX_CHAT_TITLE {
+        return None;
+    }
+    match flags {
+        [] => Some(ChannelPlan {
+            title,
+            confirmed: false,
+        }),
+        ["--confirm-create"] => Some(ChannelPlan {
+            title,
+            confirmed: true,
+        }),
+        _ => None,
+    }
+}
+
+/// The refusal printed without `--confirm-create`: everything that would be sent.
+fn channel_refusal(plan: &ChannelPlan<'_>) -> String {
+    format!(
+        "create-channel would create a channel on the real account; nothing was sent.\n  title: {:?}\n  description: \"\"\n  participants: none\n  channel: true\n  is_public: true (a public channel)\nRepeat with --confirm-create to send it",
+        plan.title
+    )
+}
+
+/// One `create_chat` with `channel: true` (registry mutation with CSRF, sent once, never
+/// retried). Reached only with `--confirm-create`; the guard runs before the session is read.
+/// The raw reply is visible at `BT_LOG=yandex_proto::registry=trace`.
+async fn create_channel(plan: ChannelPlan<'_>) -> Result<(), Failure> {
+    creation_guard(write_only()?.as_deref())?;
+    let (client, _events) =
+        Client::start(&load_session()?, ClientConfig::production()).map_err(fail)?;
+    eprintln!("creating the channel");
+    let created = client
+        .create_channel(plan.title)
+        .await
+        .map_err(creation_failure)?;
+    match created.chat {
+        Some(chat) => println!("created: chat {chat}"),
+        None => println!("created: the reply names no chat id (look in the chat list)"),
+    }
+    if !created.refused.is_empty() {
+        println!(
+            "the server listed {} error(s): {}",
+            created.refused.len(),
+            created.refused.join(", ")
+        );
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum UrlVariant {
     /// `MediaTarget::Original`: what the app's Download sends.
@@ -2707,6 +2779,65 @@ mod tests {
             ("T", &[GUID, "--confirm-create", "--confirm-create"]),
         ] {
             assert_eq!(create_chat_args(title, rest), None, "{title:?} {rest:?}");
+        }
+    }
+
+    #[test]
+    fn create_channel_refuses_without_the_flag_and_prints_what_it_would_send() {
+        let plan = create_channel_args("News", &[]).unwrap();
+        assert_eq!(
+            plan,
+            ChannelPlan {
+                title: "News",
+                confirmed: false
+            }
+        );
+        let message = channel_refusal(&plan);
+        for needle in [
+            "\"News\"",
+            "description: \"\"",
+            "participants: none",
+            "channel: true",
+            "is_public: true",
+            "nothing was sent",
+            "--confirm-create",
+        ] {
+            assert!(message.contains(needle), "{needle}: {message}");
+        }
+        assert_eq!(
+            create_channel_args("News", &["--confirm-create"]),
+            Some(ChannelPlan {
+                title: "News",
+                confirmed: true
+            })
+        );
+    }
+
+    #[test]
+    fn create_channel_rejects_what_the_web_client_would_not_send() {
+        let long = "x".repeat(MAX_CHAT_TITLE + 1);
+        assert!(create_channel_args(&"x".repeat(MAX_CHAT_TITLE), &[]).is_some());
+        for (title, rest) in [
+            ("", &[][..]),
+            ("  ", &[]),
+            (long.as_str(), &[]),
+            ("T", &[GUID]),
+            ("T", &["--confirm-create", GUID]),
+            ("T", &["--confirm"]),
+            ("T", &["--confirm-create", "--confirm-create"]),
+        ] {
+            assert_eq!(create_channel_args(title, rest), None, "{title:?} {rest:?}");
+        }
+    }
+
+    #[test]
+    fn the_usage_text_names_create_channel_among_the_guarded_creations() {
+        for needle in [
+            "bt-probe create-channel <title> --confirm-create",
+            "create-private / create-chat / create-channel (a new chat is never the named one)",
+            "create-channel creates a channel named <title>",
+        ] {
+            assert!(USAGE.contains(needle), "{needle}");
         }
     }
 
