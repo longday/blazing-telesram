@@ -125,7 +125,7 @@ When the server's rights allow the account to edit a group chat, the panel SHALL
 - **THEN** the request carries the new title and the description the server holds now, not the one the dialog showed
 
 #### Scenario: Already saved elsewhere
-- **GIVEN** another person already gave the chat the title the user entered
+- **GIVEN** the user changed only the title, and another person already gave the chat that title
 - **WHEN** the user presses «Сохранить»
 - **THEN** no request is sent and the dialog closes
 
