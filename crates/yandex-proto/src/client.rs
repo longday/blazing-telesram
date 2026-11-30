@@ -183,6 +183,17 @@ impl Client {
             .await
     }
 
+    /// The unparsed `data` object of the registry's `get_buckets` for the highest bucket
+    /// `version` the caller knows (0 for every bucket), for the probe's shape research
+    /// (`bt-probe buckets`). A read: nothing is written, and the bucket write is not
+    /// representable. The reply holds the account's settings, so it is never logged above
+    /// `trace`.
+    pub async fn buckets_raw(&self, version: u64) -> Result<Json, ProtoError> {
+        self.registry
+            .execute(&ReadRequest::GetBuckets { version })
+            .await
+    }
+
     /// The unparsed reply to the thread-list read (`ReadRequest::ThreadList`, socket `history`
     /// with `Threads: true`): every thread chat entry the account has, or those newer than
     /// `min_timestamp` (microseconds). `drop_parent` is `MessageDataFilter.DropThreadParentMessage`.
@@ -402,6 +413,57 @@ mod tests {
         let request = seen.lock().unwrap()[0].clone();
         assert!(request.contains("get_users_data") && request.contains(r#""guids":["g-a"]"#));
         assert!(!request.to_lowercase().contains("x-csrf-token"));
+    }
+
+    /// `bt-probe buckets` reads through this: one cookie-only `get_buckets`, the `data` object
+    /// returned as received, and nothing else asked of the server (no `set_bucket`).
+    #[tokio::test]
+    async fn buckets_raw_sends_one_get_buckets_read_and_returns_the_data_object_unparsed() {
+        use crate::registry::stub::{json_response, serve};
+        let reply = r#"{"status":"ok","data":{"buckets":[{"bucket_name":"b","version":3}]}}"#;
+        let (base, seen) = serve(vec![json_response("200 OK", reply)]);
+        let client = client_with_registry(&base).await;
+
+        let data = client.buckets_raw(0).await.unwrap();
+        assert_eq!(data["buckets"][0]["version"], 3);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "one request in all");
+        let request = &seen[0];
+        assert!(request.contains("get_buckets"), "{request}");
+        assert!(
+            request.contains(r#""version":0"#) && request.contains(r#""versions":{}"#),
+            "{request}"
+        );
+        assert!(!request.contains("set_bucket") && !request.contains("bucket_value"));
+        assert!(!request.to_lowercase().contains("x-csrf-token"));
+    }
+
+    #[tokio::test]
+    async fn buckets_raw_errors_name_the_method_and_the_servers_code() {
+        use crate::registry::stub::{json_response, serve};
+        let (base, _) = serve(vec![
+            json_response(
+                "200 OK",
+                r#"{"status":"error","data":{"code":"bad_request"}}"#,
+            ),
+            json_response("200 OK", r#"{"status":"ok"}"#),
+            json_response("401 Unauthorized", "{}"),
+        ]);
+        let client = client_with_registry(&base).await;
+        let refused = client.buckets_raw(0).await.unwrap_err();
+        assert!(
+            matches!(&refused, ProtoError::Protocol(text) if text == "get_buckets failed: bad_request"),
+            "{refused:?}"
+        );
+        let empty = client.buckets_raw(0).await.unwrap_err();
+        assert!(
+            matches!(&empty, ProtoError::Protocol(text) if text == "get_buckets reply has no data"),
+            "{empty:?}"
+        );
+        assert!(matches!(
+            client.buckets_raw(0).await.unwrap_err(),
+            ProtoError::SessionExpired
+        ));
     }
 
     /// `bt-probe user-keys` tells a server refusal from a broken reply by these texts
