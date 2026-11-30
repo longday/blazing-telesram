@@ -24,3 +24,20 @@ Bundle shows (`info-panel.chunk.js`, the card's action list, ids `report`, `bloc
 - The state that the card could show **without** a write: whether the person is blocked, by reading the user's own `restrictions` bucket (needs `get_buckets`, a read). That is a read-only slice that the decision record (5.5) can weigh.
 - Not determined and worth a live look only if the decision needs it: the rights that gate each item (the web client decides by store predicates over the chat, the role and the person kind); whether `Report` is answered at all; the exact `bucket_value` that `restrictions` carries beyond `blacklist`.
 - No names, ids or texts of any account were read or recorded; all texts above are the client's own static localisation.
+
+## Decision (task 5.5)
+
+Date 2026-12-01. **Decided by the main session; the user may override.** O6 («which «Ещё» items, if any, does the user want built?») was not answered; the recommended answer of the proposal is taken and written down as such: **none until the user asks.**
+
+| Item | Decision | Reason |
+|---|---|---|
+| **Report** | **No-go** (not built) | A write of the account's state that is neither undone nor answered (the web client reads no reply, table row «What the reply says»); the right that gates it is not determined; the user asked for none. |
+| **Block / Unblock** | **No-go** (not built) | `set_bucket` on `restrictions` is a write to a shared settings object that the web client overwrites on a version conflict (the risk named in the table); the app has no `set_bucket` and no `get_buckets` yet (`own-status` unit E and P are the first users and may add them); the user asked for none. |
+| **Clear history** | **No-go** (not built) | Irreversible («восстановить её не получится»); a user-facing destructive write that needs its own confirmation and a live check on a chat created for the purpose; the user asked for none. |
+| **Hide chat** | **No-go** (not built) | The wire form is **not determined** (no hide call in the bundle read); nothing to build. |
+
+Consequences: **the card has no «Ещё» control** (proposal decision 2: a menu with no item is not drawn); **no follow-up change `add-person-<item>` was created** (the rule of 5.5 creates one only for a go); no issue exists for these items, so no comment is written, and the issue list is not extended. Each item can be proposed later when the user names it; the proposal then carries its own research (the rights, the reply, the live write check on a throwaway target, `[approval]`), a guard `BT_WRITE_ONLY_CHAT` refuses, and a confirmation text.
+
+**A read-only candidate, not decided as a go:** showing that a person is blocked needs `get_buckets` (a read) and the `restrictions` bucket, whose extra fields are not determined (table, «Reading the table»). It is **not** created as a change: the app has nothing to do with the state until a block action exists, and the decision stays with the user's answer to O6.
+
+**Correction to «Reading the table»:** it says the repository «has no socket write at all»; `write.rs` has `WRITE_METHODS = ["push"]` with four `ClientMessage` variants (`Plain`, `SeenMarker`, `Typing`, `Reaction`). None is `Report` or `ClearUserHistory`, so the conclusion (a new write path per item) stands.

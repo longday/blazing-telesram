@@ -129,3 +129,44 @@ Basis for effort: the repository today decodes a call entry as a system row with
 | **D. Nothing** | none | none | none | none; the card keeps no call button (the spec's "no unavailable controls" rule applies) |
 
 Not known, in short: the flag values of the account; whether the older `CallingMessage` engine is served to the account; the media signalling of the Telemost client; the licence and terms of the vendor's SDK; the mapping from a 1:1 `meeting_info` to a shareable link.
+
+## Decision (task 5.5)
+
+Date 2026-12-01. **Decided by the main session; the user may override any line.** The user's answers to O1 («is the link hand-off acceptable as the first slice?») and O6 (which «Ещё» items) were not given; this decision narrows the recommended default of O1 and records O6's default (see `research-more.md` "Decision"). Task 5.3 (the live observation of call events with the user as the caller) was **not run**; the reasons are under "5.3" below.
+
+### The decision per option
+
+| Option (R-media §3) | Decision | Reason |
+|---|---|---|
+| **A. Call events in the timeline, reads only** | **Go**, now: change `add-call-events` | The cheapest slice and the one issue #48's acceptance names first («call and meeting events in the timeline without any media transport»). Pure reads of history the app already loads; one wire variant, one model variant, one row; no allow-list change, no write, no permission cost on any platform. The entry is today a grey placeholder and `[PersonalMeetingEndedMessage]` in the chat list. |
+| **B. Hand the link to the system browser: JOINING a running meeting** | **Go**, gated: change `add-join-meeting-link` | No write by the app: the browser page joins under its own session and its own microphone and camera prompts; the app builds one `https` link and opens it. **It is a go only if its own research determines the id-to-link mapping and the host** (R-media §1 and "Not known" below are exactly that gap); otherwise its task 0.3 closes it as a no-go with a comment on #48. |
+| **B. Hand-off: STARTING a call** (`create_personal_meeting`, `create_meeting`, `meeting_call`) | **No-go: not built** | A write that **rings the other person** (visible, not undoable); `create_personal_meeting` is not in `ALLOWED_METHODS` and would be the first call write; the mapping from the reply's `meeting_info` to a link is not determined (R-signalling §2, R-media §3); the user did not ask for it. A change `add-start-call-from-card` would be written **only** on the user's wish, with its own `[live][approval]` write check (one real ring of the user's own second account, never a colleague), a guard that `BT_WRITE_ONLY_CHAT` refuses, and a confirmation. |
+| **C. A native WebRTC stack with the vendor's signalling** | **Rejected** | Very large effort; the vendor's media signalling, licence and terms for a third-party client are **not determined** (R-media §2); the app would capture the microphone and camera on three platforms (macOS TCC, Windows, Linux portals), the highest permission, privacy and maintenance cost; the vendor's SDK versions move (2.34.0 and 6.8.0 in this build); the account could be flagged. Issue #48's own acceptance says no microphone or camera access without an explicit design and per-platform permission handling. Not revisited unless the user asks and the licence question is answered. |
+| **D. Nothing** | **Not chosen** (A and B-join are) | D is the fallback only for what is rejected above: **the card keeps no «Звонок», «Видео» or «Ещё» tile** (the `user-card` rule «no unavailable controls»; proposal decision 6; design D2 is unchanged: the tile row appears with the first working action). Neither A nor B-join adds a control to the card. |
+
+### 5.3, the live observation, is not run
+
+It asked for a ringing event, a missed-call entry or a call message to be observed while the user calls the account. **It is not needed for A and B-join**, which read entries the account already holds, and the ringing (`IncomingCall`, `Ringing`, `OutgoingRingingEnded`) is a signalling exchange the app **does not consume and does not answer** (the replies `NotifyRinging` and `EndRinging` are writes; the web client of the called account sends them by itself, R-signalling §3). What the live read of history and of the chat entry has to show is moved into the two follow-up changes' own research: `add-call-events` 0.2 (which call entries the account's history holds, their keys and enum values, whether the author is the caller) and `add-join-meeting-link` 0.2 (the chat entry's `MeetingInfo` while a meeting runs, needs the user). Task 5.3 stays open and non-gating; nothing in this change waits for it, and the live slot is not taken by this task.
+
+### The follow-up changes created
+
+Both were created with `openspec new change` and carry a proposal, design, tasks, a spec delta and a `research.md`, in the style of the sibling changes. **Names differ from the ones tasks.md 5.5 expected (`add-calls-from-card`):** neither slice is attached to the card, so the names say what they do.
+
+| Change | What it holds | Units | Gate |
+|---|---|---|---|
+| `add-call-events` | the decoder of the four call bodies, `MessageBody::Call`, one muted line in the timeline and the same text in previews; no action, no write | P (probe, alone), C (one merge) | research 0.2 (live, reads only) before 0.3 fixes the artifacts |
+| `add-join-meeting-link` | the «Активный звонок» bar with «Присоединиться» under the header while the chat's meeting runs, the link built from a validated id and a fixed host, opened in the system browser | P (probe, alone), J (one merge) | research 0.1, 0.2 (live, needs the user), **0.3 go / no-go**; J starts after `add-call-events` unit C (shared files) |
+
+Neither change has a microphone or camera code path, a write, or a request not already sent. Neither edits `DEPENDENCIES.md`; the Integrator adds the sections.
+
+### Corrections to the sections above
+
+- R-media §3 says the repository «has no socket write at all»; it has: `write.rs` pins `WRITE_METHODS = ["push"]` with four `ClientMessage` variants (`Plain`, `SeenMarker`, `Typing`, `Reaction`), and `manage.rs` the creation writes. **None is a call, report, block, clear-history or hide-chat write**, which is the fact the analysis uses; no conclusion changes.
+
+### Still not known (carried into the two changes' research)
+
+The flag values of the account; whether the older `CallingMessage` engine is served to it (`add-call-events` 0.2 sees it as a `CallInfo` entry or not); the media signalling and the licence of the vendor's SDK (matters only for option C); the mapping from a meeting id to a shareable link (`add-join-meeting-link` 0.1, 0.2).
+
+### The comment for #48 (task 5.6, written by the Integrator)
+
+«Decision record: `openspec/changes/add-user-card-actions/research-calls.md` "Decision" (main session, 2026-12-01). First slice A (call and meeting events in the timeline, reads only) is proposed as `add-call-events`; joining a running meeting in the browser as `add-join-meeting-link` (gated by its own research of the id-to-link mapping). Starting a call from the app is not built (it rings the other person); a native media stack is rejected. No microphone or camera code is in either change.»
