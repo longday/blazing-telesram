@@ -519,10 +519,19 @@ fn the_thread_reads_are_not_gated_by_the_write_limit_and_send_nothing_without_a_
     let chat = own_chat();
     // Reads: a limit that names another chat does not refuse them (no `refusing`, no exit 2);
     // with no stored session each stops at loading it, before any connection or request.
-    let commands: [Vec<&str>; 10] = [
+    let commands: [Vec<&str>; 13] = [
         vec!["threads"],
         vec!["threads", "--keys", "--min-ts", "5", "--drop-parent"],
         vec!["threads", "--since-newest", "--drop-parent"],
+        vec!["threads", "--limit", "301"],
+        vec!["threads", "--only-timestamps"],
+        vec![
+            "threads",
+            "--only-timestamps",
+            "--drop-payload",
+            "--drop-parent",
+            "--after-newest",
+        ],
         vec!["thread-parents", &chat],
         vec!["thread-history", &chat],
         vec![
@@ -572,10 +581,16 @@ fn thread_usage_errors_exit_with_code_2_before_the_session_or_a_connection() {
         return;
     }
     let chat = own_chat();
-    let commands: [Vec<&str>; 15] = [
+    let commands: [Vec<&str>; 21] = [
         vec!["threads", "--min-ts", "x"],
         vec!["threads", "stray"],
         vec!["threads", "--since-newest", "--min-ts", "5"],
+        vec!["threads", "--after-newest", "--min-ts", "5"],
+        vec!["threads", "--after-newest", "--since-newest"],
+        vec!["threads", "--only-timestamps", "--only-timestamps"],
+        vec!["threads", "--drop-payload", "1"],
+        vec!["threads", "--limit", "0"],
+        vec!["threads", "--limit", "x"],
         vec!["thread-parents"],
         vec!["thread-parents", &chat, "--keys"],
         vec!["thread-history"],
