@@ -17,8 +17,9 @@ use crate::error::ProtoError;
 /// Every method name `ManageRequest` can put on the wire, sorted.
 pub const MANAGE_METHODS: [&str; 2] = ["create_chat", "create_private_chat"];
 
-/// The longest group title the web client lets a user type (`maxChatTitle` of the page's server
-/// config); `create-chat` of the probe refuses a longer one instead of sending it.
+/// The longest chat title (group or channel) the web client lets a user type (`maxChatTitle` of
+/// the page's server config); `create-chat` and `create-channel` of the probe refuse a longer one
+/// instead of sending it.
 pub const MAX_CHAT_TITLE: usize = 250;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
