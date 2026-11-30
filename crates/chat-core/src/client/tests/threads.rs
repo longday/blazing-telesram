@@ -278,6 +278,52 @@ fn the_accounts_own_new_reply_raises_replies_but_not_unread() {
     assert_eq!(numbers(&row(&h, 1)), (4, 2, 200));
 }
 
+/// A row with an explicit seen position: `replies` 3, seen up to 1, so 2 unread.
+fn seen_to_one() -> ThreadSummary {
+    let mut row = thread(1, 100, 3, 2);
+    row.last_seen_seq = 1;
+    row
+}
+
+#[test]
+fn unread_is_recomputed_from_the_seen_position_after_the_accounts_own_reply() {
+    let h = started(vec![seen_to_one()], vec![]);
+    let mut own = reply(1, 200, "mine");
+    own.outgoing = true;
+    own.author = account();
+    push(&h, own);
+    assert_eq!(numbers(&updates(&settle(&h))[0]), (4, 2, 200));
+
+    // Another author's reply: replies 5, and everything past the seen position (1) is unread;
+    // adding one to the old unread would say 3.
+    push(&h, reply(1, 300, "theirs"));
+
+    assert_eq!(numbers(&updates(&settle(&h))[0]), (5, 4, 300));
+    assert_eq!(numbers(&row(&h, 1)), (5, 4, 300));
+}
+
+#[test]
+fn a_reply_whose_sequence_number_is_not_above_replies_leaves_replies_and_unread_alone() {
+    let h = started(vec![seen_to_one()], vec![]);
+
+    // Equal, then lower: replies is max(replies, seq), so it stays 3; the reply is new, so the
+    // last reply time rises and the row is announced.
+    let mut equal = reply(1, 200, "equal");
+    equal.seq = Some(3);
+    push(&h, equal);
+    assert_eq!(numbers(&updates(&settle(&h))[0]), (3, 2, 200));
+    let mut lower = reply(1, 300, "lower");
+    lower.seq = Some(2);
+    push(&h, lower);
+    assert_eq!(numbers(&updates(&settle(&h))[0]), (3, 2, 300));
+
+    // Above it: replies follows the sequence number, unread counts past the seen position.
+    let mut above = reply(1, 400, "above");
+    above.seq = Some(7);
+    push(&h, above);
+    assert_eq!(numbers(&updates(&settle(&h))[0]), (7, 6, 400));
+}
+
 #[test]
 fn the_same_reply_twice_and_the_echo_of_a_cached_reply_change_no_count() {
     // Reply 150 is cached (a loaded page) though the row's last reply is older: the push of a

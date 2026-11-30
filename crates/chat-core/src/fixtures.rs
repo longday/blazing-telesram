@@ -82,7 +82,8 @@ pub fn thread_id(n: i64) -> String {
     )
 }
 
-/// A thread row of `thread_id(n)`: no parent message, not muted, nothing seen.
+/// A thread row of `thread_id(n)`: no parent message, not muted, the seen position the numbers
+/// imply (`replies - unread`).
 pub fn thread(n: i64, last_ts: MessageTs, replies: u32, unread: u32) -> ThreadSummary {
     ThreadSummary {
         id: ThreadId(thread_id(n)),
@@ -92,7 +93,7 @@ pub fn thread(n: i64, last_ts: MessageTs, replies: u32, unread: u32) -> ThreadSu
         replies,
         unread,
         last_ts,
-        last_seen_seq: 0,
+        last_seen_seq: i64::from(replies) - i64::from(unread),
         muted: false,
     }
 }

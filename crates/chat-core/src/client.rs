@@ -2077,18 +2077,19 @@ impl<B: Backend> Engine<B> {
         if !new {
             return;
         }
-        // By one, or up to the reply's own sequence number when that is further.
-        let replies = message
-            .seq
-            .and_then(|seq| u32::try_from(seq).ok())
-            .filter(|&seq| seq > row.replies)
-            .unwrap_or(row.replies.saturating_add(1));
+        // `max(replies, seq)` when the reply has a sequence number, else one more.
+        row.replies = match message.seq.and_then(|seq| u32::try_from(seq).ok()) {
+            Some(seq) => row.replies.max(seq),
+            None => row.replies.saturating_add(1),
+        };
+        // Another author's reply is unread beyond the position the account has seen; the
+        // account's own reply leaves the number alone.
         if !message.outgoing {
-            row.unread = row
-                .unread
-                .saturating_add(replies.saturating_sub(row.replies));
+            let unread = i64::from(row.replies)
+                .saturating_sub(row.last_seen_seq)
+                .max(0);
+            row.unread = u32::try_from(unread).unwrap_or(u32::MAX);
         }
-        row.replies = replies;
         row.last_ts = message.timestamp;
         self.db(self.cache.upsert_thread(&row));
         self.emit(ClientEvent::ThreadUpdated(row));
