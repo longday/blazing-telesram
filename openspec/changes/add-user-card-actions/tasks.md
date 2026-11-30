@@ -167,6 +167,7 @@ Presence is not a registry read: the heartbeat of another person arrives as a **
   - **Depends:** 5.1; the live slot; the user calls this account from the web client of another account, or from the same account in another session, **and ends the call at once** (nothing is answered by the app; the app never sends a ringing reply).
   - **Do:** with the probe's existing read-only socket listen (no new write): record whether a ringing event, a missed-call entry or a call message arrives, the kinds and keys (booleans and key names only, no ids, names or times).
   - **Done when:** recorded, or "no event observed"; the live slot is released.
+  - **Not run (2026-12-01, decision record 5.5):** not needed for the two slices that were chosen (they read entries the account already holds); what it would observe moved into `add-call-events` 0.2 and `add-join-meeting-link` 0.2. The ringing exchange is not consumed by the app.
 
 - [x] 5.4 [static] «Ещё»: what each item is
   - **Owns:** `research-more.md` (new), nothing else.
@@ -175,11 +176,12 @@ Presence is not a registry read: the heartbeat of another person arrives as a **
   - **Done when:** a table row per item, with "not determined" where it is.
   - **Done (2026-12-01):** `research-more.md`: a row per item (report, block, unblock, clear history, hide chat); hide chat's wire form is "not determined".
 
-- [ ] 5.5 Decision record and follow-up changes
+- [x] 5.5 Decision record and follow-up changes
   - **Owns:** `research-calls.md` (section "Decision"), `research-more.md` (section "Decision"), and, **only for a «go»**, new change directories `add-calls-from-card` and `add-person-<item>` created with `openspec new change` and the usual artifacts. It does **not** edit this change's `proposal.md`, `design.md`, `tasks.md` or spec: the answers to O1 and O6 and the decisions live in the two notes (design D6 describes the research, not its outcome).
   - **Depends:** 5.2, 5.3 (if run), 5.4 and the user's answers to O1 and O6 (if unanswered: the recommended answers are taken and written down as such).
   - **Do:** write the go / no-go per call option and per «Ещё» item. For a go: a proposal, design, tasks and spec delta in the style of the sibling changes, with **its own** research, `[live][approval]` write checks and a guard; for calls the first slice is the one #48 names (call events in the timeline, hand-off of the meeting to the browser) and **no microphone or camera code**; each is separately mergeable and gated. For a no-go: the reason, and a comment on #48 or the issue that exists.
   - **Done when:** `openspec validate --all --strict` is green with whatever changes were created; every call option and «Ещё» item has a recorded decision.
+  - **Done (2026-12-01, `uca/decide55` `765ab52`, merged by the Integrator as `8d37681`):** `research-calls.md` and `research-more.md` "Decision" (main session; the user may override). Go: **`add-call-events`** (option A, call events in the timeline, reads only) and **`add-join-meeting-link`** (option B, joining a running meeting through the system browser, gated by its own go or no-go 0.3); no-go: starting a call, native WebRTC (rejected), «Ещё» (report, block, clear history, hide chat: none built). The card gets no call or «Ещё» control. The two new changes are in `DEPENDENCIES.md`.
 
 - [ ] 5.6 Comment on #48
   - **Owns:** none (a GitHub comment by the Integrator).
