@@ -14,7 +14,9 @@ Rules every task follows (DEPENDENCIES.md): one owner per file at task granulari
 
 At the time of writing (2026-11-30) no active claim holds `user_card.rs`. `desktop.rs`, `info_panel.rs`, `tests.rs` and the chat-core and store files are held by `move-create-actions-to-menu` (unit C, claim `MENU-3.1` and later) and are edited by `restructure-chat-info-panel` and `add-chat-content-lists`. **Unit A starts when no active claim holds `user_card.rs`, `desktop.rs`, `tests.rs`; units R, G start after the MENU unit C is merged and no other claim holds the chat-core and store files; unit C starts after `restructure-chat-info-panel` unit P and `add-chat-content-lists` unit I (and M, for its row) are merged.** The Integrator checks `.runtime/claims/*.md` at each start (rule 7). Research 0.2-0.4 and 5.x write only new notes and can start at once. **`crates/yandex-proto/src/lib.rs` is a one-line-per-module file that `add-chat-content-lists` 3.1 (`media_list`) and this change's 2.1 (`presence`) and 3.1 (`common_chats`) each edit: they merge in that order and no two of them are open at once. `wire.rs`, `xiva.rs` and `yandex_backend.rs` are edited by unit R only in this change; other open changes that hold them (MENU unit C, `add-threads-read` if it adds push kinds) are checked by the Integrator at the start of 2.1 and 2.2.**
 
-**Whole-file artifacts.** `design.md`, `tasks.md`, `proposal.md` and `specs/user-card/spec.md` are whole-file writers owned by one task at a time: **0.5, then 0.6, then 6.2 only**. Research tasks write only their own note and list amendments in it ("Amendments"); unit K's 5.5 writes only `research-calls.md`, `research-more.md` and the new change directories it creates.
+**Whole-file artifacts.** `design.md`, `tasks.md`, `proposal.md` and `specs/user-card/spec.md` are whole-file writers owned by one closing task at a time: **0.5 (unit R) or 0.6 (unit G), in whichever order they become ready, never together** (neither waits for the other's research; the one that is ready first takes the window and the other waits only for that window to close). The split task 6.2 is not a queue position of its own: it runs as the tail of the decision task that triggered it, inside that task's window, so it never waits for a later task. Research tasks write only their own note and list amendments in it ("Amendments"); unit K's 5.5 writes only `research-calls.md`, `research-more.md` and the new change directories it creates.
+
+**Refusal and split-off.** A unit that the server refuses is split off by 6.2 **at the moment of the decision**; every dependency on a split-off unit is dropped: "unit X merged" reads "merged or split off" and the merge order skips it. Presence (R) and common chats (G) are independent: neither needs the other, only the order of merges for shared files.
 
 **Gate of every unit.** The last task of a unit, run in the VM `bt-vm` (own `~/bt/src-<name>`, `--locked --offline`): `cargo fmt --all --check`; `cargo build --workspace --all-targets` with 0 warnings; `cargo test --workspace` with 0 failures; `cargo clippy --workspace --all-targets` with no warning over the baseline; `openspec validate --all --strict`; a reviewer agent reviews the unit's whole diff against the spec and this file, findings are fixed and the approval recorded; then the Integrator merges (merge commit) and records the hash. A unit's live app check runs before its gate.
 
@@ -25,7 +27,7 @@ At the time of writing (2026-11-30) no active claim holds `user_card.rs`. `deskt
 - **Unit G** = 3.1 (request, parser, probe: alone), 3.2 (app side), 3.3 live app check, gate.
 - **Unit C** = 4.1 (rows, `open_chat_panel_at`), 4.2 live app check, gate.
 - **Unit K** = 5.1-5.6, research and decision notes only (merge as docs); it may run in parallel with everything.
-- A, R, G, C share `user_card.rs`, `desktop.rs`, `tests.rs`, `store.rs`, `backend.rs`, `client.rs`, `model.rs`, `fixtures.rs`, `yandex_backend.rs`: **merge in the order A, R, G, C** (rule 1). Live slot (rule 5): 0.3, 0.4, 1.2, 2.5, 3.3, 4.2, 5.3, one at a time.
+- (A split-off unit drops out of the order below.) A, R, G, C share `user_card.rs`, `desktop.rs`, `tests.rs`, `store.rs`, `backend.rs`, `client.rs`, `model.rs`, `fixtures.rs`, `yandex_backend.rs`: **merge in the order A, R, G, C** (rule 1). Live slot (rule 5): 0.3, 0.4, 1.2, 2.5, 3.3, 4.2, 5.3, one at a time.
 
 ## 0. Research (reads only; gates R and G)
 
@@ -54,13 +56,13 @@ At the time of writing (2026-11-30) no active claim holds `user_card.rs`. `deskt
 - [ ] 0.5 Close the presence research: fix the artifacts for unit R
   - **Owns:** `design.md` (D3), `tasks.md` (2.x and the Contracts), `specs/user-card/spec.md` (the requirement «Presence» and, if the evidence requires, «What the card never shows»), `proposal.md` (decisions, open questions). **A whole-file writer: no other task of this change edits these files while it runs.**
   - **Depends:** 0.3.
-  - **Do:** apply the "Amendments" of 0.2 and 0.3; fix the subscribe form, the push or reply kind that carries presence and the shape of `Presence`; decide go or split off (6.2).
+  - **Do:** apply the "Amendments" of 0.2 and 0.3; fix the subscribe form, the push or reply kind that carries presence and the shape of `Presence`; decide go or split off: a no-go for presence is executed **in this task** by 6.2 (unit R removed, `Presence` requirement and D3 moved, the dependencies on R rewritten), not queued behind 0.6.
   - **Done when:** `openspec validate add-user-card-actions --strict` is valid and 2.2 can be written from the text alone.
 
 - [ ] 0.6 Close the common-chats research: fix the artifacts for unit G
   - **Owns:** the same four artifacts as 0.5, for D4, 3.x and the requirement «Common chats». Whole-file writer.
-  - **Depends:** 0.4 and 0.5 (the same files; 0.5 first).
-  - **Do:** apply the "Amendments" of 0.4; decide go or split off.
+  - **Depends:** 0.4 (and, for the files only, that 0.5 is not open at the same time; no order between 0.5 and 0.6 is required, and a split task 6.2 that either triggered closes inside its own window).
+  - **Do:** apply the "Amendments" of 0.4; decide go or split off (6.2 at once for a split).
   - **Done when:** `openspec validate add-user-card-actions --strict` is valid and 3.2 can be written from the text alone.
 
 ## 1. Layout and wording [unit A]
@@ -115,13 +117,13 @@ Presence is not a registry read: the heartbeat of another person arrives as a **
 
 - [ ] 3.1 The request, parser and probe (no app code)
   - **Owns:** `request.rs` (`get_chats_info` added to `ALLOWED_METHODS` and the variant; the exact-list test changes by exactly this name), a new `common_chats.rs` in `yandex-proto` and **`crates/yandex-proto/src/lib.rs`** (its module line), `client.rs`, `bin/bt-probe.rs` (`common-chats <guid>`), `tests/wire_fixtures.rs`, `README.md`.
-  - **Depends:** the Precondition; the archived `add-user-profile-card/research-r2.md` §2; unit R merged (`lib.rs`).
+  - **Depends:** the Precondition; the archived `add-user-profile-card/research-r2.md` §2; unit R merged or split off (`lib.rs`).
   - **Tests (red first):** the body has the person's id under `common_with` and no other filter; the exact-list test; the parser yields `(chat, title, avatar)` and keeps the order; an item without a chat id is dropped.
   - **Done when:** green; merged alone; then 0.4 runs.
 
 - [ ] 3.2 The app side: engine, state, store, section
   - **Owns:** `backend.rs`, `client.rs`, `model.rs`, `fixtures.rs`, `store.rs`, `yandex_backend.rs`, `user_card.rs`, `desktop.rs`, `tests.rs`.
-  - **Depends:** 3.1 on `main`; 0.6 (which applies 0.4); unit R merged.
+  - **Depends:** 3.1 on `main`; 0.6 (which applies 0.4); unit R merged or split off.
   - **Tests (red first):** the request is sent once after the details loaded and never before; two chats show «Общие чаты» with the number two and two rows; none shows no section; a full page shows the number with «+»; a row of a chat in the loaded list closes the card and opens the chat; a row of a chat not in the list opens nothing; the section is absent for the current user and a deleted account; a reply for another person is discarded; nothing is cached; failure shows no section and no error line (optional text); offline sends nothing.
   - **Done when:** green.
 
@@ -134,7 +136,7 @@ Presence is not a registry read: the heartbeat of another person arrives as a **
 
 - [ ] 4.1 «Медиа, файлы и ссылки» and «Важные сообщения» on the card
   - **Owns:** `user_card.rs`, `desktop.rs` (`open_chat_panel_at`), `info_panel.rs` (the entry that sets the view), `tests.rs`.
-  - **Depends:** `restructure-chat-info-panel` unit P and `add-chat-content-lists` units I and M merged (a row exists only for a merged list).
+  - **Depends:** `restructure-chat-info-panel` unit P merged; `add-chat-content-lists` units I and M each merged or split off (a row exists only for a merged list; with both split off this unit has nothing to add and is dropped by 6.2).
   - **Tests (red first):** a person with a private chat in the list gets both rows; choosing one closes the card, opens that chat and shows `media-view` on «Файлы» or `important-list`; a person without a private chat gets neither; the current user's card and a deleted account get none; the card draws no list of its own.
   - **Done when:** green.
 
@@ -186,10 +188,11 @@ Presence is not a registry read: the heartbeat of another person arrives as a **
   - **Owns:** none by this change; **the Integrator** adds the section to `DEPENDENCIES.md`, records merge hashes and live results, runs `openspec archive add-user-card-actions` (the delta syncs into `user-card`) and closes #43 and #44 (its common groups; the media tab is `add-chat-content-lists`) with a comment.
   - **Done when:** `openspec validate --all --strict` is green.
 
-- [ ] 6.2 If a unit is refused or not obtainable
-  - **Owns:** `design.md`, `tasks.md`, `proposal.md`, `specs/user-card/spec.md` (whole-file writer, after 0.6; runs only when no other task of this change writes them) and the new change's directory.
-  - **Do:** move the unit's tasks, requirement and design paragraph into a change of its own or delete them with a comment on the issue; archive the rest.
-  - **Done when:** both validate strictly.
+- [ ] 6.2 Split off a refused unit (runs at the moment of the decision, never queued behind later research)
+  - **Owns:** `design.md`, `tasks.md`, `proposal.md`, `specs/user-card/spec.md` **inside the exclusive window of the task that triggered it** (0.5 for unit R, 0.6 for unit G; or, for a refusal found by a live app check, the moment of that check when no closing task is open) and the new change's directory or a comment on the issue.
+  - **Depends:** only the decision that triggered it. **Not** 0.4, 0.6, 3.1, any unit's merge or any live task of another unit.
+  - **Do:** move the unit's tasks, requirement and design paragraph into a change of its own (`add-card-presence`, `add-card-common-chats`) or delete them with a comment on #43 or #44; rewrite the "merged or split off" dependencies of the remaining tasks and the order; archive the rest.
+  - **Done when:** both changes validate strictly and no remaining task waits for the split-off unit.
 
 ## Order
 

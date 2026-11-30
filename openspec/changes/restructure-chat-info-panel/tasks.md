@@ -4,7 +4,7 @@ Legend: **[live]** = needs the signed-in session in the VM's `.runtime` (the one
 
 Rules every task follows (DEPENDENCIES.md): one owner per file at task granularity, **no hunk exceptions** (rule 1); every merge to `main` compiles with no stubs, 0 build warnings, no `#[allow(dead_code)]` and no new `allow(` (rules 2, 3); a task that is not started locks nothing (rule 6). Every behaviour task is **red first**: write the test, see it fail for the stated reason on today's code, then change the code. **Nothing is written to the real account except by 2.2, 2.5, 3.2, 3.5, 4.2 and 4.5**, each only after the user's approval and only into the disposable group named in "Throwaway groups"; every other live task sets `BT_WRITE_ONLY_CHAT` to an id that matches no chat (so every write is refused and logged), **not** to the admin or self chat.
 
-**Who writes where.** The research notes are written only by their research tasks, one writer chain each: `research.md` (R1, R2; closed with the proposal), `research-mute.md` (0.2, 0.3, then 2.2, 2.5), `research-settings.md` (0.4, then 3.2, 3.5), `research-leave.md` (0.5, 0.6, then 4.2, 4.5), `research-layout.md` (1.2). **The artifacts `design.md`, `tasks.md`, `proposal.md` and `specs/chat-members/spec.md` are whole-file writers owned by one task at a time: only 0.7 edits them during research; research tasks list amendments in their own note under "Amendments", and 0.7 applies them.** `openspec/changes/DEPENDENCIES.md` is **not** edited by this proposal: **the Integrator** adds the section when the proposal is merged and is the only one who writes merge hashes and live results into it.
+**Who writes where.** The research notes are written only by their research tasks, one writer chain each: `research.md` (R1, R2; closed with the proposal), `research-mute.md` (0.2, 0.3, then 2.2, 2.5), `research-settings.md` (0.4, then 3.2, 3.5), `research-leave.md` (0.5, 0.6, then 4.2, 4.5), `research-layout.md` (1.2). **The artifacts `design.md`, `tasks.md`, `proposal.md` and `specs/chat-members/spec.md` are whole-file writers owned by one task at a time: during research only 0.7 edits them (a split decided there is executed by 5.2 as the tail of 0.7, in its window); research tasks list amendments in their own note under "Amendments", and 0.7 applies them.** `openspec/changes/DEPENDENCIES.md` is **not** edited by this proposal: **the Integrator** adds the section when the proposal is merged and is the only one who writes merge hashes and live results into it.
 
 ## Throwaway groups
 
@@ -27,6 +27,8 @@ At the time of writing (2026-11-30) `DEPENDENCIES.md` has one open change, `move
 ## Merge units
 
 The order of the write units is **S, then E, then L** everywhere in this change: sound needs no rights, settings introduces `ChatRights`, leave reuses it and removes its target last. No task of an earlier unit waits for a later one.
+
+**Refusal and split-off.** A unit that the server refuses (0.7's decision, or a refused live write 2.2, 3.2, 4.2) is split off by 5.2 **at that moment**; every dependency on a split-off unit is dropped: "merged" reads "merged or split off", and the order S, E, L simply skips it. If unit E is split off, unit L's 4.1 introduces `ChatRights` itself (with `leave`, and `version` where needed); if unit S is split off nothing else changes.
 
 - **Unit P** (layout) = 1.1 on `integ/restructure-chat-info-panel`, then 1.2 (the gate, the live app check on reads only, review, merge into `main`). Needs no research and sends no new request. Files: `info_panel.rs`, `desktop.rs`, `tests.rs`.
 - **Research** 0.1 (done), 0.2-0.7: notes and, in 0.7 only, the artifacts. Notes merge as docs; 0.3 and 0.6 need the live slot, 0.3 also the user.
@@ -110,7 +112,7 @@ The order of the write units is **S, then E, then L** everywhere in this change:
 
 - [ ] 2.3 The app side of «Звук»: command, backend, engine, store
   - **Owns:** `crates/chat-core/src/backend.rs`, `client.rs` (+ `client/tests/`), `model.rs`, `fixtures.rs`, `crates/desktop/src/store.rs`, `yandex_backend.rs` (`write_guard`, one log line).
-  - **Depends:** 2.2 passed; the previous unit's merge.
+  - **Depends:** 2.2 passed; the previous unit merged or split off.
   - **Tests (red first):** the engine sends one request per command and never retries; a confirmation updates `muted` only from the list entry, a push or the reply (design D7); a refusal leaves `muted` unchanged and reports `Rejected`; the guard refuses another chat without a request; a command offline is refused without a request.
   - **Done when:** green; nothing here has a visible effect until 2.4, so 2.3 and 2.4 merge together (rule 3).
 
@@ -136,7 +138,7 @@ The order of the write units is **S, then E, then L** everywhere in this change:
 
 - [ ] 3.1 The request, the rights and the probe (no app code)
   - **Owns:** `manage.rs` or `write.rs`, `wire.rs` (parse the entry's rights: `ChatRights { edit }`, and the version if 0.4 says the edit needs one), `client.rs`, `bin/bt-probe.rs` (`edit-chat <chat> --title --description --confirm-write`), `tests/probe_write_guard.rs`, `tests/wire_fixtures.rs`, a sanitised fixture of an entry with rights, `README.md`.
-  - **Depends:** 0.7 (go for E); unit S merged (files).
+  - **Depends:** 0.7 (go for E); unit S merged or split off (files).
   - **Tests (red first):** the entry parser yields the rights from the fixture and none for an entry without them; the body for title only, description only, both; the 250 / 500 bounds refused before a request; exact-list and probe guard tests.
   - **Done when:** green; merged alone after the gate list of 2.6.
 
@@ -172,7 +174,7 @@ The order of the write units is **S, then E, then L** everywhere in this change:
 
 - [ ] 4.1 The request, the leave right and the probe (no app code)
   - **Owns:** `manage.rs` or `write.rs`, `wire.rs` (add `leave` to `ChatRights`, and the version if not yet parsed), `client.rs`, `bin/bt-probe.rs` (`leave <chat> --confirm-leave`), `tests/probe_write_guard.rs`, `tests/wire_fixtures.rs`, a sanitised fixture, `README.md`.
-  - **Depends:** 0.7 (go for L); unit E merged (files, `ChatRights`).
+  - **Depends:** 0.7 (go for L); unit E merged or split off (files; `ChatRights { edit }` exists only if E merged, otherwise this task introduces `ChatRights` with `leave`).
   - **Tests (red first):** the parser yields `leave` from the fixture and false for an entry without it; the request body (chat id and the fresh version); the exact-list tests; the probe refusals.
   - **Done when:** green; merged alone after the gate list of 2.6.
 
@@ -184,7 +186,7 @@ The order of the write units is **S, then E, then L** everywhere in this change:
 
 - [ ] 4.3 The app side of «Выйти»: command, backend, engine, store, confirmation, tile
   - **Owns:** `backend.rs`, `client.rs`, `model.rs`, `fixtures.rs`, `store.rs`, `yandex_backend.rs`, `info_panel.rs`, `desktop.rs` (the confirmation, as sign-out does), `tests.rs`.
-  - **Depends:** 4.2 passed; unit E merged.
+  - **Depends:** 4.2 passed; unit E merged or split off.
   - **Tests (red first):** the tile is absent when `rights.leave` is false and for an unknown right; a click opens the confirmation naming the chat and sends nothing; «Остаться» and Escape send nothing; the confirmation sends exactly one command; success closes the panel and removes the chat; a conflict re-reads once and asks again once; an unknown result refreshes the list and sends nothing again; offline the tile is disabled; the guard refuses another chat; a channel is worded «Отписаться».
   - **Done when:** green; merged with 4.4.
 
@@ -210,10 +212,11 @@ The order of the write units is **S, then E, then L** everywhere in this change:
   - **Owns:** none by this change; **the Integrator** writes the section, the merge hashes and the live results, then `openspec archive restructure-chat-info-panel` (the delta syncs into `chat-members`; its Purpose line is checked by hand).
   - **Done when:** both changes validate strictly; the archived spec has the four new requirements; #64 gets a comment that «Покинуть чат» is done (or why not), and #71 the mute result.
 
-- [ ] 5.2 If a unit is refused or split off
-  - **Owns:** `design.md`, `tasks.md`, `proposal.md`, `specs/chat-members/spec.md` (whole-file writer; runs only when no other task of this change is writing them) and the new change's directory.
-  - **Do:** move the unit's research, design paragraph, tasks and requirement into `add-chat-mute`, `add-chat-settings` or `add-chat-leave`, delete them here, archive the rest.
-  - **Done when:** both changes validate strictly.
+- [ ] 5.2 Split off a refused unit (runs at the moment of the decision, never queued behind later work)
+  - **Owns:** `design.md`, `tasks.md`, `proposal.md`, `specs/chat-members/spec.md` **inside the exclusive window of the task that triggered it** (0.7; or a refused live write 2.2, 3.2, 4.2, when no closing task is open: 0.7 is done by then) and the new change's directory.
+  - **Depends:** only the decision that triggered it. **Not** any later research, unit merge or live task.
+  - **Do:** move the unit's research, design paragraph, tasks and requirement into `add-chat-mute`, `add-chat-settings` or `add-chat-leave`, delete them here, rewrite the "merged or split off" dependencies of the remaining units, archive the rest.
+  - **Done when:** both changes validate strictly and no remaining task waits for the split-off unit.
 
 ## Order
 

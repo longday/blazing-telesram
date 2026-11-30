@@ -18,11 +18,13 @@ At the time of writing (2026-11-30): `move-create-actions-to-menu` unit C (claim
 
 - **Unit S** = 1.1 (request, probe: merges **alone**, its consumer is the probe), 1.2 (the app side with the row and the view, one merge: engine, state, store, row and view are `dead_code` without each other), 1.3 live app check.
 - **Unit I** = 2.1, 2.2 (rows and view on S's request), after S.
-- **Unit M** = 3.1 (request, probe: alone), 3.2 (app: engine, state, store, tabs Files and Links, one merge), 3.3 live app check; after I (files overlap) or in parallel only where no file is shared.
+- **Unit M** = 3.1 (request, probe: alone), 3.2 (app: engine, state, store, tabs Files and Links, one merge), 3.3 live app check; after I is merged or split off (files overlap), or in parallel only where no file is shared.
 - **Unit G** = 4.1, 4.2 (the «Медиа» tab), after M.
 - S, I, M, G share `info_panel.rs`, `desktop.rs`, `tests.rs`, `store.rs`, `backend.rs`, `client.rs`, `model.rs`, `fixtures.rs`, `yandex_backend.rs`: **merge in the order S, I, M, G** (rule 1). Live slot (rule 5): 0.3, 0.4, 1.3, 2.2's live part, 3.3, 4.2's live part, one at a time.
 
-**`research-lists.md` is one note with one writer at a time**, in the order of the dependencies: 0.2, then 0.3 (after 1.1), 1.3, 2.2, then 0.4 (after 3.1), 3.3, 4.2; no two of these tasks run together (they share the live slot or wait on each other). **`design.md`, `tasks.md`, `proposal.md` and `specs/chat-content-lists/spec.md` are whole-file writers owned by 0.5, then 0.6, then 5.2 only**; research tasks list amendments in the note.
+**Two notes, two independent chains.** `research-search.md` is written by 0.2, then 0.3 (after 1.1), 1.3, 2.2; `research-media.md` by 0.2, then 0.4 (after 3.1), 3.3, 4.2. **Neither chain waits for the other and neither waits for a unit of the other**: the media chain does not need unit I and the search chain does not need unit M, so a refusal or a split in one never blocks the other. **`design.md`, `tasks.md`, `proposal.md` and `specs/chat-content-lists/spec.md` are whole-file writers owned by one closing task at a time: 0.5 (units S and I) or 0.6 (units M and G), **in whichever order they become ready, never together** (neither waits for the other's research; the one that is ready first takes the window and the other waits only for that window to close). The split task 5.2 is not a queue position of its own: it runs as the tail of the decision task that triggered it, inside that task's window, so it never waits for a later task.** Research tasks list amendments in their note.
+
+**Refusal and split-off.** A unit that the server refuses (a research decision, or a refused live read) is split off by 5.2 **at that moment**; every dependency on a split-off unit is dropped: a task that says "unit X merged" reads "merged or split off" and the merge order simply skips it. Unit G goes with unit M (it extends M's tabs); unit I goes with unit S if S itself is refused (it uses S's request), but I can be split off alone.
 
 ## 0. Research (reads only; gates S and M)
 
@@ -31,19 +33,19 @@ At the time of writing (2026-11-30): `move-create-actions-to-menu` unit C (claim
   - **Done (2026-11-30):** the in-chat search, the important filter and `get_media_messages` request keys, from the public bundle of build 3.7.5.
 
 - [ ] 0.2 [static] The reply of `search` for an in-chat query, and of `get_media_messages`
-  - **Owns:** `research-lists.md` (new, section "R-bundle"), nothing else.
+  - **Owns:** `research-search.md` and `research-media.md` (new, section "R-bundle" in each), nothing else.
   - **Depends:** none.
   - **Do:** from the public bundle (cookie-less GETs; record the build and URL of each file): how the web client reads the replies: the keys of a message hit and of a media item; whether a cursor for the next page exists for `search` (R2.3 saw only `limit: 100`); the filter object's exact keys for importance and whether the query may be empty with it; whether channels are refused; how `types: image/video` is spelt for the gallery; whether the link items carry a title and favicon. Names and key paths only.
   - **Done when:** each of these is recorded as "bundle shows X (file, symbol)" or "not determined".
 
 - [ ] 0.3 [live, reads only] Does `search` answer an in-chat query, with and without the importance filter?
-  - **Owns:** `research-lists.md` (section "R-search-live"), `crates/yandex-proto/tests/fixtures/` (a sanitised fixture), nothing else.
+  - **Owns:** `research-search.md` (section "R-search-live"), `crates/yandex-proto/tests/fixtures/` (a sanitised fixture), nothing else.
   - **Depends:** 0.2; the live slot; `BT_WRITE_ONLY_CHAT` set to an id that matches no chat; a **temporary, local, uncommitted** probe variant is **not** allowed: this task waits for 1.1's probe command `search-chat`, so it runs as 1.1's live check and the task order is **1.1, then 0.3's live part**. (Until then 0.3 is "not run".)
   - **Do:** with `bt-probe search-chat <chat> <query> [--important]` on (a) a small group of the account, (b) a private chat, (c) a channel, (d) the self chat: record, as booleans and counts only, whether the server answers, that every hit's chat id equals the one asked, the number of hits against the limit, and whether an empty query with `--important` answers. The fixture is made with ids, names and texts replaced by placeholders by the same sanitiser that the other fixtures use. Nothing printed contains a name, text or id.
-  - **Done when:** `research-lists.md` says per chat kind "answers / refuses / not tried", and the empty-query result, with an "Amendments" section naming what 0.5 must change in design D1 (channels) and D2 (empty query). This task edits no artifact other than the note and the fixture.
+  - **Done when:** `research-search.md` says per chat kind "answers / refuses / not tried", and the empty-query result, with an "Amendments" section naming what 0.5 must change in design D1 (channels) and D2 (empty query). This task edits no artifact other than the note and the fixture.
 
 - [ ] 0.4 [live, reads only] Does `get_media_messages` answer, and in which shape?
-  - **Owns:** `research-lists.md` (section "R-media-live"), a sanitised fixture, nothing else.
+  - **Owns:** `research-media.md` (section "R-media-live"), a sanitised fixture, nothing else.
   - **Depends:** 0.2; 3.1's probe command `media` (the order is 3.1, then this live part); the live slot.
   - **Do:** `bt-probe media <chat> files|links|media` on a chat of each kind: whether it answers; the item shape against the timeline's message shape (booleans: «same parser works»); whether the next page by pivot returns older items only; whether `types` for pictures and videos is accepted; page size honoured.
   - **Done when:** recorded, with an "Amendments" section naming what 0.6 must change in design D5. This task edits no artifact other than the note and the fixture.
@@ -51,13 +53,13 @@ At the time of writing (2026-11-30): `move-create-actions-to-menu` unit C (claim
 - [ ] 0.5 Close the search research: fix the artifacts for units S and I
   - **Owns:** `design.md` (D1, D2, D3), `tasks.md` (1.x, 2.x and the Contracts), `specs/chat-content-lists/spec.md` (the requirements «Search in a chat», «Search states and bounds», «Important messages of a chat»), `proposal.md` (decisions, open questions). **A whole-file writer: no other task of this change edits these files while it runs.**
   - **Depends:** 0.3.
-  - **Do:** apply the "Amendments" of 0.2 and 0.3; decide whether unit I goes (an empty query with the filter answers) or is split off (5.2); fix the channel rule.
+  - **Do:** apply the "Amendments" of 0.2 and 0.3; decide whether unit I goes (an empty query with the filter answers) or is split off by 5.2 **in this task** (units S and I are decided here; M and G are not affected); fix the channel rule.
   - **Done when:** `openspec validate add-chat-content-lists --strict` is valid and 1.2 and 2.1 can be written from the text alone.
 
 - [ ] 0.6 Close the media research: fix the artifacts for units M and G
   - **Owns:** the same four artifacts as 0.5, for D5, 3.x, 4.x and the requirements «Files and links of a chat», «Media of a chat». Whole-file writer.
-  - **Depends:** 0.4 and 0.5 (the same files; 0.5 first).
-  - **Do:** apply the "Amendments" of 0.2 and 0.4; decide per unit go or split off.
+  - **Depends:** 0.4 (and, for the files only, that 0.5 is not open at the same time; no order between 0.5 and 0.6 is required, and a split task 5.2 that either triggered closes inside its own window).
+  - **Do:** apply the "Amendments" of 0.2 and 0.4; decide per unit go or split off (5.2 at once for a split).
   - **Done when:** `openspec validate add-chat-content-lists --strict` is valid and 3.2 and 4.1 can be written from the text alone.
 
 ## 1. «Поиск в чате» [unit S]
@@ -75,7 +77,7 @@ At the time of writing (2026-11-30): `move-create-actions-to-menu` unit C (claim
   - **Done when:** green; no new `allow(`; the old search tests unchanged and green.
 
 - [ ] 1.3 [live] App check of the search view
-  - **Owns:** `research-lists.md` (section "R-app-search"), nothing else.
+  - **Owns:** `research-search.md` (section "R-app-search"), nothing else.
   - **Depends:** 1.2 merged; the live slot.
   - **Do:** in the release app: a word that occurs in a known chat gives hits of that chat only; a blank field gives nothing; a nonsense word gives «nothing found»; another chat resets; offline text. Booleans only.
   - **Done when:** recorded.
@@ -89,7 +91,7 @@ At the time of writing (2026-11-30): `move-create-actions-to-menu` unit C (claim
   - **Done when:** green.
 
 - [ ] 2.2 [live] App check of the important list
-  - **Owns:** `research-lists.md` (section "R-app-important"), nothing else.
+  - **Owns:** `research-search.md` (section "R-app-important"), nothing else.
   - **Depends:** 2.1 merged; the live slot; a chat that has important messages (the user marks one in the web client, if none: the check is recorded as «empty only»).
   - **Done when:** booleans recorded.
 
@@ -103,12 +105,12 @@ At the time of writing (2026-11-30): `move-create-actions-to-menu` unit C (claim
 
 - [ ] 3.2 The app side: engine, state, store, view with tabs Files and Links
   - **Owns:** `backend.rs`, `client.rs`, `model.rs`, `fixtures.rs`, `store.rs`, `yandex_backend.rs`, `info_panel.rs`, `desktop.rs`, `tests.rs`; a new `crates/desktop/src/media_view.rs` (`main.rs` module line).
-  - **Depends:** 3.1 on `main`; 0.6 (which applies 0.4); unit I merged (files).
+  - **Depends:** 3.1 on `main`; 0.6 (which applies 0.4); unit I merged or split off (files).
   - **Tests (red first):** the row `info-row-media` opens `media-view` on «Файлы»; items newest first; a file row shows name, size, sender, date and the timeline's download action (one request path: the same store method the timeline calls); nothing downloads without the action; the tab «Ссылки» shows address and title and nothing opens; reaching the end requests exactly one more page and not two at once; a failed page keeps the items and shows `media-retry`; an empty tab says so; offline sends nothing; leaving the view drops the items.
   - **Done when:** green.
 
 - [ ] 3.3 [live] App check of files and links
-  - **Owns:** `research-lists.md` (section "R-app-media"), nothing else.
+  - **Owns:** `research-media.md` (section "R-app-media"), nothing else.
   - **Depends:** 3.2 merged; the live slot; the user names a chat that has files and links.
   - **Do:** open both tabs; scroll to the end; start one download of a small file **only with the user's approval of that file** (a read of the user's own data to the local disk). Booleans recorded.
   - **Done when:** recorded.
@@ -117,12 +119,12 @@ At the time of writing (2026-11-30): `move-create-actions-to-menu` unit C (claim
 
 - [ ] 4.1 The tab and its tests
   - **Owns:** `media_view.rs`, `info_panel.rs`, `store.rs`, `tests.rs`, `viewer.rs` only if the viewer cannot open one picture without its timeline context (then say so in the commit).
-  - **Depends:** unit M merged; 0.6 says pictures and videos are answered.
+  - **Depends:** unit M merged (if M was split off, G was split off with it); 0.6 says pictures and videos are answered.
   - **Tests (red first):** the tab shows thumbnails newest first via the timeline's thumbnail loader (no second image path); a click opens the viewer on that picture; nothing starts by itself; paging as in 3.2; empty text.
   - **Done when:** green.
 
 - [ ] 4.2 [live] App check of the grid
-  - **Owns:** `research-lists.md` (section "R-app-grid"), nothing else.
+  - **Owns:** `research-media.md` (section "R-app-grid"), nothing else.
   - **Depends:** 4.1 merged; the live slot.
   - **Done when:** booleans recorded.
 
@@ -132,10 +134,11 @@ At the time of writing (2026-11-30): `move-create-actions-to-menu` unit C (claim
   - **Owns:** none by this change; **the Integrator** adds the section to `DEPENDENCIES.md`, records merge hashes and live results, runs `openspec archive add-chat-content-lists` (the new capability `chat-content-lists` is created; its Purpose line is written by hand) and closes #35 and #36 with a comment (and comments #44 that its media tab is done; its common groups are in `add-user-card-actions`).
   - **Done when:** `openspec validate --all --strict` is green.
 
-- [ ] 5.2 If a unit is refused by the server
-  - **Owns:** `design.md`, `tasks.md`, `proposal.md`, `specs/chat-content-lists/spec.md` (whole-file writer, after 0.6; runs only when no other task of this change writes them) and the new change's directory.
-  - **Do:** move the unit's tasks, requirement and design paragraph into a change of its own, delete them here, archive the rest.
-  - **Done when:** both validate strictly.
+- [ ] 5.2 Split off a refused unit (runs at the moment of the decision, never queued behind later research)
+  - **Owns:** `design.md`, `tasks.md`, `proposal.md`, `specs/chat-content-lists/spec.md` **inside the exclusive window of the task that triggered it** (0.5 or 0.6; or, for a refusal found by a live app check, the moment of that check, when no closing task is open) and the new change's directory.
+  - **Depends:** only the decision that triggered it. **Not** 0.4, 0.6, any live task of the other chain or any unit's merge.
+  - **Do:** move the unit's research, design paragraph, tasks and requirement into a change of its own (`add-chat-search-in-chat`, `add-chat-important-list`, `add-chat-media-lists`, as the case may be), delete them here, rewrite the "merged or split off" dependencies of the remaining tasks, archive the rest.
+  - **Done when:** both changes validate strictly and no remaining task waits for the split-off unit.
 
 ## Order
 
