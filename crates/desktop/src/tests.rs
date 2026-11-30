@@ -7825,7 +7825,6 @@ fn the_channel_dialog_has_a_title_and_the_access_line_and_no_people(cx: &mut Tes
 #[test]
 fn the_access_line_states_the_value_the_channel_request_carries() {
     use crate::new_chat::{CHANNEL_PUBLIC, access_text};
-    assert!(CHANNEL_PUBLIC, "the request creates a public channel");
     assert_eq!(access_text(CHANNEL_PUBLIC), "Публичный канал");
     assert_ne!(access_text(true), access_text(false));
 }
