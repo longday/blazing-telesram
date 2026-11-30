@@ -4,7 +4,7 @@ Legend: **[live, reads only]** = needs the signed-in session in the VM's `.runti
 
 Rules every task follows (DEPENDENCIES.md): one owner per file at task granularity, **no hunk exceptions** (rule 1); every merge to `main` compiles with no stubs, 0 build warnings, no `#[allow(dead_code)]` and no new `allow(` (rules 2, 3); a task that is not started locks nothing (rule 6). Every behaviour task is **red first**: write the test, see it fail for the stated reason on today's code, then change the code. **Nothing in this change writes to the real account.** Every live task sets `BT_WRITE_ONLY_CHAT` to an id that matches no chat, so every write is refused and logged (not to the admin or self chat: the one write the guard allows there is a read marker). Public repo: fixtures are synthetic (generated ids, invented text), probe output is key paths and value kinds, notes carry no name, id or text of any account.
 
-**Who writes where.** `research.md` (R1-R4) is the proposal's own static research and no task writes it again; `research-live.md` (new) is written, in this order and never in parallel, by 2.1 (R5), 2.2 (R6), 2.3 (R7), 3.7 (App check A) and 4.4 (App check B); `research-gate.md` (new) by 3.6 (Gate A) then 4.3 (Gate B). `design.md` and the deltas under `specs/` are edited only by 2.4 (after the live reads) and by 6.1 (archive). `openspec/changes/DEPENDENCIES.md` is **not** edited by this proposal (the Integrator writes it): **the Integrator** adds a THREADS section when the proposal is merged, built from "Merge units" and "Live slots" below, and is the only one who writes merge hashes and live results into it.
+**Who writes where.** `research.md` (R1-R4) is the proposal's own static research and no task writes it again; `research-live.md` (new) is written, in this order and never in parallel, by 2.1 (R5), 2.2 (R6), 2.1b (R5b), 2.3 (R7), 3.7 (App check A) and 4.4 (App check B); `research-gate.md` (new) by 3.6 (Gate A) then 4.3 (Gate B). `design.md` and the deltas under `specs/` are edited only by 2.4 (after the live reads) and by 6.1 (archive). `openspec/changes/DEPENDENCIES.md` is **not** edited by this proposal (the Integrator writes it): **the Integrator** adds a THREADS section when the proposal is merged, built from "Merge units" and "Live slots" below, and is the only one who writes merge hashes and live results into it.
 
 ## Contracts (fixed here, so the units are independent)
 
@@ -32,7 +32,7 @@ Rules every task follows (DEPENDENCIES.md): one owner per file at task granulari
 
 ## Live slots
 
-One signed-in live slot at a time (rule 5). In order: 2.1, 2.2, 2.3 (reads), 3.7 (reads, plus one approved second-party reply), 3.7b if it runs (the repeat of 3.7 (e), same approval rule), 4.4 (reads). Each sets `BT_WRITE_ONLY_CHAT` to a non-matching id and releases the slot when its notes are committed.
+One signed-in live slot at a time (rule 5). In order: 2.1, 2.2, the live part of 2.1b, 2.3 (reads), 3.7 (reads, plus one approved second-party reply), 3.7b if it runs (the repeat of 3.7 (e), same approval rule), 4.4 (reads). Each sets `BT_WRITE_ONLY_CHAT` to a non-matching id and releases the slot when its notes are committed.
 
 ## 0. Research (static)
 
@@ -63,11 +63,12 @@ One signed-in live slot at a time (rule 5). In order: 2.1, 2.2, 2.3 (reads), 3.7
 
 ## 2. Live reads [live, reads only]
 
-- [ ] 2.1 [live, reads only] The thread list and the chat list
+- [x] 2.1 [live, reads only] The thread list and the chat list
   - **Owns:** `research-live.md` (new; section "R5 thread list"), nothing else.
   - **Depends:** 1.1 and 1.2 merged (1.2 makes `--min-ts`'s value reachable without printing it); the live slot free; `BT_WRITE_ONLY_CHAT` set to a non-matching id.
   - **Do:** with `bt-probe threads --keys` run without and with `--drop-parent`, once more with `--min-ts <newest LastTsMcs seen>` (does a page return fewer entries), and with `bt-probe chats --keys`: (a) the key paths and value kinds of a thread chat entry (`LastTsMcs`, `HistoryStartTsMcs`, `LastSeqNo`, `LastSeenByMeSeqNo`, `Muted`, `ThreadParentMessage` or not, `ThreadState` on the parent, `MentionTsMcs`); (b) whether `ThreadParents` is needed when `--drop-parent` is absent; (c) the number of entries and whether a `--min-ts` page returns fewer; (d) whether the ordinary chat-list answer contains entries whose id has the thread shape (a count, no id); (e) whether any thread's parent chat lies in a hidden namespace (a yes/no). Booleans, counts and key paths only: no name, id or text.
   - **Done when:** Q3, Q5, Q9 (partly) and R3.1, R3.2, R3.4 carry what was seen or "not observable" in `research-live.md`; the live slot is released.
+  - **Done:** 2026-11-30, `bt-vm`, agent ThreadsLive21, branch `threads/live21` `0037fc4`, merged into `main` `c603466`; `research-live.md` R5 (reads only, `BT_WRITE_ONLY_CHAT` an id matching no chat, probe built from `main` `c61d6b6`, directory removed). Counts only: **300 entries in every `threads` read** (without and with `--drop-parent`, with `--since-newest`, and with `--min-ts` at seven values) against **118 chats** in the chat list; `MinTimestamp` is inert for the count (`fewer=false`); whether 300 is the account's whole list or a server cap is **not decided** (the web client's resync body was not sent: task 2.1b). Thread ids: 300 of 300 thread-shaped, 0 of 118 in the chat list, `parent-hidden=no` on both thread-id reports. (a) entry keys with kinds are in R5 (`Muted` bool present, no `HistoryStartTsMcs`, `MentionTsMcs`, `ThreadState` at the entry level; `ThreadParentMessage.ServerMessageInfo.ThreadState` has exactly `LastSeqNo` and `LastTsMcs`); (b) the parent is inline on at least one entry without `--drop-parent`, coverage of all rows not observable; Q3 `Muted` exists on thread entries (what an absent key means is not established), Q5 as the answer of `history{Threads:true}`, Q9 `MentionTsMcs` not observable, R3.1, R3.2 and R3.4 answered or "not observable". Claim `THREADS-2.1` moved to `done/`; the worktree and branch are removed; the live slot is released (next 2.2).
 
 - [ ] 2.2 [live, reads only] A thread's history and the derived id
   - **Owns:** `research-live.md` (section "R6 thread history").
@@ -81,9 +82,16 @@ One signed-in live slot at a time (rule 5). In order: 2.1, 2.2, 2.3 (reads), 3.7
   - **Do:** `bt-probe listen` (read-only) for a bounded time while the account's own threads are active (nothing is sent by this run): are `PLAIN` pushes with a thread-shaped `ChatId` delivered without a per-thread subscribe; key paths of any `StateSync` push that names a thread. If no thread activity happens in the window, record "not observed"; 3.7 settles it with an approved reply.
   - **Done when:** R3.5 carries what was seen or "not observed"; the live slot is released.
 
+- [ ] 2.1b [probe + live, reads only] The web client's exact resync body and the 300-entry limit
+  - **Owns:** `crates/yandex-proto/src/bin/bt-probe.rs`, `crates/yandex-proto/src/request.rs` (the `ThreadList` body), `crates/yandex-proto/tests/probe_write_guard.rs`, `README.md`, and `research-live.md` (new section "R5b"). Added by the main session (2026-12-01) after 2.1: **in the probe-file chain right after OS 1.1** (one claim at a time).
+  - **Depends:** 2.1 (done); the probe part needs OS 1.1 merged (the files); the live part needs 2.2 done and the live slot (it takes the slot right after 2.2, before 2.3).
+  - **Why:** `research-live.md` R5 (c): the web client's resync form (R2.7: `MessageDataFilter:{OnlyTimestamps:true, DropPayload:true, DropThreadParentMessage}`, `MinTimestamp: lastKnown+1`) was not sent only because the probe has no flag for it, and every read returned exactly 300 entries.
+  - **Do (tests red first):** add a probe flag for each of `OnlyTimestamps:true` and `DropPayload:true` to `threads` (the `request.rs` body carries them only when asked; the other bodies stay byte-identical; the guard tests keep the `ALLOWED_METHODS` set unchanged and the commands read-only). Then live, reads only, `BT_WRITE_ONLY_CHAT` set to an id matching no chat: compare the entry counts and `fewer` with and without the two flags and with `MinTimestamp` = the newest `LastTsMcs` + 1, and decide whether 300 is a server limit. Aggregates only: counts, booleans and closed words; no id, time or text.
+  - **Done when:** the tests are green (red before), and R5b states whether 300 is the account's whole list or a limit, so that D4's `complete` flag of `ThreadList` can be fixed by 2.4; the live slot is released.
+
 - [ ] 2.4 Close the live research: freeze the shapes
   - **Owns:** `design.md` (D3 field set, D4 refresh rules, D6), `tasks.md` (wording of 3.1-3.4), the deltas under `specs/` (only if a requirement is contradicted by what was seen), `proposal.md` (open questions).
-  - **Depends:** 2.1, 2.2 (2.3 if it ran).
+  - **Depends:** 2.1, 2.1b, 2.2 (2.3 if it ran).
   - **Do:** write "Live result" under D3 (the list entry fields, parent inline or not, hidden-namespace handling) and under D4/D6 (whether a refresh is needed on an unknown thread's reply); fix `WireThread`, the Muted decision of Q3 and the id decision of Q7; mark any question the evidence cannot settle for the user. No code.
   - **Done when:** `openspec validate add-threads-read --strict` is valid and 3.1-3.4 can be written from the text alone.
 
