@@ -22,6 +22,11 @@ pub const MANAGE_METHODS: [&str; 2] = ["create_chat", "create_private_chat"];
 /// instead of sending it.
 pub const MAX_CHAT_TITLE: usize = 250;
 
+/// The `is_public` of a channel creation: `true`, the value the web client's wizard starts with and
+/// never changes for a channel; the live creation of task 2.2 answered with a public channel and an
+/// invite link. The request body and the app's access line («Публичный канал») both read it.
+pub const CHANNEL_IS_PUBLIC: bool = true;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ManageRequest {
     /// Opens (creating it when missing) the private chat with the user `guid`.
@@ -73,7 +78,7 @@ impl ManageRequest {
                 "group_refs": [],
                 "department_refs": [],
                 "channel": true,
-                "is_public": true,
+                "is_public": CHANNEL_IS_PUBLIC,
             }),
         };
         json!({ "method": self.method(), "params": params }).to_string()
@@ -196,6 +201,14 @@ mod tests {
         ] {
             assert!(!text.contains(absent), "{absent} in {text}");
         }
+    }
+
+    /// The body carries the exported constant the app states to the user.
+    #[test]
+    fn the_channel_body_carries_the_exported_access_constant() {
+        let request = ManageRequest::CreateChannel { title: "T".into() };
+        let body: Json = serde_json::from_str(&request.registry_body()).unwrap();
+        assert_eq!(body["params"]["is_public"], Json::Bool(CHANNEL_IS_PUBLIC));
     }
 
     #[test]
