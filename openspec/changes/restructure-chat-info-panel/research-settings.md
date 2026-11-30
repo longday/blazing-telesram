@@ -111,12 +111,21 @@ named for the live task 0.6 (reads) and 3.2 (the write).
    `version` (= `ChatInfo.Version`), `channel` and the current access flag (`public` for a group,
    `is_public` for a channel, from `ChatInfo.IsPublic`). Do not send a title-only or
    description-only body: omitted keys may reset the access flag or blank the other field; 3.2
-   confirms the minimal accepted body live, with a counts-only check.
-3. Tests of 3.1: replace "title only" / "description only" body cases by "unchanged field repeated";
-   add the access flag.
-4. Conflict: one retry on a version conflict, with the version from a fresh chat-list entry
-   (in the allowlist) rather than `get_chats_info`; keep the error code unknown until 3.2 and do
-   not match on a guessed code.
+   confirms the minimal accepted body live, with a counts-only check. The command carries which
+   fields the user **changed**; every other field of the body is taken from the entry read at
+   send time, never from the cache or from the form's initial values.
+3. Tests of 3.1: replace "title only" / "description only" body cases by "unchanged field repeated
+   from the entry"; add the access flag. Add the **stale-overwrite race**: a title-only edit whose
+   first send is refused as a version conflict, while the fresh entry has a different description
+   and access flag; the retry must carry the user's new title and the fresh description, access
+   flag and version, never the stale ones. (The web client repeats `{...body, version}` with the
+   stale unchanged fields, which silently overwrites the other writer's change; not copied.)
+4. Conflict: one retry on a version conflict. The retry **rebuilds the whole body from a fresh
+   chat-list entry** (version, unchanged name/description, access flag) and re-applies only the
+   fields the user changed; swapping `version` alone is wrong. The fresh read is the chat-list
+   read (in the allowlist), not `get_chats_info`. If the user's changed field no longer differs
+   from the fresh entry, the retry is skipped as done. Keep the error code unknown until 3.2 and
+   do not match on a guessed code.
 5. Rights: add a rights read to 3.1 (`MyRole.Rights` bit `change` = 4) and use it for the
    settings button; the `MyRole.Role` check alone is a weaker proxy. Gate in the UI and keep
    the server refusal as the second line.
