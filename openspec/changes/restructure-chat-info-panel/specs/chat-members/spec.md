@@ -113,7 +113,7 @@ When the server's rights say the account may leave the chat, the panel SHALL off
 - **THEN** «Выйти» is disabled and a click opens nothing
 
 ### Requirement: Chat settings
-When the server's rights allow the account to edit a group chat, the panel SHALL offer «Настройки», a dialog for the title (non-blank, at most 250 characters) and the description (at most 500). «Сохранить» SHALL stay disabled until a value changed and both are valid, and saving SHALL send one request. The dialog SHALL NOT offer the avatar, members or access.
+When the server's rights allow the account to edit a group chat, the panel SHALL offer «Настройки», a dialog for the title (non-blank, at most 250 characters) and the description (at most 500). «Сохранить» SHALL stay disabled until a value changed and both are valid, and saving SHALL send at most one request, none when the chat's current server data already holds every changed value. The dialog SHALL NOT offer the avatar, members or access.
 
 #### Scenario: Change the title
 - **WHEN** the user enters a new valid title and presses «Сохранить»
@@ -123,6 +123,11 @@ When the server's rights allow the account to edit a group chat, the panel SHALL
 - **GIVEN** another person changed the chat's description after the dialog opened
 - **WHEN** the user changes only the title and presses «Сохранить»
 - **THEN** the request carries the new title and the description the server holds now, not the one the dialog showed
+
+#### Scenario: Already saved elsewhere
+- **GIVEN** another person already gave the chat the title the user entered
+- **WHEN** the user presses «Сохранить»
+- **THEN** no request is sent and the dialog closes
 
 #### Scenario: Unchanged value
 - **WHEN** the user changes only one of the two values and presses «Сохранить»
