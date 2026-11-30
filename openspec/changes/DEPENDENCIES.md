@@ -365,7 +365,7 @@ Merge units, **M** = 1.1, 1.2 (each merged into `integ/move-create-actions-to-me
 
 ## close-viewer-on-backdrop (VC)
 
-Proposal merged into `main` from branch `propose/viewer-close` (2026-11-30, `--no-ff`, docs only: `openspec/changes/close-viewer-on-backdrop/**`; head `b88eace`, approved by `ReviewViewerProposal` after one fix round). The user asked (2026-11-30) that the media viewer close on a click on the free space, not only by «Закрыть» and Escape. Delta: `message-history` ("Image viewer" modified, three requirements added). **One merge unit, one branch `vc/viewer`, cut from `main` after MENU 1.6 (now met: `104a4bf`); no integration branch is needed** (the tasks name none: one code task, one gate, one live check). Own VM directory `~/bt/src-vc`.
+Proposal merged into `main` from branch `propose/viewer-close` (2026-11-30, `--no-ff` as `ea614a2`, docs only: `openspec/changes/close-viewer-on-backdrop/**`; head `b88eace`, approved by `ReviewViewerProposal` after one fix round). The user asked (2026-11-30) that the media viewer close on a click on the free space, not only by «Закрыть» and Escape. Delta: `message-history` ("Image viewer" modified, three requirements added). **One merge unit, one branch `vc/viewer`, cut from `main` after MENU 1.6 (now met: `104a4bf`); no integration branch is needed** (the tasks name none: one code task, one gate, one live check). Own VM directory `~/bt/src-vc`.
 
 | ID | Status | Needs | Owns |
 |----|--------|-------|------|
