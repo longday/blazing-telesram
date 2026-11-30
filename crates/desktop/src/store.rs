@@ -1445,7 +1445,7 @@ impl ChatStore {
 
     /// Asks the core to start a private chat with `user`. The state becomes `InFlight` at once; while
     /// one is running nothing is sent again (the core drops it too). The dialog must have shown the
-    /// confirmation first: this and `create_group_chat` are the only calls that create a chat.
+    /// confirmation first: this, `create_group_chat` and `create_channel` are the only calls that create a chat.
     pub fn create_private_chat(&mut self, user: UserId, cx: &mut Context<Self>) {
         self.start_creation(
             Command::CreatePrivateChat { user: user.clone() },
@@ -1461,6 +1461,14 @@ impl ChatStore {
     /// nothing (there is no person to look for in the list).
     pub fn create_group_chat(&mut self, title: String, users: Vec<UserId>, cx: &mut Context<Self>) {
         self.start_creation(Command::CreateGroupChat { title, users }, None, cx);
+    }
+
+    /// Asks the core to start a channel named `title`, under the same rules as `create_group_chat`.
+    /// The caller has checked the title: the dialog enables "Создать" only for a usable one. A
+    /// created channel is selected once the list holds the id the reply named; a reply without an
+    /// id selects nothing (a channel has no person to look for in the list).
+    pub fn create_channel(&mut self, title: String, cx: &mut Context<Self>) {
+        self.start_creation(Command::CreateChannel { title }, None, cx);
     }
 
     /// `creating` is the person of a private creation, for a reply that names no chat.
@@ -4241,6 +4249,114 @@ mod tests {
             assert_eq!(rig.state(cx), None);
 
             group(&rig, cx, "Team", &["u1"]);
+            assert_eq!(rig.state(cx), Some(CreationState::InFlight));
+            assert_eq!(rig.commands().len(), 1);
+        }
+
+        fn channel(rig: &Rig, cx: &mut TestAppContext, title: &str) {
+            rig.store
+                .update(cx, |s, cx| s.create_channel(title.into(), cx));
+        }
+
+        #[gpui::test]
+        fn a_channel_goes_in_flight_sends_one_command_and_ignores_a_second_press_of_any_kind(
+            cx: &mut TestAppContext,
+        ) {
+            let rig = Rig::new(cx);
+            channel(&rig, cx, "News");
+            assert_eq!(rig.state(cx), Some(CreationState::InFlight));
+            assert_eq!(
+                rig.commands(),
+                [Command::CreateChannel {
+                    title: "News".into()
+                }]
+            );
+            assert_eq!(rig.take_events(), [StoreEvent::Creation]);
+
+            channel(&rig, cx, "News");
+            group(&rig, cx, "Team", &["u1"]);
+            rig.create(cx, "u9");
+            assert!(rig.commands().is_empty(), "nothing is sent while one runs");
+            assert!(rig.take_events().is_empty());
+        }
+
+        #[gpui::test]
+        fn a_created_channel_is_selected_once_the_list_holds_it(cx: &mut TestAppContext) {
+            let rig = Rig::new(cx);
+            rig.list(cx, &["a"]);
+            channel(&rig, cx, "News");
+            rig.commands();
+            rig.take_events();
+
+            rig.apply(cx, created("c", false));
+            assert_eq!(rig.state(cx), None);
+            assert_eq!(rig.selected(cx), None, "not in the list yet");
+
+            rig.apply(cx, ClientEvent::ChatUpdated(row("c")));
+            assert_eq!(rig.selected(cx), Some(chat("c")));
+            assert_eq!(rig.commands(), [Command::OpenChat(chat("c"))]);
+        }
+
+        #[gpui::test]
+        fn a_created_channel_without_an_id_selects_nothing_not_even_a_private_chat(
+            cx: &mut TestAppContext,
+        ) {
+            let rig = Rig::new(cx);
+            rig.list(cx, &["a"]);
+            channel(&rig, cx, "News");
+            rig.commands();
+            rig.take_events();
+            rig.apply(
+                cx,
+                ClientEvent::ChatCreated {
+                    chat: None,
+                    existing: false,
+                },
+            );
+            assert_eq!(rig.state(cx), None);
+            assert_eq!(
+                rig.take_events(),
+                [
+                    StoreEvent::Creation,
+                    StoreEvent::ChatCreated {
+                        chat: None,
+                        existing: false
+                    }
+                ]
+            );
+            // `row("p")` is a private chat; nothing is waiting for it.
+            rig.list(cx, &["a", "p"]);
+            assert_eq!(rig.selected(cx), None);
+            assert!(rig.commands().is_empty());
+        }
+
+        #[gpui::test]
+        fn a_channel_failure_is_kept_until_dismissed_and_another_attempt_is_allowed(
+            cx: &mut TestAppContext,
+        ) {
+            let rig = Rig::new(cx);
+            channel(&rig, cx, "News");
+            rig.commands();
+            rig.take_events();
+            rig.apply(
+                cx,
+                ClientEvent::CreationFailed {
+                    reason: "нет прав".into(),
+                    unknown: false,
+                },
+            );
+            assert_eq!(
+                rig.state(cx),
+                Some(CreationState::Failed {
+                    reason: "нет прав".into(),
+                    unknown: false
+                })
+            );
+            assert_eq!(rig.take_events(), [StoreEvent::Creation]);
+            rig.dismiss(cx);
+            assert_eq!(rig.state(cx), None);
+
+            channel(&rig, cx, "News");
             assert_eq!(rig.state(cx), Some(CreationState::InFlight));
             assert_eq!(rig.commands().len(), 1);
         }
