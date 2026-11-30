@@ -22,7 +22,7 @@ At the time of writing (2026-11-30) no active claim holds `user_card.rs`. `deskt
 
 ## Merge units
 
-- **Unit A** = 1.1 (title, scroll, label, tests), 1.2 (live app check and gate).
+- **Unit A** = 1.1 (title, scroll, label, tests), 1.1b (label wrap fix), 1.2 (live app check and gate).
 - **Unit R** = 2.1 (the subscribe form and the probe, which is its consumer: merges **alone**), then **2.2 + 2.3 + 2.4 as one merge** (the decoded push variant forces arms in `push_kind` and in the adapter's exhaustive match and has no consumer without the store and the card, so decoding, routing, store, card and the end-to-end test land together, never in separate merges), 2.5 live app check, gate.
 - **Unit G** = 3.1 (request, parser, probe: alone), 3.2 (app side), 3.3 live app check, gate.
 - **Unit C** = 4.1 (rows, `open_chat_panel_at`), 4.2 live app check, gate.
@@ -76,6 +76,14 @@ At the time of writing (2026-11-30) no active claim holds `user_card.rs`. `deskt
   - **Done when:** green; no new `allow(`.
   - **Done** (2026-12-01, `uca/u11` `60e38d6`, merged into `main` as `fda63db`; `user_card.rs`, `tests.rs`; `desktop.rs` not needed): header «Пользователь» with ✕, a scrolling body under a window height limit of window minus 64 px, label «Подразделение». Gate on `main` `fda63db` in `bt-vm`: fmt OK, build 0 warnings, tests 1135 + 381 + 9 + 253 + 87 + 16 + 25, clippy 9 (baseline).
   - **Deviation:** Replaced the ten-line fixture with a fully populated four-detail-line card plus «Копировать почту» in an 850×300 test window; equivalent overflow and fixed-control assertions (reviewer accepted).
+
+- [x] 1.1b Labels never break inside a word
+  - **Owns:** `crates/desktop/src/user_card.rs`, `crates/desktop/src/tests.rs` (the section `// ---- user card layout (UCA 1.1) ----`).
+  - **Depends:** 1.1 (merged, `fda63db`). Found by the live check 1.2 (`research-card-layout.md` "R-app"): on every card with a department line the label «Подразделение» broke into «Подразделе» / «ние», because `line()` fixed the label column at 88 px with `flex_none`.
+  - **Tests (red first):** in a full card, at a window wider and at one narrower than the card, every label is as tall as its one-line value (no label wraps), every label has the same width and every value starts at one x to the right of its label (fails today: «Подразделение» is two lines tall).
+  - **Do:** size the label column by the widest label of the card and keep each label on one line (no fixed pixel width); the value column keeps its alignment; no new `allow(`.
+  - **Done when:** green; fmt, build 0 warnings, clippy not over the baseline.
+  - **Done** (2026-12-01, `uca/u11b`; `user_card.rs`, `tests.rs`): the label cell holds an invisible zero-line-height copy of every label of the card, so its width is that of the widest label whatever the font, and the label itself is `nowrap`; the new tests `no_label_of_the_card_breaks_in_the_middle_of_a_word` and `no_label_breaks_in_a_window_narrower_than_the_card` failed first (label 45.5 px tall against a 22.5 px value) and pass. `a_card_that_fits_does_not_scroll` now allows the half-pixel rounding of the layout (the shorter «Подразделение» row moved the rounding by 0.5 px). Gate in `bt-vm`: fmt OK, build 0 warnings, tests 1137 + 381 + 9 + 253 + 87 + 16 + 25, clippy 9 (baseline), `openspec validate --all --strict` 34/34.
 
 - [ ] 1.2 Gate and live app check
   - **Owns:** `research-card-layout.md` (new), nothing else.
