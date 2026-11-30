@@ -93,7 +93,7 @@ edit-self rewrites the whole message: --important adds `IsImportant: true` to it
 create-private opens (creating it when missing) the private chat with the user <guid> on the real account, once and never retried; without --confirm-create it prints the target and exits with code 2 without any request. Exit codes: 0 created, 1 not sent or rejected (nothing was created), 3 outcome unknown (the chat may exist: check the web client before repeating)
 create-chat creates a group chat named <title> with the listed participants (guids, not your own) on the real account, once and never retried; the payload is the web client's own (description empty, not a channel, is_public true), not yet confirmed against the server. Without --confirm-create it prints the title and participants it would send and exits with code 2 without any request; the title must be non-blank and at most 250 characters, every guid distinct. Same exit codes as create-private; a created group whose reply lists participants the server could not add still exits 0 and names them
 threads, thread-parents and thread-history are read-only (socket history reads, so BT_WRITE_ONLY_CHAT does not apply) and, like user-keys, print shapes, never values: no id, title, text or number, with or without --keys (--keys is accepted and changes nothing). The output is `entries=<n>` (the length of the reply's Chats) and one `path<TAB>kinds` line per key path of the reply (kinds: string, number, bool, object, array[n], null; array elements merged under `path[]`; a map key that is not a plain field name prints as <key>). threads asks for every thread chat entry of the account (`Threads: true`): --min-ts <micros> sends MinTimestamp (entries newer than it), --drop-parent sends DropThreadParentMessage true (the parent message is left out of the entries). thread-parents asks for the parent messages of the listed thread ids. thread-history reads one history page of a thread (its id is the chat id; --before <micros> is the exclusive MaxTimestamp cursor, --limit <n> the page size, at least 1, default 50)
-threads --since-newest and thread-history --next-page / --to-end chain the values the live reads need and print none of them: --since-newest reads the list, then again with MinTimestamp set to the newest LastTsMcs of the first answer, and prints both key reports and `-- compare first=<n> second=<n> fewer=<true|false>`; thread-history --thread <n> reads the list and takes the thread at 0-based position <n> of the server's order (no id is typed or printed). Every page it reads is followed by `page order: messages=<n> descending=<true|false> ascending=<true|false>` (whether the rows run newest first or oldest first). --next-page reads a second page with the exclusive cursor set to the oldest message time of the first page and prints both key reports and `-- pages first=<n> second=<n> overlap=<true|false> second-older=<true|false|->` (a message count per page; overlap is whether a time appears on both pages; second-older is whether every time of the second page is older than every time of the first, `-` when a page is empty). --to-end (not with --before or --next-page) prints the first page's key report, then keeps reading with the cursor set to the oldest time of the previous page until a page comes back empty, and prints `-- paging pages=<n> messages=<n> end-reached=<yes|no> stopped=<empty-page|no-progress|no-time|page-cap> short-page-before-end=<bool> descending=<bool> older-across-pages=<bool> overlap=<bool>` (no-progress: a page did not move the cursor; no-time: a page had rows but no time; page-cap: 200 pages). A history page whose chat entry carries a refusal status exits 1 with the refusal class (`refused status <n> <NAME>`, never the server's reason), whatever the envelope says. threads also prints `thread ids: shaped=<n> other=<n> parent-hidden=<yes|no>`: how many entry ids have the thread shape (a leading 1xx segment, a numeric namespace and a 16-digit tail), how many do not, and whether the parent of any thread lies in a namespace the chat list hides (5, 15, 95); counts and a word, never ids
+threads --since-newest and thread-history --next-page / --to-end chain the values the live reads need and print none of them: --since-newest reads the list, then again with MinTimestamp set to the newest LastTsMcs of the first answer, and prints both key reports and `-- compare first=<n> second=<n> fewer=<true|false>`; thread-history --thread <n> reads the list and takes the thread at 0-based position <n> of the server's order (no id is typed or printed). Every page it reads is followed by `page order: messages=<n> descending=<true|false|unknown> ascending=<true|false|unknown>` (whether the rows run newest first or oldest first). --next-page reads a second page with the exclusive cursor set to the oldest message time of the first page and prints both key reports and `-- pages first=<n> second=<n> overlap=<true|false|unknown> second-older=<true|false|unknown|->` (a message count per page; overlap is whether a time appears on both pages; second-older is whether every time of the second page is older than every time of the first, `-` when a page is empty). --to-end (not with --before or --next-page) prints the first page's key report, then keeps reading with the cursor set to the oldest time of the previous page until a page comes back empty, and prints `-- paging pages=<n> messages=<n> end-reached=<yes|no> stopped=<empty-page|no-progress|no-time|page-cap> short-page-before-end=<bool> descending=<true|false|unknown> older-across-pages=<true|false|unknown> overlap=<true|false|unknown>` (no-progress: a page did not move the cursor; no-time: a page had a row without a time, so paging stops there; page-cap: 200 pages). A row without a time never makes a property true: the times that exist decide what they can (a contradiction is false, a shared time is an overlap) and what they cannot decide prints `unknown`. A history page whose chat entry carries a refusal status exits 1 with the refusal class (`refused status <n> <NAME>`, never the server's reason), whatever the envelope says. threads also prints `thread ids: shaped=<n> other=<n> parent-hidden=<yes|no>`: how many entry ids have the thread shape (a leading 1xx segment, a numeric namespace and a 16-digit tail), how many do not, and whether the parent of any thread lies in a namespace the chat list hides (5, 15, 95); counts and a word, never ids
 chats --keys also prints `thread ids: shaped=<n> other=<n> parent-hidden=<yes|no>` for the ids of the ordinary chat list (the same counts as above), after the key report
 thread-derived is read-only (a history read, BT_WRITE_ONLY_CHAT does not apply) and reads one thread id built inside the command, never typed or printed: `refused <n>` takes the thread at position <n> among the account's listed threads whose parent namespace has a digit other than 0 and 1 (the namespace the web client's radix-2 derivation refuses), checks that deriving the id again from its parent by radix 10 gives the same id (`derivation-matches=<true|false>`) and reads it; `no-thread <n>` takes the chat at position <n> among the chats whose newest message has a derivable thread id that the account's thread list does not name and whose message does not carry ThreadState.LastSeqNo above 0 (a message with replies has a thread even when the list does not name it). The candidates whose message says LastSeqNo is 0 come first, then those whose message says nothing usable about it; `thread-state: known=<n> unknown=<n>` counts the two. It derives the id by radix 10 and reads it only when the chosen candidate's message says LastSeqNo is 0; otherwise it prints `answer: unknown` and reads nothing. It prints `candidates=<n>` and `answer: <words>`, one of: `answers with data messages=<n>`, `answers without messages`, `refused status <n> <NAME>` (also when only the chat entry of the reply carries the status), `refused (other protocol error)`, `network error`, `other error`, `unknown` (the thread state of the chosen candidate is not known) or `unavailable` (no candidate at all, exit 0); the server's reason is never printed
 buckets is read-only (one registry get_buckets for every bucket, so BT_WRITE_ONLY_CHAT does not apply) and prints shapes, never values: `get_buckets buckets=<n>` (the number of buckets), `buckets: <names>` (the bucket names, sorted, each a plain word or <other>), for custom_user_statuses and preferences whether the bucket is present (and, for the saved statuses, how many entries it holds), then the key paths and value kinds of the reply's envelope and, for each of those two buckets, one `path<TAB>kinds` line per key path (kinds: string, number, bool, object, array[n], null; array elements merged under `path[]`; a map key that is not a plain field name prints as <key>). Any other bucket is named and nothing more: its keys may be ids. No text, emoji, name or id is printed; --keys is accepted and changes nothing
@@ -1855,14 +1855,34 @@ fn message_stamps(reply: &serde_json::Value) -> (usize, Vec<i64>) {
 /// `end-reached=no stopped=page-cap`.
 const THREAD_PAGE_CAP: usize = 200;
 
-/// Whether a page's rows run newest first and oldest first (strictly): booleans and the row
-/// count, no time. A page with a row that has no time cannot say (`-`).
-fn page_order_line(rows: usize, stamps: &[i64]) -> String {
-    if stamps.len() != rows {
-        return format!("page order: messages={rows} descending=- ascending=-");
+/// The word for a property that holds unless a time contradicts it: `false` when one does, also
+/// when other rows have no time; `unknown` when none does but a row has no time (the missing time
+/// could contradict it); `true` only when every row has a time and none contradicts.
+fn holds_word(contradicted: bool, complete: bool) -> &'static str {
+    match (contradicted, complete) {
+        (true, _) => "false",
+        (false, false) => "unknown",
+        (false, true) => "true",
     }
-    let descending = stamps.windows(2).all(|pair| pair[0] > pair[1]);
-    let ascending = stamps.windows(2).all(|pair| pair[0] < pair[1]);
+}
+
+/// The word for a property that exists once a time shows it: `true` when one does, `unknown`
+/// when none does but a row has no time, `false` when every row has a time and none does.
+fn occurs_word(shown: bool, complete: bool) -> &'static str {
+    match (shown, complete) {
+        (true, _) => "true",
+        (false, false) => "unknown",
+        (false, true) => "false",
+    }
+}
+
+/// Whether a page's rows run newest first and oldest first (strictly): words and the row count,
+/// no time. The times that exist decide what they can; a row without a time leaves the rest
+/// `unknown`.
+fn page_order_line(rows: usize, stamps: &[i64]) -> String {
+    let complete = stamps.len() == rows;
+    let descending = holds_word(stamps.windows(2).any(|pair| pair[0] <= pair[1]), complete);
+    let ascending = holds_word(stamps.windows(2).any(|pair| pair[0] >= pair[1]), complete);
     format!("page order: messages={rows} descending={descending} ascending={ascending}")
 }
 
@@ -1881,15 +1901,19 @@ fn thread_history_lines(
         return lines;
     };
     let (second_rows, second_stamps) = message_stamps(second);
-    let overlap = second_stamps
-        .iter()
-        .any(|stamp| first_stamps.contains(stamp));
     let complete = first_rows == first_stamps.len() && second_rows == second_stamps.len();
+    let overlap = occurs_word(
+        second_stamps
+            .iter()
+            .any(|stamp| first_stamps.contains(stamp)),
+        complete,
+    );
     let second_older = match (first_stamps.iter().min(), second_stamps.iter().max()) {
-        (Some(first_oldest), Some(second_newest)) if complete => {
-            (second_newest < first_oldest).to_string()
+        (Some(first_oldest), Some(second_newest)) => {
+            holds_word(second_newest >= first_oldest, complete).to_owned()
         }
-        _ => "-".to_owned(),
+        _ if complete => "-".to_owned(),
+        _ => "unknown".to_owned(),
     };
     let mut lines = vec!["-- first page".to_owned()];
     lines.extend(threads_key_report(first));
@@ -1909,10 +1933,12 @@ struct Paging {
     limit: usize,
     pages: usize,
     messages: usize,
-    descending: bool,
-    older_across_pages: bool,
+    not_descending: bool,
+    not_older_across_pages: bool,
     overlap: bool,
     short_page: bool,
+    /// Some page had a row without a time.
+    incomplete: bool,
     stopped: &'static str,
     seen: BTreeSet<i64>,
     floor: Option<i64>,
@@ -1924,10 +1950,11 @@ impl Paging {
             limit: limit as usize,
             pages: 0,
             messages: 0,
-            descending: true,
-            older_across_pages: true,
+            not_descending: false,
+            not_older_across_pages: false,
             overlap: false,
             short_page: false,
+            incomplete: false,
             stopped: "",
             seen: BTreeSet::new(),
             floor: None,
@@ -1935,8 +1962,9 @@ impl Paging {
     }
 
     /// Records one page (its row count and the times of its rows) and returns the cursor of the
-    /// next page, or `None` when paging ends: an empty page, a page without a time, a page that
-    /// does not move the cursor, or the page cap.
+    /// next page, or `None` when paging ends: an empty page, a page with a row without a time, a
+    /// page that does not move the cursor, or the page cap. What the times that exist show is
+    /// recorded before it stops.
     fn observe(&mut self, rows: usize, stamps: &[i64]) -> Option<i64> {
         self.pages += 1;
         self.messages += rows;
@@ -1945,23 +1973,20 @@ impl Paging {
             return None;
         }
         self.short_page |= rows < self.limit;
-        // A row without a time leaves the order and the cursor unknown: paging cannot go on.
-        let bounds = stamps
-            .iter()
-            .max()
-            .zip(stamps.iter().min())
-            .filter(|_| stamps.len() == rows);
-        let Some((&newest, &oldest)) = bounds else {
-            self.stopped = "no-time";
-            return None;
-        };
-        self.descending &= stamps.windows(2).all(|pair| pair[0] > pair[1]);
-        if let Some(floor) = self.floor {
-            self.older_across_pages &= newest < floor;
+        self.not_descending |= stamps.windows(2).any(|pair| pair[0] <= pair[1]);
+        if let (Some(floor), Some(&newest)) = (self.floor, stamps.iter().max()) {
+            self.not_older_across_pages |= newest >= floor;
         }
         for stamp in stamps {
             self.overlap |= !self.seen.insert(*stamp);
         }
+        // A row without a time leaves the cursor unknown: paging cannot go on.
+        if stamps.len() != rows {
+            self.incomplete = true;
+            self.stopped = "no-time";
+            return None;
+        }
+        let oldest = *stamps.iter().min()?;
         if self.floor.is_some_and(|floor| oldest >= floor) {
             self.stopped = "no-progress";
             return None;
@@ -1980,6 +2005,7 @@ impl Paging {
         } else {
             "no"
         };
+        let complete = !self.incomplete;
         vec![format!(
             "-- paging pages={} messages={} end-reached={end} stopped={} short-page-before-end={} \
              descending={} older-across-pages={} overlap={}",
@@ -1987,9 +2013,9 @@ impl Paging {
             self.messages,
             self.stopped,
             self.short_page,
-            self.descending,
-            self.older_across_pages,
-            self.overlap
+            holds_word(self.not_descending, complete),
+            holds_word(self.not_older_across_pages, complete),
+            occurs_word(self.overlap, complete)
         )]
     }
 }
@@ -5533,17 +5559,54 @@ mod thread_chain_tests {
         assert_eq!((rows, stamps.len()), (2, 1));
         assert_eq!(
             page_order_line(rows, &stamps),
-            "page order: messages=2 descending=- ascending=-"
+            "page order: messages=2 descending=unknown ascending=unknown"
         );
         let mut paging = Paging::new(2);
         assert_eq!(paging.observe(rows, &stamps), None);
         let line = &paging.lines()[0];
         assert!(line.contains("end-reached=no stopped=no-time"), "{line}");
+        assert!(
+            line.contains("descending=unknown older-across-pages=unknown overlap=unknown"),
+            "{line}"
+        );
         let older = marked_page(&[1_784_117_592_261_100]);
         let lines = thread_history_lines(&mixed, Some(&older));
         assert!(
-            lines.last().is_some_and(|l| l.ends_with("second-older=-")),
+            lines
+                .last()
+                .is_some_and(|l| l.ends_with("overlap=unknown second-older=unknown")),
             "{lines:?}"
+        );
+        // A violation among the times that exist is decided whatever the missing row says.
+        assert_eq!(
+            page_order_line(3, &[800, 900]),
+            "page order: messages=3 descending=false ascending=unknown"
+        );
+    }
+
+    #[test]
+    fn a_page_with_a_missing_time_still_reports_what_its_other_times_decide() {
+        let mut paging = Paging::new(3);
+        assert_eq!(paging.observe(3, &[900, 800, 700]), Some(700));
+        // The row without a time sits between 800 and 900 in the reply.
+        assert_eq!(paging.observe(3, &[800, 900]), None);
+        assert_eq!(
+            paging.lines(),
+            [
+                "-- paging pages=2 messages=6 end-reached=no stopped=no-time \
+                 short-page-before-end=false descending=false older-across-pages=false overlap=true"
+            ]
+        );
+        // Nothing among the existing times contradicts anything: undecided, not true.
+        let mut paging = Paging::new(3);
+        assert_eq!(paging.observe(3, &[900, 800, 700]), Some(700));
+        assert_eq!(paging.observe(3, &[600, 500]), None);
+        assert_eq!(
+            paging.lines(),
+            [
+                "-- paging pages=2 messages=6 end-reached=no stopped=no-time \
+                 short-page-before-end=false descending=unknown older-across-pages=unknown overlap=unknown"
+            ]
         );
     }
 
