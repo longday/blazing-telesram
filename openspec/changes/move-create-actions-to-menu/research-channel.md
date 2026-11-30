@@ -17,7 +17,7 @@ Public, cookie-less GETs only (`curl`, no `Cookie` header sent, the `Set-Cookie`
 | the previous build | `.../telemessenger/_/3.6.3/web/ui.chunk.js` (1429309 B) | HTTP 200; compared for the wizard only |
 | help pages | `https://yandex.ru/support/yandex-360/customers/messenger/ru/channels-author.md`, `channels.md`, `channels-users.md` | HTTP 200; re-read for the wording of R1 |
 
-**The page serves telemessenger 3.7.4 now** (CM's D4 read 3.6.3). The create wizard's `onCreate` in `ui.chunk.js` is the same in both builds (the 3.6.3 file has the same `create_group_chat_wizard`, `isPublic:!0`, `enableImprovementsFederations` branch) **[checked]**. Symbols below are minified names of 3.7.4; the module ids are stable enough to find them again (`ui.chunk.js` module 93196 `CreateChatWizardContainer`; `app.js` module 18960, the `createChat` action).
+**The page serves telemessenger 3.7.4 now** (CM's D4 read 3.6.3). The create wizard's `onCreate` in `ui.chunk.js` is the same in both builds (the 3.6.3 file has the same `create_group_chat_wizard`, `isPublic:!0` and the same `permissions` / `group_refs` branch) **[checked]**. The literal `enableImprovementsFederations` is **not** in `ui.chunk.js`: the wizard picks the branch through a flag selector (`dP(state)`), and the flag itself is read in `app.js` (the table entry `web_enable_improvements_federations`). Symbols below are minified names of 3.7.4; the module ids are stable enough to find them again (`ui.chunk.js` module 93196 `CreateChatWizardContainer`; `app.js` module 18960, the `createChat` action).
 
 ### Q1: steps and people. **Answered [checked]**
 
@@ -55,7 +55,7 @@ that is `CreateChat`'s body of `manage.rs` with `channel: true` and nothing else
 
 - `canCreateNewChat` (`app.js` module 48136) = `!chatsUnavailable && (!isGuest || rights.includes(CAN_CREATE_CHAT))`. It gates the **one** «new chat» entry; group and channel are chosen inside, so there is **no channel-specific creation right** in the client. The rights enum has two values: `CAN_CREATE_CHAT = 0`, `CAN_HAVE_SAVED_MESSAGES = 1`.
 - `isGuest` holds when `enableGuestRights` (it is `true` in the flags) and the current organisation is not the default one (`hO(orgId) = !enableWorkplace || orgId === W0`); the right is then bit 0 of the organisation's `Rights` (`rights & (1 << CAN_CREATE_CHAT)`). A disabled entry shows «Недоступно для гостя» (`sidebar_create_menu.new_chat_disabled_tooltip`).
-- The repository's sanitised `tests/fixtures/live-whoami.json` holds `OrganizationInfos[0].Rights = 3`, i.e. bits 0 and 1 set, so the account's organisation lists `CAN_CREATE_CHAT` **[INFERENCE]**: it is a fixture of CM 1.2 whose numbers may have been altered, and a group was created live from this account (CM 6.2). The real answer for a channel stays with 2.2.
+- The repository's sanitised `tests/fixtures/live-whoami.json` holds `UserInfo.OrganizationInfos[0].Rights = 3`, i.e. bits 0 and 1 set, so the account's organisation lists `CAN_CREATE_CHAT` **[INFERENCE]**: it is a fixture of CM 1.2 whose numbers may have been altered, and a group was created live from this account (CM 6.2). The real answer for a channel stays with 2.2.
 - No channel-creation limit exists in the client (R1: no limit either). Limits it shows are `maxChatTitle` 250, `maxChatDescription` 500, `maxChatDescriptionRows` 19, `maxMembersCountInPublicOrganization` 3000, `maxMembersCountInPrivateOrganization` 10000, `maxMembersCountInYandex` 30000 (the page's config).
 
 ### (d) After a successful reply, and (f) errors [checked]
@@ -72,7 +72,7 @@ Not decidable from static files: whether the server accepts `channel: true` from
 
 1. D8's request body is confirmed as the web client's own for a channel: **no change** to `CreateChannel { title }` (`users: []`, `description: ""`, `is_public: true`).
 2. The web wizard's people step is optional: row B of D8 ("the web wizard asks for people") is **not** triggered by a requirement, only by an offer. See 0.4 in `design.md` D8 "Static result".
-3. Ask for 2.2: after the creation read the new row's `OrganizationIds` / `IsPublic` / `InviteHash` key presence (counts), to learn whether a channel created without the organisation header is org-less like the group.
+3. Ask for 2.2: after the creation look for `is_public` (and `organization_ids`, `invite_hash`) in the `chat` of the **`create_chat` reply** (key presence only), not in the list row: R7 found that the list row carries no `IsPublic`. It tells whether a channel created without the organisation header is org-less like the group.
 
 ## R7. Live reads (task 0.3): plan, then the run of 2026-11-30
 
@@ -89,7 +89,7 @@ Setup (VM `bt-vm`, `docs/vm.md`): own `~/bt/src-<Name>`, the release `bt-probe` 
 
 ### R7 result (run 2026-11-30, VM `bt-vm`, release `bt-probe` built from `2ab5b19`)
 
-The plan above was run as written, with `BT_WRITE_ONLY_CHAT=00000000-0000-0000-0000-000000000000` (matches no chat) and the VM's `.runtime` session. Only `bt-probe chats --keys`, `bt-probe chats` and `bt-probe chat-counters <id>` (twice) were run: reads. **No write, creation, `members`, `history` or `search` call was attempted**; every command exited 0. The id and title files stayed in the VM and were deleted afterwards; only shapes, flags and counts are recorded here **[checked: output of the run]**.
+The plan above was run as written, with `BT_WRITE_ONLY_CHAT=00000000-0000-0000-0000-000000000000` (matches no chat) and the VM's `.runtime` session. Only `bt-probe chats --keys`, `bt-probe chats` and `bt-probe chat-counters <id>` (twice) were run: reads. `chat-counters` reads one history page internally; **no separate `history`, `members`, `search`, write or creation command was run**; every command exited 0. The id and title files stayed in the VM and were deleted afterwards; only shapes, flags and counts are recorded here **[checked: output of the run]**.
 
 - **The list** has 117 entries: 2 `Channel` rows, 71 `Group`, 44 `Private` (`ChatInfo` on 73 = 2 + 71 entries, `PrivateChatInfo` on 44). Both `Channel` ids are in namespace 1 (`1/...`), as `namespace_of` and the bundle's `DG` say **[checked]**.
 - **`ChatInfo.IsPublic` is absent**: none of the 73 `ChatInfo` objects of the list carries the key (`chats --keys`), and neither channel's `chat-counters` shows it (a boolean, `true` or `false`, would have been printed). The `ChatInfo` keys the list does carry, with counts of 73: `Name`, `MemberCount`, `Version`; `HasBots` 71 (a boolean), `OrganizationIds` 64 (array), `AvatarUrl` 28, `Description` 20, `InviteHash` 17 (strings). No `Alias`, `Rights`, `Federative` or `HasGuests` key anywhere **[checked]**. Entry level (117 entries): `ApprovedByMe` (bool, all), `MyRole` (object, all), `Counters` (object, all), `ApproximateOnlineUserCount` (number, all), `Muted` 25, `LastModeratedRange` 86, `PinnedMessageInfo` 11.
