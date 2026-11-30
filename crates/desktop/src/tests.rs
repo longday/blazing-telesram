@@ -5170,7 +5170,7 @@ fn info_open(h: &Harness, cx: &mut VisualTestContext) -> bool {
 #[gpui::test]
 fn the_panel_lists_the_users_of_a_group_and_marks_admins_only(cx: &mut TestAppContext) {
     let (h, cx) = harness(cx);
-    open_info(&h, cx);
+    open_info_list(&h, cx);
     assert!(shown(cx, "info-panel"));
     assert!(
         shown(cx, "info-loading"),
@@ -5210,7 +5210,7 @@ fn the_panel_lists_the_users_of_a_group_and_marks_admins_only(cx: &mut TestAppCo
 #[gpui::test]
 fn a_failed_load_shows_the_reason_and_retries(cx: &mut TestAppContext) {
     let (h, cx) = harness(cx);
-    open_info(&h, cx);
+    open_info_list(&h, cx);
     h.feed(cx, [members_failed("g", "сервер ответил ошибкой", false)]);
     assert!(shown(cx, "info-error"));
     assert!(shown(cx, "info-error-reason"));
@@ -5258,6 +5258,7 @@ fn a_refused_list_says_so_and_is_not_an_empty_list(cx: &mut TestAppContext) {
             false,
         )],
     );
+    click(cx, "info-row-members");
     assert!(shown(cx, "info-error-reason"));
     assert!(!shown(cx, "info-empty"));
     assert!(!shown(cx, "info-count"));
@@ -5267,7 +5268,7 @@ fn a_refused_list_says_so_and_is_not_an_empty_list(cx: &mut TestAppContext) {
 #[gpui::test]
 fn offline_the_panel_says_the_list_is_unavailable(cx: &mut TestAppContext) {
     let (h, cx) = harness(cx);
-    open_info(&h, cx);
+    open_info_list(&h, cx);
     h.feed(cx, [members_failed("g", "Нет соединения", true)]);
     assert!(shown(cx, "info-offline"));
     assert!(!shown(cx, "info-error"), "an offline notice, not an error");
@@ -5279,7 +5280,7 @@ fn a_loaded_list_gives_way_to_the_offline_notice_when_the_connection_drops(
     cx: &mut TestAppContext,
 ) {
     let (h, cx) = harness(cx);
-    open_info(&h, cx);
+    open_info_list(&h, cx);
     h.feed(
         cx,
         [members_of(
@@ -5308,7 +5309,7 @@ fn a_loaded_list_gives_way_to_the_offline_notice_when_the_connection_drops(
 #[gpui::test]
 fn a_list_that_arrives_after_the_connection_dropped_is_not_shown(cx: &mut TestAppContext) {
     let (h, cx) = harness(cx);
-    open_info(&h, cx);
+    open_info_list(&h, cx);
     h.feed(cx, [ClientEvent::Connection(ConnectionState::Offline)]);
     h.feed(
         cx,
@@ -5329,7 +5330,7 @@ fn a_list_that_arrives_after_the_connection_dropped_is_not_shown(cx: &mut TestAp
 #[gpui::test]
 fn coming_back_online_asks_for_the_list_again(cx: &mut TestAppContext) {
     let (h, cx) = harness(cx);
-    open_info(&h, cx);
+    open_info_list(&h, cx);
     h.feed(
         cx,
         [members_of(
@@ -5387,7 +5388,7 @@ fn a_list_requested_before_the_reconnect_is_not_shown_and_is_read_once_more(
     cx: &mut TestAppContext,
 ) {
     let (h, cx) = harness(cx);
-    open_info(&h, cx);
+    open_info_list(&h, cx);
     flap(&h, cx);
     assert!(
         h.commands().is_empty(),
@@ -5426,7 +5427,7 @@ fn a_list_requested_before_the_reconnect_is_not_shown_and_is_read_once_more(
 #[gpui::test]
 fn a_failure_of_a_request_from_before_the_reconnect_is_read_again_too(cx: &mut TestAppContext) {
     let (h, cx) = harness(cx);
-    open_info(&h, cx);
+    open_info_list(&h, cx);
     flap(&h, cx);
     h.feed(cx, [members_failed("g", "Нет соединения", true)]);
     assert_eq!(h.commands(), [Command::LoadMembers(chat_g())]);
@@ -5441,7 +5442,7 @@ fn a_failure_of_a_request_from_before_the_reconnect_is_read_again_too(cx: &mut T
 #[gpui::test]
 fn a_second_drop_during_the_re_read_reads_again_after_it(cx: &mut TestAppContext) {
     let (h, cx) = harness(cx);
-    open_info(&h, cx);
+    open_info_list(&h, cx);
     h.feed(cx, [alice_list("Первая")]);
     flap(&h, cx);
     assert_eq!(
@@ -5479,7 +5480,7 @@ fn a_drop_during_the_re_read_whose_answer_comes_while_offline_reads_again_on_ret
     cx: &mut TestAppContext,
 ) {
     let (h, cx) = harness(cx);
-    open_info(&h, cx);
+    open_info_list(&h, cx);
     h.feed(cx, [alice_list("Первая")]);
     flap(&h, cx);
     h.commands();
@@ -5497,7 +5498,7 @@ fn a_drop_during_the_re_read_whose_answer_comes_while_offline_reads_again_on_ret
 #[gpui::test]
 fn repeated_reconnects_and_retries_never_run_two_member_loads_at_once(cx: &mut TestAppContext) {
     let (h, cx) = harness(cx);
-    open_info(&h, cx);
+    open_info_list(&h, cx);
     flap(&h, cx);
     flap(&h, cx);
     h.desktop.update(cx, |d, cx| d.reload_info(cx));
@@ -5554,7 +5555,7 @@ fn the_panel_body_follows_the_state_and_the_connection() {
 #[gpui::test]
 fn a_bounded_list_says_how_many_are_shown_and_that_more_may_exist(cx: &mut TestAppContext) {
     let (h, cx) = harness(cx);
-    open_info(&h, cx);
+    open_info_list(&h, cx);
     h.feed(
         cx,
         [members_of(
@@ -6202,6 +6203,7 @@ fn open_people_panel(h: &Harness, cx: &mut VisualTestContext) {
             false,
         )],
     );
+    click(cx, "info-row-members");
 }
 
 fn dialog_open(h: &Harness, cx: &mut VisualTestContext) -> bool {
@@ -16848,4 +16850,332 @@ fn voice_messages_and_videos_open_no_viewer(cx: &mut TestAppContext) {
     click(cx, msg!(2, "video-play"));
     cx.run_until_parked();
     assert_eq!(viewer_at(&h, cx), None, "a click on the video card");
+}
+
+// ---- chat info layout (CIP 1.1) ----
+
+/// `open_info`, then the member list of the panel's first view.
+fn open_info_list(h: &Harness, cx: &mut VisualTestContext) {
+    open_info(h, cx);
+    click(cx, "info-row-members");
+    assert!(h.commands().is_empty(), "choosing the row sends nothing");
+}
+
+#[gpui::test]
+fn a_groups_panel_opens_on_its_first_view_and_not_on_the_list(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_info(&h, cx);
+    h.feed(cx, [alice_list("Алиса")]);
+    assert!(shown(cx, "info-panel"));
+    assert!(shown(cx, "info-avatar"), "the header shows the avatar");
+    assert!(shown(cx, "info-title"));
+    assert!(shown(cx, "info-row-members"));
+    assert!(shown(cx, "info-row-members-count"), "the list has loaded");
+    assert!(!shown(cx, "info-members"), "the list is not drawn at once");
+    assert!(!shown(cx, "member-a"));
+    assert!(
+        !shown(cx, "info-back"),
+        "the first view has nothing to go back to"
+    );
+    assert!(shown(cx, "info-close"));
+}
+
+#[gpui::test]
+fn the_header_avatar_shows_the_initials_of_a_chat_without_an_image(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_info(&h, cx);
+    assert!(shown(cx, "info-avatar-initials"));
+    assert!(!shown(cx, "info-avatar-image"));
+}
+
+/// The view the panel is on. A selector only proves that something was painted: gpui keeps the debug
+/// bounds of an element that is no longer painted, so a view that went away is read from the state.
+fn info_view(h: &Harness, cx: &mut VisualTestContext) -> crate::info_panel::InfoView {
+    h.desktop.read_with(cx, |d, _| d.info_view())
+}
+
+#[gpui::test]
+fn the_row_is_shown_without_a_number_while_the_list_is_loading_or_failed(cx: &mut TestAppContext) {
+    use crate::info_panel::InfoView;
+    let (h, cx) = harness(cx);
+    open_info(&h, cx);
+    assert!(shown(cx, "info-row-members"), "loading");
+    assert!(!shown(cx, "info-row-members-count"));
+
+    h.feed(cx, [members_failed("g", "сервер ответил ошибкой", false)]);
+    assert!(shown(cx, "info-row-members"), "failed");
+    assert!(!shown(cx, "info-row-members-count"));
+    assert!(!shown(cx, "info-error"), "the first view is not the list");
+
+    click(cx, "info-row-members");
+    assert_eq!(info_view(&h, cx), InfoView::Members);
+    assert!(shown(cx, "info-error"), "the row leads to the error");
+    assert!(shown(cx, "info-back"));
+}
+
+#[gpui::test]
+fn the_row_is_shown_without_a_number_when_the_list_is_unavailable_offline(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_info(&h, cx);
+    h.feed(cx, [members_failed("g", "Нет соединения", true)]);
+    assert!(shown(cx, "info-row-members"));
+    assert!(!shown(cx, "info-row-members-count"));
+    assert!(!shown(cx, "info-offline"), "the first view is not the list");
+    click(cx, "info-row-members");
+    assert!(
+        shown(cx, "info-offline"),
+        "the row leads to the offline notice"
+    );
+}
+
+#[gpui::test]
+fn a_loaded_list_that_arrives_while_offline_has_no_number(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_info(&h, cx);
+    h.feed(cx, [ClientEvent::Connection(ConnectionState::Offline)]);
+    h.feed(cx, [alice_list("Алиса")]);
+    assert!(shown(cx, "info-row-members"));
+    assert!(
+        !shown(cx, "info-row-members-count"),
+        "the list is shown as unavailable, so it has no number"
+    );
+    click(cx, "info-row-members");
+    assert!(shown(cx, "info-offline"));
+    assert!(!shown(cx, "member-a"));
+}
+
+#[gpui::test]
+fn the_row_opens_the_list_and_back_returns_with_the_list_state_unchanged(cx: &mut TestAppContext) {
+    use crate::info_panel::InfoView;
+    let (h, cx) = harness(cx);
+    open_info(&h, cx);
+    h.feed(cx, [alice_list("Алиса")]);
+    assert_eq!(info_view(&h, cx), InfoView::Root);
+    let before = members_now(&h, cx);
+
+    click(cx, "info-row-members");
+    assert_eq!(info_view(&h, cx), InfoView::Members);
+    assert!(shown(cx, "info-members"));
+    assert!(shown(cx, "member-a"));
+    assert!(shown(cx, "info-back"));
+    assert!(shown(cx, "info-count"));
+    assert!(shown(cx, "info-avatar"), "the header stays");
+    assert!(shown(cx, "info-title"));
+    assert!(shown(cx, "info-close"));
+
+    click(cx, "info-back");
+    assert_eq!(info_view(&h, cx), InfoView::Root);
+    assert!(info_open(&h, cx), "back does not close the panel");
+    assert_eq!(members_now(&h, cx), before, "the list state is kept");
+    assert!(
+        h.commands().is_empty(),
+        "no request on the way there and back"
+    );
+
+    click(cx, "info-row-members");
+    assert_eq!(
+        info_view(&h, cx),
+        InfoView::Members,
+        "the row is on the first view again"
+    );
+    click(cx, "info-close");
+    assert!(
+        !info_open(&h, cx),
+        "the close control closes the whole panel"
+    );
+}
+
+#[gpui::test]
+fn the_list_view_shows_the_states_of_the_list_under_the_back_control(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_info_list(&h, cx);
+    assert!(shown(cx, "info-back"));
+    assert!(shown(cx, "info-loading"));
+    h.feed(cx, [members_failed("g", "сервер ответил ошибкой", false)]);
+    assert!(shown(cx, "info-error"));
+    click(cx, "info-retry");
+    assert_eq!(h.commands(), [Command::LoadMembers(chat_g())]);
+    assert_eq!(
+        members_now(&h, cx),
+        Some(crate::store::MembersState::Loading)
+    );
+    assert_eq!(
+        info_view(&h, cx),
+        crate::info_panel::InfoView::Members,
+        "the retry stays in the list view"
+    );
+}
+
+#[gpui::test]
+fn closing_reopening_and_changing_the_chat_return_to_the_first_view(cx: &mut TestAppContext) {
+    use crate::info_panel::InfoView;
+    let (h, cx) = harness(cx);
+    open_info(&h, cx);
+    h.feed(cx, [alice_list("Алиса")]);
+
+    click(cx, "info-row-members");
+    assert_eq!(info_view(&h, cx), InfoView::Members);
+    click(cx, "info-close");
+    assert_eq!(info_view(&h, cx), InfoView::Root, "the close control");
+    click(cx, "chat-header");
+    h.commands();
+    assert_eq!(info_view(&h, cx), InfoView::Root, "reopened");
+
+    click(cx, "info-row-members");
+    click(cx, "chat-header");
+    assert!(!info_open(&h, cx));
+    assert_eq!(info_view(&h, cx), InfoView::Root, "the header toggle");
+    click(cx, "chat-header");
+    h.commands();
+    assert_eq!(info_view(&h, cx), InfoView::Root);
+
+    click(cx, "info-row-members");
+    cx.simulate_keystrokes("escape");
+    assert!(!info_open(&h, cx), "Escape closes the whole panel");
+    assert_eq!(info_view(&h, cx), InfoView::Root, "Escape");
+
+    click(cx, "chat-header");
+    h.commands();
+    click(cx, "info-row-members");
+    assert_eq!(info_view(&h, cx), InfoView::Members);
+    click(cx, row!("p"));
+    assert!(!info_open(&h, cx));
+    assert_eq!(info_view(&h, cx), InfoView::Root, "another chat");
+    click(cx, row!("g"));
+    click(cx, "chat-header");
+    h.commands();
+    assert_eq!(info_view(&h, cx), InfoView::Root, "back to the first chat");
+}
+
+#[gpui::test]
+fn a_private_chat_has_no_first_view_and_shows_its_partner(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    go_online(&h, cx);
+    open_group(&h, cx);
+    click(cx, row!("p"));
+    h.feed(cx, [chunk("p", 1..=2, true)]);
+    h.commands();
+    click(cx, "chat-header");
+    assert_eq!(
+        h.commands(),
+        [Command::LoadMembers(ChatId("p".into()))],
+        "the core answers from the chat row; nothing else is asked"
+    );
+    h.feed(
+        cx,
+        [members_of(
+            "p",
+            vec![member("anna", "Анна", MemberRole::Member, false)],
+            false,
+        )],
+    );
+    assert!(shown(cx, "info-avatar"));
+    assert!(shown(cx, "info-title"));
+    assert!(shown(cx, "member-anna"), "the partner row");
+    assert!(!shown(cx, "info-row-members"));
+    assert!(!shown(cx, "info-back"));
+}
+
+#[gpui::test]
+fn a_channel_reaches_the_refusal_of_its_list_through_the_row(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_group(&h, cx);
+    click(cx, row!("ch"));
+    h.feed(cx, [chunk("ch", 1..=2, true)]);
+    h.commands();
+    click(cx, "chat-header");
+    h.commands();
+    h.feed(
+        cx,
+        [members_failed(
+            "ch",
+            "список участников недоступен для этой учётной записи",
+            false,
+        )],
+    );
+    assert!(shown(cx, "info-row-members"));
+    assert!(!shown(cx, "info-row-members-count"));
+    assert!(!shown(cx, "info-error"), "the first view is not the list");
+    click(cx, "info-row-members");
+    assert!(shown(cx, "info-error-reason"));
+    assert!(!shown(cx, "info-empty"), "a refusal is not an empty list");
+}
+
+fn layout_members(count: usize, partial: bool) -> crate::store::MembersState {
+    crate::store::MembersState::Ready(ChatMembers {
+        chat: chat_g(),
+        users: (0..count)
+            .map(|i| {
+                member(
+                    &format!("u{i}"),
+                    &format!("Участник {i}"),
+                    MemberRole::Member,
+                    false,
+                )
+            })
+            .collect(),
+        partial,
+    })
+}
+
+#[test]
+fn the_count_beside_the_row_is_the_loaded_number_and_a_plus_for_a_bounded_list() {
+    use crate::info_panel::members_count_text;
+    use crate::store::MembersState;
+    let online = ConnectionState::Online;
+    assert_eq!(
+        members_count_text(Some(&layout_members(3, false)), online),
+        Some("3".to_string())
+    );
+    assert_eq!(
+        members_count_text(Some(&layout_members(50, true)), online),
+        Some("50+".to_string()),
+        "a bounded list is never the number alone"
+    );
+    assert_eq!(
+        members_count_text(None, online),
+        None,
+        "no request made yet"
+    );
+    assert_eq!(
+        members_count_text(Some(&MembersState::Loading), online),
+        None
+    );
+    let failed = MembersState::Failed {
+        reason: "r".into(),
+        offline: false,
+    };
+    assert_eq!(members_count_text(Some(&failed), online), None);
+    let offline_failure = MembersState::Failed {
+        reason: "r".into(),
+        offline: true,
+    };
+    assert_eq!(members_count_text(Some(&offline_failure), online), None);
+    for connection in [ConnectionState::Offline, ConnectionState::Connecting] {
+        assert_eq!(
+            members_count_text(Some(&layout_members(3, false)), connection),
+            None,
+            "a list shown as unavailable has no number either ({connection:?})"
+        );
+    }
+}
+
+#[test]
+fn the_first_view_has_the_members_row_for_groups_and_channels_and_none_for_a_private_chat() {
+    use crate::info_panel::{RootRow, root_rows};
+    let ready = layout_members(2, false);
+    for kind in [ChatKind::Group, ChatKind::Channel] {
+        assert_eq!(
+            root_rows(kind, Some(&ready), ConnectionState::Online),
+            [RootRow::Members {
+                count: Some("2".into())
+            }]
+        );
+        assert_eq!(
+            root_rows(kind, None, ConnectionState::Offline),
+            [RootRow::Members { count: None }],
+            "the row is there in every state"
+        );
+    }
+    assert!(root_rows(ChatKind::Private, Some(&ready), ConnectionState::Online).is_empty());
 }
