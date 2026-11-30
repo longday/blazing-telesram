@@ -172,14 +172,15 @@ struct HistoryFetch {
 enum Creation {
     Private(UserId),
     Group { title: String, users: Vec<UserId> },
+    Channel { title: String },
 }
 
 impl Creation {
-    /// The person of a private chat; a group has none (and no duplicate detection).
+    /// The person of a private chat; a group and a channel have none (and no duplicate detection).
     fn partner(&self) -> Option<&UserId> {
         match self {
             Self::Private(user) => Some(user),
-            Self::Group { .. } => None,
+            Self::Group { .. } | Self::Channel { .. } => None,
         }
     }
 
@@ -188,6 +189,7 @@ impl Creation {
         match self {
             Self::Private(_) => "private",
             Self::Group { .. } => "group",
+            Self::Channel { .. } => "channel",
         }
     }
 }
@@ -1110,6 +1112,7 @@ impl<B: Backend> Engine<B> {
             Command::CreateGroupChat { title, users } => {
                 self.create(Creation::Group { title, users })
             }
+            Command::CreateChannel { title } => self.create(Creation::Channel { title }),
         }
         true
     }
@@ -2589,10 +2592,10 @@ impl<B: Backend> Engine<B> {
 
     // -- chat creation --------------------------------------------------------------------
 
-    /// Starts a creation, a private chat or a group. Attempted once, never queued, never retried,
+    /// Starts a creation, a private chat, a group or a channel. Attempted once, never queued, never retried,
     /// nothing persisted: a second command while one runs is dropped, offline answers at once without a
-    /// request, and a private chat the account already has is reported without one (a group has no
-    /// such check). After a creation whose outcome could not be checked (`creation_unverified`) the
+    /// request, and a private chat the account already has is reported without one (a group and a channel
+    /// have no such check). After a creation whose outcome could not be checked (`creation_unverified`) the
     /// list is read first, and nothing is sent unless that read succeeds and does not show the chat.
     fn create(&mut self, creation: Creation) {
         if self.creation_inflight {
@@ -2633,6 +2636,7 @@ impl<B: Backend> Engine<B> {
             let result = match &creation {
                 Creation::Private(user) => backend.create_private_chat(user).await,
                 Creation::Group { title, users } => backend.create_group_chat(title, users).await,
+                Creation::Channel { title } => backend.create_channel(title).await,
             };
             // The list is read here, after anything that may have created the chat, and travels
             // with the answer, so the list event always comes before `ChatCreated`.
@@ -3474,14 +3478,16 @@ mod tests {
         user_card_results: HashMap<String, Result<Option<UserCard>, BackendError>>,
         /// Every `user_card` call: the guid.
         user_card_calls: Vec<UserId>,
-        /// Answers of `create_private_chat` and `create_group_chat`, then `Ok(None)` (created, the
-        /// reply names no chat).
+        /// Answers of `create_private_chat`, `create_group_chat` and `create_channel`, then
+        /// `Ok(None)` (created, the reply names no chat).
         create_results: VecDeque<Result<Option<ChatId>, CreateError>>,
         /// Every `create_private_chat` call: the person.
         create_calls: Vec<UserId>,
         /// Every `create_group_chat` call: the title and the participants.
         group_calls: Vec<(String, Vec<UserId>)>,
-        /// When set, either creation records its call, then waits here before answering.
+        /// Every `create_channel` call: the title.
+        channel_calls: Vec<String>,
+        /// When set, any creation records its call, then waits here before answering.
         create_gate: Option<Arc<tokio::sync::Notify>>,
         /// Failures of the next `chat_list` calls, one per call, then the list again.
         chat_list_errors: VecDeque<BackendError>,
@@ -3838,6 +3844,20 @@ mod tests {
             let (result, gate) = {
                 let mut s = self.state();
                 s.group_calls.push((title.to_owned(), users.to_vec()));
+                (
+                    s.create_results.pop_front().unwrap_or(Ok(None)),
+                    s.create_gate.clone(),
+                )
+            };
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
+            result
+        }
+        async fn create_channel(&self, title: &str) -> Result<Option<ChatId>, CreateError> {
+            let (result, gate) = {
+                let mut s = self.state();
+                s.channel_calls.push(title.to_owned());
                 (
                     s.create_results.pop_front().unwrap_or(Ok(None)),
                     s.create_gate.clone(),
@@ -10629,6 +10649,262 @@ mod tests {
             })
         );
         assert_eq!(h.fake.state().group_calls.len(), 2);
+    }
+
+    // -- channel creation -----------------------------------------------------------------
+
+    fn channel_with(title: &str) -> Command {
+        Command::CreateChannel {
+            title: title.into(),
+        }
+    }
+
+    #[test]
+    fn a_created_channel_is_announced_with_the_replys_id_after_the_list_was_refreshed() {
+        let h = start(
+            |s, _| s.create_results = VecDeque::from([Ok(Some(id("c")))]),
+            50,
+        );
+        h.online();
+        h.fake.state().chats = vec![chat("c", Some(2), None)];
+        h.client.send(channel_with("News"));
+        let seen = h.until("the outcome", is_creation_outcome);
+        assert_eq!(
+            seen.last(),
+            Some(&ClientEvent::ChatCreated {
+                chat: Some(id("c")),
+                existing: false
+            })
+        );
+        assert!(
+            seen[..seen.len() - 1].iter().any(|e| lists(e, "c")),
+            "the list comes first: {seen:?}"
+        );
+        let state = h.fake.state();
+        assert_eq!(state.channel_calls, ["News"], "exactly one request");
+        assert!(state.create_calls.is_empty(), "no private creation");
+        assert!(state.group_calls.is_empty(), "no group creation");
+    }
+
+    #[test]
+    fn a_channel_reply_without_an_id_names_no_chat_even_when_a_private_chat_is_listed() {
+        // The scripted answer is the default: created, the reply names no chat. A channel has no
+        // person, so no private chat in the list can stand for it.
+        let h = start(|_, _| {}, 50);
+        h.online();
+        h.fake.state().chats = vec![private("p", "u1")];
+        h.client.send(channel_with("News"));
+        let seen = h.until("the outcome", is_creation_outcome);
+        assert_eq!(
+            seen.last(),
+            Some(&ClientEvent::ChatCreated {
+                chat: None,
+                existing: false
+            })
+        );
+        assert_eq!(h.fake.state().channel_calls.len(), 1);
+    }
+
+    #[test]
+    fn a_rejected_channel_creation_carries_the_reason_and_neither_refreshes_nor_retries() {
+        let reason = "нет прав на создание канала";
+        let h = start(
+            |s, _| {
+                s.create_results =
+                    VecDeque::from([Err(CreateError::Failed(rejected(reason, true)))])
+            },
+            50,
+        );
+        h.online();
+        h.fake.state().chats = vec![chat("c", Some(2), None)];
+        h.client.send(channel_with("News"));
+        let seen = h.until("the outcome", is_creation_outcome);
+        assert_eq!(
+            seen.last(),
+            Some(&ClientEvent::CreationFailed {
+                reason: reason.into(),
+                unknown: false
+            })
+        );
+        h.quiet();
+        let later = h.drain();
+        assert!(
+            !seen.iter().chain(&later).any(|e| lists(e, "c")),
+            "nothing was created, so no refresh: {seen:?} {later:?}"
+        );
+        assert!(creation_events(&later).is_empty());
+        assert_eq!(h.fake.state().channel_calls.len(), 1);
+    }
+
+    #[test]
+    fn an_unknown_channel_result_with_a_readable_list_says_so_and_never_retries() {
+        let h = start(
+            |s, _| s.create_results = VecDeque::from([Err(CreateError::Unknown("timeout".into()))]),
+            50,
+        );
+        h.online();
+        h.fake.state().chats = vec![chat("g", Some(2), None)];
+        h.client.send(channel_with("News"));
+        let seen = h.until("the outcome", is_creation_outcome);
+        assert_eq!(
+            seen.last(),
+            Some(&ClientEvent::CreationFailed {
+                reason: CREATION_UNKNOWN_REASON.into(),
+                unknown: true
+            })
+        );
+        assert!(
+            seen[..seen.len() - 1].iter().any(|e| lists(e, "g")),
+            "the list was refreshed first: {seen:?}"
+        );
+        h.quiet();
+        assert!(creation_events(&h.drain()).is_empty());
+        assert_eq!(
+            h.fake.state().channel_calls.len(),
+            1,
+            "the backend was called once and never again by itself"
+        );
+    }
+
+    #[test]
+    fn after_an_unverified_channel_result_the_next_attempt_checks_the_list_first() {
+        let h = start(
+            |s, _| {
+                s.create_results = VecDeque::from([
+                    Err(CreateError::Unknown("timeout".into())),
+                    Ok(Some(id("c"))),
+                ])
+            },
+            50,
+        );
+        h.online();
+        // The refresh after the unknown result fails, and so does the check before the second attempt.
+        h.fake.state().chat_list_errors = VecDeque::from([
+            BackendError::Network("down".into()),
+            BackendError::Network("still down".into()),
+        ]);
+        h.client.send(channel_with("News"));
+        let event = h.next("unverified", is_creation_outcome);
+        assert_eq!(
+            event,
+            ClientEvent::CreationUnverified {
+                reason: CREATION_UNVERIFIED_REASON.into()
+            }
+        );
+
+        h.client.send(channel_with("News"));
+        let event = h.next("the check failed", is_creation_outcome);
+        assert_eq!(
+            event,
+            ClientEvent::CreationUnverified {
+                reason: LIST_CHECK_FAILED_REASON.into()
+            }
+        );
+        h.quiet();
+        assert_eq!(
+            h.fake.state().channel_calls.len(),
+            1,
+            "no second request without a successful list check"
+        );
+
+        // The list is readable again: there is nothing to find for a channel, so the request goes
+        // out once.
+        h.client.send(channel_with("News"));
+        let seen = h.until("the outcome", is_creation_outcome);
+        assert_eq!(
+            seen.last(),
+            Some(&ClientEvent::ChatCreated {
+                chat: Some(id("c")),
+                existing: false
+            })
+        );
+        assert_eq!(h.fake.state().channel_calls.len(), 2);
+    }
+
+    #[test]
+    fn offline_a_channel_creation_is_refused_at_once_without_a_request() {
+        let h = start(
+            |s, _| {
+                s.bootstrap_errors =
+                    std::iter::repeat_n(BackendError::Network("down".into()), 1000).collect()
+            },
+            50,
+        );
+        h.next("offline", |e| {
+            *e == ClientEvent::Connection(ConnectionState::Offline)
+        });
+        h.client.send(channel_with("News"));
+        let event = h.next("refusal", is_creation_outcome);
+        assert_eq!(
+            event,
+            ClientEvent::CreationFailed {
+                reason: OFFLINE_REASON.into(),
+                unknown: false
+            }
+        );
+        h.quiet();
+        assert!(h.fake.state().channel_calls.is_empty());
+    }
+
+    #[test]
+    fn a_second_creation_of_any_kind_while_a_channel_is_running_is_dropped() {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let h = start(|s, _| s.create_gate = Some(gate.clone()), 50);
+        h.online();
+        h.client.send(channel_with("News"));
+        h.wait_for("the first request", |s| s.channel_calls.len() == 1);
+        h.client.send(channel_with("News"));
+        h.client.send(channel_with("Other"));
+        h.client.send(group_with("Team", &["u1"]));
+        h.client.send(create_with("u9"));
+        h.quiet();
+        {
+            let state = h.fake.state();
+            assert_eq!(
+                state.channel_calls.len(),
+                1,
+                "the duplicates never reached the backend"
+            );
+            assert!(state.group_calls.is_empty());
+            assert!(state.create_calls.is_empty());
+        }
+        let seen = std::cell::RefCell::new(Vec::new());
+        h.open_gate(&gate, "the answer", || {
+            seen.borrow_mut().extend(h.drain());
+            !creation_events(&seen.borrow()).is_empty()
+        });
+        h.quiet();
+        seen.borrow_mut().extend(h.drain());
+        let seen = seen.into_inner();
+        assert_eq!(
+            creation_events(&seen).len(),
+            1,
+            "one answer for the one creation: {seen:?}"
+        );
+
+        // Once it has ended, a later creation is served.
+        h.client.send(channel_with("Other"));
+        h.wait_for("the later request", |s| s.channel_calls.len() == 2);
+    }
+
+    #[test]
+    fn session_expiry_during_a_channel_creation_ends_the_session() {
+        let h = start(
+            |s, _| {
+                s.create_results =
+                    VecDeque::from([Err(CreateError::Failed(BackendError::SessionExpired))])
+            },
+            50,
+        );
+        h.online();
+        h.client.send(channel_with("News"));
+        h.next("expired", |e| *e == ClientEvent::SessionExpired);
+        h.quiet();
+        let events = h.drain();
+        assert!(
+            creation_events(&events).is_empty(),
+            "expiry is not a creation failure: {events:?}"
+        );
     }
 
     /// Loopback echo server on a plain thread, so it does not depend on the runtime under test.

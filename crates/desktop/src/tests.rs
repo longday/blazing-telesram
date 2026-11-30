@@ -6217,6 +6217,7 @@ fn press_creation_entry(cx: &mut VisualTestContext, mode: Mode) {
         match mode {
             Mode::Private => "menu-new-chat",
             Mode::Group => "menu-new-group",
+            Mode::Channel => "menu-new-channel",
         },
     );
     cx.run_until_parked();
@@ -6313,6 +6314,7 @@ fn the_menu_lists_the_creation_entries_a_separator_and_the_account_entries_in_or
     let order = [
         "menu-new-chat",
         "menu-new-group",
+        "menu-new-channel",
         "menu-separator",
         "menu-profile",
         "menu-sign-out",
@@ -6321,10 +6323,6 @@ fn the_menu_lists_the_creation_entries_a_separator_and_the_account_entries_in_or
     assert!(
         order.windows(2).all(|pair| pair[0] < pair[1]),
         "from the top: {order:?}"
-    );
-    assert!(
-        !shown(cx, "menu-new-channel"),
-        "no channel entry: the channel is unit C"
     );
     assert!(h.commands().is_empty(), "opening the menu sends nothing");
 }
@@ -6385,13 +6383,29 @@ fn online_the_entries_close_the_menu_and_open_their_variant(cx: &mut TestAppCont
 }
 
 #[gpui::test]
+fn online_the_channel_entry_closes_the_menu_and_opens_the_channel_dialog(cx: &mut TestAppContext) {
+    let (h, cx) = with_connection(cx, ConnectionState::Online);
+    click(cx, "menu-button");
+    click(cx, "menu-new-channel");
+    cx.run_until_parked();
+    assert_eq!(account_menu(&h, cx), AccountMenu::Closed);
+    assert_eq!(dialog_mode(&h, cx), Some(Mode::Channel));
+    assert!(shown(cx, "new-chat-view") && shown(cx, "new-chat-title"));
+    assert!(
+        h.commands().is_empty(),
+        "opening sends nothing, not even a read"
+    );
+    assert_eq!(h.store.read_with(cx, |s, _| s.chat_count()), 3);
+}
+
+#[gpui::test]
 fn offline_and_connecting_the_creation_entries_do_nothing_and_the_account_entries_work(
     cx: &mut TestAppContext,
 ) {
     for state in [ConnectionState::Offline, ConnectionState::Connecting] {
         let (h, cx) = with_connection(cx, state);
         click(cx, "menu-button");
-        for entry in ["menu-new-chat", "menu-new-group"] {
+        for entry in ["menu-new-chat", "menu-new-group", "menu-new-channel"] {
             click(cx, entry);
             cx.run_until_parked();
             assert_eq!(
@@ -7234,6 +7248,7 @@ fn fill_group(h: &Harness, cx: &mut VisualTestContext) {
 fn the_dialog_heading_names_its_variant() {
     assert_eq!(Mode::Private.heading(), "Новый чат");
     assert_eq!(Mode::Group.heading(), "Новая группа");
+    assert_eq!(Mode::Channel.heading(), "Новый канал");
 }
 
 /// `debug_bounds` entries are never removed, so each variant is looked at in a window of its own.
@@ -7734,6 +7749,392 @@ fn offline_a_group_refusal_is_shown_and_the_title_and_participants_kept(cx: &mut
         })
     );
     assert_eq!(h.commands().len(), 0, "nothing is sent by itself");
+}
+
+// ---- channel dialog (MENU 3.3) ----
+
+fn create_channel(title: &str) -> Command {
+    Command::CreateChannel {
+        title: title.into(),
+    }
+}
+
+fn channel_creations(commands: &[Command]) -> usize {
+    commands
+        .iter()
+        .filter(|c| matches!(c, Command::CreateChannel { .. }))
+        .count()
+}
+
+fn dialog_mode(h: &Harness, cx: &mut VisualTestContext) -> Option<Mode> {
+    h.desktop.read_with(cx, |d, _| d.new_chat_mode())
+}
+
+/// The dialog in its channel variant over the panel of "g" (so there are people the dialog could offer and
+/// does not); the title field has the focus. Nothing was sent.
+fn open_channel_dialog(h: &Harness, cx: &mut VisualTestContext) {
+    open_people_panel(h, cx);
+    open_dialog_as(h, cx, Mode::Channel);
+    assert_eq!(dialog_mode(h, cx), Some(Mode::Channel));
+}
+
+/// The channel dialog with a title typed, ready to confirm.
+fn fill_channel(h: &Harness, cx: &mut VisualTestContext) {
+    open_channel_dialog(h, cx);
+    cx.simulate_input("Новости");
+    assert_eq!(group_title(h, cx), "Новости");
+}
+
+#[gpui::test]
+fn the_channel_dialog_has_a_title_and_the_access_line_and_no_people(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_channel_dialog(&h, cx);
+    assert!(shown(cx, "new-chat-heading"));
+    assert!(shown(cx, "new-chat-title") && shown(cx, "new-chat-access"));
+    for absent in [
+        "new-chat-search",
+        "new-chat-people",
+        "new-chat-members",
+        "new-chat-members-empty",
+        "new-chat-participant",
+        "candidate-alice",
+        "new-chat-empty",
+        "new-chat-identity",
+        "new-chat-mode-private",
+        "new-chat-mode-group",
+    ] {
+        assert!(!shown(cx, absent), "a channel has no {absent}");
+    }
+    assert!(
+        h.commands().is_empty(),
+        "no people are offered, so the profile is not read either"
+    );
+
+    // The title field has the focus; the (hidden) search got nothing.
+    cx.simulate_input("Новости");
+    assert_eq!(group_title(&h, cx), "Новости");
+    assert_eq!(
+        h.desktop
+            .read_with(cx, |d, cx| d.new_chat_query(cx))
+            .as_deref(),
+        Some("")
+    );
+    assert_eq!(composer_text(&h, cx), "");
+}
+
+#[test]
+fn the_access_line_states_the_value_the_channel_request_carries() {
+    use crate::new_chat::access_text;
+    use yandex_proto::manage::CHANNEL_IS_PUBLIC;
+    assert_eq!(access_text(CHANNEL_IS_PUBLIC), "Публичный канал");
+    assert_ne!(access_text(true), access_text(false));
+}
+
+#[gpui::test]
+fn the_channel_create_button_needs_a_usable_title_and_no_creation_in_flight(
+    cx: &mut TestAppContext,
+) {
+    use crate::new_chat::can_create_channel;
+    let (h, cx) = harness(cx);
+    open_channel_dialog(&h, cx);
+
+    click(cx, "new-chat-create");
+    assert!(h.commands().is_empty(), "no title");
+    cx.simulate_input("   ");
+    click(cx, "new-chat-create");
+    assert!(h.commands().is_empty(), "a title of spaces");
+    assert_eq!(creation(&h, cx), None);
+
+    let long = "я".repeat(251);
+    h.desktop
+        .update(cx, |d, cx| d.new_chat_set_title(&long, cx));
+    assert!(shown(cx, "new-chat-title-long"), "the dialog says why");
+    click(cx, "new-chat-create");
+    assert!(h.commands().is_empty(), "over the limit");
+
+    h.desktop
+        .update(cx, |d, cx| d.new_chat_set_title(&"я".repeat(250), cx));
+    click(cx, "new-chat-create");
+    assert_eq!(
+        h.commands(),
+        [create_channel(&"я".repeat(250))],
+        "250 characters are fine, and no participant is needed"
+    );
+
+    let idle = None;
+    assert!(can_create_channel("Новости", idle));
+    assert!(!can_create_channel("", idle));
+    assert!(!can_create_channel(" \t ", idle));
+    assert!(!can_create_channel(&"я".repeat(251), idle));
+    assert!(!can_create_channel(
+        "Новости",
+        Some(&crate::store::CreationState::InFlight)
+    ));
+}
+
+#[gpui::test]
+fn enter_in_the_channel_title_never_creates_and_one_confirm_sends_one_command_with_the_trimmed_title(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = harness(cx);
+    open_channel_dialog(&h, cx);
+    cx.simulate_input("  Новости  ");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(h.commands().is_empty(), "Enter in the title sends nothing");
+    assert_eq!(creation(&h, cx), None);
+    assert!(dialog_open(&h, cx));
+
+    click(cx, "new-chat-create");
+    click(cx, "new-chat-create");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(
+        h.commands(),
+        [create_channel("Новости")],
+        "one command per confirm, also on a double click, with the trimmed title"
+    );
+    assert_eq!(
+        creation(&h, cx),
+        Some(crate::store::CreationState::InFlight)
+    );
+    assert!(shown(cx, "new-chat-sending"));
+
+    // Locked until the outcome is shown.
+    click(cx, "new-chat-cancel");
+    cx.simulate_keystrokes("escape");
+    assert!(dialog_open(&h, cx));
+    assert!(h.commands().is_empty());
+}
+
+#[gpui::test]
+fn a_created_channel_closes_the_dialog_and_is_opened(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    fill_channel(&h, cx);
+    click(cx, "new-chat-create");
+    assert_eq!(h.commands(), [create_channel("Новости")]);
+    let mut chats = people_chats();
+    chats.push(chat("n", ChatKind::Channel, "Новости", Some(1)));
+    h.feed(
+        cx,
+        [
+            ClientEvent::ChatsReplaced(chats),
+            ClientEvent::ChatCreated {
+                chat: Some(ChatId("n".into())),
+                existing: false,
+            },
+        ],
+    );
+    assert!(!dialog_open(&h, cx));
+    assert_eq!(creation(&h, cx), None);
+    assert_eq!(selected_chat(&h, cx), Some(ChatId("n".into())));
+    assert_eq!(h.commands(), [Command::OpenChat(ChatId("n".into()))]);
+    assert!(shown(cx, row!("n")));
+}
+
+#[gpui::test]
+fn a_channel_created_without_a_named_chat_closes_the_dialog_with_the_toast(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = harness(cx);
+    fill_channel(&h, cx);
+    click(cx, "new-chat-create");
+    h.commands();
+    h.feed(
+        cx,
+        [ClientEvent::ChatCreated {
+            chat: None,
+            existing: false,
+        }],
+    );
+    assert!(!dialog_open(&h, cx));
+    assert_eq!(selected_chat(&h, cx), Some(chat_g()), "nothing to open yet");
+    assert!(shown(cx, "toast"));
+    assert_eq!(
+        h.desktop
+            .read_with(cx, |d, _| d.toast_text().map(str::to_string))
+            .as_deref(),
+        Some("Канал создан, он появится в списке")
+    );
+    assert!(h.commands().is_empty());
+}
+
+#[gpui::test]
+fn a_failed_channel_keeps_the_title_and_only_the_user_retries(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    fill_channel(&h, cx);
+    click(cx, "new-chat-create");
+    h.commands();
+    h.feed(
+        cx,
+        [ClientEvent::CreationFailed {
+            reason: "сервер отказал".into(),
+            unknown: false,
+        }],
+    );
+    assert!(shown(cx, "new-chat-error"));
+    assert!(dialog_open(&h, cx));
+    assert_eq!(group_title(&h, cx), "Новости");
+    cx.run_until_parked();
+    assert!(h.commands().is_empty(), "nothing is sent by itself");
+
+    click(cx, "new-chat-create");
+    assert_eq!(h.commands(), [create_channel("Новости")]);
+}
+
+#[gpui::test]
+fn an_unknown_or_unverified_channel_result_is_said_honestly_and_not_retried(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = harness(cx);
+    fill_channel(&h, cx);
+    click(cx, "new-chat-create");
+    h.commands();
+    h.feed(
+        cx,
+        [ClientEvent::CreationFailed {
+            reason: "Результат неизвестен: канал мог быть создан".into(),
+            unknown: true,
+        }],
+    );
+    assert!(shown(cx, "new-chat-unknown") && !shown(cx, "new-chat-error"));
+    assert!(dialog_open(&h, cx));
+    assert_eq!(group_title(&h, cx), "Новости");
+    cx.run_until_parked();
+    assert!(h.commands().is_empty(), "no second request by itself");
+
+    click(cx, "new-chat-create");
+    assert_eq!(
+        channel_creations(&h.commands()),
+        1,
+        "the press is the user's"
+    );
+    h.feed(
+        cx,
+        [ClientEvent::CreationUnverified {
+            reason: "Результат неизвестен: список не обновлён".into(),
+        }],
+    );
+    assert!(shown(cx, "new-chat-unverified") && !shown(cx, "new-chat-error"));
+    assert!(dialog_open(&h, cx));
+    assert_eq!(group_title(&h, cx), "Новости");
+    cx.run_until_parked();
+    assert!(h.commands().is_empty());
+}
+
+#[gpui::test]
+fn offline_a_channel_refusal_is_shown_and_the_title_kept(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    fill_channel(&h, cx);
+    h.feed(cx, [ClientEvent::Connection(ConnectionState::Offline)]);
+    assert!(dialog_open(&h, cx));
+    click(cx, "new-chat-create");
+    assert_eq!(
+        channel_creations(&h.commands()),
+        1,
+        "the core answers it offline"
+    );
+    h.feed(
+        cx,
+        [ClientEvent::CreationFailed {
+            reason: "Нет соединения".into(),
+            unknown: false,
+        }],
+    );
+    assert!(shown(cx, "new-chat-error"));
+    assert!(dialog_open(&h, cx));
+    assert_eq!(group_title(&h, cx), "Новости");
+    assert!(h.commands().is_empty());
+}
+
+/// The write guard's refusal (`BT_WRITE_ONLY_CHAT`) reaches the dialog as a failure carrying the backend's
+/// reason text, kept as it is. The backend's no-request guarantee is `yandex_backend`'s test
+/// `a_guarded_channel_creation_sends_nothing_and_logs_the_kind_only`; the engine's mapping of a `Rejected`
+/// to `CreationFailed` is chat-core's. Here the dialog adds nothing to it and sends nothing more.
+#[gpui::test]
+fn the_guards_refusal_is_shown_and_no_second_request_follows(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    fill_channel(&h, cx);
+    click(cx, "new-chat-create");
+    assert_eq!(h.commands(), [create_channel("Новости")]);
+    h.feed(
+        cx,
+        [ClientEvent::CreationFailed {
+            reason: "создание чатов запрещено BT_WRITE_ONLY_CHAT".into(),
+            unknown: false,
+        }],
+    );
+    assert!(shown(cx, "new-chat-error"));
+    assert_eq!(
+        creation(&h, cx),
+        Some(crate::store::CreationState::Failed {
+            reason: "создание чатов запрещено BT_WRITE_ONLY_CHAT".into(),
+            unknown: false
+        })
+    );
+    assert!(dialog_open(&h, cx));
+    assert_eq!(group_title(&h, cx), "Новости");
+    cx.run_until_parked();
+    assert!(h.commands().is_empty());
+}
+
+#[gpui::test]
+fn the_channel_dialog_fits_the_smallest_window_and_the_title_stays_in_view(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = harness(cx);
+    cx.simulate_resize(size(px(850.), px(560.)));
+    open_channel_dialog(&h, cx);
+    cx.simulate_input("Новости");
+    let window = px(560.);
+    let card = bounds(cx, "new-chat-card").expect("the card is on screen");
+    assert!(
+        card.top() >= px(0.) && card.bottom() <= window - px(16.),
+        "the card is capped to the window with a margin: {card:?}"
+    );
+    for selector in [
+        "new-chat-create",
+        "new-chat-cancel",
+        "new-chat-heading",
+        "new-chat-title",
+        "new-chat-access",
+    ] {
+        let b = bounds(cx, selector).unwrap();
+        assert!(
+            b.top() >= card.top() && b.bottom() <= card.bottom(),
+            "{selector} is inside the card: {b:?} {card:?}"
+        );
+    }
+    click(cx, "new-chat-create");
+    assert_eq!(h.commands(), [create_channel("Новости")]);
+}
+
+#[gpui::test]
+fn cancel_and_escape_before_confirming_a_channel_send_nothing_and_the_next_dialog_is_empty(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = harness(cx);
+    fill_channel(&h, cx);
+    click(cx, "new-chat-cancel");
+    assert!(!dialog_open(&h, cx));
+    assert!(h.commands().is_empty(), "cancel creates nothing");
+    assert_eq!(creation(&h, cx), None);
+
+    open_dialog_as(&h, cx, Mode::Channel);
+    cx.simulate_input("Другой");
+    cx.simulate_keystrokes("escape");
+    assert!(!dialog_open(&h, cx));
+    assert!(h.commands().is_empty());
+
+    for mode in [Mode::Channel, Mode::Group, Mode::Private] {
+        open_dialog_as(&h, cx, mode);
+        assert_eq!(dialog_mode(&h, cx), Some(mode));
+        assert_eq!(group_title(&h, cx), "", "{mode:?}");
+        assert!(members_chosen(&h, cx).is_empty());
+        assert_eq!(chosen_person(&h, cx), None);
+        click(cx, "new-chat-cancel");
+        assert!(!dialog_open(&h, cx));
+    }
 }
 
 #[gpui::test]

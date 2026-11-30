@@ -608,16 +608,17 @@ pub enum ClientEvent {
         reason: String,
         offline: bool,
     },
-    /// The chat the user asked for with `CreatePrivateChat` or `CreateGroupChat`. `existing` is set when no request was
-    /// needed (the account already had the chat, or the refreshed list showed it after an unknown
-    /// result); otherwise the server created it. The chat list was refreshed before this event, so
+    /// The chat the user asked for with `CreatePrivateChat`, `CreateGroupChat` or `CreateChannel`.
+    /// `existing` is set when no request was needed (the account already had the chat, or the
+    /// refreshed list showed it after an unknown result); otherwise the server created it. The
+    /// chat list was refreshed before this event, so
     /// `chat` is normally in the list already. `chat` is `None` when neither the reply nor the
     /// refreshed list names it: the chat may exist, the UI cannot open it.
     ChatCreated {
         chat: Option<ChatId>,
         existing: bool,
     },
-    /// A `CreatePrivateChat` or `CreateGroupChat` produced no chat. `unknown` is set when the request was sent and its
+    /// A `CreatePrivateChat`, `CreateGroupChat` or `CreateChannel` produced no chat. `unknown` is set when the request was sent and its
     /// outcome is not known (the chat may exist; the list was refreshed, did not hold it, and nothing
     /// is retried); otherwise nothing was created and `reason` is the server's, or the offline text
     /// when nothing was sent.
@@ -726,6 +727,12 @@ pub enum Command {
     CreateGroupChat {
         title: String,
         users: Vec<UserId>,
+    },
+    /// Start a channel named `title` with no participants. The reply and the rules are those of
+    /// `CreateGroupChat`: no existing chat is looked for, a channel is always created, so the UI
+    /// must have shown the confirmation first.
+    CreateChannel {
+        title: String,
     },
 }
 
