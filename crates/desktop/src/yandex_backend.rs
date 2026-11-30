@@ -189,6 +189,23 @@ fn group_request_check(title: &str, users: &[UserId]) -> Result<(), BackendError
     })
 }
 
+/// What `create_chat` is never sent for a channel: a blank or over-long title (the web client's
+/// own limit). A channel has no participants at creation. The same rule as the probe's
+/// `create-channel` and the dialog.
+fn channel_request_check(title: &str) -> Result<(), BackendError> {
+    let reason = if title.trim().is_empty() {
+        "название канала не задано"
+    } else if title.chars().count() > MAX_CHAT_TITLE {
+        "название канала слишком длинное"
+    } else {
+        return Ok(());
+    };
+    Err(BackendError::Rejected {
+        reason: reason.into(),
+        permanent: true,
+    })
+}
+
 impl YandexBackend {
     pub fn new(session: Session, write_only: Option<ChatId>) -> Self {
         Self {
@@ -710,6 +727,26 @@ impl Backend for YandexBackend {
                     refused = ?created.refused,
                     "created"
                 );
+                Ok(created.chat.map(ChatId))
+            }
+            Err(error) => Err(logged_creation_error(KIND, error)),
+        }
+    }
+
+    async fn create_channel(&self, title: &str) -> Result<Option<ChatId>, CreateError> {
+        const KIND: &str = "create_chat";
+        if let Err(error) = creation_guard(self.write_only.as_ref()) {
+            tracing::warn!(kind = KIND, "creation blocked by BT_WRITE_ONLY_CHAT");
+            return Err(CreateError::Failed(error));
+        }
+        // The dialog never offers these; a caller that does is refused before anything is sent.
+        channel_request_check(title).map_err(CreateError::Failed)?;
+        let (client, _) = self.client().map_err(CreateError::Failed)?;
+        // The kind and the outcome only: the title stays out of the log.
+        tracing::info!(kind = KIND, "create");
+        match client.create_channel(title).await {
+            Ok(created) => {
+                tracing::info!(kind = KIND, named = created.chat.is_some(), "created");
                 Ok(created.chat.map(ChatId))
             }
             Err(error) => Err(logged_creation_error(KIND, error)),
@@ -3926,6 +3963,228 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn a_channel_request_needs_a_title_within_the_limit() {
+        assert_eq!(channel_request_check("News"), Ok(()));
+        assert_eq!(channel_request_check(&"x".repeat(MAX_CHAT_TITLE)), Ok(()));
+        for title in ["", "  \t", "x".repeat(MAX_CHAT_TITLE + 1).leak()] {
+            assert!(
+                matches!(
+                    channel_request_check(title),
+                    Err(BackendError::Rejected {
+                        permanent: true,
+                        ..
+                    })
+                ),
+                "{title:?}"
+            );
+        }
+    }
+
+    /// The reply the one real creation got (`research-channel.md` R8), sanitised.
+    const CHANNEL_REPLY: &str =
+        include_str!("../../yandex-proto/tests/fixtures/live-create-channel.json");
+
+    fn channel_reply() -> serde_json::Value {
+        serde_json::from_str(CHANNEL_REPLY).unwrap()
+    }
+
+    fn channel_id() -> String {
+        channel_reply()["data"]["chat_id"].as_str().unwrap().into()
+    }
+
+    fn csrf() -> (&'static str, String) {
+        ("200 OK", r#"{"token":"t0k"}"#.into())
+    }
+
+    #[tokio::test]
+    async fn a_guarded_channel_creation_sends_nothing_and_logs_the_kind_only() {
+        let (sink, _guards) = capture_debug_log();
+        // Two replies are ready: a request that got past the guard would be answered with success.
+        let (config, seen) = registry_stub(vec![csrf(), ("200 OK", CHANNEL_REPLY.into())]);
+        let (backend, _) = backend_with_config(
+            config,
+            Some(ChatId("self".into())),
+            Vec::new(),
+            HashMap::new(),
+        )
+        .await;
+        assert_eq!(
+            backend.create_channel("SENTINEL-TITLE").await,
+            Err(CreateError::Failed(BackendError::Rejected {
+                reason: "создание чатов запрещено BT_WRITE_ONLY_CHAT".into(),
+                permanent: true,
+            }))
+        );
+        assert!(seen.lock().unwrap().is_empty(), "no request of any kind");
+        let logged = sink.text();
+        assert!(
+            logged.contains("create_chat") && logged.contains("creation blocked"),
+            "{logged}"
+        );
+        assert!(!logged.contains("SENTINEL-TITLE"), "{logged}");
+    }
+
+    #[tokio::test]
+    async fn an_unusable_channel_title_is_refused_before_anything_is_sent() {
+        let (config, seen) = registry_stub(vec![csrf(), ("200 OK", CHANNEL_REPLY.into())]);
+        let (backend, _) = backend_with_config(config, None, Vec::new(), HashMap::new()).await;
+        for title in [" ", "x".repeat(MAX_CHAT_TITLE + 1).as_str()] {
+            assert!(
+                matches!(
+                    backend.create_channel(title).await,
+                    Err(CreateError::Failed(BackendError::Rejected {
+                        permanent: true,
+                        ..
+                    }))
+                ),
+                "{title:?}"
+            );
+        }
+        assert!(seen.lock().unwrap().is_empty(), "no request of any kind");
+        // The check comes before the connection is looked at.
+        let open = YandexBackend::new(test_session(), None);
+        assert!(matches!(
+            open.create_channel(" ").await,
+            Err(CreateError::Failed(BackendError::Rejected {
+                permanent: true,
+                ..
+            }))
+        ));
+        assert!(matches!(
+            open.create_channel("News").await,
+            Err(CreateError::Failed(BackendError::Protocol(_)))
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_channel_creation_sends_one_request_and_maps_each_reply() {
+        let mut without_id = channel_reply();
+        without_id["data"]
+            .as_object_mut()
+            .unwrap()
+            .remove("chat_id");
+        let (config, seen) = registry_stub(vec![
+            csrf(),
+            ("200 OK", CHANNEL_REPLY.into()),
+            csrf(),
+            ("200 OK", without_id.to_string()),
+            csrf(),
+            (
+                "400 Bad Request",
+                r#"{"status":"error","data":{"code":"validation_error"}}"#.into(),
+            ),
+            csrf(),
+            ("503 Service Unavailable", "{}".into()),
+            csrf(),
+            ("drop", String::new()),
+        ]);
+        let (backend, sent) = backend_with_config(config, None, Vec::new(), HashMap::new()).await;
+
+        assert_eq!(
+            backend.create_channel("Test channel").await,
+            Ok(Some(ChatId(channel_id())))
+        );
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 2, "one CSRF exchange and one creation");
+            let request = seen[1].to_lowercase();
+            assert!(
+                request.contains("create_chat") && request.contains("test channel"),
+                "{request}"
+            );
+            assert!(
+                request.contains(r#""users":[]"#)
+                    && request.contains(r#""channel":true"#)
+                    && request.contains(r#""is_public":true"#),
+                "{request}"
+            );
+        }
+        assert_eq!(backend.create_channel("T").await, Ok(None));
+        assert!(matches!(
+            backend.create_channel("T").await,
+            Err(CreateError::Failed(BackendError::Protocol(m))) if m.contains("validation_error")
+        ));
+        assert!(matches!(
+            backend.create_channel("T").await,
+            Err(CreateError::Unknown(_))
+        ));
+        assert!(matches!(
+            backend.create_channel("T").await,
+            Err(CreateError::Unknown(_))
+        ));
+        assert_eq!(seen.lock().unwrap().len(), 10, "five calls, never retried");
+        assert!(
+            sent.lock().unwrap().is_empty(),
+            "nothing went over the socket"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_log_of_a_channel_creation_holds_the_kind_and_the_outcome_and_no_title() {
+        let (sink, _guards) = capture_debug_log();
+        let (config, _) = registry_stub(vec![
+            csrf(),
+            ("200 OK", CHANNEL_REPLY.into()),
+            csrf(),
+            ("503 Service Unavailable", "SENTINEL-BODY".into()),
+        ]);
+        let (backend, _) = backend_with_config(config, None, Vec::new(), HashMap::new()).await;
+        assert!(matches!(
+            backend.create_channel("SENTINEL-TITLE").await,
+            Ok(Some(_))
+        ));
+        assert!(matches!(
+            backend.create_channel("SENTINEL-TITLE").await,
+            Err(CreateError::Unknown(_))
+        ));
+        let logged = sink.text();
+        let lines: Vec<&str> = logged
+            .lines()
+            .filter(|l| l.contains("create_chat"))
+            .collect();
+        assert!(
+            lines.iter().any(|l| l.contains("create")),
+            "the request is logged: {logged}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("named=true")),
+            "the outcome is logged: {logged}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("unknown=true")),
+            "the unknown outcome is logged: {logged}"
+        );
+        for sentinel in [
+            "SENTINEL-TITLE",
+            "SENTINEL-BODY",
+            &channel_id(),
+            "00000000-0000-4000-8000-0000000000e1",
+        ] {
+            assert!(
+                !logged.contains(sentinel),
+                "{sentinel} in the log: {logged}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_id_of_a_created_channel_is_listed_as_a_channel() {
+        let list = serde_json::json!({ "Chats": [{
+            "ChatId": channel_id(),
+            "ChatInfo": { "Name": "Test channel" },
+        }] });
+        let (backend, _) = backend_with_replies(None, vec![list], HashMap::new()).await;
+        let chats = backend.chat_list().await.unwrap();
+        assert_eq!(
+            chats
+                .iter()
+                .map(|c| (c.id.0.as_str(), c.kind, c.title.as_str()))
+                .collect::<Vec<_>>(),
+            [(channel_id().as_str(), ChatKind::Channel, "Test channel")]
+        );
+    }
+
     #[tokio::test]
     async fn members_and_profile_need_a_connection() {
         let backend = YandexBackend::new(test_session(), None);
@@ -4718,6 +4977,10 @@ mod tests {
                 log.lock()
                     .unwrap()
                     .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                if status == "drop" {
+                    // The request was read and the connection ends with no reply.
+                    continue;
+                }
                 let response = format!(
                     "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
