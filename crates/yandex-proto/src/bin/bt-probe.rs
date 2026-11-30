@@ -66,7 +66,7 @@ const USAGE: &str = "usage: bt-probe me | chats [--keys] | history <chat> [--bef
        bt-probe reactors <chat> <micros> [--before <micros>] [--limit <n>]
        bt-probe threads [--keys] [--min-ts <micros> | --since-newest] [--drop-parent]
        bt-probe thread-parents <id>...
-       bt-probe thread-history <id> | --thread <n> [--before <micros> | --next-page] [--limit <n>] [--keys]
+       bt-probe thread-history <id> | --thread <n> [--before <micros> | --next-page | --to-end] [--limit <n>] [--keys]
        bt-probe thread-derived refused|no-thread <n>
        bt-probe user-keys <guid> | --partner <private chat id> [--whoami] [--unknown]
        bt-probe buckets [--keys]
@@ -93,9 +93,9 @@ edit-self rewrites the whole message: --important adds `IsImportant: true` to it
 create-private opens (creating it when missing) the private chat with the user <guid> on the real account, once and never retried; without --confirm-create it prints the target and exits with code 2 without any request. Exit codes: 0 created, 1 not sent or rejected (nothing was created), 3 outcome unknown (the chat may exist: check the web client before repeating)
 create-chat creates a group chat named <title> with the listed participants (guids, not your own) on the real account, once and never retried; the payload is the web client's own (description empty, not a channel, is_public true), not yet confirmed against the server. Without --confirm-create it prints the title and participants it would send and exits with code 2 without any request; the title must be non-blank and at most 250 characters, every guid distinct. Same exit codes as create-private; a created group whose reply lists participants the server could not add still exits 0 and names them
 threads, thread-parents and thread-history are read-only (socket history reads, so BT_WRITE_ONLY_CHAT does not apply) and, like user-keys, print shapes, never values: no id, title, text or number, with or without --keys (--keys is accepted and changes nothing). The output is `entries=<n>` (the length of the reply's Chats) and one `path<TAB>kinds` line per key path of the reply (kinds: string, number, bool, object, array[n], null; array elements merged under `path[]`; a map key that is not a plain field name prints as <key>). threads asks for every thread chat entry of the account (`Threads: true`): --min-ts <micros> sends MinTimestamp (entries newer than it), --drop-parent sends DropThreadParentMessage true (the parent message is left out of the entries). thread-parents asks for the parent messages of the listed thread ids. thread-history reads one history page of a thread (its id is the chat id; --before <micros> is the exclusive MaxTimestamp cursor, --limit <n> the page size, at least 1, default 50)
-threads --since-newest and thread-history --next-page chain the values the live reads need and print none of them: --since-newest reads the list, then again with MinTimestamp set to the newest LastTsMcs of the first answer, and prints both key reports and `-- compare first=<n> second=<n> fewer=<true|false>`; thread-history --thread <n> reads the list and takes the thread at 0-based position <n> of the server's order (no id is typed or printed), --next-page reads a second page with the exclusive cursor set to the oldest message time of the first page and prints both key reports and `-- pages first=<n> second=<n> overlap=<true|false>` (a message count per page; overlap is whether a time appears on both pages). threads also prints `thread ids: shaped=<n> other=<n> parent-hidden=<yes|no>`: how many entry ids have the thread shape (a leading 1xx segment, a numeric namespace and a 16-digit tail), how many do not, and whether the parent of any thread lies in a namespace the chat list hides (5, 15, 95); counts and a word, never ids
+threads --since-newest and thread-history --next-page / --to-end chain the values the live reads need and print none of them: --since-newest reads the list, then again with MinTimestamp set to the newest LastTsMcs of the first answer, and prints both key reports and `-- compare first=<n> second=<n> fewer=<true|false>`; thread-history --thread <n> reads the list and takes the thread at 0-based position <n> of the server's order (no id is typed or printed). Every page it reads is followed by `page order: messages=<n> descending=<true|false> ascending=<true|false>` (whether the rows run newest first or oldest first). --next-page reads a second page with the exclusive cursor set to the oldest message time of the first page and prints both key reports and `-- pages first=<n> second=<n> overlap=<true|false> second-older=<true|false|->` (a message count per page; overlap is whether a time appears on both pages; second-older is whether every time of the second page is older than every time of the first, `-` when a page is empty). --to-end (not with --before or --next-page) prints the first page's key report, then keeps reading with the cursor set to the oldest time of the previous page until a page comes back empty, and prints `-- paging pages=<n> messages=<n> end-reached=<yes|no> stopped=<empty-page|no-progress|no-time|page-cap> short-page-before-end=<bool> descending=<bool> older-across-pages=<bool> overlap=<bool>` (no-progress: a page did not move the cursor; no-time: a page had rows but no time; page-cap: 200 pages). A history page whose chat entry carries a refusal status exits 1 with the refusal class (`refused status <n> <NAME>`, never the server's reason), whatever the envelope says. threads also prints `thread ids: shaped=<n> other=<n> parent-hidden=<yes|no>`: how many entry ids have the thread shape (a leading 1xx segment, a numeric namespace and a 16-digit tail), how many do not, and whether the parent of any thread lies in a namespace the chat list hides (5, 15, 95); counts and a word, never ids
 chats --keys also prints `thread ids: shaped=<n> other=<n> parent-hidden=<yes|no>` for the ids of the ordinary chat list (the same counts as above), after the key report
-thread-derived is read-only (a history read, BT_WRITE_ONLY_CHAT does not apply) and reads one thread id built inside the command, never typed or printed: `refused <n>` takes the thread at position <n> among the account's listed threads whose parent namespace has a digit other than 0 and 1 (the namespace the web client's radix-2 derivation refuses), checks that deriving the id again from its parent by radix 10 gives the same id (`derivation-matches=<true|false>`) and reads it; `no-thread <n>` takes the chat at position <n> among the chats whose newest message has a derivable thread id that the account's thread list does not name, derives that id by radix 10 and reads it. It prints `candidates=<n>` and `answer: <words>`, one of: `answers with data messages=<n>`, `answers without messages`, `refused status <n> <NAME>`, `refused (other protocol error)`, `network error`, `other error`; the server's reason is never printed
+thread-derived is read-only (a history read, BT_WRITE_ONLY_CHAT does not apply) and reads one thread id built inside the command, never typed or printed: `refused <n>` takes the thread at position <n> among the account's listed threads whose parent namespace has a digit other than 0 and 1 (the namespace the web client's radix-2 derivation refuses), checks that deriving the id again from its parent by radix 10 gives the same id (`derivation-matches=<true|false>`) and reads it; `no-thread <n>` takes the chat at position <n> among the chats whose newest message has a derivable thread id that the account's thread list does not name and whose message carries no ThreadState.LastSeqNo above 0 (a message with replies has a thread even when the list does not name it), derives that id by radix 10 and reads it. It prints `candidates=<n>` and `answer: <words>`, one of: `answers with data messages=<n>`, `answers without messages`, `refused status <n> <NAME>` (also when only the chat entry of the reply carries the status), `refused (other protocol error)`, `network error`, `other error`, or `unavailable` (no candidate at all, exit 0); the server's reason is never printed
 buckets is read-only (one registry get_buckets for every bucket, so BT_WRITE_ONLY_CHAT does not apply) and prints shapes, never values: `get_buckets buckets=<n>` (the number of buckets), `buckets: <names>` (the bucket names, sorted, each a plain word or <other>), for custom_user_statuses and preferences whether the bucket is present (and, for the saved statuses, how many entries it holds), then the key paths and value kinds of the reply's envelope and, for each of those two buckets, one `path<TAB>kinds` line per key path (kinds: string, number, bool, object, array[n], null; array elements merged under `path[]`; a map key that is not a plain field name prints as <key>). Any other bucket is named and nothing more: its keys may be ids. No text, emoji, name or id is printed; --keys is accepted and changes nothing
 create-channel creates a channel named <title> on the real account, once and never retried; the payload is the group's with channel true and no participants (description empty, is_public true: a public channel), the web client's own, not yet confirmed against the server. Without --confirm-create it prints the title and the payload values it would send and exits with code 2 without any request; the title must be non-blank and at most 250 characters, and nothing else may follow it except --confirm-create. With --confirm-create the BT_WRITE_ONLY_CHAT guard runs first: set to any value (even an id that matches no chat) it refuses the creation with exit code 2 and no request. Same exit codes as create-private; the channel stays on the account: the user removes or leaves it in the web client";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -1542,6 +1542,8 @@ struct ThreadHistoryArgs {
     /// Reads a second page with the exclusive cursor set to the oldest message time of the first;
     /// excludes `--before`.
     next_page: bool,
+    /// Keeps reading pages until one comes back empty; excludes `--before` and `--next-page`.
+    to_end: bool,
 }
 
 /// The arguments after `thread-history`: an id or `--thread <n>`, then `[--before <micros> |
@@ -1555,12 +1557,14 @@ fn thread_history_args(args: &[&str]) -> Option<ThreadHistoryArgs> {
         [chat, flags @ ..] if id_arg(chat) => (ThreadSelector::Id((*chat).to_owned()), flags),
         _ => return None,
     };
-    let (mut before, mut limit, mut keys, mut next_page) = (None, None, false, false);
+    let (mut before, mut limit, mut keys, mut next_page, mut to_end) =
+        (None, None, false, false, false);
     let mut flags = flags.iter().copied();
     while let Some(flag) = flags.next() {
         match flag {
             "--keys" if !keys => keys = true,
             "--next-page" if !next_page => next_page = true,
+            "--to-end" if !to_end => to_end = true,
             "--before" if before.is_none() => before = Some(micros(flags.next()?)?),
             "--limit" if limit.is_none() => {
                 limit = Some(flags.next()?.parse::<u32>().ok().filter(|n| *n > 0)?);
@@ -1568,11 +1572,14 @@ fn thread_history_args(args: &[&str]) -> Option<ThreadHistoryArgs> {
             _ => return None,
         }
     }
-    (!(next_page && before.is_some())).then(|| ThreadHistoryArgs {
-        thread,
-        before,
-        limit: limit.unwrap_or(HISTORY_CHUNK),
-        next_page,
+    (!(next_page && before.is_some()) && !(to_end && (next_page || before.is_some()))).then(|| {
+        ThreadHistoryArgs {
+            thread,
+            before,
+            limit: limit.unwrap_or(HISTORY_CHUNK),
+            next_page,
+            to_end,
+        }
     })
 }
 
@@ -1724,20 +1731,33 @@ fn refused_threads<'a>(ids: &[&'a str]) -> Vec<&'a str> {
         .collect()
 }
 
+/// Whether a message already has a thread: its `ServerMessageInfo.ThreadState.LastSeqNo` is above
+/// 0. The thread list names only the threads the account is in, so a message missing from it may
+/// still have one.
+fn message_has_thread(message: &serde_json::Value) -> bool {
+    message
+        .get("ServerMessageInfo")
+        .and_then(|info| info.get("ThreadState"))
+        .and_then(|state| state.get("LastSeqNo"))
+        .and_then(json_micros)
+        .is_some_and(|seq| seq > 0)
+}
+
 /// The derived thread ids of the chats' newest messages that the web client can derive (a
-/// private chat, or a namespace made of the digits 0 and 1) and that the thread list does not
-/// name: reads of a message that, as far as the list says, has no thread. `chats` are
-/// `(chat id, newest message time)`.
+/// private chat, or a namespace made of the digits 0 and 1), that the thread list does not name
+/// and whose message has no thread of its own (`message_has_thread`): reads of a message that
+/// has no thread. `chats` are `(chat id, newest message time, newest message has a thread)`.
 fn no_thread_candidates<'a>(
-    chats: impl IntoIterator<Item = (&'a str, Option<i64>)>,
+    chats: impl IntoIterator<Item = (&'a str, Option<i64>, bool)>,
     listed: &BTreeSet<&str>,
 ) -> Vec<String> {
     chats
         .into_iter()
-        .filter_map(|(chat, stamp)| {
+        .filter_map(|(chat, stamp, threaded)| {
             let id = derived_thread_id(chat, stamp?)?;
             let parts = thread_parts(&id)?;
-            (!thread_prefix_refused(&parts) && !listed.contains(id.as_str())).then_some(id)
+            (!threaded && !thread_prefix_refused(&parts) && !listed.contains(id.as_str()))
+                .then_some(id)
         })
         .collect()
 }
@@ -1815,35 +1835,149 @@ fn message_stamps(reply: &serde_json::Value) -> (usize, Vec<i64>) {
     (count, stamps)
 }
 
-/// The output of `thread-history`: the key report of a page, or with a second page both reports,
-/// the message counts and whether a time appears on both pages (an inclusive cursor would repeat
-/// the boundary message). No time is printed.
+/// How many pages `thread-history --to-end` reads at most; a thread longer than that reports
+/// `end-reached=no stopped=page-cap`.
+const THREAD_PAGE_CAP: usize = 200;
+
+/// Whether a page's rows run newest first and oldest first (strictly): booleans and the row
+/// count, no time.
+fn page_order_line(rows: usize, stamps: &[i64]) -> String {
+    let descending = stamps.windows(2).all(|pair| pair[0] > pair[1]);
+    let ascending = stamps.windows(2).all(|pair| pair[0] < pair[1]);
+    format!("page order: messages={rows} descending={descending} ascending={ascending}")
+}
+
+/// The output of `thread-history`: the key report of a page and its order line, or with a second
+/// page both, the message counts, whether a time appears on both pages (an inclusive cursor would
+/// repeat the boundary message) and whether the second page is entirely older than the first.
+/// No time is printed.
 fn thread_history_lines(
     first: &serde_json::Value,
     second: Option<&serde_json::Value>,
 ) -> Vec<String> {
+    let (first_rows, first_stamps) = message_stamps(first);
     let Some(second) = second else {
-        return threads_key_report(first);
+        let mut lines = threads_key_report(first);
+        lines.push(page_order_line(first_rows, &first_stamps));
+        return lines;
     };
-    let ((first_rows, first_stamps), (second_rows, second_stamps)) =
-        (message_stamps(first), message_stamps(second));
+    let (second_rows, second_stamps) = message_stamps(second);
     let overlap = second_stamps
         .iter()
         .any(|stamp| first_stamps.contains(stamp));
+    let second_older = match (first_stamps.iter().min(), second_stamps.iter().max()) {
+        (Some(first_oldest), Some(second_newest)) => (second_newest < first_oldest).to_string(),
+        _ => "-".to_owned(),
+    };
     let mut lines = vec!["-- first page".to_owned()];
     lines.extend(threads_key_report(first));
+    lines.push(page_order_line(first_rows, &first_stamps));
     lines.push("-- second page".to_owned());
     lines.extend(threads_key_report(second));
+    lines.push(page_order_line(second_rows, &second_stamps));
     lines.push(format!(
-        "-- pages first={first_rows} second={second_rows} overlap={overlap}"
+        "-- pages first={first_rows} second={second_rows} overlap={overlap} second-older={second_older}"
     ));
     lines
 }
 
-/// What the server answered to one derived-id read, in a closed set of words: the count of
-/// messages, a refused status's code and name (a name outside the protocol's list is not shown)
-/// or the class of the failure. The server's reason is never part of it.
-fn answer_kind(reply: &Result<serde_json::Value, ProtoError>) -> String {
+/// What `thread-history --to-end` saw while chaining pages: what the order, the boundaries and the
+/// end of paging look like, as counts and booleans. No time or cursor is kept for printing.
+struct Paging {
+    limit: usize,
+    pages: usize,
+    messages: usize,
+    descending: bool,
+    older_across_pages: bool,
+    overlap: bool,
+    short_page: bool,
+    stopped: &'static str,
+    seen: BTreeSet<i64>,
+    floor: Option<i64>,
+}
+
+impl Paging {
+    fn new(limit: u32) -> Self {
+        Self {
+            limit: limit as usize,
+            pages: 0,
+            messages: 0,
+            descending: true,
+            older_across_pages: true,
+            overlap: false,
+            short_page: false,
+            stopped: "",
+            seen: BTreeSet::new(),
+            floor: None,
+        }
+    }
+
+    /// Records one page (its row count and the times of its rows) and returns the cursor of the
+    /// next page, or `None` when paging ends: an empty page, a page without a time, a page that
+    /// does not move the cursor, or the page cap.
+    fn observe(&mut self, rows: usize, stamps: &[i64]) -> Option<i64> {
+        self.pages += 1;
+        self.messages += rows;
+        if rows == 0 {
+            self.stopped = "empty-page";
+            return None;
+        }
+        self.short_page |= rows < self.limit;
+        self.descending &= stamps.windows(2).all(|pair| pair[0] > pair[1]);
+        let (Some(&newest), Some(&oldest)) = (stamps.iter().max(), stamps.iter().min()) else {
+            self.stopped = "no-time";
+            return None;
+        };
+        if let Some(floor) = self.floor {
+            self.older_across_pages &= newest < floor;
+        }
+        for stamp in stamps {
+            self.overlap |= !self.seen.insert(*stamp);
+        }
+        if self.floor.is_some_and(|floor| oldest >= floor) {
+            self.stopped = "no-progress";
+            return None;
+        }
+        self.floor = Some(oldest);
+        if self.pages >= THREAD_PAGE_CAP {
+            self.stopped = "page-cap";
+            return None;
+        }
+        Some(oldest)
+    }
+
+    fn lines(&self) -> Vec<String> {
+        let end = if self.stopped == "empty-page" {
+            "yes"
+        } else {
+            "no"
+        };
+        vec![format!(
+            "-- paging pages={} messages={} end-reached={end} stopped={} short-page-before-end={} \
+             descending={} older-across-pages={} overlap={}",
+            self.pages,
+            self.messages,
+            self.stopped,
+            self.short_page,
+            self.descending,
+            self.older_across_pages,
+            self.overlap
+        )]
+    }
+}
+
+/// The refusal a history reply carries in one of its chat entries (`Chats[].Status`), inside an
+/// envelope that says all is well: `wire::parse_history` reads it as an error too.
+fn reply_refusal(reply: &serde_json::Value) -> Option<ProtoError> {
+    chat_entries(reply)
+        .iter()
+        .find_map(|entry| check_status(entry).err())
+}
+
+/// A refusal in a closed set of words: a refused status's code and name (a name outside the
+/// protocol's list is not shown) or the class of the failure. The server's reason is never part
+/// of it.
+fn refusal_words(error: &ProtoError) -> String {
     const NAMES: [&str; 5] = [
         "INTERNAL_ERROR",
         "ACCESS_DENIED",
@@ -1851,20 +1985,8 @@ fn answer_kind(reply: &Result<serde_json::Value, ProtoError>) -> String {
         "ENTITY_NOT_FOUND",
         "unknown",
     ];
-    match reply {
-        // `history` can refuse one chat inside a fine envelope (`Chats[].Status`), as
-        // `wire::parse_history` reads it.
-        Ok(reply) => match chat_entries(reply)
-            .iter()
-            .find_map(|entry| check_status(entry).err())
-        {
-            Some(refusal) => answer_kind(&Err(refusal)),
-            None => match message_stamps(reply).0 {
-                0 => "answers without messages".to_owned(),
-                count => format!("answers with data messages={count}"),
-            },
-        },
-        Err(ProtoError::Protocol(text)) => {
+    match error {
+        ProtoError::Protocol(text) => {
             let status = without_refusal_reason(text)
                 .strip_prefix("status ")
                 .and_then(|rest| rest.split_once(' '))
@@ -1874,8 +1996,23 @@ fn answer_kind(reply: &Result<serde_json::Value, ProtoError>) -> String {
                 None => "refused (other protocol error)".to_owned(),
             }
         }
-        Err(ProtoError::Network(_)) => "network error".to_owned(),
-        Err(_) => "other error".to_owned(),
+        ProtoError::Network(_) => "network error".to_owned(),
+        _ => "other error".to_owned(),
+    }
+}
+
+/// What the server answered to one derived-id read, in a closed set of words: the count of
+/// messages or the refusal (`refusal_words`), also when only the chat entry carries it.
+fn answer_kind(reply: &Result<serde_json::Value, ProtoError>) -> String {
+    match reply {
+        Ok(reply) => match reply_refusal(reply) {
+            Some(refusal) => refusal_words(&refusal),
+            None => match message_stamps(reply).0 {
+                0 => "answers without messages".to_owned(),
+                count => format!("answers with data messages={count}"),
+            },
+        },
+        Err(error) => refusal_words(error),
     }
 }
 
@@ -1917,9 +2054,28 @@ async fn thread_parents(ids: Vec<String>) -> Result<(), Failure> {
     Ok(())
 }
 
-/// One history page of a thread, or with `--next-page` two (`thread-history`): the key reports of
-/// the raw replies. A position is resolved against the thread list read here; the id, the cursor
-/// of the second page and every time stay inside the command.
+/// One history page of a chat: the raw reply, or the failure. A refusal carried by the chat entry
+/// inside a successful envelope is a failure too, printed as its class only.
+async fn history_page(
+    client: &Client,
+    chat: &str,
+    before: Option<i64>,
+    limit: u32,
+) -> Result<serde_json::Value, Failure> {
+    let page = client
+        .history_raw(chat, before, limit)
+        .await
+        .map_err(fail)?;
+    match reply_refusal(&page) {
+        Some(refusal) => Err((1, format!("the history read: {}", refusal_words(&refusal)))),
+        None => Ok(page),
+    }
+}
+
+/// One history page of a thread, with `--next-page` two, with `--to-end` all of them
+/// (`thread-history`): key reports, orders and paging booleans of the raw replies. A position is
+/// resolved against the thread list read here; the id, the cursors and every time stay inside the
+/// command.
 async fn thread_history(args: ThreadHistoryArgs) -> Result<(), Failure> {
     let (client, _events, _) = connect_silent(&load_session()?, ClientConfig::production()).await?;
     let chat = match args.thread {
@@ -1943,10 +2099,20 @@ async fn thread_history(args: ThreadHistoryArgs) -> Result<(), Failure> {
             }
         }
     };
-    let first = client
-        .history_raw(&chat, args.before, args.limit)
-        .await
-        .map_err(fail)?;
+    let first = history_page(&client, &chat, args.before, args.limit).await?;
+    if args.to_end {
+        print_lines(&thread_history_lines(&first, None));
+        let mut paging = Paging::new(args.limit);
+        let (rows, stamps) = message_stamps(&first);
+        let mut cursor = paging.observe(rows, &stamps);
+        while let Some(before) = cursor {
+            let page = history_page(&client, &chat, Some(before), args.limit).await?;
+            let (rows, stamps) = message_stamps(&page);
+            cursor = paging.observe(rows, &stamps);
+        }
+        print_lines(&paging.lines());
+        return Ok(());
+    }
     if !args.next_page {
         print_lines(&thread_history_lines(&first, None));
         return Ok(());
@@ -1958,10 +2124,7 @@ async fn thread_history(args: ThreadHistoryArgs) -> Result<(), Failure> {
             "the first page has no message time to page from".to_owned(),
         ));
     };
-    let second = client
-        .history_raw(&chat, Some(oldest), args.limit)
-        .await
-        .map_err(fail)?;
+    let second = history_page(&client, &chat, Some(oldest), args.limit).await?;
     print_lines(&thread_history_lines(&first, Some(&second)));
     Ok(())
 }
@@ -1982,9 +2145,11 @@ async fn thread_derived(args: ThreadDerivedArgs) -> Result<(), Failure> {
             let known: BTreeSet<&str> = ids.iter().copied().collect();
             no_thread_candidates(
                 chats.iter().map(|chat| {
+                    let newest = chat.last_message.as_ref();
                     (
                         chat.id.as_str(),
-                        chat.last_message.as_ref().map(|m| m.timestamp),
+                        newest.map(|message| message.timestamp),
+                        newest.is_some_and(|message| message_has_thread(&message.raw)),
                     )
                 }),
                 &known,
@@ -1992,6 +2157,10 @@ async fn thread_derived(args: ThreadDerivedArgs) -> Result<(), Failure> {
         }
     };
     println!("candidates={}", candidates.len());
+    if candidates.is_empty() {
+        println!("answer: unavailable");
+        return Ok(());
+    }
     let Some(id) = candidates.get(args.position) else {
         return Err((
             1,
@@ -4636,6 +4805,7 @@ mod threads_tests {
                 before: None,
                 limit: HISTORY_CHUNK,
                 next_page: false,
+                to_end: false,
             })
         );
         let expected = Some(ThreadHistoryArgs {
@@ -4643,6 +4813,7 @@ mod threads_tests {
             before: Some(1_784_117_592_261_029),
             limit: 7,
             next_page: false,
+            to_end: false,
         });
         assert_eq!(
             thread_history_args(&[
@@ -4786,7 +4957,7 @@ mod threads_tests {
         for needle in [
             "bt-probe threads [--keys] [--min-ts <micros> | --since-newest] [--drop-parent]",
             "bt-probe thread-parents <id>...",
-            "bt-probe thread-history <id> | --thread <n> [--before <micros> | --next-page] [--limit <n>] [--keys]",
+            "bt-probe thread-history <id> | --thread <n> [--before <micros> | --next-page | --to-end] [--limit <n>] [--keys]",
             "threads, thread-parents and thread-history are read-only",
         ] {
             assert!(USAGE.contains(needle), "{needle}");
@@ -4826,6 +4997,7 @@ mod thread_chain_tests {
                 before: None,
                 limit: 5,
                 next_page: true,
+                to_end: false,
             })
         );
         assert_eq!(
@@ -4835,6 +5007,7 @@ mod thread_chain_tests {
                 before: None,
                 limit: HISTORY_CHUNK,
                 next_page: false,
+                to_end: false,
             })
         );
         // The id form takes the new flag too; the old flags keep their meaning.
@@ -4990,12 +5163,14 @@ mod thread_chain_tests {
         let known_id = format!("100/0/known_{STAMP}");
         let known: BTreeSet<&str> = BTreeSet::from([known_id.as_str()]);
         let chats = [
-            ("0/0/known", Some(1_784_117_592_261_029)),
-            ("0/0/fresh", Some(1_784_117_592_261_030)),
-            ("0/0/silent", None),
-            ("g1_g2", Some(1_784_117_592_261_031)),
-            ("5/0/hidden", Some(1_784_117_592_261_032)),
-            ("1/0/chan", Some(1_784_117_592_261_033)),
+            ("0/0/known", Some(1_784_117_592_261_029), false),
+            ("0/0/fresh", Some(1_784_117_592_261_030), false),
+            ("0/0/silent", None, false),
+            ("g1_g2", Some(1_784_117_592_261_031), false),
+            ("5/0/hidden", Some(1_784_117_592_261_032), false),
+            ("1/0/chan", Some(1_784_117_592_261_033), false),
+            // The thread exists although the account's list does not name it.
+            ("0/0/threaded", Some(1_784_117_592_261_034), true),
         ];
         assert_eq!(
             no_thread_candidates(chats, &known),
@@ -5161,20 +5336,160 @@ mod thread_chain_tests {
         );
         assert_eq!(
             lines.last().map(String::as_str),
-            Some("-- pages first=2 second=1 overlap=false")
+            Some("-- pages first=2 second=1 overlap=false second-older=true")
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l.starts_with("page order: "))
+                .count(),
+            2
         );
         let overlapping = marked_page(&[1_784_117_592_261_300, 1_784_117_592_261_200]);
         let lines = thread_history_lines(&first, Some(&overlapping));
         assert_eq!(
             lines.last().map(String::as_str),
-            Some("-- pages first=2 second=2 overlap=true")
+            Some("-- pages first=2 second=2 overlap=true second-older=false")
+        );
+        let empty = marked_page(&[]);
+        let lines = thread_history_lines(&first, Some(&empty));
+        assert_eq!(
+            lines.last().map(String::as_str),
+            Some("-- pages first=2 second=0 overlap=false second-older=-")
         );
     }
 
     #[test]
-    fn one_page_prints_the_plain_key_report_as_before() {
-        let page = marked_page(&[1_784_117_592_261_500]);
-        assert_eq!(thread_history_lines(&page, None), threads_key_report(&page));
+    fn one_page_prints_the_key_report_and_whether_it_runs_newest_first() {
+        let page = marked_page(&[1_784_117_592_261_500, 1_784_117_592_261_400]);
+        let mut expected = threads_key_report(&page);
+        expected.push("page order: messages=2 descending=true ascending=false".to_owned());
+        assert_eq!(thread_history_lines(&page, None), expected);
+    }
+
+    #[test]
+    fn the_page_order_line_says_whether_a_page_runs_newest_first_or_oldest_first() {
+        assert_eq!(
+            page_order_line(3, &[5, 4, 3]),
+            "page order: messages=3 descending=true ascending=false"
+        );
+        assert_eq!(
+            page_order_line(3, &[3, 4, 5]),
+            "page order: messages=3 descending=false ascending=true"
+        );
+        assert_eq!(
+            page_order_line(3, &[5, 3, 4]),
+            "page order: messages=3 descending=false ascending=false"
+        );
+        assert_eq!(
+            page_order_line(0, &[]),
+            "page order: messages=0 descending=true ascending=true"
+        );
+    }
+
+    #[test]
+    fn to_end_chains_the_pages_and_excludes_a_cursor_or_a_second_page_flag() {
+        assert_eq!(
+            thread_history_args(&["--thread", "1", "--to-end", "--limit", "5"]),
+            Some(ThreadHistoryArgs {
+                thread: ThreadSelector::Position(1),
+                before: None,
+                limit: 5,
+                next_page: false,
+                to_end: true,
+            })
+        );
+        for bad in [
+            &["c", "--to-end", "--before", "5"][..],
+            &["c", "--before", "5", "--to-end"],
+            &["c", "--to-end", "--next-page"],
+            &["c", "--next-page", "--to-end"],
+            &["c", "--to-end", "--to-end"],
+        ] {
+            assert_eq!(thread_history_args(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn paging_walks_to_an_empty_page_and_records_order_boundaries_and_the_short_page() {
+        let mut paging = Paging::new(3);
+        assert_eq!(paging.observe(3, &[900, 800, 700]), Some(700));
+        assert_eq!(paging.observe(2, &[600, 500]), Some(500));
+        assert_eq!(paging.observe(0, &[]), None);
+        assert_eq!(
+            paging.lines(),
+            [
+                "-- paging pages=3 messages=5 end-reached=yes stopped=empty-page \
+              short-page-before-end=true descending=true older-across-pages=true overlap=false"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_inclusive_cursor_and_an_unordered_page_show_in_the_booleans() {
+        let mut paging = Paging::new(3);
+        assert_eq!(paging.observe(3, &[700, 800, 900]), Some(700));
+        assert_eq!(paging.observe(3, &[700, 600, 500]), Some(500));
+        assert_eq!(paging.observe(0, &[]), None);
+        assert_eq!(
+            paging.lines(),
+            [
+                "-- paging pages=3 messages=6 end-reached=yes stopped=empty-page \
+              short-page-before-end=false descending=false older-across-pages=false overlap=true"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_page_that_does_not_move_the_cursor_ends_paging_without_reaching_the_end() {
+        let mut paging = Paging::new(3);
+        assert_eq!(paging.observe(3, &[900, 800, 700]), Some(700));
+        assert_eq!(paging.observe(3, &[900, 800, 700]), None);
+        let line = &paging.lines()[0];
+        assert!(
+            line.contains("end-reached=no stopped=no-progress"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn the_page_cap_and_a_page_without_times_stop_paging_without_the_end() {
+        let mut paging = Paging::new(1);
+        for n in 0..THREAD_PAGE_CAP {
+            let next = paging.observe(1, &[10_000 - n as i64]);
+            assert_eq!(next.is_some(), n + 1 < THREAD_PAGE_CAP, "{n}");
+        }
+        let line = &paging.lines()[0];
+        assert!(line.contains("end-reached=no stopped=page-cap"), "{line}");
+        let mut paging = Paging::new(2);
+        assert_eq!(paging.observe(2, &[]), None);
+        let line = &paging.lines()[0];
+        assert!(line.contains("end-reached=no stopped=no-time"), "{line}");
+    }
+
+    #[test]
+    fn a_chat_entry_refusal_in_a_page_is_found_whatever_the_envelope_says() {
+        let page = json!({ "Status": 0, "Chats": [{
+            "ChatId": "100/0/MARKER_1784117592261029",
+            "Status": 4,
+            "ErrorInfo": { "Message": "MARKER reason" },
+        }] });
+        let refusal = reply_refusal(&page).unwrap();
+        assert_eq!(refusal_words(&refusal), "refused status 4 ENTITY_NOT_FOUND");
+        assert!(reply_refusal(&marked_page(&[5])).is_none());
+        assert!(reply_refusal(&json!({ "Status": 0 })).is_none());
+    }
+
+    #[test]
+    fn a_message_carrying_a_thread_state_with_replies_already_has_a_thread() {
+        let with =
+            |state: serde_json::Value| json!({ "ServerMessageInfo": { "ThreadState": state } });
+        assert!(message_has_thread(&with(json!({ "LastSeqNo": 3 }))));
+        assert!(message_has_thread(&with(json!({ "LastSeqNo": "3" }))));
+        assert!(!message_has_thread(&with(json!({ "LastSeqNo": 0 }))));
+        assert!(!message_has_thread(&with(json!({}))));
+        assert!(!message_has_thread(&json!({ "ServerMessageInfo": {} })));
+        assert!(!message_has_thread(&json!({})));
     }
 
     #[test]

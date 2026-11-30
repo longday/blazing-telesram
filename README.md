@@ -74,7 +74,7 @@ Three more read-only commands inspect the account's threads (the web client's «
 ```sh
 bt-probe threads [--keys] [--min-ts <micros> | --since-newest] [--drop-parent]   # every thread chat entry of the account; --since-newest reads again from the newest LastTsMcs (counts only)
 bt-probe thread-parents <id>...                                # the parent messages of the listed threads
-bt-probe thread-history <id> | --thread <n> [--before <micros> | --next-page] [--limit <n>] [--keys]   # one history page of a thread (its id is the chat id; --thread takes a list position, --next-page reads the second page)
+bt-probe thread-history <id> | --thread <n> [--before <micros> | --next-page | --to-end] [--limit <n>] [--keys]   # one history page of a thread (its id is the chat id; --thread takes a list position, --next-page reads the second page, --to-end pages until an empty one; counts and booleans only)
 bt-probe thread-derived refused|no-thread <n>                  # one read of a thread id derived inside the command (never printed)
 ```
 
