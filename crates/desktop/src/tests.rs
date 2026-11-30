@@ -16553,10 +16553,14 @@ fn assert_labels_whole_and_values_aligned(cx: &mut VisualTestContext) {
     let mut label_width = Vec::new();
     for (value, label) in CARD_LINES {
         let (value, label) = (bounds(cx, value).unwrap(), bounds(cx, label).unwrap());
-        assert_eq!(
-            label.size.height, value.size.height,
-            "the label at x {:?} is on one line, as tall as its value",
-            label.origin.x
+        // A row's box is rounded to the pixel grid by its own position, so a label and its value on one row
+        // may differ by a rounding half pixel; a label broken in two is a whole line taller.
+        assert!(
+            (label.size.height - value.size.height).abs() <= px(1.),
+            "the label at x {:?} is on one line, as tall as its value: {:?} / {:?}",
+            label.origin.x,
+            label.size.height,
+            value.size.height
         );
         assert!(
             label.right() <= value.left(),
@@ -16585,6 +16589,179 @@ fn no_label_of_the_card_breaks_in_the_middle_of_a_word(cx: &mut TestAppContext) 
 fn no_label_breaks_in_a_window_narrower_than_the_card(cx: &mut TestAppContext) {
     let (_h, cx) = loaded_card_in(cx, (330., 700.));
     assert_labels_whole_and_values_aligned(cx);
+}
+
+// ---- long values of the user card (UCA 1.1c) ----
+
+const LONG_POSITION: &str = "Старший руководитель направления разработки и сопровождения корпоративных мессенджеров и внутренних систем коммуникации";
+const LONG_DEPARTMENT: &str = "Департамент цифровых продуктов и корпоративных сервисов, управление разработки мессенджеров, отдел клиентских приложений";
+const LONG_EMAIL: &str =
+    "anna.korolevskaya.with.a.very.long.mailbox.name@subdivision.department.example.com";
+const LONG_NICKNAME: &str = "a_nickname_that_is_one_long_word_without_any_space_at_all_a_nickname_that_is_one_long_word_without_any_space";
+
+/// A record whose four lines are each longer than the card is wide.
+fn long_card(guid: &str, name: &str) -> UserCard {
+    UserCard {
+        position: Some(LONG_POSITION.into()),
+        department: Some(LONG_DEPARTMENT.into()),
+        email: Some(LONG_EMAIL.into()),
+        nickname: Some(LONG_NICKNAME.into()),
+        ..card_of(guid, name)
+    }
+}
+
+/// The card of `card` in a window of `window` px (width, height).
+fn card_of_in(
+    cx: &mut TestAppContext,
+    window: (f32, f32),
+    card: UserCard,
+) -> (Harness, &mut VisualTestContext) {
+    let (h, cx) = online_with_people(cx);
+    cx.simulate_resize(size(px(window.0), px(window.1)));
+    let request = open_card(&h, cx, "anna", "Анна");
+    h.feed(cx, [card_answer(request, card)]);
+    (h, cx)
+}
+
+/// What a value of the card painted in the latest frame (`ClampedText`, recorded in test builds): the newest
+/// entry whose box lies inside the value's own box. gpui's stock text records nothing, so a value that is
+/// not drawn through `ClampedText` has no entry.
+fn card_value_painted(
+    cx: &mut VisualTestContext,
+    selector: &'static str,
+) -> Option<crate::timeline::painted::Painted> {
+    let value = bounds(cx, selector)?;
+    let inside = |b: Bounds<Pixels>| {
+        let slack = px(0.5);
+        b.origin.x >= value.origin.x - slack
+            && b.origin.y >= value.origin.y - slack
+            && b.right() <= value.right() + slack
+            && b.bottom() <= value.bottom() + slack
+    };
+    crate::timeline::painted::CLAMPED.with(|all| {
+        all.borrow()
+            .iter()
+            .rev()
+            .find(|p| inside(p.bounds))
+            .cloned()
+    })
+}
+
+/// Every value of the card that is longer than its row ends with `…` inside the card, on one row, and keeps
+/// the start of what the server wrote.
+fn assert_long_values_end_inside_the_card(cx: &mut VisualTestContext) {
+    let panel = bounds(cx, "user-card-panel").expect("the card is on screen");
+    let full = [LONG_POSITION, LONG_DEPARTMENT, LONG_EMAIL, LONG_NICKNAME];
+    for ((value_selector, label_selector), full) in CARD_LINES.into_iter().zip(full) {
+        let value = bounds(cx, value_selector).unwrap();
+        let label = bounds(cx, label_selector).unwrap();
+        let painted = card_value_painted(cx, value_selector).unwrap_or_else(|| {
+            panic!(
+                "{value_selector} was not painted by a text measured at the width it is painted at: gpui's \
+                 own text that does not wrap is sized once, at the first width taffy offers, and gets no `…`"
+            )
+        });
+        assert!(
+            painted.text.ends_with('…'),
+            "{value_selector}: {}",
+            painted.text
+        );
+        let start: String = full.chars().take(10).collect();
+        assert!(
+            painted.text.starts_with(&start),
+            "{value_selector}: {}",
+            painted.text
+        );
+        assert!(
+            !painted.text.contains('\n') && painted.text.chars().count() < full.chars().count(),
+            "{value_selector}: one cut row, {}",
+            painted.text
+        );
+        assert!(
+            f32::from(painted.width) <= f32::from(value.size.width) + 0.01,
+            "{value_selector}: painted {:?} in a value of {:?}",
+            painted.width,
+            value.size.width
+        );
+        assert!(
+            value.right() <= panel.right() - px(20.) + px(0.5),
+            "{value_selector} ends inside the card's padding"
+        );
+        assert!(
+            (label.size.height - value.size.height).abs() <= px(1.),
+            "{value_selector} is one row, as tall as its label: {:?} / {:?}",
+            label.size.height,
+            value.size.height
+        );
+    }
+}
+
+#[gpui::test]
+fn long_values_end_with_an_ellipsis_inside_the_card(cx: &mut TestAppContext) {
+    let (_h, cx) = card_of_in(cx, (850., 700.), long_card("anna", "Анна"));
+    assert_long_values_end_inside_the_card(cx);
+}
+
+#[gpui::test]
+fn long_values_end_with_an_ellipsis_in_a_window_narrower_than_the_card(cx: &mut TestAppContext) {
+    let (_h, cx) = card_of_in(cx, (330., 700.), long_card("anna", "Анна"));
+    assert_long_values_end_inside_the_card(cx);
+}
+
+#[gpui::test]
+fn values_that_fit_are_painted_whole_without_an_ellipsis(cx: &mut TestAppContext) {
+    let (_h, cx) = card_of_in(cx, (850., 700.), full_card("anna", "Анна"));
+    for ((value, _), expected) in
+        CARD_LINES
+            .into_iter()
+            .zip(["<position>", "<department>", "<email>", "<nickname>"])
+    {
+        let painted = card_value_painted(cx, value).unwrap_or_else(|| panic!("{value} painted"));
+        assert_eq!(painted.text, expected);
+    }
+}
+
+#[gpui::test]
+fn a_value_of_five_thousand_characters_is_one_cut_row(cx: &mut TestAppContext) {
+    let huge = "слово ".repeat(834);
+    assert!(huge.chars().count() > 5000);
+    let (_h, cx) = card_of_in(
+        cx,
+        (850., 700.),
+        UserCard {
+            position: Some(huge),
+            ..full_card("anna", "Анна")
+        },
+    );
+    let painted = card_value_painted(cx, "user-card-position").expect("the position was painted");
+    assert!(painted.text.ends_with('…'), "{}", painted.text);
+    assert!(!painted.text.contains('\n'));
+    let (value, label) = (
+        bounds(cx, "user-card-position").unwrap(),
+        bounds(cx, "user-card-position-label").unwrap(),
+    );
+    assert!(
+        (value.size.height - label.size.height).abs() <= px(1.),
+        "one row"
+    );
+}
+
+#[gpui::test]
+fn copying_a_long_email_puts_all_of_it_on_the_clipboard(cx: &mut TestAppContext) {
+    let (_h, cx) = card_of_in(cx, (850., 700.), long_card("anna", "Анна"));
+    assert!(
+        card_value_painted(cx, "user-card-email")
+            .expect("the email was painted")
+            .text
+            .ends_with('…'),
+        "the card cuts the email"
+    );
+    click(cx, "user-card-copy-email");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some(LONG_EMAIL.to_string()),
+        "the copy is the whole address, not what is shown"
+    );
 }
 
 // ---- read marker with seq (SEEN 1.1) ----

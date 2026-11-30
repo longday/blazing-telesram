@@ -5,9 +5,10 @@
 //! A line the server does not carry is not drawn at all: no label, no placeholder. There is no control
 //! that changes the person; the buttons copy, start a private chat, retry and close.
 
-use crate::desktop::Desktop;
+use crate::desktop::{Desktop, bar_text};
 use crate::store::{ChatStore, UserCardState};
 use crate::theme::*;
+use crate::timeline::fragment_lines;
 use crate::widgets::{avatar, button};
 use bt_chat_core::model::ConnectionState;
 use gpui::{prelude::*, *};
@@ -130,6 +131,12 @@ fn retry(cx: &mut Context<Desktop>) -> Stateful<Div> {
 /// The label column is as wide as the widest label of the card (`labels`) and no label wraps, whatever
 /// the font: an invisible copy of every label with a line height of zero gives the cell that width and
 /// no height, so the values of all lines start in one column.
+///
+/// A value longer than its cell is one row ending with `…`. It is drawn by `fragment_lines` (one row of
+/// `ClampedText`), which shapes it at the width it is painted at on every frame: gpui's `truncate()` on
+/// text that does not wrap measures it once, at whatever width taffy offers first, and keeps that size, so
+/// here the value was cut at the card's edge by `overflow_hidden` with no `…`. `bar_text` bounds the work
+/// per frame for a value of any length.
 fn line(
     selector: &'static str,
     label: &'static str,
@@ -161,8 +168,8 @@ fn line(
                 .debug_selector(move || selector.into())
                 .flex_1()
                 .min_w_0()
-                .truncate()
-                .child(value),
+                .overflow_hidden()
+                .child(fragment_lines(&bar_text(&value), 1)),
         )
 }
 
