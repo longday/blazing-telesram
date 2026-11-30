@@ -6,7 +6,7 @@ Rules every task follows (DEPENDENCIES.md): one owner per file at task granulari
 
 ## Contracts (fixed here)
 
-- `WireMeeting { id, status }` on the decoded chat (`wire.rs`), `ChatSummary.active_meeting: Option<ActiveMeeting { id: MeetingId }>` not serialised, `MeetingId::parse`, `meeting_link` and the host constant in `desktop/src/meeting_link.rs`; selectors `active-call-bar`, `active-call-join` (design D1-D4). Final names, the id shape, the host and the «running» status values after 0.3.
+- `WireMeeting { id, status }` on the decoded chat (`wire.rs`); in chat-core `ChatSummary.active_meeting: Option<ActiveMeeting { id: MeetingId }>` (not serialised) with `MeetingId` and `MeetingId::parse`; in `desktop/src/meeting_link.rs` only `meeting_link` and the host constant; selectors `active-call-bar`, `active-call-join` (design D1-D4). Final names, the id shape, the host and the «running» status values after 0.3.
 
 ## Precondition: files held by other work
 
@@ -55,20 +55,20 @@ At the time of writing (2026-12-01) `add-call-events` (this change's sibling) ex
 
 - [ ] 2.1 Read the running meeting
   - **Owns:** `crates/yandex-proto/src/wire.rs` (`WireMeeting` on the chat entry), `tests/wire_fixtures.rs`, the fixture of 0.2; `crates/desktop/src/yandex_backend.rs` (the mapping to `ChatSummary.active_meeting`, its `#[cfg(test)]` tests).
-  - **Depends:** 0.3 (go); `add-call-events` unit C merged or split off; the Precondition.
+  - **Depends:** 0.3 (go); 2.2 on the same branch (`MeetingId::parse`); `add-call-events` unit C merged or split off; the Precondition.
   - **Tests (red first):** the fixture of a running meeting yields the id and the status; no `MeetingInfo` yields none; a non-running or unknown status yields no active meeting; an id that fails `MeetingId::parse` yields none (hostile ids: a slash, `?`, `#`, `@`, `:`, `%`, `.`, whitespace, a non-ASCII letter, empty, over-long); nothing is logged about the entry at `debug`.
   - **Done when:** green with the rest of the unit.
 
 - [ ] 2.2 The model field
-  - **Owns:** `crates/chat-core/src/model.rs` (`ChatSummary.active_meeting`, `ActiveMeeting`, `MeetingId` if it lives in chat-core, `#[serde(skip)]`), `fixtures.rs`, and every file that constructs a `ChatSummary` (the compiler lists them; each is named in the claim and must be free).
-  - **Depends:** 0.3 (go); 2.1 on the same branch.
-  - **Tests (red first):** a summary round-trips through the cache without the field and loads with `None`; a newer chat entry replaces the field, an entry without a running meeting clears it; the summary's equality ignores nothing else.
+  - **Owns:** `crates/chat-core/src/model.rs` (`ChatSummary.active_meeting`, `ActiveMeeting`, `MeetingId` and `MeetingId::parse`, `#[serde(skip)]`), `fixtures.rs`, and every file that constructs a `ChatSummary` (the compiler lists them; each is named in the claim and must be free).
+  - **Depends:** 0.3 (go).
+  - **Tests (red first):** `MeetingId::parse` accepts the observed shape and refuses every hostile id (a slash, `?`, `#`, `@`, `:`, `%`, `.`, whitespace, a non-ASCII letter, empty, over-long); a summary round-trips through the cache without the field and loads with `None`; a newer chat entry replaces the field, an entry without a running meeting clears it; the summary's equality ignores nothing else.
   - **Done when:** green with the rest of the unit.
 
 - [ ] 2.3 The builder and the bar
-  - **Owns:** new `crates/desktop/src/meeting_link.rs` (`MeetingId::parse`, `meeting_link`, the host constant), `crates/desktop/src/main.rs` (its module line), `crates/desktop/src/desktop.rs` (the bar under the header and the click; if the pin bar is drawn in another file, that file instead: name it in the claim).
+  - **Owns:** new `crates/desktop/src/meeting_link.rs` (`meeting_link` and the host constant), `crates/desktop/src/main.rs` (its module line), `crates/desktop/src/desktop.rs` (the bar under the header and the click; if the pin bar is drawn in another file, that file instead: name it in the claim).
   - **Depends:** 2.2 on the same branch.
-  - **Tests (red first):** `meeting_link` of a valid id is exactly `https://<host>/j/<id>` and every hostile id (as in 2.1) is refused by `parse`; the bar is drawn for an online chat with an active meeting and not drawn for none, for an offline or connecting client, nor for an id that did not parse; it names «Активный звонок», «Откроется в браузере» and the button «Присоединиться» (`active-call-bar`, `active-call-join`); a click on the button calls `open_url` once with the built link (observed with `TestAppContext::opened_url()`) and nothing else happens: the fake backend's command log and write log are unchanged and the bar stays; Enter and Space on the focused button do the same; the bar disappears when the summary's meeting clears and stacks with the pin bar without overlapping it.
+  - **Tests (red first):** `meeting_link` of a valid id is exactly `https://<host>/j/<id>` and contains nothing else; the bar is drawn for an online chat with an active meeting and not drawn for none or for an offline or connecting client; it names «Активный звонок», «Откроется в браузере» and the button «Присоединиться» (`active-call-bar`, `active-call-join`); a click on the button calls `open_url` once with the built link (observed with `TestAppContext::opened_url()`) and nothing else happens: the fake backend's command log and write log are unchanged and the bar stays; Enter and Space on the focused button do the same; the bar disappears when the summary's meeting clears and stacks with the pin bar without overlapping it.
   - **Done when:** green with the rest of the unit.
 
 - [ ] 2.4 The tests that need the window

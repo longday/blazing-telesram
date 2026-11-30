@@ -26,8 +26,8 @@ None.
 ## Impact
 
 - `crates/yandex-proto`: `wire.rs` (the chat entry's `MeetingInfo`: the id and the status), `tests/wire_fixtures.rs` and a sanitised live fixture, `bin/bt-probe.rs` (`meeting-info`, task 1.1).
-- `crates/chat-core`: `model.rs` (`ChatSummary.active_meeting`, not serialised), `fixtures.rs`; `client.rs` only if the chat entry's update path needs it.
-- `crates/desktop`: `yandex_backend.rs` (the mapping), `meeting_link.rs` (new: the validated id and the link builder, with its module line in `main.rs`), `desktop.rs` (the bar under the header; the button calls `cx.open_url` with the built link, which the test platform records and `TestAppContext::opened_url()` returns, so a test observes the one link without a platform), `tests.rs`.
+- `crates/chat-core`: `model.rs` (`ChatSummary.active_meeting`, not serialised; `ActiveMeeting` and the validated `MeetingId` with its parser), `fixtures.rs`; `client.rs` only if the chat entry's update path needs it.
+- `crates/desktop`: `yandex_backend.rs` (the mapping, calling `MeetingId::parse`), `meeting_link.rs` (new: the host constant and the link builder, with its module line in `main.rs`), `desktop.rs` (the bar under the header; the button calls `cx.open_url` with the built link, which the test platform records and `TestAppContext::opened_url()` returns, so a test observes the one link without a platform), `tests.rs`.
 - **No new request, no allow-list change, no write**: the app only reads the chat list it already reads. The only live tasks are reads and a user's own browser check.
 - **File overlaps** (tasks «Precondition»): `wire.rs`, `model.rs`, `yandex_backend.rs`, `desktop.rs`, `main.rs` (one module line), `tests.rs` are held or edited by other open changes, and `add-call-events` extends `wire.rs`, `model.rs`, `yandex_backend.rs`, `tests.rs`. This change's unit J starts after `add-call-events` unit C is merged or split off. This proposal does not edit `DEPENDENCIES.md`.
 
