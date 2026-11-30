@@ -43,11 +43,12 @@ The order of the write units is **S, then E, then L** everywhere in this change:
   - **Owns:** `research.md` (R1, R2; written with the proposal, closed).
   - **Done (2026-11-30, with the proposal):** R1 (23 elements of the two screens against code, specs and issues), R2 (the buttons, the «Ещё» menu, what the lists call, the leave request, calls). Nothing touched the account.
 
-- [ ] 0.2 [static] The request that mutes a chat
+- [x] 0.2 [static] The request that mutes a chat
   - **Owns:** `research-mute.md` (new, section "R3 web bundle"), nothing else.
   - **Depends:** none.
   - **Do:** as `add-user-profile-card` 0.3 did: public, cookie-less GETs of the static files of the current build (record the build and URL of each file); find the call that the chat list's context menu and the panel's «Звук» toggle make (the sidebar chunk's menu has the per-chat notification entry; the panel's `onMuteChange` handler is in `info-panel.chunk.js`); record the wire method, the body keys and their value kinds, whether the reply carries the new state, and whether a push tells other sessions. Also read `docs/protocol-research.md` of the public `yandex-messenger-mcp` reference the earlier changes used. Names and key paths only, no code copied. R2.4 already found that no `update_*` or `*mute*` registry request exists: the answer may be a `push` `ClientMessage` variant or a chat-info field.
   - **Done when:** `research-mute.md` says "the web client sends X" (file and symbol) or "not determined" and, if determined, whether the request is a registry call (`manage.rs`) or a `push` variant (`write.rs`); an "Amendments" section lists what 0.7 must change in the artifacts.
+  - **Done (2026-12-01, `cip/research`, merged by the Integrator):** `research-mute.md` R3 and its "Amendments from R3" (for 0.7). The web client mutes by the registry call `set_bucket` on the bucket `chat_mutings` (a read `get_bucket` first for the version), so 2.1 is `ManageRequest::SetChatMuted` in `manage.rs` plus a read method in `request.rs` (`ALLOWED_METHODS` 8 to 9). Nothing touched the account.
 
 - [ ] 0.3 [live, reads only, needs-user] The mute flag as the server shows it, before and after a toggle
   - **Owns:** `research-mute.md` (section "R4 live reads"), nothing else.
@@ -55,17 +56,19 @@ The order of the write units is **S, then E, then L** everywhere in this change:
   - **Do:** with `bt-probe chats --keys` (key names and value kinds only, as NB 0.2 and UC 0.1 did) read G1's entry; the user turns notifications off and on in the web client; read the entry again and watch the push channel (the part of #71 about mute changes): the key that flips, its values, whether a push arrives and its shape. Booleans and key paths only: no name, id or text. Nothing is written by the app.
   - **Done when:** `research-mute.md` records the key, the push and the delay, or "not observable", plus its "Amendments"; the live slot is released. #71 gets a comment with the result.
 
-- [ ] 0.4 [static] The request that changes a chat's title and description, and the right that allows it
+- [x] 0.4 [static] The request that changes a chat's title and description, and the right that allows it
   - **Owns:** `research-settings.md` (new), nothing else.
   - **Depends:** none.
   - **Do:** as 0.2, for the edit dialog «Редактировать информацию о чате»: the wire method, the body keys (title, description, `version`), the reply, the push for other sessions; where the web client takes the description from (a `get_chats_info` field, a chat-list key); the right that `canOpenSettings` is derived from. R2.4 found `update_chat_settings` (member rights) and `update_chat_organizations`, not the title; also note why `update_chat` is on this repository's forbidden list (`request.rs:429`). The limits 250 / 500 are the page config's `maxChatTitle`, `maxChatDescription`.
   - **Done when:** `research-settings.md` says which request saves a title and a description, or "not determined", plus its "Amendments".
+  - **Done (2026-12-01, `cip/research`, merged by the Integrator):** `research-settings.md` "Findings" and "Amendments (for 0.7; not applied)". The request is the registry call `set_chat_info` (not `update_chat`), always with both fields; the right is `MyRole.Rights` bit `change`. Nothing touched the account.
 
-- [ ] 0.5 [static] Leave: the request, the rights and the version (bundle only)
+- [x] 0.5 [static] Leave: the request, the rights and the version (bundle only)
   - **Owns:** `research-leave.md` (new, section "R-bundle"), nothing else.
   - **Depends:** none.
   - **Do:** from the public bundle (cookie-less GETs; record build and URL): the chat-list entry keys that `canLeaveChat` and `canOpenSettings` are computed from (names and kinds), the version value `leave` needs and where it comes from, the reply and the push (`info_left`, `chat.leave` system message), and whether a re-read of the entry on a 409 exists inside this repository's read allowlist (the chat-list read) or only through `get_chats_info` (outside it). No account is used.
   - **Done when:** each fact is written as "checked in the bundle (file, symbol)" or "not determined".
+  - **Done (2026-12-01, `cip/research`, merged by the Integrator):** `research-leave.md` "R-bundle" and "Amendments (for 0.7; not applied)". `leave` is a registry call `{chat_id, version}` with the version from `ChatInfo.Version`; the rights come from `MyRole.Rights` bits (`leave`, `change`). Nothing touched the account.
 
 - [ ] 0.6 [live, reads only] Do the chat-list entries carry the rights and a version?
   - **Owns:** `research-leave.md` (section "R-live"), nothing else.
