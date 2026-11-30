@@ -98,11 +98,14 @@ pub enum ReadRequest {
     /// two further `MessageDataFilter` keys of the web client's resync form (`OnlyTimestamps`,
     /// `DropPayload`); each is sent only when `true`, so a read without them is byte-identical to
     /// the earlier body.
+    /// `limit` is the body's `Limit`: 0 is the web client's value (entries only, no messages);
+    /// the probe sends another value to see whether it bounds the number of entries.
     ThreadList {
         min_timestamp: Option<i64>,
         drop_parent: bool,
         only_timestamps: bool,
         drop_payload: bool,
+        limit: u32,
     },
     /// Socket `history` for the parent messages of the listed threads (`Threads: true`,
     /// `ChatIds`): the lazy batch the web client asks for as rows become visible.
@@ -276,10 +279,11 @@ impl ReadRequest {
                 drop_parent,
                 only_timestamps,
                 drop_payload,
+                limit,
             } => {
                 let mut body = json!({
                     "Threads": true,
-                    "Limit": 0,
+                    "Limit": limit,
                     "ChatDataFilter": {},
                     "MessageDataFilter": { "DropThreadParentMessage": drop_parent },
                 });
@@ -394,12 +398,14 @@ mod tests {
                 drop_parent: false,
                 only_timestamps: false,
                 drop_payload: false,
+                limit: 0,
             },
             ReadRequest::ThreadList {
                 min_timestamp: Some(1_784_117_592_261_029),
                 drop_parent: true,
                 only_timestamps: true,
                 drop_payload: true,
+                limit: 301,
             },
             ReadRequest::ThreadParents {
                 threads: vec!["0/0/c_1784117592261029".into(), "1/0/d_1".into()],
@@ -838,12 +844,45 @@ mod thread_request_tests {
         only_timestamps: bool,
         drop_payload: bool,
     ) -> ReadRequest {
+        limited_list(min_timestamp, drop_parent, only_timestamps, drop_payload, 0)
+    }
+
+    fn limited_list(
+        min_timestamp: Option<i64>,
+        drop_parent: bool,
+        only_timestamps: bool,
+        drop_payload: bool,
+        limit: u32,
+    ) -> ReadRequest {
         ReadRequest::ThreadList {
             min_timestamp,
             drop_parent,
             only_timestamps,
             drop_payload,
+            limit,
         }
+    }
+
+    #[test]
+    fn the_thread_list_limit_is_zero_by_default_and_changes_only_that_value() {
+        let (_, _, plain) = socket_body(&list(None, false));
+        assert_eq!(plain["Limit"], json!(0));
+        let (_, _, same) = socket_body(&limited_list(None, false, false, false, 0));
+        assert_eq!(same, plain);
+        for limit in [1_u32, 50, 299, 301, 1000] {
+            let (method, route, body) =
+                socket_body(&limited_list(None, false, false, false, limit));
+            assert_eq!((method, route), ("history", Route::Socket));
+            let mut expected = plain.clone();
+            expected["Limit"] = json!(limit);
+            assert_eq!(body, expected, "limit {limit}");
+        }
+        // With the cursor and the filter flags the limit is still the only difference.
+        let (_, _, all) = socket_body(&limited_list(Some(7), true, true, true, 50));
+        let (_, _, all_default) = socket_body(&limited_list(Some(7), true, true, true, 0));
+        let mut expected = all_default;
+        expected["Limit"] = json!(50);
+        assert_eq!(all, expected);
     }
 
     #[test]

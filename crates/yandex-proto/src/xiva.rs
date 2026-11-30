@@ -587,7 +587,8 @@ impl<C: Connector> Actor<C> {
                                 Some(id) if !id.is_empty() => {
                                     subscription = Some(id.to_owned());
                                     established = true;
-                                    info!(subscription_id = %id, "subscribed");
+                                    // The id is the key of the live push channel: only the TRACE frame dump carries it.
+                                    info!("subscribed");
                                     self.emit(XivaEvent::Connected { subscription_id: id.to_owned() });
                                     if let Err(e) = self.subscribe_all(socket, &mut next_req, &mut pending, &mut rounds, subscription.as_deref()).await {
                                         break End::Dropped(e);
@@ -1427,6 +1428,24 @@ mod tests {
             text.contains("subscribed") && text.contains("s-1"),
             "{text}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_subscription_id_is_never_logged_below_trace() {
+        let capture = Capture::default();
+        let _guard = capture.install_at(tracing::Level::DEBUG);
+        let connector = FakeConnector::default();
+        let server = connector.accept();
+        let (_handle, mut events) = start(&connector);
+        next(&mut events).await;
+        server.subscribed("SUBID-SECRET-4711");
+        assert!(matches!(
+            next(&mut events).await,
+            XivaEvent::Connected { .. }
+        ));
+        let text = capture.text();
+        assert!(text.contains("subscribed"), "{text}");
+        capture.assert_absent(&["SUBID-SECRET-4711", "subscription_id"]);
     }
 
     #[tokio::test(start_paused = true)]

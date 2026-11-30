@@ -70,7 +70,7 @@ const USAGE: &str = "usage: bt-probe me | chats [--keys] | history <chat> [--bef
        bt-probe search <query> [--entities messages,users,chats] [--limit <n>]
        bt-probe whoami | members <chat>
        bt-probe reactors <chat> <micros> [--before <micros>] [--limit <n>]
-       bt-probe threads [--keys] [--min-ts <micros> | --since-newest | --after-newest] [--drop-parent] [--only-timestamps] [--drop-payload]
+       bt-probe threads [--keys] [--min-ts <micros> | --since-newest | --after-newest] [--drop-parent] [--only-timestamps] [--drop-payload] [--limit <n>]
        bt-probe thread-parents <id>...
        bt-probe thread-history <id> | --thread <n> [--before <micros> | --next-page | --to-end] [--limit <n>] [--keys]
        bt-probe thread-derived refused|no-thread <n>
@@ -100,7 +100,7 @@ user-keys is read-only (get_users_data over the registry and, with --whoami, a s
 edit-self rewrites the whole message: --important adds `IsImportant: true` to it (off by default, so the default frame is the plain edit's) for a message that is marked important, to check whether an edit without the flag clears it; it never marks a message by itself
 create-private opens (creating it when missing) the private chat with the user <guid> on the real account, once and never retried; without --confirm-create it prints the target and exits with code 2 without any request. Exit codes: 0 created, 1 not sent or rejected (nothing was created), 3 outcome unknown (the chat may exist: check the web client before repeating)
 create-chat creates a group chat named <title> with the listed participants (guids, not your own) on the real account, once and never retried; the payload is the web client's own (description empty, not a channel, is_public true), not yet confirmed against the server. Without --confirm-create it prints the title and participants it would send and exits with code 2 without any request; the title must be non-blank and at most 250 characters, every guid distinct. Same exit codes as create-private; a created group whose reply lists participants the server could not add still exits 0 and names them
-threads, thread-parents and thread-history are read-only (socket history reads, so BT_WRITE_ONLY_CHAT does not apply) and, like user-keys, print shapes, never values: no id, title, text or number, with or without --keys (--keys is accepted and changes nothing). The output is `entries=<n>` (the length of the reply's Chats) and one `path<TAB>kinds` line per key path of the reply (kinds: string, number, bool, object, array[n], null; array elements merged under `path[]`; a map key that is not a plain field name prints as <key>). threads asks for every thread chat entry of the account (`Threads: true`): --min-ts <micros> sends MinTimestamp (entries newer than it), --drop-parent sends DropThreadParentMessage true (the parent message is left out of the entries), --only-timestamps and --drop-payload send OnlyTimestamps true and DropPayload true in the message filter (the web client's resync form; each key only when asked). thread-parents asks for the parent messages of the listed thread ids. thread-history reads one history page of a thread (its id is the chat id; --before <micros> is the exclusive MaxTimestamp cursor, --limit <n> the page size, at least 1, default 50)
+threads, thread-parents and thread-history are read-only (socket history reads, so BT_WRITE_ONLY_CHAT does not apply) and, like user-keys, print shapes, never values: no id, title, text or number, with or without --keys (--keys is accepted and changes nothing). The output is `entries=<n>` (the length of the reply's Chats) and one `path<TAB>kinds` line per key path of the reply (kinds: string, number, bool, object, array[n], null; array elements merged under `path[]`; a map key that is not a plain field name prints as <key>). threads asks for every thread chat entry of the account (`Threads: true`): --min-ts <micros> sends MinTimestamp (entries newer than it), --drop-parent sends DropThreadParentMessage true (the parent message is left out of the entries), --only-timestamps and --drop-payload send OnlyTimestamps true and DropPayload true in the message filter (the web client's resync form; each key only when asked), --limit <n> (at least 1) sends Limit <n> instead of the web client's 0 and then reads the default answer too, printing `-- compare to the default limit limited=<n> default=<n> ids shared=<n> prefix=<true|false>` (counts; prefix: the limited answer is the first entries, in order, of the default one). thread-parents asks for the parent messages of the listed thread ids. thread-history reads one history page of a thread (its id is the chat id; --before <micros> is the exclusive MaxTimestamp cursor, --limit <n> the page size, at least 1, default 50)
 threads --since-newest, threads --after-newest and thread-history --next-page / --to-end chain the values the live reads need and print none of them: --since-newest reads the list, then again with MinTimestamp set to the newest LastTsMcs of the first answer (--after-newest: that value plus one, the web client's resync cursor), and prints both key reports and `-- compare first=<n> second=<n> fewer=<true|false>`; thread-history --thread <n> reads the list and takes the thread at 0-based position <n> of the server's order (no id is typed or printed). Every page it reads is followed by `page order: messages=<n> descending=<true|false|unknown> ascending=<true|false|unknown>` (whether the rows run newest first or oldest first). --next-page reads a second page with the exclusive cursor set to the oldest message time of the first page and prints both key reports and `-- pages first=<n> second=<n> overlap=<true|false|unknown> second-older=<true|false|unknown|->` (a message count per page; overlap is whether a time appears on both pages; second-older is whether every time of the second page is older than every time of the first, `-` when a page is empty). --to-end (not with --before or --next-page) prints the first page's key report, then keeps reading with the cursor set to the oldest time of the previous page until a page comes back empty, and prints `-- paging pages=<n> messages=<n> end-reached=<yes|no> stopped=<empty-page|no-progress|no-time|page-cap> short-page-before-end=<bool> descending=<true|false|unknown> older-across-pages=<true|false|unknown> overlap=<true|false|unknown>` (no-progress: a page did not move the cursor; no-time: a page had a row without a time, so paging stops there; page-cap: 200 pages). A row without a time never makes a property true: the times that exist decide what they can (a contradiction is false, a shared time is an overlap) and what they cannot decide prints `unknown`. A history page whose chat entry carries a refusal status exits 1 with the refusal class (`refused status <n> <NAME>`, never the server's reason), whatever the envelope says. threads also prints `thread ids: shaped=<n> other=<n> parent-hidden=<yes|no>`: how many entry ids have the thread shape (a leading 1xx segment, a numeric namespace and a 16-digit tail), how many do not, and whether the parent of any thread lies in a namespace the chat list hides (5, 15, 95); counts and a word, never ids
 chats --keys also prints `thread ids: shaped=<n> other=<n> parent-hidden=<yes|no>` for the ids of the ordinary chat list (the same counts as above), after the key report
 thread-derived is read-only (a history read, BT_WRITE_ONLY_CHAT does not apply) and reads one thread id built inside the command, never typed or printed: `refused <n>` takes the thread at position <n> among the account's listed threads whose parent namespace has a digit other than 0 and 1 (the namespace the web client's radix-2 derivation refuses), checks that deriving the id again from its parent by radix 10 gives the same id (`derivation-matches=<true|false>`) and reads it; `no-thread <n>` takes the chat at position <n> among the chats whose newest message has a derivable thread id that the account's thread list does not name and whose message does not carry ThreadState.LastSeqNo above 0 (a message with replies has a thread even when the list does not name it). The candidates whose message says LastSeqNo is 0 come first, then those whose message says nothing usable about it; `thread-state: known=<n> unknown=<n>` counts the two. It derives the id by radix 10 and reads it only when the chosen candidate's message says LastSeqNo is 0; otherwise it prints `answer: unknown` and reads nothing. It prints `candidates=<n>` and `answer: <words>`, one of: `answers with data messages=<n>`, `answers without messages`, `refused status <n> <NAME>` (also when only the chat entry of the reply carries the status), `refused (other protocol error)`, `network error`, `other error`, `unknown` (the thread state of the chosen candidate is not known) or `unavailable` (no candidate at all, exit 0); the server's reason is never printed
@@ -1506,12 +1506,15 @@ struct ThreadsArgs {
     only_timestamps: bool,
     /// `MessageDataFilter.DropPayload: true` in every request of the command.
     drop_payload: bool,
+    /// The body's `Limit` (a positive integer); the default `0` is the web client's value. With a
+    /// limit the command also reads the default answer and prints `threads_limit_line`.
+    limit: Option<u32>,
 }
 
 /// The arguments after `threads`:
 /// `[--keys] [--min-ts <micros> | --since-newest | --after-newest] [--drop-parent]
-/// [--only-timestamps] [--drop-payload]` in any order, each at most once; the timestamp is a
-/// non-negative integer. Anything else is a usage error.
+/// [--only-timestamps] [--drop-payload] [--limit <n>]` in any order, each at most once; the
+/// timestamp is a non-negative integer, the limit a positive one. Anything else is a usage error.
 fn threads_args(flags: &[&str]) -> Option<ThreadsArgs> {
     let mut parsed = ThreadsArgs {
         min_timestamp: None,
@@ -1520,6 +1523,7 @@ fn threads_args(flags: &[&str]) -> Option<ThreadsArgs> {
         after_newest: false,
         only_timestamps: false,
         drop_payload: false,
+        limit: None,
     };
     let mut keys = false;
     let mut flags = flags.iter().copied();
@@ -1533,6 +1537,9 @@ fn threads_args(flags: &[&str]) -> Option<ThreadsArgs> {
             "--after-newest" if !parsed.after_newest => parsed.after_newest = true,
             "--min-ts" if parsed.min_timestamp.is_none() => {
                 parsed.min_timestamp = Some(micros(flags.next()?)?);
+            }
+            "--limit" if parsed.limit.is_none() => {
+                parsed.limit = Some(flags.next()?.parse::<u32>().ok().filter(|n| *n > 0)?);
             }
             _ => return None,
         }
@@ -1899,6 +1906,20 @@ fn threads_since_lines(
     lines
 }
 
+/// How the answer to a request with `--limit` relates to the answer to the default request, in
+/// counts and one boolean: both counts, the ids they share, and whether the limited answer is the
+/// first entries, in order, of the default one. No id, time or text.
+fn threads_limit_line(limited: &serde_json::Value, default: &serde_json::Value) -> String {
+    let (limited_ids, default_ids) = (entry_ids(limited), entry_ids(default));
+    let prefix = default_ids.starts_with(&limited_ids);
+    format!(
+        "-- compare to the default limit limited={} default={} ids shared={} prefix={prefix}",
+        limited_ids.len(),
+        default_ids.len(),
+        shared_ids(limited, default),
+    )
+}
+
 /// The messages of a history reply: how many rows its entries hold and the time of each row that
 /// has one (`Messages[].ServerMessage.ServerMessageInfo.Timestamp`).
 fn message_stamps(reply: &serde_json::Value) -> (usize, Vec<i64>) {
@@ -2150,16 +2171,31 @@ fn print_lines(lines: &[String]) {
 /// reports reaches stdout (no connection banner).
 async fn threads(args: ThreadsArgs) -> Result<(), Failure> {
     let (client, _events, _) = connect_silent(&load_session()?, ClientConfig::production()).await?;
+    let limit = args.limit.unwrap_or(0);
     let first = client
         .threads_raw(
             args.min_timestamp,
             args.drop_parent,
             args.only_timestamps,
             args.drop_payload,
+            limit,
         )
         .await
         .map_err(fail)?;
     print_lines(&threads_report_lines(&first));
+    if args.limit.is_some() {
+        let default = client
+            .threads_raw(
+                args.min_timestamp,
+                args.drop_parent,
+                args.only_timestamps,
+                args.drop_payload,
+                0,
+            )
+            .await
+            .map_err(fail)?;
+        println!("{}", threads_limit_line(&first, &default));
+    }
     if args.since_newest || args.after_newest {
         let Some(newest) = newest_last_ts(&first) else {
             println!("-- re-read skipped: the first answer has no LastTsMcs");
@@ -2175,6 +2211,7 @@ async fn threads(args: ThreadsArgs) -> Result<(), Failure> {
                 args.drop_parent,
                 args.only_timestamps,
                 args.drop_payload,
+                limit,
             )
             .await
             .map_err(fail)?;
@@ -2219,7 +2256,7 @@ async fn thread_history(args: ThreadHistoryArgs) -> Result<(), Failure> {
         ThreadSelector::Id(chat) => chat,
         ThreadSelector::Position(position) => {
             let listed = client
-                .threads_raw(None, false, false, false)
+                .threads_raw(None, false, false, false, 0)
                 .await
                 .map_err(fail)?;
             let ids = entry_ids(&listed);
@@ -2280,7 +2317,7 @@ async fn thread_history(args: ThreadHistoryArgs) -> Result<(), Failure> {
 async fn thread_derived(args: ThreadDerivedArgs) -> Result<(), Failure> {
     let (client, _events, _) = connect_silent(&load_session()?, ClientConfig::production()).await?;
     let listed = client
-        .threads_raw(None, false, false, false)
+        .threads_raw(None, false, false, false, 0)
         .await
         .map_err(fail)?;
     let ids = entry_ids(&listed);
@@ -5422,6 +5459,7 @@ mod threads_tests {
             after_newest: false,
             only_timestamps: false,
             drop_payload: false,
+            limit: None,
         };
         assert_eq!(threads_args(&[]), Some(plain));
         assert_eq!(
@@ -5433,6 +5471,7 @@ mod threads_tests {
                 after_newest: false,
                 only_timestamps: false,
                 drop_payload: false,
+                limit: None,
             })
         );
         assert_eq!(
@@ -5444,6 +5483,7 @@ mod threads_tests {
                 after_newest: false,
                 only_timestamps: false,
                 drop_payload: false,
+                limit: None,
             })
         );
     }
@@ -5475,6 +5515,60 @@ mod threads_tests {
         ] {
             assert_eq!(threads_args(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn threads_limit_is_a_positive_integer_once_and_absent_by_default() {
+        assert_eq!(threads_args(&[]).unwrap().limit, None);
+        assert_eq!(threads_args(&["--limit", "50"]).unwrap().limit, Some(50));
+        let mixed = threads_args(&["--only-timestamps", "--limit", "1000", "--after-newest"]);
+        let mixed = mixed.unwrap();
+        assert_eq!(mixed.limit, Some(1000));
+        assert!(mixed.only_timestamps && mixed.after_newest);
+        assert_eq!(
+            threads_args(&["--limit", "301", "--keys"]),
+            threads_args(&["--keys", "--limit", "301"])
+        );
+        for bad in [
+            &["--limit"][..],
+            &["--limit", "0"],
+            &["--limit", "-1"],
+            &["--limit", "x"],
+            &["--limit", "1.5"],
+            &["--limit", "4294967296"],
+            &["--limit", "1", "--limit", "2"],
+        ] {
+            assert_eq!(threads_args(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_limit_compare_line_counts_both_answers_shared_ids_and_the_prefix_without_an_id() {
+        let entry = |id: &str| json!({ "ChatId": format!("0/0/MARKER-{id}_1") });
+        let reply =
+            |ids: &[&str]| json!({ "Chats": ids.iter().map(|id| entry(id)).collect::<Vec<_>>() });
+        let default = reply(&["a", "b", "c", "d"]);
+        let line = threads_limit_line(&reply(&["a", "b"]), &default);
+        assert_eq!(
+            line,
+            "-- compare to the default limit limited=2 default=4 ids shared=2 prefix=true"
+        );
+        let line = threads_limit_line(&reply(&["b", "a"]), &default);
+        assert_eq!(
+            line,
+            "-- compare to the default limit limited=2 default=4 ids shared=2 prefix=false"
+        );
+        let line = threads_limit_line(&reply(&["a", "z", "c", "d", "e"]), &default);
+        assert_eq!(
+            line,
+            "-- compare to the default limit limited=5 default=4 ids shared=3 prefix=false"
+        );
+        assert!(!line.contains("MARKER"), "{line}");
+        let none = threads_limit_line(&json!({ "Status": 0 }), &json!({ "Status": 0 }));
+        assert_eq!(
+            none,
+            "-- compare to the default limit limited=0 default=0 ids shared=0 prefix=true"
+        );
     }
 
     #[test]

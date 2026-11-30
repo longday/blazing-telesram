@@ -205,7 +205,8 @@ impl Client {
     /// with `Threads: true`): every thread chat entry the account has, or those newer than
     /// `min_timestamp` (microseconds). `drop_parent` is `MessageDataFilter.DropThreadParentMessage`;
     /// `only_timestamps` and `drop_payload` add `OnlyTimestamps` and `DropPayload` to the filter,
-    /// the web client's resync form (each only when `true`).
+    /// the web client's resync form (each only when `true`). `limit` is the body's `Limit` (0, the
+    /// web client's value, unless the probe is measuring it).
     /// For the probe's shape research (`bt-probe threads`), which stays on this layer; a refused
     /// status is the usual `ProtoError`, the body is returned as received.
     pub async fn threads_raw(
@@ -214,6 +215,7 @@ impl Client {
         drop_parent: bool,
         only_timestamps: bool,
         drop_payload: bool,
+        limit: u32,
     ) -> Result<Json, ProtoError> {
         self.xiva
             .request(ReadRequest::ThreadList {
@@ -221,6 +223,7 @@ impl Client {
                 drop_parent,
                 only_timestamps,
                 drop_payload,
+                limit,
             })
             .await
     }
@@ -956,9 +959,12 @@ mod tests {
         let (client, sent) = client_with_replies(vec![reply.clone(); 4]).await;
 
         for raw in [
-            client.threads_raw(None, false, false, false).await.unwrap(),
             client
-                .threads_raw(Some(77), true, true, true)
+                .threads_raw(None, false, false, false, 0)
+                .await
+                .unwrap(),
+            client
+                .threads_raw(Some(77), true, true, true, 50)
                 .await
                 .unwrap(),
             client
@@ -991,7 +997,7 @@ mod tests {
         );
         assert_eq!(
             body(1),
-            json!({"Threads": true, "Limit": 0, "ChatDataFilter": {},
+            json!({"Threads": true, "Limit": 50, "ChatDataFilter": {},
                    "MessageDataFilter": {"DropThreadParentMessage": true, "OnlyTimestamps": true,
                                          "DropPayload": true}, "MinTimestamp": 77})
         );
@@ -1014,7 +1020,7 @@ mod tests {
         ])
         .await;
         let err = client
-            .threads_raw(None, false, false, false)
+            .threads_raw(None, false, false, false, 0)
             .await
             .unwrap_err();
         assert!(
