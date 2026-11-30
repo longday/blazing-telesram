@@ -3018,6 +3018,25 @@ fn watch_report(round: usize, entries: &[WireUserStatus], own_guid: &str) -> Vec
     lines
 }
 
+/// Runs `round(k)` for `k` = 1, 2, ... at the times [`status_watch_schedule`] gives, then waits
+/// out the rest of `seconds`. Each subscription lives 60 s from when it is sent, so the waits
+/// run on one clock started before the first subscribe, never from when a reply arrived: a slow
+/// reply cannot push the next subscribe past the lapse (one slower than a whole renewal period
+/// makes the next one due at once). The first error ends the watch without waiting.
+async fn watch_loop<F, Fut>(seconds: u32, mut round: F) -> Result<(), Failure>
+where
+    F: FnMut(usize) -> Fut,
+    Fut: Future<Output = Result<(), Failure>>,
+{
+    let mut due = tokio::time::Instant::now();
+    for (k, wait) in status_watch_schedule(seconds).into_iter().enumerate() {
+        round(k + 1).await?;
+        due += Duration::from_secs(wait.into());
+        tokio::time::sleep_until(due).await;
+    }
+    Ok(())
+}
+
 /// Subscribes to the account's own status, keeps the connection for `seconds` and prints each
 /// subscription's parsed reply as [`watch_report`] says. A read: nothing is written. No
 /// subscription id reaches stdout (`connect_silent`), and no push is printed: the transport
@@ -3027,17 +3046,18 @@ async fn status_watch(seconds: u32) -> Result<(), Failure> {
     let own = session.identity.guid.clone();
     let (client, _events, _subscription) =
         connect_silent(&session, ClientConfig::production()).await?;
-    for (round, wait) in status_watch_schedule(seconds).into_iter().enumerate() {
+    let (client, own) = (&client, &own);
+    watch_loop(seconds, |round| async move {
         let entries = client
-            .subscribe_user_statuses(std::slice::from_ref(&own))
+            .subscribe_user_statuses(std::slice::from_ref(own))
             .await
             .map_err(fail)?;
-        for line in watch_report(round + 1, &entries, &own) {
+        for line in watch_report(round, &entries, own) {
             println!("{line}");
         }
-        tokio::time::sleep(Duration::from_secs(wait.into())).await;
-    }
-    Ok(())
+        Ok(())
+    })
+    .await
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4659,6 +4679,67 @@ mod tests {
         ] {
             assert!(USAGE.contains(needle), "{needle}");
         }
+    }
+
+    /// Runs `watch_loop` under paused time with every subscribe taking `reply_secs` to be
+    /// answered; returns when each subscribe was sent and how long the whole watch took, in
+    /// seconds from its start.
+    async fn timed_watch(seconds: u32, reply_secs: u64) -> (Vec<u64>, u64) {
+        let start = tokio::time::Instant::now();
+        let sent = std::sync::Mutex::new(Vec::new());
+        watch_loop(seconds, |_round| {
+            sent.lock().unwrap().push(start.elapsed().as_secs());
+            async move {
+                tokio::time::sleep(Duration::from_secs(reply_secs)).await;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+        (sent.into_inner().unwrap(), start.elapsed().as_secs())
+    }
+
+    /// The subscription lives 60 s from the moment it is sent, so a renewal is timed from the
+    /// start of the watch, not from when the previous reply arrived: a slow reply (the connect
+    /// timeout allows 20 s and more) must not push the next subscribe past the 60 s.
+    #[tokio::test(start_paused = true)]
+    async fn renewals_are_sent_on_the_watch_clock_however_slow_the_replies_are() {
+        for reply_secs in [0, 1, 15, 29] {
+            let (sent, total) = timed_watch(120, reply_secs).await;
+            assert_eq!(sent, [0, 50, 100], "replies after {reply_secs} s");
+            // The last reply is awaited: the watch ends at the later of the two.
+            assert_eq!(
+                total,
+                120.max(100 + reply_secs),
+                "replies after {reply_secs} s"
+            );
+        }
+        let (sent, total) = timed_watch(30, 15).await;
+        assert_eq!((sent, total), (vec![0], 30));
+        // A reply slower than a whole renewal period: the next subscribe is due at once.
+        let (sent, total) = timed_watch(120, 55).await;
+        assert_eq!(sent, [0, 55, 110]);
+        assert_eq!(total, 165);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_subscription_ends_the_watch_at_once() {
+        let start = tokio::time::Instant::now();
+        let mut rounds = 0;
+        let result = watch_loop(120, |round| {
+            rounds = round;
+            async move {
+                if round == 2 {
+                    Err((1, "refused".to_owned()))
+                } else {
+                    Ok(())
+                }
+            }
+        })
+        .await;
+        assert_eq!(result, Err((1, "refused".to_owned())));
+        assert_eq!(rounds, 2);
+        assert_eq!(start.elapsed().as_secs(), 50, "no wait after the failure");
     }
 
     #[test]
