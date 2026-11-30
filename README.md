@@ -92,6 +92,12 @@ bt-probe buckets [--keys]                        # get_buckets: the number of bu
 bt-probe status-watch [--seconds <n>]            # subscribes to the own status and prints it as kinds and booleans
 ```
 
+`call-entries` counts the call and meeting entries of the account's history, for the research of `add-call-events`; it is read-only (socket `history` reads, so `BT_WRITE_ONLY_CHAT` does not apply, nothing is written) and prints counts, key paths, value kinds and enum words only, never an id, name, time or text. It reads the newest history page of the first `<n>` chats of the list (`--chats <n>`, at least 1; default every chat) and, for the four system bodies `CallInfo`, `MeetingStartedMessage`, `MeetingEndedMessage` and `PersonalMeetingEndedMessage`, prints `call-entries chats=<n> unreadable=<n> messages=<n>`, then per body kind `<kind> entries=<n> chats=<n>`, `<kind> author own=<n> other=<n> none=<n>` (whether the row's sender is the signed-in account, another person or absent: what decides a call's direction), one `<kind><TAB><path><TAB><k>/<n><TAB><kinds>` line per key path (present in `k` of the `n` entries; a map key that is not a plain field name prints as `<key>`), `<kind> Reason|Status|CallType: <word>=<n> ...` per enum field (a word is `absent`, `number:<0 to 99>` or `string:<ENUM_NAME>`, anything else `<other>`: whether the server writes the enums as numbers or names) and, for `MeetingStartedMessage`, `unmatched=<n> of <m> no-id=<k>` (the started entries whose `MeetingId` has no `MeetingEndedMessage` with the same id in the same page, and those without an id).
+
+```sh
+bt-probe call-entries [--chats <n>]              # counts, key paths and enum words of the call and meeting entries
+```
+
 One command changes the real account outside the self chat: `bt-probe create-private <guid> --confirm-create` opens (creating it when missing) the private chat with that user, through the CSRF-guarded `create_private_chat` call, once and never retried. Without `--confirm-create` it prints the target and exits with code 2 without any request. Exit codes: 0 created (the chat id is printed when the reply names one), 1 not sent or rejected (nothing was created), 3 outcome unknown (the chat may exist: check the web client before repeating). The raw reply is logged only at `BT_LOG=yandex_proto::registry=trace`; share it with care.
 
 ```sh

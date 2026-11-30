@@ -42,12 +42,13 @@ At the time of writing (2026-12-01) `tests.rs`, `desktop.rs` and `info_panel.rs`
 
 ## 1. The probe [unit P]
 
-- [ ] 1.1 `bt-probe call-entries`
+- [x] 1.1 `bt-probe call-entries`
   - **Owns:** `crates/yandex-proto/src/bin/bt-probe.rs`, `crates/yandex-proto/src/client.rs` (only if the raw history reply is missing; `users_raw` and `whoami_raw` are the precedent), `README.md` (the command line).
   - **Depends:** the Precondition.
   - **Tests (red first):** the argument parser (`call-entries [--chats <n>]`, a bad form exits 2 with the usage); the report builder over a sanitised in-memory history: counts per kind, key paths and value kinds, an enum histogram, the author split, the unmatched started entries; **no value of an id, name, time or text appears in the output** (a test with a sentinel in every string field asserts the sentinel is absent); the command is a read (no write method is reachable from it; `probe_write_guard` stays green).
   - **Do:** as 0.2's "Do" describes it; reads only.
   - **Done when:** green; merged alone (the probe is the consumer); then 0.2 runs.
+  - **Done (2026-12-01, branch `call/p11`):** `bt-probe call-entries [--chats <n>]` reads the newest history page of the first `n` chats of the list (default every chat) through `Client::history_raw` and prints counts only: `call-entries chats=<n> unreadable=<n> messages=<n>`; per kind of the four system bodies `entries`, `chats`, the author split (`own`, `other`, `none`: the row's `From.Guid` against the session's guid), one `kind<TAB>path<TAB>k/n<TAB>kinds` line per key path of the system message and one line per enum field (`Reason`, `Status`, `CallType`) of words `absent`, `number:<0..99>` or `string:<UPPER_NAME>` (anything else `<form>:<other>`), and for `MeetingStartedMessage` `unmatched=<n> of <m> no-id=<k>` (no `MeetingEndedMessage` with the same `MeetingId` in the same page). No `client.rs` change was needed (`history_raw` exists; the account's guid comes from the session). Tests: 10 in `bt-probe` (`call_entries_tests`, red first: 9 of 10 failed on `todo!()`) and 2 in `probe_write_guard` (not gated by `BT_WRITE_ONLY_CHAT`, usage errors exit 2 before a session or connection). `bt-probe.rs` and `README.md` are released.
 
 ## 2. Showing the entries [unit C: one merge]
 
