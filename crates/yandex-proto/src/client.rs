@@ -15,8 +15,9 @@ use crate::request::{HISTORY_CHUNK, ReadRequest, SEARCH_LIMIT, SearchEntity};
 use crate::search::SearchReply;
 use crate::session::Session;
 use crate::wire::{
-    DEFAULT_EXCLUDED_NAMESPACES, WireChat, WireHistory, WireMembers, WireProfile, WireReactors,
-    WireUser, WireUserCard, parse_members, parse_profile, parse_reactors, parse_user_card,
+    DEFAULT_EXCLUDED_NAMESPACES, WireChat, WireHistory, WireMembers, WireOwnStatus, WireProfile,
+    WireReactors, WireUser, WireUserCard, WireUserStatus, parse_members, parse_own_status,
+    parse_profile, parse_reactors, parse_status_subscription, parse_user_card,
 };
 use crate::write::{Committed, WriteRequest};
 use crate::ws::TungsteniteConnector;
@@ -167,6 +168,34 @@ impl Client {
     /// The signed-in account's profile (socket `whoami`).
     pub async fn whoami(&self) -> Result<WireProfile, ProtoError> {
         parse_profile(&self.whoami_raw(&self.guid).await?)
+    }
+
+    /// The signed-in account's own status (the `UserStatusInfo` of a socket `whoami` of the
+    /// session's guid). A read: nothing is written.
+    pub async fn own_status(&self) -> Result<WireOwnStatus, ProtoError> {
+        parse_own_status(&self.whoami_raw(&self.guid).await?)
+    }
+
+    /// Subscribes to the statuses of `guids` (socket `subscribe`, body type `USER_STATUS`) and
+    /// returns each user's last status. The subscription lives one `TtlMcs` (60 s); the caller
+    /// that keeps watching subscribes again. An empty list is refused before anything is sent.
+    /// Pushes that follow are not decoded into events: they stay `PushEvent::Ignored`.
+    pub async fn subscribe_user_statuses(
+        &self,
+        guids: &[String],
+    ) -> Result<Vec<WireUserStatus>, ProtoError> {
+        if guids.is_empty() {
+            return Err(ProtoError::Protocol(
+                "a status subscription needs at least one guid".into(),
+            ));
+        }
+        let reply = self
+            .xiva
+            .request(ReadRequest::SubscribeUserStatuses {
+                guids: guids.to_vec(),
+            })
+            .await?;
+        parse_status_subscription(&reply)
     }
 
     /// The unparsed socket `whoami` reply for `guid` (the account's own or another user's), for
@@ -1035,5 +1064,96 @@ mod tests {
             client.thread_parents_raw(&["a".to_owned()]).await,
             Err(ProtoError::SessionExpired)
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_own_status_is_one_whoami_read_of_the_session_guid_and_sends_no_write() {
+        use crate::write::Availability;
+        let reply = json!({
+            "UserInfo": { "Guid": "g" },
+            "UserStatusInfo": { "Timestamp": 7, "UserStatus": { "Availability": 1, "Duration": 1800 } },
+            "CurrentTime": 9,
+        });
+        let (client, sent) = client_with_replies(vec![reply]).await;
+        let status = client.own_status().await.unwrap();
+        assert_eq!(status.availability, Availability::Away);
+        assert_eq!(
+            status.duration_secs.map(std::num::NonZeroU32::get),
+            Some(1800)
+        );
+        assert_eq!(status.set_at_micros, Some(7));
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 1, "one read, nothing else");
+        let (method, body) = &sent[0];
+        assert_eq!(
+            (method.as_str(), body["Guid"].as_str()),
+            ("whoami", Some("g"))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_or_shapeless_own_status_read_is_a_proto_error_never_no_status() {
+        let (client, _) = client_with_replies(vec![
+            json!({ "Status": 4, "Details": "gone" }),
+            json!({ "UserInfo": { "Guid": "g" } }),
+            json!({ "Status": 6 }),
+        ])
+        .await;
+        assert!(matches!(
+            client.own_status().await,
+            Err(ProtoError::Protocol(m)) if m.contains("ENTITY_NOT_FOUND")
+        ));
+        assert!(matches!(
+            client.own_status().await,
+            Err(ProtoError::Protocol(m)) if m.contains("UserStatusInfo")
+        ));
+        assert_eq!(client.own_status().await, Err(ProtoError::SessionExpired));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn subscribing_to_statuses_sends_the_guid_list_once_and_reads_last_messages() {
+        use crate::write::Availability;
+        let reply = json!({
+            "LastMessages": [{
+                "ServerMessageInfo": { "From": { "Guid": "g" }, "Timestamp": 11 },
+                "ClientMessage": { "UserStatus": { "Availability": 2 } },
+            }],
+            "CurrentTime": 9,
+        });
+        let (client, sent) = client_with_replies(vec![reply]).await;
+        let entries = client
+            .subscribe_user_statuses(&["g".to_owned(), "h".to_owned()])
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].guid, "g");
+        assert_eq!(entries[0].status.availability, Availability::Busy);
+        assert_eq!(entries[0].status.set_at_micros, Some(11));
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        let (method, body) = &sent[0];
+        assert_eq!(method, "subscribe");
+        assert_eq!(body["ToGuids"], json!(["g", "h"]));
+        assert_eq!(body["MessageBodyTypes"], json!([26]));
+        assert_eq!(body["ClientTransportId"]["XivaSubscriptionId"], "s1");
+        assert!(body.get("ChatId").is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_empty_status_subscription_is_refused_before_anything_is_sent() {
+        let (client, sent) = client_with_replies(vec![json!({ "LastMessages": [] })]).await;
+        assert!(matches!(
+            client.subscribe_user_statuses(&[]).await,
+            Err(ProtoError::Protocol(_))
+        ));
+        assert!(sent.lock().unwrap().is_empty(), "no frame for no guid");
+        // The scripted reply is still unused: the next call is the first frame on the wire.
+        assert!(
+            client
+                .subscribe_user_statuses(&["g".to_owned()])
+                .await
+                .is_ok()
+        );
+        assert_eq!(sent.lock().unwrap().len(), 1);
     }
 }

@@ -1,0 +1,44 @@
+{
+  "CurrentTime": 1700000600000000,
+  "LastMessages": [
+    {
+      "ClientMessage": {
+        "UserStatus": {
+          "Availability": 2,
+          "NotificationMode": 0,
+          "Duration": 3600
+        }
+      },
+      "ServerMessageInfo": {
+        "From": {
+          "Guid": "00000000-0000-4000-8000-000000000001"
+        },
+        "Timestamp": 1700000100000000
+      }
+    },
+    {
+      "ClientMessage": {
+        "UserStatus": {}
+      },
+      "ServerMessageInfo": {
+        "From": {
+          "Guid": "00000000-0000-4000-8000-000000000002"
+        },
+        "Timestamp": 1700000200000000
+      }
+    },
+    {
+      "ClientMessage": {
+        "Heartbeat": {
+          "Type": 2
+        }
+      },
+      "ServerMessageInfo": {
+        "From": {
+          "Guid": "00000000-0000-4000-8000-000000000003"
+        },
+        "Timestamp": 1700000300000000
+      }
+    }
+  ]
+}

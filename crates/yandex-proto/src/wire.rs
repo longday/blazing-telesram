@@ -5,11 +5,14 @@
 //! unknown message type becomes [`WireBody::Other`], never an error, so the timeline can show a
 //! placeholder. Only a missing address (timestamp, chat id) rejects a message.
 
+use std::num::NonZeroU32;
+
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::Value as Json;
 
 use crate::error::ProtoError;
+use crate::write::{Availability, CustomStatus, Notifications};
 
 /// Server timestamp in microseconds (16 digits, fits `i64` and JSON numbers exactly).
 pub type Micros = i64;
@@ -1164,6 +1167,104 @@ pub fn parse_profile(body: &Json) -> Result<WireProfile, ProtoError> {
         avatar_id: string(info, "AvatarId"),
         status_text,
     })
+}
+
+/// One user's status as the wire carries it (`UserStatus`): what `whoami` gives for the account
+/// itself and a status subscription's `LastMessages[]` for the others. The custom status's text
+/// and emoji are the user's own words, so `Debug` names neither.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireOwnStatus {
+    pub availability: Availability,
+    pub notifications: Notifications,
+    /// The length of the status in whole seconds; `None` (`0` or absent) is no end.
+    pub duration_secs: Option<NonZeroU32>,
+    /// Present only for a non-blank text; an emoji alone is no custom status.
+    pub custom: Option<CustomStatus>,
+    /// When the status was set, microseconds: `UserStatusInfo.Timestamp` of `whoami`, the entry's
+    /// `ServerMessageInfo.Timestamp` in a subscription reply.
+    pub set_at_micros: Option<Micros>,
+}
+
+/// A status subscription entry: whose status it is and what it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireUserStatus {
+    pub guid: String,
+    pub status: WireOwnStatus,
+}
+
+/// Reads one `UserStatus` object. Tolerant by field: an availability that is not a JSON integer
+/// from 0 to 3 is `Default`, a notification mode other than 1 is `Enabled`, an unusable duration
+/// is no end, and a blank or missing custom text is no custom status.
+fn read_user_status(user_status: &Json, set_at_micros: Option<Micros>) -> WireOwnStatus {
+    let availability = match present(user_status, "Availability").and_then(Json::as_i64) {
+        Some(1) => Availability::Away,
+        Some(2) => Availability::Busy,
+        Some(3) => Availability::DoNotDisturb,
+        _ => Availability::Default,
+    };
+    let notifications = match present(user_status, "NotificationMode").and_then(Json::as_i64) {
+        Some(1) => Notifications::Disabled,
+        _ => Notifications::Enabled,
+    };
+    let duration_secs = present(user_status, "Duration")
+        .and_then(Json::as_u64)
+        .and_then(|secs| u32::try_from(secs).ok())
+        .and_then(NonZeroU32::new);
+    let custom = present(user_status, "CustomStatus").and_then(|custom| {
+        let text = string(custom, "Text").filter(|text| !text.trim().is_empty())?;
+        Some(CustomStatus {
+            text,
+            emoji: string(custom, "Emoji").unwrap_or_default(),
+        })
+    });
+    WireOwnStatus {
+        availability,
+        notifications,
+        duration_secs,
+        custom,
+        set_at_micros,
+    }
+}
+
+/// The account's own status from a `whoami` reply. `UserStatusInfo.UserStatus` is `{}` while no
+/// status is set, which reads as the default availability with nothing else; a reply without
+/// `UserStatusInfo` or without its `UserStatus` object is an error, not "no status".
+pub fn parse_own_status(body: &Json) -> Result<WireOwnStatus, ProtoError> {
+    check_status(body)?;
+    let info = present(body, "UserStatusInfo")
+        .filter(|v| v.is_object())
+        .ok_or_else(|| ProtoError::Protocol("whoami reply has no UserStatusInfo".into()))?;
+    let user_status = present(info, "UserStatus")
+        .filter(|v| v.is_object())
+        .ok_or_else(|| ProtoError::Protocol("UserStatusInfo has no UserStatus".into()))?;
+    Ok(read_user_status(user_status, int_field(info, "Timestamp")))
+}
+
+/// The reply of a status subscription: `LastMessages[]`, each `{ClientMessage: {UserStatus},
+/// ServerMessageInfo: {From: {Guid}, Timestamp}}`. An entry that is not a status or has no author
+/// is skipped; no `LastMessages` is an empty list.
+pub fn parse_status_subscription(body: &Json) -> Result<Vec<WireUserStatus>, ProtoError> {
+    check_status(body)?;
+    let Some(messages) = present(body, "LastMessages") else {
+        return Ok(Vec::new());
+    };
+    let messages = messages.as_array().ok_or_else(|| {
+        ProtoError::Protocol("status subscription reply: LastMessages is not an array".into())
+    })?;
+    Ok(messages
+        .iter()
+        .filter_map(|message| {
+            let user_status = message
+                .pointer("/ClientMessage/UserStatus")
+                .filter(|v| v.is_object())?;
+            let info = present(message, "ServerMessageInfo")?;
+            let guid = sender(info)?.guid?;
+            Some(WireUserStatus {
+                guid,
+                status: read_user_status(user_status, int_field(info, "Timestamp")),
+            })
+        })
+        .collect())
 }
 
 /// Decodes a server push body: a flat `{ClientMessage, ServerMessageInfo, ...}`.
@@ -2522,6 +2623,268 @@ mod tests {
         assert!(parse_profile(&json!({ "UserInfo": null })).is_err());
         assert_eq!(
             parse_profile(&json!({ "Status": 6 })),
+            Err(ProtoError::SessionExpired)
+        );
+    }
+
+    fn status_reply(user_status: Json) -> Json {
+        json!({
+            "UserInfo": { "Guid": "g" },
+            "UserStatusInfo": { "Timestamp": 1_795_000_000_000_000_i64, "UserStatus": user_status },
+            "CurrentTime": 1_795_000_001_000_000_i64,
+        })
+    }
+
+    #[test]
+    fn an_unset_own_status_is_no_status() {
+        use crate::write::{Availability, Notifications};
+        let body =
+            json!({ "UserStatusInfo": { "Timestamp": 5, "UserStatus": {} }, "CurrentTime": 9 });
+        assert_eq!(
+            parse_own_status(&body).unwrap(),
+            WireOwnStatus {
+                availability: Availability::Default,
+                notifications: Notifications::Enabled,
+                duration_secs: None,
+                custom: None,
+                set_at_micros: Some(5),
+            }
+        );
+    }
+
+    #[test]
+    fn a_set_own_status_is_read_field_by_field() {
+        use crate::write::{Availability, CustomStatus, Notifications};
+        use std::num::NonZeroU32;
+        let set = parse_own_status(&status_reply(json!({
+            "Availability": 1,
+            "NotificationMode": 1,
+            "Duration": 1800,
+            "CustomStatus": { "Text": "On leave", "Emoji": "x", "IconName": "i", "Localizations": [] },
+        })))
+        .unwrap();
+        assert_eq!(
+            set,
+            WireOwnStatus {
+                availability: Availability::Away,
+                notifications: Notifications::Disabled,
+                duration_secs: NonZeroU32::new(1800),
+                custom: Some(CustomStatus {
+                    text: "On leave".into(),
+                    emoji: "x".into()
+                }),
+                set_at_micros: Some(1_795_000_000_000_000),
+            }
+        );
+        for (code, availability) in [
+            (0, Availability::Default),
+            (1, Availability::Away),
+            (2, Availability::Busy),
+            (3, Availability::DoNotDisturb),
+        ] {
+            let status = parse_own_status(&status_reply(json!({ "Availability": code }))).unwrap();
+            assert_eq!(status.availability, availability, "{code}");
+        }
+    }
+
+    #[test]
+    fn an_availability_outside_zero_to_three_or_of_another_kind_is_default() {
+        use crate::write::Availability;
+        for availability in [
+            json!(4),
+            json!(-1),
+            json!(99),
+            json!("Away"),
+            json!("1"),
+            json!(1.5),
+            json!(null),
+            json!([1]),
+        ] {
+            let status =
+                parse_own_status(&status_reply(json!({ "Availability": availability }))).unwrap();
+            assert_eq!(status.availability, Availability::Default, "{availability}");
+        }
+        let missing = parse_own_status(&status_reply(json!({ "Duration": 60 }))).unwrap();
+        assert_eq!(missing.availability, Availability::Default);
+    }
+
+    #[test]
+    fn only_a_non_blank_text_makes_a_custom_status() {
+        use crate::write::CustomStatus;
+        for custom in [
+            json!({ "Text": "", "Emoji": "x" }),
+            json!({ "Text": "   ", "Emoji": "x" }),
+            json!({ "Emoji": "x" }),
+            json!({ "Text": 5, "Emoji": "x" }),
+            json!({ "Text": null }),
+            json!("text"),
+            json!(null),
+            json!({}),
+        ] {
+            let status =
+                parse_own_status(&status_reply(json!({ "CustomStatus": custom }))).unwrap();
+            assert_eq!(status.custom, None, "{custom}");
+        }
+        let without_emoji = parse_own_status(&status_reply(
+            json!({ "CustomStatus": { "Text": " Lunch " } }),
+        ))
+        .unwrap();
+        assert_eq!(
+            without_emoji.custom,
+            Some(CustomStatus {
+                text: " Lunch ".into(),
+                emoji: String::new()
+            }),
+            "the text is kept as the server sent it"
+        );
+        let none = parse_own_status(&status_reply(json!({ "Availability": 2 }))).unwrap();
+        assert_eq!(none.custom, None);
+    }
+
+    #[test]
+    fn the_duration_is_whole_seconds_and_zero_or_unusable_is_no_end() {
+        use std::num::NonZeroU32;
+        let duration = |value: Json| {
+            parse_own_status(&status_reply(json!({ "Duration": value })))
+                .unwrap()
+                .duration_secs
+        };
+        assert_eq!(duration(json!(1800)), NonZeroU32::new(1800));
+        assert_eq!(duration(json!(1)), NonZeroU32::new(1));
+        assert_eq!(
+            duration(json!(4_294_967_295_u64)),
+            NonZeroU32::new(u32::MAX)
+        );
+        for none in [
+            json!(0),
+            json!(-60),
+            json!(null),
+            json!("x"),
+            json!(4_294_967_296_u64),
+        ] {
+            assert_eq!(duration(none.clone()), None, "{none}");
+        }
+        let absent = parse_own_status(&status_reply(json!({}))).unwrap();
+        assert_eq!(absent.duration_secs, None);
+    }
+
+    #[test]
+    fn notifications_are_off_only_for_mode_one() {
+        use crate::write::Notifications;
+        let mode = |value: Json| {
+            parse_own_status(&status_reply(json!({ "NotificationMode": value })))
+                .unwrap()
+                .notifications
+        };
+        assert_eq!(mode(json!(1)), Notifications::Disabled);
+        for on in [json!(0), json!(2), json!("1"), json!(null)] {
+            assert_eq!(mode(on.clone()), Notifications::Enabled, "{on}");
+        }
+        let absent = parse_own_status(&status_reply(json!({}))).unwrap();
+        assert_eq!(absent.notifications, Notifications::Enabled);
+    }
+
+    #[test]
+    fn an_own_status_reply_without_its_status_object_is_an_error_not_no_status() {
+        let no_timestamp = parse_own_status(&json!({ "UserStatusInfo": { "UserStatus": {} } }));
+        assert_eq!(no_timestamp.unwrap().set_at_micros, None);
+        for body in [
+            json!({}),
+            json!({ "UserInfo": { "Guid": "g" } }),
+            json!({ "UserStatusInfo": null }),
+            json!({ "UserStatusInfo": [] }),
+            json!({ "UserStatusInfo": { "Timestamp": 1 } }),
+            json!({ "UserStatusInfo": { "UserStatus": null } }),
+            json!({ "UserStatusInfo": { "UserStatus": [] } }),
+            json!({ "UserStatusInfo": { "UserStatus": "away" } }),
+        ] {
+            assert!(
+                matches!(parse_own_status(&body), Err(ProtoError::Protocol(_))),
+                "{body}"
+            );
+        }
+        assert_eq!(
+            parse_own_status(&json!({ "Status": 6 })),
+            Err(ProtoError::SessionExpired)
+        );
+        assert!(matches!(
+            parse_own_status(&json!({ "Status": 4, "Details": "no" })),
+            Err(ProtoError::Protocol(m)) if m.contains("ENTITY_NOT_FOUND")
+        ));
+    }
+
+    #[test]
+    fn own_status_debug_names_neither_text_nor_emoji() {
+        let status = parse_own_status(&status_reply(json!({
+            "CustomStatus": { "Text": "sentinel-text", "Emoji": "sentinel-emoji" }
+        })))
+        .unwrap();
+        let debug = format!("{status:?}");
+        assert!(!debug.contains("sentinel"), "{debug}");
+    }
+
+    fn status_entry(guid: Option<&str>, timestamp: i64, client: Json) -> Json {
+        let mut info = json!({ "Timestamp": timestamp });
+        if let Some(guid) = guid {
+            info["From"] = json!({ "Guid": guid });
+        }
+        json!({ "ServerMessageInfo": info, "ClientMessage": client })
+    }
+
+    #[test]
+    fn the_status_subscription_reply_is_read_with_the_same_reader_as_whoami() {
+        use crate::write::{Availability, Notifications};
+        let user_status = json!({
+            "Availability": 2,
+            "NotificationMode": 1,
+            "Duration": 600,
+            "CustomStatus": { "Text": "Focus", "Emoji": "x" },
+        });
+        let reply = json!({
+            "LastMessages": [
+                status_entry(Some("g1"), 10, json!({ "UserStatus": user_status })),
+                // A cleared status is `{}`: an entry, and "no status".
+                status_entry(Some("g2"), 20, json!({ "UserStatus": {} })),
+                // Other kinds of message are not statuses.
+                status_entry(Some("g3"), 30, json!({ "Heartbeat": { "Type": 2 } })),
+                // No author: nothing to attribute it to.
+                status_entry(None, 40, json!({ "UserStatus": { "Availability": 1 } })),
+            ],
+            "CurrentTime": 99,
+        });
+        let entries = parse_status_subscription(&reply).unwrap();
+        assert_eq!(
+            entries.iter().map(|e| e.guid.as_str()).collect::<Vec<_>>(),
+            ["g1", "g2"]
+        );
+        // The same reader: a whoami with that status and timestamp gives the same value.
+        let mut whoami = status_reply(user_status);
+        whoami["UserStatusInfo"]["Timestamp"] = json!(10);
+        assert_eq!(entries[0].status, parse_own_status(&whoami).unwrap());
+        assert_eq!(entries[0].status.availability, Availability::Busy);
+        assert_eq!(entries[0].status.notifications, Notifications::Disabled);
+        assert_eq!(entries[0].status.set_at_micros, Some(10));
+        assert_eq!(entries[1].status.availability, Availability::Default);
+        assert_eq!(entries[1].status.custom, None);
+        assert_eq!(entries[1].status.set_at_micros, Some(20));
+    }
+
+    #[test]
+    fn a_status_subscription_without_entries_is_empty_and_a_malformed_one_is_an_error() {
+        for body in [
+            json!({}),
+            json!({ "CurrentTime": 1 }),
+            json!({ "LastMessages": [], "CurrentTime": 1 }),
+            json!({ "LastMessages": null }),
+        ] {
+            assert_eq!(parse_status_subscription(&body).unwrap(), vec![], "{body}");
+        }
+        assert!(matches!(
+            parse_status_subscription(&json!({ "LastMessages": 7 })),
+            Err(ProtoError::Protocol(m)) if m.contains("LastMessages")
+        ));
+        assert_eq!(
+            parse_status_subscription(&json!({ "Status": 6 })),
             Err(ProtoError::SessionExpired)
         );
     }

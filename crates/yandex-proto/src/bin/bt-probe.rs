@@ -49,11 +49,11 @@ use yandex_proto::runtime::RuntimeDir;
 use yandex_proto::search::SearchSet;
 use yandex_proto::session::Session;
 use yandex_proto::wire::{
-    DEFAULT_EXCLUDED_NAMESPACES, Relation, WireBody, WireChat, WireFile, WireMessage, check_status,
-    without_refusal_reason,
+    DEFAULT_EXCLUDED_NAMESPACES, Relation, WireBody, WireChat, WireFile, WireMessage,
+    WireUserStatus, check_status, without_refusal_reason,
 };
 use yandex_proto::write::{
-    Availability, Committed, ReactionChange, ReplyRef, StatusChange, WriteRequest,
+    Availability, Committed, Notifications, ReactionChange, ReplyRef, StatusChange, WriteRequest,
 };
 use yandex_proto::xiva::{XivaEvent, XivaEvents, without_overload_details};
 use yandex_proto::{Client, ClientConfig, MAX_CHAT_TITLE, ManageError, ProtoError};
@@ -80,6 +80,7 @@ const USAGE: &str = "usage: bt-probe me | chats [--keys] | history <chat> [--bef
        bt-probe create-chat <title> <guid>... --confirm-create
        bt-probe create-channel <title> --confirm-create
        bt-probe status-set <availability> [--minutes <n> | --until-midnight] --confirm-status
+       bt-probe status-watch [--seconds <n>]
 the *-self commands refuse any chat but the account's own self chat
 seen reports the message with timestamp <micros> and its own sequence number <n> (both from one history row) as read: the server moves the chat's read position to it. A report without --seq is not accepted: a timestamp-only marker is answered DUPLICATE and moves nothing
 delete removes the message <micros> of <chat> (a write, guarded by BT_WRITE_ONLY_CHAT like seen; it exists to clean up disposable test messages). chat-counters is a read (BT_WRITE_ONLY_CHAT does not apply): it prints `unread` and the numeric and boolean top-level keys of the chat's list entry and of its ChatInfo / PrivateChatInfo object as `path<TAB>value`, then the 14 newest history rows as `msg<TAB>timestamp<TAB>seq<TAB>kind` (seq `-` when absent, kind the body's variant name); never a title, an id or a text
@@ -105,6 +106,7 @@ threads --since-newest, threads --after-newest and thread-history --next-page / 
 chats --keys also prints `thread ids: shaped=<n> other=<n> parent-hidden=<yes|no>` for the ids of the ordinary chat list (the same counts as above), after the key report
 thread-derived is read-only (a history read, BT_WRITE_ONLY_CHAT does not apply) and reads one thread id built inside the command, never typed or printed: `refused <n>` takes the thread at position <n> among the account's listed threads whose parent namespace has a digit other than 0 and 1 (the namespace the web client's radix-2 derivation refuses), checks that deriving the id again from its parent by radix 10 gives the same id (`derivation-matches=<true|false>`) and reads it; `no-thread <n>` takes the chat at position <n> among the chats whose newest message has a derivable thread id that the account's thread list does not name and whose message does not carry ThreadState.LastSeqNo above 0 (a message with replies has a thread even when the list does not name it). The candidates whose message says LastSeqNo is 0 come first, then those whose message says nothing usable about it; `thread-state: known=<n> unknown=<n>` counts the two. It derives the id by radix 10 and reads it only when the chosen candidate's message says LastSeqNo is 0; otherwise it prints `answer: unknown` and reads nothing. It prints `candidates=<n>` and `answer: <words>`, one of: `answers with data messages=<n>`, `answers without messages`, `refused status <n> <NAME>` (also when only the chat entry of the reply carries the status), `refused (other protocol error)`, `network error`, `other error`, `unknown` (the thread state of the chosen candidate is not known) or `unavailable` (no candidate at all, exit 0); the server's reason is never printed
 buckets is read-only (one registry get_buckets for every bucket, so BT_WRITE_ONLY_CHAT does not apply) and prints shapes, never values: `get_buckets buckets=<n>` (the number of buckets), `buckets: <names>` (the bucket names, sorted, each a plain word or <other>), for custom_user_statuses and preferences whether the bucket is present (and, for the saved statuses, how many entries it holds), then the key paths and value kinds of the reply's envelope and, for each of those two buckets, one `path<TAB>kinds` line per key path (kinds: string, number, bool, object, array[n], null; array elements merged under `path[]`; a map key that is not a plain field name prints as <key>). Any other bucket is named and nothing more: its keys may be ids. No text, emoji, name or id is printed; --keys is accepted and changes nothing
+status-watch is read-only (a socket subscribe to the statuses of the account's own guid, so BT_WRITE_ONLY_CHAT does not apply): it keeps the connection for --seconds <n> (1 to 3600, default 30), subscribing again every 50 s because a subscription lives 60 s, and prints per subscription `subscribe <k> entries=<n>` and one `status own=<bool> availability=<default|away|busy|dnd> notifications=<on|off> duration=<bool> custom=<bool> set-at=<bool>` line per entry: kinds and booleans only, never a guid, text, emoji or time, and no push (a status push is dropped by the transport; it is visible only in the log)
 create-channel creates a channel named <title> on the real account, once and never retried; the payload is the group's with channel true and no participants (description empty, is_public true: a public channel), the web client's own, not yet confirmed against the server. Without --confirm-create it prints the title and the payload values it would send and exits with code 2 without any request; the title must be non-blank and at most 250 characters, and nothing else may follow it except --confirm-create. With --confirm-create the BT_WRITE_ONLY_CHAT guard runs first: set to any value (even an id that matches no chat) it refuses the creation with exit code 2 and no request. Same exit codes as create-private; the channel stays on the account: the user removes or leaves it in the web client";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -278,6 +280,10 @@ fn main() -> ExitCode {
                 eprintln!("{}", status_refusal(&plan));
                 return ExitCode::from(2);
             }
+            None => return usage(),
+        },
+        ["status-watch", rest @ ..] => match status_watch_args(rest) {
+            Some(seconds) => block_on(status_watch(seconds)),
             None => return usage(),
         },
         _ => return usage(),
@@ -2943,6 +2949,97 @@ async fn status_set(plan: StatusPlan) -> Result<(), Failure> {
     report.outcome()
 }
 
+/// `status-watch` without `--seconds`.
+const STATUS_WATCH_SECONDS: u32 = 30;
+
+/// The longest `status-watch`.
+const STATUS_WATCH_MAX_SECONDS: u32 = 3600;
+
+/// How often `status-watch` subscribes again: a subscription lives 60 s (`TtlMcs`), so this
+/// is renewed before it lapses.
+const STATUS_WATCH_RENEW_SECONDS: u32 = 50;
+
+/// The arguments after `status-watch`: none, or `--seconds <n>` once with `n` from 1 to 3600.
+/// Anything else is a usage error (`None`).
+fn status_watch_args(args: &[&str]) -> Option<u32> {
+    match args {
+        [] => Some(STATUS_WATCH_SECONDS),
+        ["--seconds", seconds] => seconds
+            .parse()
+            .ok()
+            .filter(|s| (1..=STATUS_WATCH_MAX_SECONDS).contains(s)),
+        _ => None,
+    }
+}
+
+/// The waits after each subscription of a watch of `seconds`: they add up to `seconds`, none
+/// is longer than the renewal period, so there is one subscription per wait.
+fn status_watch_schedule(seconds: u32) -> Vec<u32> {
+    let mut waits = Vec::new();
+    let mut left = seconds;
+    while left > 0 {
+        let wait = left.min(STATUS_WATCH_RENEW_SECONDS);
+        waits.push(wait);
+        left -= wait;
+    }
+    waits
+}
+
+/// The word `status-set` takes for an availability.
+fn availability_word(availability: Availability) -> &'static str {
+    match availability {
+        Availability::Default => "default",
+        Availability::Away => "away",
+        Availability::Busy => "busy",
+        Availability::DoNotDisturb => "dnd",
+    }
+}
+
+/// What one subscription of `status-watch` prints: the entry count and, per entry, kinds and
+/// booleans. Never a guid, a text, an emoji or a time; `own` says whether the entry is the
+/// account's own.
+fn watch_report(round: usize, entries: &[WireUserStatus], own_guid: &str) -> Vec<String> {
+    let mut lines = vec![format!("subscribe {round} entries={}", entries.len())];
+    for entry in entries {
+        let status = &entry.status;
+        lines.push(format!(
+            "status own={} availability={} notifications={} duration={} custom={} set-at={}",
+            entry.guid == own_guid,
+            availability_word(status.availability),
+            match status.notifications {
+                Notifications::Enabled => "on",
+                Notifications::Disabled => "off",
+            },
+            status.duration_secs.is_some(),
+            status.custom.is_some(),
+            status.set_at_micros.is_some(),
+        ));
+    }
+    lines
+}
+
+/// Subscribes to the account's own status, keeps the connection for `seconds` and prints each
+/// subscription's parsed reply as [`watch_report`] says. A read: nothing is written. No
+/// subscription id reaches stdout (`connect_silent`), and no push is printed: the transport
+/// drops a push of a kind it does not decode, so `_events` only has to stay alive.
+async fn status_watch(seconds: u32) -> Result<(), Failure> {
+    let session = load_session()?;
+    let own = session.identity.guid.clone();
+    let (client, _events, _subscription) =
+        connect_silent(&session, ClientConfig::production()).await?;
+    for (round, wait) in status_watch_schedule(seconds).into_iter().enumerate() {
+        let entries = client
+            .subscribe_user_statuses(std::slice::from_ref(&own))
+            .await
+            .map_err(fail)?;
+        for line in watch_report(round + 1, &entries, &own) {
+            println!("{line}");
+        }
+        tokio::time::sleep(Duration::from_secs(wait.into())).await;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum UrlVariant {
     /// `MediaTarget::Original`: what the app's Download sends.
@@ -4450,6 +4547,115 @@ mod tests {
         for needle in [
             "bt-probe status-set <availability> [--minutes <n> | --until-midnight] --confirm-status",
             "status-set changes the status the account's colleagues see",
+        ] {
+            assert!(USAGE.contains(needle), "{needle}");
+        }
+    }
+
+    #[test]
+    fn status_watch_takes_an_optional_number_of_seconds() {
+        assert_eq!(status_watch_args(&[]), Some(STATUS_WATCH_SECONDS));
+        assert_eq!(status_watch_args(&["--seconds", "90"]), Some(90));
+        assert_eq!(status_watch_args(&["--seconds", "1"]), Some(1));
+        assert_eq!(status_watch_args(&["--seconds", "3600"]), Some(3600));
+        for bad in [
+            &["--seconds"][..],
+            &["--seconds", "0"],
+            &["--seconds", "3601"],
+            &["--seconds", "x"],
+            &["--seconds", "-1"],
+            &["--seconds", "5", "--seconds", "6"],
+            &["--seconds", "5", "stray"],
+            &["5"],
+            &["--confirm-status"],
+            &["--text", "hello"],
+        ] {
+            assert_eq!(status_watch_args(bad), None, "{bad:?}");
+        }
+    }
+
+    /// The subscription lives 60 s, so a longer watch subscribes again before it lapses; the
+    /// waits add up to what was asked for and none is longer than the renewal period.
+    #[test]
+    fn a_long_watch_renews_the_subscription_before_it_lapses() {
+        assert_eq!(status_watch_schedule(1), [1]);
+        assert_eq!(status_watch_schedule(30), [30]);
+        assert_eq!(status_watch_schedule(50), [50]);
+        assert_eq!(status_watch_schedule(51), [50, 1]);
+        assert_eq!(status_watch_schedule(120), [50, 50, 20]);
+        for seconds in [1, 49, 50, 51, 100, 101, 3599, 3600] {
+            let waits = status_watch_schedule(seconds);
+            assert_eq!(waits.iter().sum::<u32>(), seconds, "{seconds}");
+            assert!(
+                waits
+                    .iter()
+                    .all(|w| (1..=STATUS_WATCH_RENEW_SECONDS).contains(w)),
+                "{seconds}: {waits:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_watch_report_names_kinds_and_booleans_and_never_a_value() {
+        use std::num::NonZeroU32;
+        use yandex_proto::wire::{WireOwnStatus, WireUserStatus};
+        use yandex_proto::write::{CustomStatus, Notifications};
+        let entries = [
+            WireUserStatus {
+                guid: "sentinel-own-guid".into(),
+                status: WireOwnStatus {
+                    availability: Availability::Away,
+                    notifications: Notifications::Disabled,
+                    duration_secs: NonZeroU32::new(1800),
+                    custom: Some(CustomStatus {
+                        text: "sentinel-text".into(),
+                        emoji: "sentinel-emoji".into(),
+                    }),
+                    set_at_micros: Some(1_795_444_073_973_086),
+                },
+            },
+            WireUserStatus {
+                guid: "sentinel-other-guid".into(),
+                status: WireOwnStatus {
+                    availability: Availability::Default,
+                    notifications: Notifications::Enabled,
+                    duration_secs: None,
+                    custom: None,
+                    set_at_micros: None,
+                },
+            },
+        ];
+        let lines = watch_report(1, &entries, "sentinel-own-guid");
+        assert_eq!(
+            lines,
+            [
+                "subscribe 1 entries=2",
+                "status own=true availability=away notifications=off duration=true custom=true set-at=true",
+                "status own=false availability=default notifications=on duration=false custom=false set-at=false",
+            ]
+        );
+        let text = lines.join("\n");
+        for sentinel in ["sentinel", "1795444073973086", "1800"] {
+            assert!(!text.contains(sentinel), "{text}");
+        }
+        assert_eq!(watch_report(2, &[], "g"), ["subscribe 2 entries=0"]);
+        let words: Vec<_> = [
+            Availability::Default,
+            Availability::Away,
+            Availability::Busy,
+            Availability::DoNotDisturb,
+        ]
+        .into_iter()
+        .map(availability_word)
+        .collect();
+        assert_eq!(words, ["default", "away", "busy", "dnd"]);
+    }
+
+    #[test]
+    fn the_usage_text_names_status_watch_as_a_read() {
+        for needle in [
+            "bt-probe status-watch [--seconds <n>]",
+            "status-watch is read-only",
         ] {
             assert!(USAGE.contains(needle), "{needle}");
         }
