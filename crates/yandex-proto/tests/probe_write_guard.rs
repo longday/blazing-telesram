@@ -442,9 +442,10 @@ fn the_thread_reads_are_not_gated_by_the_write_limit_and_send_nothing_without_a_
     let chat = own_chat();
     // Reads: a limit that names another chat does not refuse them (no `refusing`, no exit 2);
     // with no stored session each stops at loading it, before any connection or request.
-    let commands: [Vec<&str>; 5] = [
+    let commands: [Vec<&str>; 10] = [
         vec!["threads"],
         vec!["threads", "--keys", "--min-ts", "5", "--drop-parent"],
+        vec!["threads", "--since-newest", "--drop-parent"],
         vec!["thread-parents", &chat],
         vec!["thread-history", &chat],
         vec![
@@ -456,6 +457,24 @@ fn the_thread_reads_are_not_gated_by_the_write_limit_and_send_nothing_without_a_
             "3",
             "--keys",
         ],
+        vec![
+            "thread-history",
+            "--thread",
+            "0",
+            "--next-page",
+            "--limit",
+            "3",
+        ],
+        vec![
+            "thread-history",
+            "--thread",
+            "0",
+            "--to-end",
+            "--limit",
+            "3",
+        ],
+        vec!["thread-derived", "refused", "0"],
+        vec!["thread-derived", "no-thread", "2"],
     ];
     for args in &commands {
         let run = probe(args, OTHER_CHAT, false);
@@ -476,14 +495,36 @@ fn thread_usage_errors_exit_with_code_2_before_the_session_or_a_connection() {
         return;
     }
     let chat = own_chat();
-    let commands: [Vec<&str>; 7] = [
+    let commands: [Vec<&str>; 15] = [
         vec!["threads", "--min-ts", "x"],
         vec!["threads", "stray"],
+        vec!["threads", "--since-newest", "--min-ts", "5"],
         vec!["thread-parents"],
         vec!["thread-parents", &chat, "--keys"],
         vec!["thread-history"],
         vec!["thread-history", &chat, "--limit", "0"],
         vec!["thread-history", &chat, "--before", "x"],
+        vec!["thread-history", "--thread", "x"],
+        vec![
+            "thread-history",
+            "--thread",
+            "1",
+            "--next-page",
+            "--before",
+            "5",
+        ],
+        vec![
+            "thread-history",
+            "--thread",
+            "1",
+            "--to-end",
+            "--before",
+            "5",
+        ],
+        vec!["thread-history", "--thread", "1", "--to-end", "--next-page"],
+        vec!["thread-derived"],
+        vec!["thread-derived", "refused", "x"],
+        vec!["thread-derived", "other", "1"],
     ];
     for args in &commands {
         let run = probe(args, &chat, true);
