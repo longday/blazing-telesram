@@ -2,7 +2,7 @@
 
 ### Requirement: A name in the new-chat dialog that does not fit ends with an ellipsis
 
-A candidate's name in the dialog's lists, the chosen participant's name and each group member's name SHALL be one line. A name that does not fit its line SHALL end with an ellipsis `…` wholly inside the line, never cut at the dialog's edge without one, at any window width, and SHALL be cut again when the width changes. A name that fits SHALL be shown whole with no ellipsis. The check mark and the remove control beside a name SHALL stay in place.
+A candidate's name in the dialog's lists, the chosen participant's name and each group member's name SHALL be one line. A name that does not fit its line SHALL end with an ellipsis `…` wholly inside the line, never cut at the dialog's edge without one, and SHALL be cut again when its room changes; a room narrower than `…` SHALL get nothing painted outside its box. A name that fits SHALL be shown whole with no ellipsis. The check mark and the remove control beside a name SHALL stay in place.
 
 #### Scenario: A long candidate name ends with an ellipsis
 

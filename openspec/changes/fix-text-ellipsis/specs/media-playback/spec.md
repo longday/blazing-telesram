@@ -2,7 +2,7 @@
 
 ### Requirement: A video card's name and status end with an ellipsis
 
-A video card's name and its status line (the size, the loading progress or the failure text) SHALL each be one line. A text that does not fit its line SHALL end with an ellipsis `…` wholly inside the line, never cut at the card's edge without one, at any window width, and SHALL be cut again when the width changes. A text that fits SHALL be shown whole with no ellipsis. The play control SHALL stay in place.
+A video card's name and its status line (the size, the loading progress or the failure text) SHALL each be one line. A text that does not fit its line SHALL end with an ellipsis `…` wholly inside the line, never cut at the card's edge without one, and SHALL be cut again when its room changes; a room narrower than `…` SHALL get nothing painted outside its box. A text that fits SHALL be shown whole with no ellipsis. The play control SHALL stay in place.
 
 #### Scenario: A long video name ends with an ellipsis
 

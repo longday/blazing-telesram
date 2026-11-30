@@ -2,7 +2,7 @@
 
 ### Requirement: A chat row's text that does not fit ends with an ellipsis
 
-A chat row's name, typing line, draft preview and last-message preview SHALL each be one line. A text that does not fit its line SHALL end with an ellipsis `…` wholly inside the line, never cut at the row's edge without one, at any window and sidebar width, and SHALL be cut again when the width changes. A text that fits SHALL be shown whole with no ellipsis. Line breaks in a message or draft SHALL read as spaces.
+A chat row's name, typing line, draft preview and last-message preview SHALL each be one line. A text that does not fit its line SHALL end with an ellipsis `…` wholly inside the line, never cut at the row's edge without one, and SHALL be cut again when its room changes; a room narrower than `…` SHALL get nothing painted outside its box. A text that fits SHALL be shown whole with no ellipsis. Line breaks in a message or draft SHALL read as spaces.
 
 #### Scenario: A long name ends with an ellipsis
 

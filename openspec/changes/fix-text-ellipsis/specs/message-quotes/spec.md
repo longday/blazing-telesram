@@ -2,7 +2,7 @@
 
 ### Requirement: A one-line quote and the reply bar end with an ellipsis
 
-The author line of a reply's quote and the one-line text of a whole-message quote in the timeline, and the title of the reply bar and the one-line text of a whole-message reply bar, SHALL each be one line ending with an ellipsis `…` wholly inside it when the text does not fit, cut again when its room changes, and whole with no ellipsis when it fits. Line breaks SHALL read as spaces in the whole-message texts only; a fragment quote keeps its line breaks.
+A reply quote's author line, a whole-message quote's one-line text, the reply bar's title and a whole-message reply bar's one-line text SHALL each be one line. A text that does not fit SHALL end with an ellipsis `…` wholly inside its line and be cut again when its room changes; a room narrower than `…` SHALL get nothing painted outside its box. A text that fits SHALL be whole. Only whole-message texts read line breaks as spaces; a fragment quote keeps them.
 
 #### Scenario: A long quoted text ends with an ellipsis
 

@@ -6,12 +6,12 @@ A long chat name, preview, member name, file name or quote is cut at the edge of
 
 ## What Changes
 
-- **One helper.** `Ellipsized::ellipsized()` on any `Styled` (`widgets.rs`) = `text_ellipsis()` + `line_clamp(1)`: one row, `overflow_hidden`, **no `whitespace_nowrap`**, so gpui cuts the text again for each width it is measured at and every cut ends with «…» (R3). The 20 `.truncate()` sites and the one-row `Line` of the search results use it (design D1, D2).
+- **One helper.** `Ellipsized::ellipsized()` on any `Styled` (`widgets.rs`) = `text_ellipsis()` + `line_clamp(1)`: one row, `overflow_hidden`, **no `whitespace_nowrap`**, so gpui cuts the text again for each width it is measured at and every cut that has room ends with «…» (R3). The 20 `.truncate()` sites and the one-row `Line` of the search results use it (design D1, D2).
 - **A hard line break is folded where a text can carry one.** `timeline.rs:763` (the whole-message reply quote) gets `one_line(&quote.text)`; the helper cannot change its child (design D3).
 - **A guard against the raw call.** `disallowed-methods` on `gpui::Styled::truncate` in `crates/desktop/clippy.toml` and `disallowed_methods = "deny"` in the crate's `[lints.clippy]`: `cargo clippy` (part of every gate) fails on a new `.truncate()`. Not a test over source text (design D4).
 - **Tests.** The helper's shape tests (a flex row, the chat-row shape, a fixed-width cell in a flex row, a centred column, the narrowing reply-quote box; each over a window resize and with a text that fits), read from gpui's own `TextLayout`; the reply-quote test with `"short\nmore text"`.
 - **A live check** of the chat list, the panel, the dialog, search, the timeline and the reply bar on the real account (reads only, booleans only).
-- **Specs.** One requirement per owning capability (eight): long single-line text ends with «…» inside its box at any window width and is cut again when the width changes; text that fits stays whole; multi-line source text reads as one line.
+- **Specs.** One requirement per owning capability (eight): a long single-line text ends with «…» wholly inside its box where the box can hold it and paints nothing outside one that cannot, and is cut again when its room changes; text that fits stays whole; multi-line message text reads as one line on the whole-message surfaces.
 
 ## Capabilities
 

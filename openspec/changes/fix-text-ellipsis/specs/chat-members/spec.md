@@ -2,7 +2,7 @@
 
 ### Requirement: A name in the info panel that does not fit ends with an ellipsis
 
-A member's name in the panel's member list and the panel's title SHALL each be one line. A text that does not fit its line SHALL end with an ellipsis `…` wholly inside the line, never cut at the panel's edge without one, at any window width, and SHALL be cut again when the width changes. A text that fits SHALL be shown whole with no ellipsis. The «админ» mark and the «Написать» button beside a name SHALL stay in place.
+A member's name in the panel's member list and the panel's title SHALL each be one line. A text that does not fit its line SHALL end with an ellipsis `…` wholly inside the line, never cut at the panel's edge without one, and SHALL be cut again when its room changes; a room narrower than `…` SHALL get nothing painted outside its box. A text that fits SHALL be shown whole with no ellipsis. The «админ» mark and the «Написать» button beside a name SHALL stay in place.
 
 #### Scenario: A long member name ends with an ellipsis
 

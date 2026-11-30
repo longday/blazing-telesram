@@ -2,7 +2,7 @@
 
 ### Requirement: A search result's title and author line end with an ellipsis
 
-A search result's title and its one-row author or kind line SHALL each be one line. A text that does not fit its line SHALL end with an ellipsis `…` wholly inside the line, never cut at the row's edge without one, at any window width, and SHALL be cut again when the width changes. A text that fits SHALL be shown whole with no ellipsis. The time beside the title SHALL stay in place. The message text of a result stays as specified.
+A search result's title and its one-row author or kind line SHALL each be one line. A text that does not fit its line SHALL end with an ellipsis `…` wholly inside the line, never cut at the row's edge without one, and SHALL be cut again when its room changes; a room narrower than `…` SHALL get nothing painted outside its box. A text that fits SHALL be shown whole with no ellipsis. The time beside the title SHALL stay in place. The message text of a result stays as specified.
 
 #### Scenario: A long title ends with an ellipsis
 

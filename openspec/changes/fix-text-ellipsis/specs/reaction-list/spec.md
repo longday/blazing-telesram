@@ -2,7 +2,7 @@
 
 ### Requirement: A reactor's name that does not fit ends with an ellipsis
 
-A reactor's name in the reaction list SHALL be one line. A name that does not fit its line SHALL end with an ellipsis `…` wholly inside the line, never cut at the list's edge without one, at any window width, and SHALL be cut again when the width changes. A name that fits SHALL be shown whole with no ellipsis. The «Вы» mark beside the current user's name SHALL stay in place.
+A reactor's name in the reaction list SHALL be one line. A name that does not fit its line SHALL end with an ellipsis `…` wholly inside the line, never cut at the list's edge without one, and SHALL be cut again when its room changes; a room narrower than `…` SHALL get nothing painted outside its box. A name that fits SHALL be shown whole with no ellipsis. The «Вы» mark beside the current user's name SHALL stay in place.
 
 #### Scenario: A long name ends with an ellipsis
 

@@ -2,7 +2,7 @@
 
 ### Requirement: A file card's name and status end with an ellipsis
 
-A file card's name and its status line (the progress, failure or saved text) SHALL each be one line. A text that does not fit its line SHALL end with an ellipsis `…` wholly inside the line, never cut at the card's edge without one, and SHALL be cut again when its room changes. A text that fits SHALL be shown whole with no ellipsis. The action button and the reveal control SHALL stay in place; a status with no room left beside them SHALL paint nothing outside its box.
+A file card's name and its status line SHALL each be one line. A text that does not fit its line SHALL end with an ellipsis `…` wholly inside the line and be cut again when its room changes; a room narrower than `…` (a status with no room beside the controls) SHALL get nothing painted outside its box. A text that fits SHALL be whole, with no ellipsis. The action button and the reveal control SHALL stay in place.
 
 #### Scenario: A long file name ends with an ellipsis
 
