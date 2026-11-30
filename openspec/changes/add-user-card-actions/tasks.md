@@ -68,12 +68,14 @@ At the time of writing (2026-11-30) no active claim holds `user_card.rs`. `deskt
 
 ## 1. Layout and wording [unit A]
 
-- [ ] 1.1 Title, scrolling body, «Подразделение»
+- [x] 1.1 Title, scrolling body, «Подразделение»
   - **Owns:** `crates/desktop/src/user_card.rs`, `crates/desktop/src/desktop.rs` (only if the card's container needs a height limit), `crates/desktop/src/tests.rs` (the card sections and `// ---- user card layout (UCA 1.1) ----`).
   - **Depends:** the Precondition.
   - **Tests (red first):** the card has `user-card-header` with the text «Пользователь» and a close control that closes it; the department line's label is «Подразделение» (the old test reading «Отдел» is migrated, not deleted); with ten lines in a short window the body scrolls and `user-card-header` stays; a short card has no scroll; Escape and «Закрыть» still close; the stale-details tests stay green.
   - **Do:** as design D1.
   - **Done when:** green; no new `allow(`.
+  - **Done** (2026-12-01, `uca/u11` `60e38d6`, merged into `main` as `fda63db`; `user_card.rs`, `tests.rs`; `desktop.rs` not needed): header «Пользователь» with ✕, a scrolling body under a window height limit of window minus 64 px, label «Подразделение». Gate on `main` `fda63db` in `bt-vm`: fmt OK, build 0 warnings, tests 1135 + 381 + 9 + 253 + 87 + 16 + 25, clippy 9 (baseline).
+  - **Deviation:** Replaced the ten-line fixture with a fully populated four-detail-line card plus «Копировать почту» in an 850×300 test window; equivalent overflow and fixed-control assertions (reviewer accepted).
 
 - [ ] 1.2 Gate and live app check
   - **Owns:** `research-card-layout.md` (new), nothing else.
