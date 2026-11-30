@@ -85,10 +85,11 @@ Rules every task follows (DEPENDENCIES.md): one owner per file at task granulari
   - **Do:** design D5, "Click outside": the layer is built **at the window root**, as a sibling of `reactors_view` in `render`, and not inside `sidebar()`; the panel moves into it at the same coordinates.
   - **Done when:** the tests are green and red before; `openspec validate --all --strict` is valid with the amended delta.
 
-- [ ] 1.4 Gate on `integ/move-create-actions-to-menu`, 1.1 and 1.2 merged into it
+- [x] 1.4 Gate on `integ/move-create-actions-to-menu`, 1.1 and 1.2 merged into it
   - **Owns:** `research-gate-m.md` (new; section "Gate M").
   - **Depends:** 1.1, 1.2 merged into the integration branch.
   - **Do (VM `bt-vm`, own `~/bt/src-menu`, `--locked --offline`):** `cargo fmt --all --check`; `cargo build --workspace --all-targets` (0 warnings); `cargo test --workspace`; `cargo clippy --workspace --all-targets` (not above the baseline in `DEPENDENCIES.md`, none in the touched files); `openspec validate --all --strict`; no `allow(` added (`git diff main..integ/move-create-actions-to-menu -- '*.rs'` read for it); no `new-chat-button`, `new-chat-mode-`, `set_new_chat_mode` left under `crates/`.
+  - **Done (2026-11-30, `menu/m`):** gate of the merged state of unit M recorded in `research-gate-m.md`, "Gate M": all green (fmt, build 0 warnings, tests desktop 1079 on macOS and 1076 + 1 ignored on Linux, clippy 9 at the baseline places, xwin 0 warnings, `openspec validate --all --strict` 27 passed, no `allow(`, no leftover names except the `!shown` assertions). The Integrator repeats it on the integration branch.
   - **Done when:** each result is recorded with its totals under "Gate M" in `research-gate-m.md`; any failure is fixed in the owning task, not here.
 
 - [ ] 1.5 [live, reads only] App check of the menu (the live slot, rule 5)
