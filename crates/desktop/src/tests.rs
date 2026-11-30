@@ -8047,8 +8047,10 @@ fn offline_a_channel_refusal_is_shown_and_the_title_kept(cx: &mut TestAppContext
     assert!(h.commands().is_empty());
 }
 
-/// The write guard's refusal (`BT_WRITE_ONLY_CHAT`, `creation_guard` in the backend) reaches the dialog as
-/// a failure with its reason; the dialog itself sends nothing more.
+/// The write guard's refusal (`BT_WRITE_ONLY_CHAT`) reaches the dialog as a failure carrying the backend's
+/// reason text, kept as it is. The backend's no-request guarantee is `yandex_backend`'s test
+/// `a_guarded_channel_creation_sends_nothing_and_logs_the_kind_only`; the engine's mapping of a `Rejected`
+/// to `CreationFailed` is chat-core's. Here the dialog adds nothing to it and sends nothing more.
 #[gpui::test]
 fn the_guards_refusal_is_shown_and_no_second_request_follows(cx: &mut TestAppContext) {
     let (h, cx) = harness(cx);
@@ -8063,6 +8065,13 @@ fn the_guards_refusal_is_shown_and_no_second_request_follows(cx: &mut TestAppCon
         }],
     );
     assert!(shown(cx, "new-chat-error"));
+    assert_eq!(
+        creation(&h, cx),
+        Some(crate::store::CreationState::Failed {
+            reason: "создание чатов запрещено BT_WRITE_ONLY_CHAT".into(),
+            unknown: false
+        })
+    );
     assert!(dialog_open(&h, cx));
     assert_eq!(group_title(&h, cx), "Новости");
     cx.run_until_parked();
