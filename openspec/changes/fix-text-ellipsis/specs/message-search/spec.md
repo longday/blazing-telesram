@@ -20,7 +20,7 @@ A search result's title and its one-row author or kind line SHALL each be one li
 
 - **GIVEN** a result whose title does not fit its box
 - **WHEN** the room for it changes (the window is resized and the results' width follows it)
-- **THEN** the title is cut shorter when the room shrank and longer when it grew, and keeps its cut where the room does not change; if it still does not fit, the room rule applies (it ends with `…` inside the box when the box is at least as wide as `…`, otherwise nothing is painted outside the box, the box does not grow and nothing overflows); if it now fits, it is shown whole without `…`
+- **THEN** the title is cut shorter when the room shrank by at least a character's width and longer when it grew by at least that, never longer after a shrink and never shorter after a growth, and keeps its cut where the room does not change; if it still does not fit, the room rule applies (it ends with `…` inside the box when the box is at least as wide as `…`, otherwise nothing is painted outside the box, the box does not grow and nothing overflows); if it now fits, it is shown whole without `…`
 
 #### Scenario: A title that fits is whole
 
