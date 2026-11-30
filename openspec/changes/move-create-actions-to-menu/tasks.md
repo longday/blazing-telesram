@@ -177,19 +177,21 @@ Rules every task follows (DEPENDENCIES.md): one owner per file at task granulari
   - **Done when:** the refusal and the absent request line are recorded; the live slot is released.
   - **Done (2026-11-30, `MenuC35`, `menu/c5` from integ `9cee814`):** release build of `9cee814` in `bt-vm`, `BT_WRITE_ONLY_CHAT=00000000-0000-0000-0000-000000000000` (matches no chat). Menu order «Новый чат», «Новая группа», «Новый канал», separator, «Профиль», «Выйти» true; channel dialog without any people control and with the access line «Публичный канал» true; title typed and «Создать» pressed: the dialog shows the guard's reason «создание чатов запрещено BT_WRITE_ONLY_CHAT» true; `create_chat` request lines 0 (one guard `WARN`), writes sent 0; nothing created. Screenshots deleted after reading (real names); the live slot is released. Recorded in `research-channel.md` "App check C".
 
-- [ ] 3.6 Merge unit C into `main` (the Integrator)
+- [x] 3.6 Merge unit C into `main` (the Integrator)
   - **Owns:** none (the Integrator writes `DEPENDENCIES.md`).
   - **Depends:** 3.4, 3.5.
   - **Do:** merge `--no-ff`; **the Integrator** records the merge hash and the live results of 2.2 and 3.5 in `DEPENDENCIES.md`; the run of 1.6 on `main`.
   - **Done when:** `main` carries unit C with a green build and test run.
+  - **Done (2026-11-30, `IntegrateMenuFinal`):** `integ/move-create-actions-to-menu-c` `3f022e7` (3.1 `039d139`, 3.2 `1cd1290`, 3.3 and 3.3b `203c2f3`, 3.4 `9cee814`, 3.5 `menu/c5` `f540916`) merged into `main` `--no-ff` as **`c6d0591`**, clean, over `main` `7e41415`. Gate on `main` `c6d0591`: macOS fmt, build 0 warnings, tests **1119/381/9/244/72/12/25**, clippy 9 at the baseline places, xwin check 0 errors; Linux build 0 warnings, clippy 9, tests **1116 (1 ignored)/381/12/244/72/12/25**; `openspec validate --all --strict` 33/33; no `allow(` added; `request.rs` untouched. Live results of 2.2 (outcome A, `4ab6cfe`) and 3.5 (refusal path, 0 writes sent) are in `DEPENDENCIES.md`. Recorded in `research-gate.md` "Gate".
 
 ## 4. Verification
 
-- [ ] 4.1 Final run on `main`, all merged units
+- [x] 4.1 Final run on `main`, all merged units
   - **Owns:** `research-gate.md` (new; section "Gate").
   - **Depends:** 1.6, 1.3 (or the O6 drop), 3.6 (or the split of 5.2 done).
   - **Do:** fmt, build 0 warnings, `cargo test --workspace`, clippy not above the baseline, `openspec validate --all --strict`, in the VM, totals recorded.
   - **Done when:** every result is recorded with its totals; a failure is routed to the owning task.
+  - **Done (2026-11-30, `IntegrateMenuFinal`):** the run of 3.6 on `main` `c6d0591` is the final run (all units are on `main`: M `104a4bf`, 1.3 `afad166`, 1.3b dropped, 2.1 `c6c2744`, 2.2 `4ab6cfe`, 2.3 `45235fc`, C `c6d0591`); every result and total is in `research-gate.md` "Gate": fmt clean, build 0 warnings (macOS and Linux), tests macOS 1119/381/9/244/72/12/25 and Linux 1116 (1 ignored)/381/12/244/72/12/25, 0 failed, clippy 9 (baseline), xwin 0 errors, validate 33/33. Nothing is routed back to an owning task.
 
 ## 5. Closing
 
