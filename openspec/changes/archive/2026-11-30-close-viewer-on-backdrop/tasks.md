@@ -45,7 +45,7 @@ Rules (DEPENDENCIES.md): one owner per file at task granularity, no hunk excepti
 
 ## 3. Closing
 
-- [ ] 3.1 DEPENDENCIES.md and archive (the Integrator)
+- [x] 3.1 DEPENDENCIES.md and archive (the Integrator)
   - **Owns:** `openspec/changes/DEPENDENCIES.md`, `openspec/specs/**` (by the archive command), the change directory.
   - **Depends:** 1.1, 2.1.
   - **Do:** merge `vc/viewer` into `main` `--no-ff` (after 2.1 passed; record the hash); update the VC section and the Archived row the Integrator wrote at the proposal's merge (release `viewer.rs` and `tests.rs` for MENU 1.3 and 3.3, say which started); `openspec archive close-viewer-on-backdrop` (the delta syncs into `message-history`: "Image viewer" replaced, three requirements added); remove the branch and worktree; `README.md` line 11 says only "a viewer", so it needs no edit.
