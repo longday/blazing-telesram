@@ -63,7 +63,7 @@ None.
 ## Follow-ups
 
 - `add-channel-creation`, if unit C is split off (task 5.2): it takes `research.md` R1, R2, R5, `research-channel.md`, design D8-D9, tasks 0.2-0.4, 2.x and 3.x as they stand.
-- Whether the creator of a channel can post and read its members (research Q5), once a channel exists.
+- Whether the creator of a channel can post (research Q5): reading the member list works for the creator (R8); posting was not tried (`write` is in the reply's `rights`).
 - The «+» menu of the mockup (calls, folder), if the user wants it.
 
 ## Decisions
@@ -75,16 +75,16 @@ Decided here, with the reason; the user may overturn any of them (see Open Quest
 3. **Offline: disabled, not hidden, same rule.** Why: a menu whose entries come and go with the connection moves under the pointer; the rule is the one the header button has (`new_chat_available`, online only).
 4. **Escape closes the menu; a click outside does not (yet).** Why: the menu now holds the primary actions and Escape is the one dismissal every other popup has; a click-outside layer swallows the first click window-wide, so it waits for the user's answer (O6). Task 1.3 is separate and does not block the merge of the move.
 5. **One change, two units.** Why: the menu move is small and certain, the channel is gated on the real server; separate merge units with their own gates let M ship alone, and the split into `add-channel-creation` is written down in advance (task 5.2) so a stuck gate does not block the archive of M.
-6. **Channel without people, without description, access as the web wizard sends it, stated in the dialog.** Why: R1, R2. Provisional until 0.2 and 2.2; the spec delta is written for outcome A and task 2.3 rewrites it if the outcome is B (design D8).
+6. **Channel without people, without description, access as the web wizard sends it, stated in the dialog.** Why: R1, R2. Confirmed by the live creation (research-channel R8, task 2.3): outcome A, no change to the spec delta (design D8 "Live result").
 7. **One live creation, through the probe, under an unset `BT_WRITE_ONLY_CHAT` for that one command.** Why: the guard cannot name a chat that does not exist (R2) and gets no new switch; the probe sends no read marker. The app is not used for a real creation: 3.5 checks the refusal with the guard set, and the success path is covered by scripted tests on the 2.2 fixture (design D9).
 
 ## Open Questions
 
 For the user; the same numbers are used in `design.md`.
 
-- **O1** Does a channel need people (server requires at least one)? 0.2 (static): the web wizard offers an **optional** people step for a channel and creates with none, so the app's no-people dialog matches the web's own default path; asked of the user only if 2.2 shows the server refuses an empty list (outcome B), or if the user wants subscribers added at creation (a later change).
-- **O2** Public or private channel by default, and the wording of the access line. 0.2/0.4: what the web wizard sends (`is_public: true`; no control changes it), stated in the dialog as «Публичный канал» (the web client's own string, which the bundle defines and does not display; what the service does for a public channel is unverified). The user confirms the value and the wording together with O3; the app never sends `false` in v1.
-- **O3** Approval of the one live creation (2.2): the throwaway title and the `is_public` value in the approval request; the user leaves the channel in the web client afterwards.
+- **O1** *(closed by 2.2/2.3)* Does a channel need people? No: the server accepted `users: []`, and the web wizard's people step is optional. The dialog offers none; adding subscribers at creation is a later change if wanted.
+- **O2** Public or private channel by default, and the wording of the access line. The live creation sent `is_public: true` and got a public channel with an invite link (`public: true`, `invite_hash`); the dialog states «Публичный канал» (the web client's own string). `false` was never tried and the app never sends it. Stays as written unless the user overturns it.
+- **O3** *(done)* The one live creation was made with the approved title and `is_public` value; the user leaves the channel in the web client.
 - **O4** The mockup puts the entries behind a «+» button; this change follows «≡» and does not edit the mockup. Other mockup entries (calls, folder) are not built.
 - **O5** Tabs removed (switching a variant = close and choose again; typed data is not carried); keep them instead?
 - **O6** Menu dismissal: Escape only (default), or also a click outside the menu (swallows the click that closes it)?
