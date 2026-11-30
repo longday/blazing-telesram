@@ -82,8 +82,8 @@ Decided here, with the reason; the user may overturn any of them (see Open Quest
 
 For the user; the same numbers are used in `design.md`.
 
-- **O1** Does a channel need people (server requires at least one)? Answered by 0.2 and 2.2; asked only if it does.
-- **O2** Public or private channel by default, and the wording of the access line. Provisional: what the web wizard sends (`is_public: true`), stated in the dialog.
+- **O1** Does a channel need people (server requires at least one)? 0.2 (static): the web wizard offers an **optional** people step for a channel and creates with none, so the app's no-people dialog matches the web's own default path; asked of the user only if 2.2 shows the server refuses an empty list (outcome B), or if the user wants subscribers added at creation (a later change).
+- **O2** Public or private channel by default, and the wording of the access line. 0.2/0.4: what the web wizard sends (`is_public: true`; no control changes it), stated in the dialog as «Публичный канал» (the web client's own string, which the bundle defines and does not display; what the service does for a public channel is unverified). The user confirms the value and the wording together with O3; the app never sends `false` in v1.
 - **O3** Approval of the one live creation (2.2): the throwaway title and the `is_public` value in the approval request; the user leaves the channel in the web client afterwards.
 - **O4** The mockup puts the entries behind a «+» button; this change follows «≡» and does not edit the mockup. Other mockup entries (calls, folder) are not built.
 - **O5** Tabs removed (switching a variant = close and choose again; typed data is not carried); keep them instead?
