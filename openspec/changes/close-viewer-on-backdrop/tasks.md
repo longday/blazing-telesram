@@ -18,7 +18,7 @@ Rules (DEPENDENCIES.md): one owner per file at task granularity, no hunk excepti
 
 ## 1. Close on the free space
 
-- [ ] 1.1 The viewer closes on a click on its free space
+- [x] 1.1 The viewer closes on a click on its free space
   - **Owns:** `crates/desktop/src/viewer.rs` (`render`: a first child `div().id("viewer-backdrop").absolute().size_full().on_click(..)` behind the bands, `.occlude()` on the picture box, on «Закрыть», on the reveal button and on the action button, enabled or inert; `arrow`: `.occlude()` on the button in both branches; `render` keeps returning `Div`), `crates/desktop/src/tests.rs` (one section appended at the tail: `// ---- close the viewer on its free space (VC 1.1) ----`). **Not** `desktop.rs`.
   - **Depends:** MENU 1.6 merged into `main`; `vc/viewer` cut from that `main` (Ordering).
   - **Tests (red first; design D7):**
