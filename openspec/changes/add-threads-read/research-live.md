@@ -1,6 +1,6 @@
 # Live research: threads (reads only)
 
-Written, in order and never in parallel, by tasks 2.1 (R5), 2.2 (R6), 2.3 (R7), 3.7 (App check A) and 4.4 (App check B). Public repository: every note here is a key path, a value kind, a count or a closed word; no id, name, time or text of the account.
+Written, in order and never in parallel, by tasks 2.1 (R5), 2.2 (R6), 2.1b (R5b), 2.3 (R7), 3.7 (App check A) and 4.4 (App check B). Public repository: every note here is a key path, a value kind, a count or a closed word; no id, name, time or text of the account.
 
 ## R5. The thread list and the chat list (task 2.1)
 
@@ -141,3 +141,42 @@ A message (`Chats[].Messages[]`): `Meta.Origin` (number), `ServerMessage` with `
 - A thread's history read returns the parent inline (with `ThreadState`), the replies as ordinary messages (no `ThreadState` on them), paged newest page first with an exclusive `MaxTimestamp` cursor and an empty page at the end, `Limit` honoured. No new history parser is indicated by the keys (3.1 (d)).
 - `Muted`, `ChatInfo` and `MyRole` are on the list entries (R5) and were not on this thread's history entry: the list is the source of `Muted`.
 - The unit cannot rely on opening a thread by a derived id outside the list until a thread in a refused namespace and a message with no thread are read; neither was observed (no candidate in the returned list, no usable thread state), so 2.4 keeps the recommended answer of Q7 or marks it for the user.
+
+## R5b. The web client's resync form and the 300-entry limit (task 2.1b)
+
+Run: 2026-11-30 (VM clock, 21:47 to 21:51 UTC), `bt-vm`, the VM's own session (`~/bt/.runtime`), agent ThreadsResync21b, reads only. `bt-probe` built from branch `threads/p21b` `f1a1004d38` (release, `~/bt/src-ThreadsResync21b`, `--locked --offline`, directory removed afterwards), which adds `threads --only-timestamps` (`MessageDataFilter.OnlyTimestamps: true`), `--drop-payload` (`DropPayload: true`) and `--after-newest` (the re-read with `MinTimestamp` = the newest `LastTsMcs` of the first answer **plus one**, the web client's `lastKnown + 1`, R2.7; the re-read carries the same flags as the first read). `BT_WRITE_ONLY_CHAT` was set to an id that matches no chat; every command is a socket `history` read, none sends a write. The compare output now also prints `-- ids shared=<n>`, the number of entry ids both answers hold (a number, never an id). Every command ended with exit code 0. The live slot is released with this note.
+
+| # | Command (`threads --keys` plus) | First read | Re-read (`MinTimestamp` = newest + 1, or the newest) | Thread ids |
+|---|---------|------------|-------------------|------------|
+| 1 | `--after-newest` | `entries=300` | `entries=300`, `ids shared=300`, `fewer=false` | `shaped=300 other=0 parent-hidden=no` |
+| 2 | `--only-timestamps --after-newest` | `entries=300` | `entries=300`, `ids shared=300`, `fewer=false` | same |
+| 3 | `--drop-payload --after-newest` | `entries=300` | `entries=300`, `ids shared=300`, `fewer=false` | same |
+| 4 | `--only-timestamps --drop-payload --drop-parent --after-newest` (the web client's full resync form) | `entries=300` | `entries=300`, `ids shared=300`, `fewer=false` | same |
+| 5 | `--only-timestamps --drop-payload --drop-parent` | `entries=300` | none | same |
+| 6 | `--since-newest` (the repeat of R5 read 2) | `entries=300` | `entries=300`, `ids shared=300`, `fewer=false` | same |
+| 7 | `--drop-parent` | `entries=300` | none | same |
+| 8 | `--only-timestamps --drop-parent` | `entries=300` | none | same |
+| 9 | `--drop-payload --drop-parent` | `entries=300` | none | same |
+
+### (a) Do the two flags change the answer?
+
+**No, in neither count nor shape.** The key report of read 1 equals those of reads 2 and 3 line for line (the flags alone, with the parent left in), and the key report of read 7 (`--drop-parent` only) equals those of reads 5, 8 and 9 (one flag, the other and both, with the parent dropped): the files differ only in the probe's two connection log lines. The server accepted both keys (no refusal, exit 0) and sent the same entries. A plausible reason **[INFERENCE]**: with `Limit: 0` an entry carries no `Messages` at all, so `OnlyTimestamps` and `DropPayload` have no message to thin out; the one payload in the answer is the parent message, and that is governed by `DropThreadParentMessage` (R5 (b)), which the flags do not replace.
+
+### (b) Does `MinTimestamp` = newest + 1 return fewer?
+
+**No: `fewer=false` with `ids shared=300` of 300 in every re-read, in the plain form and in the full resync form (reads 1-4)**: the answer to `MinTimestamp` = newest `LastTsMcs` + 1 holds the same 300 entries as the answer without it, although no entry can be newer than that value. Together with R5 (c) (seven other values, the newest value itself), `MinTimestamp` is inert for this request in every form tried, so it is no page cursor and no filter on the server's side. R2.7 says the web client "filters entries by `LastTsMcs` against the last known timestamp" after the answer; that reading fits this observation (the filter is the client's) **[INFERENCE from R2.7 plus this result; the web client's code was not re-read]**.
+
+### (c) Is 300 the account's whole list or a limit?
+
+**Not proven by reads; decided as a limit for the design.** What was seen: the count is 300 in all 14 answers of this task (9 first reads and 5 re-reads) and in the 11 answers of R5 (25 answers over about an hour), whichever of the three `MessageDataFilter` keys is sent, with or without the parent, with a `MinTimestamp` past the newest entry or 1 microsecond, so it depends on nothing the request can change; 300 is a round number; the chat list of the same account holds 118 entries (R5 (d)); and no read has a cursor to reach an entry beyond the 300 (the `MinTimestamp` that would be that cursor is inert, (b)). An account with exactly 300 threads, by chance, in all of these is far less likely than a server maximum of 300 entries per `history{Threads:true}` answer. **[INFERENCE]**: no read here distinguishes "the account has exactly 300" from "the server returns at most 300", and nothing was observed that is beyond the 300 (the probe prints no order or time, so whether the 300 are the newest by `LastTsMcs` is also not known).
+
+**Decision recorded for 2.4 (D4, the `complete` flag of `ThreadList`):** treat 300 as the server's limit. An answer with 300 entries, the observed maximum, is **never `complete`** (it is merged by id and prunes nothing, as an incomplete answer does); only an answer with fewer than 300 entries and every entry parsed may be `complete` and prune. The rule costs only the pruning of a list that happens to hold exactly 300 threads. The consequences the unit has to state: threads beyond 300, if the account has them, **cannot be listed** by this request, a `min_timestamp` refresh is a merge and returns the same 300 (no cheaper than the full read, so a refresh reads the whole answer), and the entry count in the sidebar is "at least" when the list holds 300. What would settle the question for the user: the web client's own list count for the account compared with 300 (App check A (a), 3.7, by the user, a count only) or a request body with a `Limit` other than 0 (not part of this task, nothing was sent).
+
+### Answers
+
+| Item | Answer from R5b |
+|------|-----------------|
+| R5 (c) open point: the web client's resync form was not sent | Sent (reads 4 and 5): same 300 entries, same keys as the plain form. |
+| `MinTimestamp` = last + 1: fewer entries? | **No** (`fewer=false`, `ids shared=300`), (b). |
+| `OnlyTimestamps` and `DropPayload` change the answer? | **No**, count and key shape identical, (a). |
+| Is 300 a server limit? | **Decided as a limit, not proven**, (c); 2.4 fixes `complete` = "fewer than 300 entries and every entry parsed". |
