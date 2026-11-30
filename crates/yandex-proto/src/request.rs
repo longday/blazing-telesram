@@ -88,6 +88,19 @@ pub enum ReadRequest {
         before: Option<i64>,
         limit: u32,
     },
+    /// Socket `history` of the account's threads: every thread chat entry (`Threads: true`,
+    /// `Limit: 0`, so entries without messages). `min_timestamp` is the resync cursor
+    /// (`MinTimestamp`, microseconds; omitted when `None`); `drop_parent` is the value of
+    /// `MessageDataFilter.DropThreadParentMessage` (the web client sends its lazy-parents flag, so
+    /// both values are legal): `true` leaves the parent message out of the entries, to be
+    /// fetched with [`ReadRequest::ThreadParents`].
+    ThreadList {
+        min_timestamp: Option<i64>,
+        drop_parent: bool,
+    },
+    /// Socket `history` for the parent messages of the listed threads (`Threads: true`,
+    /// `ChatIds`): the lazy batch the web client asks for as rows become visible.
+    ThreadParents { threads: Vec<String> },
 }
 
 /// Role names `get_chat_members` accepts in `roles` (any other value is `bad_request`).
@@ -146,7 +159,10 @@ impl ReadRequest {
         match self {
             Self::RequestUser => "request_user",
             Self::GetUsersData { .. } => "get_users_data",
-            Self::ChatList | Self::History { .. } => "history",
+            Self::ChatList
+            | Self::History { .. }
+            | Self::ThreadList { .. }
+            | Self::ThreadParents { .. } => "history",
             Self::Search { .. } => "search",
             Self::Whoami { .. } => "whoami",
             Self::ChatMembers { .. } => "get_chat_members",
@@ -165,7 +181,9 @@ impl ReadRequest {
             | Self::History { .. }
             | Self::SubscribeChat { .. }
             | Self::Whoami { .. }
-            | Self::ListReactions { .. } => Route::Socket,
+            | Self::ListReactions { .. }
+            | Self::ThreadList { .. }
+            | Self::ThreadParents { .. } => Route::Socket,
         }
     }
 
@@ -239,6 +257,27 @@ impl ReadRequest {
                 }
                 body
             }
+            Self::ThreadList {
+                min_timestamp,
+                drop_parent,
+            } => {
+                let mut body = json!({
+                    "Threads": true,
+                    "Limit": 0,
+                    "ChatDataFilter": {},
+                    "MessageDataFilter": { "DropThreadParentMessage": drop_parent },
+                });
+                if let Some(min) = min_timestamp {
+                    body["MinTimestamp"] = Value::from(*min);
+                }
+                body
+            }
+            Self::ThreadParents { threads } => json!({
+                "Threads": true,
+                "ChatIds": threads,
+                "ChatDataFilter": {},
+                "Limit": 0,
+            }),
             Self::Whoami { guid } => json!({ "Guid": guid }),
             Self::SubscribeChat { chat } => json!({
                 "ChatId": chat,
@@ -325,6 +364,17 @@ mod tests {
                 before: Some(1_784_117_500_000_000),
                 limit: 15,
             },
+            ReadRequest::ThreadList {
+                min_timestamp: None,
+                drop_parent: false,
+            },
+            ReadRequest::ThreadList {
+                min_timestamp: Some(1_784_117_592_261_029),
+                drop_parent: true,
+            },
+            ReadRequest::ThreadParents {
+                threads: vec!["0/0/c_1784117592261029".into(), "1/0/d_1".into()],
+            },
         ];
         for request in &all {
             match request {
@@ -336,7 +386,9 @@ mod tests {
                 | ReadRequest::Search { .. }
                 | ReadRequest::Whoami { .. }
                 | ReadRequest::ChatMembers { .. }
-                | ReadRequest::ListReactions { .. } => {}
+                | ReadRequest::ListReactions { .. }
+                | ReadRequest::ThreadList { .. }
+                | ReadRequest::ThreadParents { .. } => {}
             }
         }
         all
@@ -715,5 +767,92 @@ mod tests {
             (frame.service_index, frame.req_id, frame.method.as_str()),
             (0, 2, "history")
         );
+    }
+}
+
+#[cfg(test)]
+mod thread_request_tests {
+    use super::*;
+
+    /// The method, the route and the socket body of a request, as the socket layer builds them
+    /// (the frame adds `RequestId`, which is not part of the request's own shape).
+    fn socket_body(request: &ReadRequest) -> (&'static str, Route, Value) {
+        let ctx = SocketContext {
+            req_id: 3,
+            request_id: "rid",
+            subscription_id: None,
+        };
+        let frame = request.socket_frame(&ctx).expect("a socket request");
+        assert_eq!(frame.method, request.method());
+        let mut body = frame.body;
+        assert_eq!(
+            body.as_object_mut().unwrap().remove("RequestId"),
+            Some(json!("rid"))
+        );
+        (request.method(), request.route(), body)
+    }
+
+    fn list(min_timestamp: Option<i64>, drop_parent: bool) -> ReadRequest {
+        ReadRequest::ThreadList {
+            min_timestamp,
+            drop_parent,
+        }
+    }
+
+    #[test]
+    fn the_thread_list_body_is_the_web_clients_with_the_drop_flag_and_an_optional_cursor() {
+        let (method, route, body) = socket_body(&list(None, false));
+        assert_eq!((method, route), ("history", Route::Socket));
+        assert_eq!(
+            body,
+            json!({
+                "Threads": true,
+                "Limit": 0,
+                "ChatDataFilter": {},
+                "MessageDataFilter": { "DropThreadParentMessage": false },
+            })
+        );
+
+        // `drop_parent` flips that one value.
+        let (_, _, dropped) = socket_body(&list(None, true));
+        let mut expected = body.clone();
+        expected["MessageDataFilter"]["DropThreadParentMessage"] = json!(true);
+        assert_eq!(dropped, expected);
+
+        // `Some(t)` adds `MinTimestamp` and changes nothing else; `None` has no such key.
+        let (_, _, paged) = socket_body(&list(Some(1_784_117_592_261_029), false));
+        let mut expected = body.clone();
+        expected["MinTimestamp"] = json!(1_784_117_592_261_029_i64);
+        assert_eq!(paged, expected);
+        assert!(body.get("MinTimestamp").is_none());
+    }
+
+    #[test]
+    fn the_thread_parents_body_names_the_chat_ids_and_asks_for_no_messages() {
+        let request = ReadRequest::ThreadParents {
+            threads: vec!["0/0/c_1784117592261029".into(), "1/0/d_2".into()],
+        };
+        let (method, route, body) = socket_body(&request);
+        assert_eq!((method, route), ("history", Route::Socket));
+        assert_eq!(
+            body,
+            json!({
+                "Threads": true,
+                "ChatIds": ["0/0/c_1784117592261029", "1/0/d_2"],
+                "ChatDataFilter": {},
+                "Limit": 0,
+            })
+        );
+    }
+
+    #[test]
+    fn the_thread_requests_are_socket_reads_with_no_registry_body() {
+        for request in [
+            list(None, false),
+            ReadRequest::ThreadParents { threads: vec![] },
+        ] {
+            assert!(request.registry_body().is_none());
+            assert!(ALLOWED_METHODS.contains(&request.method()));
+        }
     }
 }

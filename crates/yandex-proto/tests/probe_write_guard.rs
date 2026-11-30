@@ -433,3 +433,64 @@ fn delete_and_chat_counters_usage_errors_exit_with_code_2_before_a_connection() 
         assert_eq!(run.connections, 0, "{args:?}");
     }
 }
+
+#[test]
+fn the_thread_reads_are_not_gated_by_the_write_limit_and_send_nothing_without_a_session() {
+    if !sandbox_ready() {
+        return;
+    }
+    let chat = own_chat();
+    // Reads: a limit that names another chat does not refuse them (no `refusing`, no exit 2);
+    // with no stored session each stops at loading it, before any connection or request.
+    let commands: [Vec<&str>; 5] = [
+        vec!["threads"],
+        vec!["threads", "--keys", "--min-ts", "5", "--drop-parent"],
+        vec!["thread-parents", &chat],
+        vec!["thread-history", &chat],
+        vec![
+            "thread-history",
+            &chat,
+            "--before",
+            "9",
+            "--limit",
+            "3",
+            "--keys",
+        ],
+    ];
+    for args in &commands {
+        let run = probe(args, OTHER_CHAT, false);
+        let stderr = run.stderr();
+        assert_eq!(run.output.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains("no stored session") && !stderr.contains("refusing"),
+            "{args:?}: {stderr}"
+        );
+        assert!(run.output.stdout.is_empty(), "{args:?}");
+        assert_eq!(run.connections, 0, "{args:?}");
+    }
+}
+
+#[test]
+fn thread_usage_errors_exit_with_code_2_before_the_session_or_a_connection() {
+    if !sandbox_ready() {
+        return;
+    }
+    let chat = own_chat();
+    let commands: [Vec<&str>; 7] = [
+        vec!["threads", "--min-ts", "x"],
+        vec!["threads", "stray"],
+        vec!["thread-parents"],
+        vec!["thread-parents", &chat, "--keys"],
+        vec!["thread-history"],
+        vec!["thread-history", &chat, "--limit", "0"],
+        vec!["thread-history", &chat, "--before", "x"],
+    ];
+    for args in &commands {
+        let run = probe(args, &chat, true);
+        let stderr = run.stderr();
+        assert_eq!(run.output.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(stderr.contains("usage: bt-probe"), "{args:?}: {stderr}");
+        assert!(run.output.stdout.is_empty(), "{args:?}");
+        assert_eq!(run.connections, 0, "{args:?}");
+    }
+}

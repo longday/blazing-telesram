@@ -69,6 +69,16 @@ bt-probe members <chat>                          # get_chat_members, first page 
 
 `members` answers for group chats only: private chats, the self chat and (for the account it was recorded on) channels are refused with `no_permissions_for_this_chat_operation`. The client has no `get_group_members` call: it answers `bad_request` for every shape.
 
+Three more read-only commands inspect the account's threads (the web client's «Треды»); they are socket `history` reads, so `BT_WRITE_ONLY_CHAT` does not apply. They print key paths and value kinds only, never a value, a number or an id (a map key that is not a plain field name prints as `<key>`), with or without `--keys`, which is accepted and changes nothing:
+
+```sh
+bt-probe threads [--keys] [--min-ts <micros>] [--drop-parent]   # every thread chat entry of the account
+bt-probe thread-parents <id>...                                # the parent messages of the listed threads
+bt-probe thread-history <id> [--before <micros>] [--limit <n>] [--keys]   # one history page of a thread (its id is the chat id)
+```
+
+The output is `entries=<n>` and one `path<TAB>kinds` line per key path of the reply.
+
 One command changes the real account outside the self chat: `bt-probe create-private <guid> --confirm-create` opens (creating it when missing) the private chat with that user, through the CSRF-guarded `create_private_chat` call, once and never retried. Without `--confirm-create` it prints the target and exits with code 2 without any request. Exit codes: 0 created (the chat id is printed when the reply names one), 1 not sent or rejected (nothing was created), 3 outcome unknown (the chat may exist: check the web client before repeating). The raw reply is logged only at `BT_LOG=yandex_proto::registry=trace`; share it with care.
 
 ```sh
