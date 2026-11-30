@@ -20,7 +20,7 @@ A search result's title and its one-row author or kind line SHALL each be one li
 
 - **GIVEN** a result whose title does not fit its box
 - **WHEN** the room for it changes (the window is resized and the results' width follows it)
-- **THEN** the title keeps its cut where the room does not change. While the original still does not fit and the box can hold `…`, narrowing shortens the kept prefix when the previous prefix plus `…` no longer fits; widening lengthens it when a prefix with at least one more whole grapheme plus `…` fits, measured in the same text style. Otherwise the kept prefix may stay unchanged. If the original now fits, it is shown whole without `…`; below the width of `…`, only the room rule applies.
+- **THEN** the title keeps its cut where the room does not change. While the original still does not fit and the box can hold `…`: after the box narrows the kept text is never longer, after it widens never shorter, unchanged when the box width is unchanged; for a long text the kept text changes when the box width changes by at least 100 px. If the original now fits, it is shown whole without `…`; below the width of `…`, only the room rule applies.
 
 #### Scenario: A title that fits is whole
 
