@@ -1,0 +1,40 @@
+{
+  "status": "ok",
+  "data": {
+    "chat_id": "1/0/00000000-0000-4000-8000-0000000000d1",
+    "version": 1000000000000001,
+    "create_timestamp": 1000000000,
+    "name": "Test channel",
+    "description": "",
+    "invite_hash": "00000000-0000-4000-8000-0000000000e1",
+    "channel": true,
+    "public": true,
+    "rights": [
+      "leave",
+      "read",
+      "write",
+      "change",
+      "add_users",
+      "change_role",
+      "list_members",
+      "remove_users",
+      "mark_as_important",
+      "pin_message",
+      "delete_message",
+      "change_rights",
+      "edit_message",
+      "write_to_thread",
+      "send_stickers",
+      "send_reactions",
+      "send_attachments",
+      "download_files",
+      "share",
+      "create_invite_link"
+    ],
+    "role": "admin",
+    "role_version": 1000000000000001,
+    "members_count": 1,
+    "members": ["00000000-0000-4000-8000-0000000000a1"],
+    "roles": { "admin": ["00000000-0000-4000-8000-0000000000a1"] }
+  }
+}

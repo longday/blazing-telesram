@@ -4,8 +4,9 @@ use yandex_proto::request::SearchEntity;
 use yandex_proto::search::parse_search;
 use yandex_proto::wire::{
     DEFAULT_EXCLUDED_NAMESPACES, PushEvent, ReactionAction, Relation, WireBody, WireChatKind,
-    WireMemberRole, WireReactionCount, WireReactions, WireReactor, decode_push, parse_chat_list,
-    parse_history, parse_members, parse_profile, parse_reactors, parse_user_card, parse_users,
+    WireMemberRole, WireReactionCount, WireReactions, WireReactor, decode_push, namespace_of,
+    parse_chat_list, parse_history, parse_members, parse_profile, parse_reactors, parse_user_card,
+    parse_users,
 };
 
 fn fixture(name: &str) -> Value {
@@ -42,6 +43,7 @@ fn fixtures_hold_no_credentials() {
         "create-private",
         "user-record",
         "create-chat",
+        "create-channel",
     ]
     .map(|n| format!("live-{n}"));
     for name in research.iter().chain(&live).chain(&members) {
@@ -857,6 +859,33 @@ fn live_create_chat_fixture() {
     assert!(created.refused.is_empty());
     assert_eq!(data["members_count"], 2);
     assert_eq!(data["role"], "admin");
+}
+
+/// Live `create_chat` reply for a channel (task 2.2 of `move-create-actions-to-menu`, 2026-11-30,
+/// body `{channel: true, is_public: true, permissions: {users: []}}`, no organisation header):
+/// the same envelope as a group's (`data` is the chat, `data.chat_id`, no `errors`), with a
+/// namespace-1 id, `channel: true`, `public: true` and an `invite_hash`, and the creator as the
+/// only member and `admin`. Names, ids and the invite hash are placeholders.
+#[test]
+fn live_create_channel_fixture() {
+    let reply = fixture("live-create-channel.json");
+    assert_eq!(reply["status"], "ok");
+    let data = &reply["data"];
+    let created = parse_created_chat(data);
+    assert_eq!(
+        created.chat.as_deref(),
+        Some("1/0/00000000-0000-4000-8000-0000000000d1")
+    );
+    assert!(created.refused.is_empty());
+    assert_eq!(created.chat, created_chat_id(data));
+    // The id's namespace is the channel's: the list rule `namespace_of == 1` names it a channel.
+    assert_eq!(namespace_of(created.chat.as_deref().unwrap()), Some(1));
+    assert_eq!(data["channel"], true);
+    assert_eq!(data["public"], true);
+    assert!(data["invite_hash"].is_string());
+    assert_eq!(data["role"], "admin");
+    assert_eq!(data["members_count"], 1);
+    assert!(data.get("errors").is_none());
 }
 
 /// A live `list_reactions` page (2026-11-27, `research-reactors-page.json`: the first four entries
