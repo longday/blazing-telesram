@@ -2770,9 +2770,11 @@ struct AckReport {
     timestamp_mcs: bool,
 }
 
+/// Presence is the key's presence, whatever its value: a `null` or a string is reported as
+/// present, and a `Status` that is present but not 1, 8 or 9 (a `null` included) is `other`.
 fn ack_report(ack: &serde_json::Value) -> AckReport {
     let status = match ack.get("Status") {
-        None | Some(serde_json::Value::Null) => AckStatus::Absent,
+        None => AckStatus::Absent,
         Some(value) => match value.as_i64() {
             Some(1) => AckStatus::Committed,
             Some(8) => AckStatus::Duplicate,
@@ -2780,15 +2782,10 @@ fn ack_report(ack: &serde_json::Value) -> AckReport {
             _ => AckStatus::Other,
         },
     };
-    let timestamp_mcs = ack
-        .pointer("/MessageInfo/TimestampMcs")
-        .is_some_and(|v| v.is_i64() || v.is_u64());
     AckReport {
         status,
-        message_info: ack
-            .get("MessageInfo")
-            .is_some_and(serde_json::Value::is_object),
-        timestamp_mcs,
+        message_info: ack.get("MessageInfo").is_some(),
+        timestamp_mcs: ack.pointer("/MessageInfo/TimestampMcs").is_some(),
     }
 }
 
@@ -4240,7 +4237,7 @@ mod tests {
             ),
             (
                 json!({ "Status": null }),
-                "ack status=absent message-info=false timestamp-mcs=false",
+                "ack status=other message-info=false timestamp-mcs=false",
             ),
             (
                 json!({ "Status": 9 }),
@@ -4256,11 +4253,19 @@ mod tests {
             ),
             (
                 json!({ "Status": 1, "MessageInfo": { "TimestampMcs": "5" } }),
-                "ack status=1 message-info=true timestamp-mcs=false",
+                "ack status=1 message-info=true timestamp-mcs=true",
+            ),
+            (
+                json!({ "Status": 1, "MessageInfo": { "TimestampMcs": null } }),
+                "ack status=1 message-info=true timestamp-mcs=true",
             ),
             (
                 json!({ "Status": 1, "MessageInfo": 7 }),
-                "ack status=1 message-info=false timestamp-mcs=false",
+                "ack status=1 message-info=true timestamp-mcs=false",
+            ),
+            (
+                json!({ "Status": 1, "MessageInfo": null }),
+                "ack status=1 message-info=true timestamp-mcs=false",
             ),
             (
                 json!({ "Status": 15 }),
