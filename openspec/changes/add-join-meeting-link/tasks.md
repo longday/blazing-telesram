@@ -25,7 +25,7 @@ At the time of writing (2026-12-01) `add-call-events` (this change's sibling) ex
 
 ## 0. Research (decides go or no-go)
 
-- [ ] 0.1 [static] How the web client joins
+- [x] 0.1 [static] How the web client joins
   - **Owns:** `research.md` (R2), nothing else.
   - **Depends:** none.
   - **Do:** from the public bundle (build 3.7.5; record the build and URL of each file read; cookie-less GETs; names and key paths only, no code copied): the handler of the active call bar's join button (`chat_active_call_bar`, `button_join`) and the action it runs; how the target is built from a chat's `MeetingInfo` (is the meeting entered by the Telemost link `https://<host>/j/<id>` with `<id>` the messenger `MeetingId`, or by another id or a call through the registry); which host an account uses (`telemostCommonUrl`, `isB2bUser`, `isTeam`); which `MeetingInfo.Status` values the bar treats as running (the enum in `main.js`); whether a personal 1:1 meeting has a bar and a joinable page; what the web client does when the user is not the meeting's member.
