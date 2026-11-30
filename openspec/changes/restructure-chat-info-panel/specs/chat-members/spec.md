@@ -77,6 +77,11 @@ For a chat whose notification state the server reports, the panel SHALL show a �
 - **WHEN** the request was sent and no reply arrived
 - **THEN** the user is told that the outcome is unknown, the chat list is refreshed once, no second request is sent, and the control shows the state of the refreshed entry
 
+#### Scenario: The chat is gone from the refreshed list
+- **GIVEN** the refreshed chat list no longer has the chat
+- **WHEN** the outcome was refused or unknown
+- **THEN** the ordinary list handling applies: the selection is cleared and the panel closes
+
 #### Scenario: Offline
 - **GIVEN** the client is offline
 - **WHEN** the panel is shown
@@ -105,11 +110,15 @@ When the server's rights say the account may leave the chat, the panel SHALL off
 
 #### Scenario: Unknown result
 - **WHEN** the request was sent and no reply arrived
-- **THEN** the user is told the result is unknown, the chat list is refreshed once, no second request is sent, the confirmation does not open again by itself and the panel stays open
+- **THEN** the user is told the result is unknown, the chat list is refreshed once, no second request is sent and the confirmation does not open again by itself; the panel stays open while the refreshed list still has the chat
+
+#### Scenario: Reply lost, the chat is gone
+- **GIVEN** the request was sent, no reply arrived, and the refreshed chat list no longer has the chat
+- **THEN** the ordinary list handling applies: the selection is cleared, the panel closes and the chat state is cleaned up; no second request is sent
 
 #### Scenario: Refused
 - **WHEN** the server refuses the request
-- **THEN** the user is told the reason, the chat list is re-read once, no second request is sent, the confirmation does not open again by itself and the panel stays open
+- **THEN** the user is told the reason, the chat list is re-read once, no second request is sent, the confirmation does not open again by itself and the panel stays open while the refreshed list still has the chat
 
 #### Scenario: Offline
 - **GIVEN** the client is offline
@@ -156,6 +165,11 @@ When the server's rights allow the account to edit a group chat, the panel SHALL
 #### Scenario: Unknown result
 - **WHEN** the save was sent and no reply arrived
 - **THEN** the user is told the result is unknown, the chat list is refreshed once and no second request is sent by itself; the dialog stays open with the user's values and «Сохранить» is enabled again, and the refreshed values are not forced into the fields
+
+#### Scenario: The chat is gone from the refreshed list
+- **GIVEN** the refreshed chat list no longer has the chat
+- **WHEN** the save was refused or its outcome is unknown
+- **THEN** the ordinary list handling applies: the selection is cleared, the panel and the dialog close and nothing is sent
 
 #### Scenario: Not allowed
 - **GIVEN** the server's rights for the chat do not allow the account to edit it, or the chat is a channel
