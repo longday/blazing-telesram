@@ -1,0 +1,39 @@
+# Research: the card's layout (add-user-card-actions)
+
+## R-app (UCA task 1.2, 2026-11-30 and 2026-12-01)
+
+Release build of `main` `35d39da` (tree identical to `fda63db` apart from docs) in `bt-vm` (own `~/bt/src-UcaApp12`, `--locked --offline`, removed afterwards), real account, `BT_LOG=debug`, `BT_WRITE_ONLY_CHAT=uca12-matches-no-chat` (an id that matches no chat). Reads only. Input by CGEvents (`osascript`), window size by System Events, screenshots read and deleted at once (none committed). Booleans and counts only; no name, id or value is recorded.
+
+### The gate on `main` `35d39da` (own run; the 1.1 gate on `fda63db` is the baseline, not a substitute)
+
+- `cargo fmt --all --check`: OK.
+- `cargo build --workspace --all-targets --locked --offline`: **0 warnings**.
+- `cargo test --workspace --locked --offline`: **1135 + 381 + 9 + 253 + 87 + 16 + 25** passed (desktop, chat-core, platform, yandex-proto lib, bt-probe, `probe_write_guard`, `wire_fixtures`), 0 failed.
+- `cargo clippy --workspace --all-targets --locked --offline`: **9 warnings**, the baseline (5 `large size difference between variants`, 2 `deref which would be done by auto-deref`, 1 `Err`-variant too large, 1 collapsible `if`; `tests.rs:626` and `client.rs:5004` only moved down since the earlier gates).
+- `openspec validate --all --strict`: **34 of 34** valid.
+- `cargo build --release -p blazing-telesram`: OK (the binary of the live check below).
+
+### The live check
+
+Sample: 6 persons' cards looked at in the screenshots, **28 openings** in all (the debug log has 28 `user card mapped` and 28 `user card loaded` lines, every one `found: true`, no failure, no not-found). Opened from the avatar of a message in a group chat (window 1180 wide) and from the header avatar of 18 private chats (to find the kinds); the line counts per opening were 2 (2 openings), 4 (7), 5 (15), 6 (4).
+
+| Check | Result |
+|-------|--------|
+| (a) the card has a header with the text «Пользователь» and a close control «✕» | **true**, on every card looked at (colleague, colleague without avatar, the admin account, a person with no detail line, the account itself) |
+| (b) a colleague's card: position, department, email, «Копировать почту», «Копировать ID», «Написать», «Закрыть» | **true** |
+| (c) a person with no department (a card with the name and the avatar only: no position, no department, no email): no department line, no label, no placeholder, no «Копировать почту», the header and the three actions are there, no scroll bar | **true** (1 person; the only card with two lines among the 18 private chats scanned) |
+| (d) the current user's card: header, position, department, email, «Копировать почту», the nickname line, «Копировать ID», «Закрыть», **no «Написать»** | **true** |
+| (e) the label of the department line reads «Подразделение» (the old «Отдел» is gone) | **true as a text, false as a layout: the label breaks inside the word** («Подразделе» on the first line, «ние» on the second) on **every** card that shows the line (5 of 5 cards, in both window sizes). See the finding below |
+| (f) «✕», «Закрыть» and Escape close the card (1180 wide: ✕ true, «Закрыть» true, Escape true; the minimum window below: ✕ true, Escape true); the chat under the card is unchanged | **true** (5 of 5 closings) |
+| (g) the short window: the window was set to its minimum, 850 wide and 592 high with the title bar (the app's `window_min_size` is 850 x 560): the tallest card (the account's own: four detail lines, «Копировать почту», the nickname line; **about 460 px high**) **fits in the 496 px that the window leaves it**: header and the action row are both on screen, nothing is cut | **true** |
+| (h) the body **scrolls** while the header stays | **not exercised live**: no card of the sample is taller than the minimum window allows (the window cannot be made shorter than 560, and a loaded card has at most four detail lines, one action under the email and the three actions). The overflow case is the unit test of 1.1 (850 x 300 window, `user_card.rs` / `tests.rs` `// ---- user card layout (UCA 1.1) ----`) |
+| (i) writes | the card sent **no write**; `create_` in the log: **0**; the only write-class lines are the app's own `seen` markers for the chats opened (18 `write blocked by BT_WRITE_ONLY_CHAT`, none reached the server) and their 18 `read marker failed` WARN lines (the pre-existing read-marker logging); 1 `media fetch failed` WARN (unrelated); no WARN or ERROR line comes from the card |
+
+### Finding (defect of unit A, 1.1)
+
+**The label «Подразделение» wraps in the middle of the word** in the release app. The cause is in `user_card.rs` `line()`: the label column is a fixed `w(px(88.))` with `flex_none`, and the word «Подразделение» is wider than 88 px at the card's text size, so the text breaks to «Подразделе» / «ние» and the line grows to two rows (the other labels, «Должность», «Почта», «Ник», fit). The 1.1 tests check that the label is present and what it reads (`a_record_shows_exactly_its_lines`, the label text), not its measured bounds, so they were green **[INFERENCE: the test platform's text measurement was not examined]**. A fix is a wider label column (about 112 px, so «Подразделение» fits on one line; with the 12-px gap the 380-px panel and its 20-px side padding still leave the value about 216 px), or `whitespace_nowrap` and a column sized by the widest label, with a test that measures the label's bounds (its height equals one line). This note records the finding; the code is not changed here (`user_card.rs` is not owned by this task) and the decision on a follow-up task in unit A is the Integrator's.
+
+### Not run
+
+- A card of a deleted account and a card with an error, an offline notice or a not-found state: none of those states is the layout question of 1.2 (the 1.1 tests and UC 7.2 cover them); not observed here.
+- The info-panel member row as the opening surface: UC 7.2 covers it; here the card was opened from the timeline avatar and from the private-chat header avatar.
