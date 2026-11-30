@@ -16,11 +16,11 @@ A member's name in the panel's member list and the panel's title SHALL each be o
 - **WHEN** the panel is open
 - **THEN** the title ends with `…` inside the panel, and the close control stays in place
 
-#### Scenario: A resize cuts the text again
+#### Scenario: A change of room cuts the text again
 
 - **GIVEN** a panel whose title ends with `…`
-- **WHEN** the window is made narrower, and then wider again
-- **THEN** the title is cut shorter and still ends with `…` inside the panel, and then longer again
+- **WHEN** the room for the title changes (the window is resized and the panel's width follows it)
+- **THEN** the title is cut shorter when the room shrank and longer when it grew, and ends with `…` inside the panel while it does not fit; where the panel's width does not change with the window, the title keeps its cut
 
 #### Scenario: A name that fits is whole
 

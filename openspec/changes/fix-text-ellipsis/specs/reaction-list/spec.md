@@ -16,11 +16,11 @@ A reactor's name in the reaction list SHALL be one line. A name that does not fi
 - **WHEN** the list is shown
 - **THEN** the name ends with `…` and the «Вы» mark is shown after it, inside the row
 
-#### Scenario: A resize cuts the text again
+#### Scenario: A change of room cuts the text again
 
 - **GIVEN** a name that ends with `…`
-- **WHEN** the window is made narrower, and then wider again
-- **THEN** the name is cut shorter and still ends with `…` inside the row, and then longer again
+- **WHEN** the room for it changes (the window is resized and the list's width follows it)
+- **THEN** the name is cut shorter when the room shrank and longer when it grew, and ends with `…` inside the row while it does not fit; where the list's width does not change with the window, the name keeps its cut
 
 #### Scenario: A name that fits is whole
 

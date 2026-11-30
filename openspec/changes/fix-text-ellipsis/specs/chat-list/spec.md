@@ -16,11 +16,11 @@ A chat row's name, typing line, draft preview and last-message preview SHALL eac
 - **WHEN** the list is shown
 - **THEN** the text ends with `…` inside the row; the draft's label «Черновик:» stays before the text, and the pin marker and the unread badge stay where they are
 
-#### Scenario: A resize cuts the text again
+#### Scenario: A change of room cuts the text again
 
 - **GIVEN** a row whose preview ends with `…`
-- **WHEN** the window is made narrower, and then wider again
-- **THEN** the shown text is shorter and still ends with `…` inside the row, and then longer again; at no width is it cut at the row's edge without `…`
+- **WHEN** the window is made narrower so that the room for the preview shrinks, and then wider again
+- **THEN** the shown text is shorter and still ends with `…` inside the row, and then longer again; at no width is it cut at the row's edge without `…`; where the room does not change with the window (a fixed sidebar width) the text keeps its cut
 
 #### Scenario: A text that fits is whole
 

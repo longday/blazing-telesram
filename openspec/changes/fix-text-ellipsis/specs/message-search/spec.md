@@ -16,11 +16,11 @@ A search result's title and its one-row author or kind line SHALL each be one li
 - **WHEN** the results are shown
 - **THEN** the author line is one row and ends with `…` inside the row
 
-#### Scenario: A resize cuts the text again
+#### Scenario: A change of room cuts the text again
 
 - **GIVEN** a result whose title ends with `…`
-- **WHEN** the window is made narrower, and then wider again
-- **THEN** the title is cut shorter and still ends with `…` inside the row, and then longer again
+- **WHEN** the room for it changes (the window is resized and the results' width follows it)
+- **THEN** the title is cut shorter when the room shrank and longer when it grew, and ends with `…` inside the row while it does not fit; where the results' width does not change with the window, the title keeps its cut
 
 #### Scenario: A title that fits is whole
 
