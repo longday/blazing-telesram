@@ -32,11 +32,12 @@ At the time of writing (2026-11-30): `move-create-actions-to-menu` unit C (claim
   - **Owns:** `restructure-chat-info-panel/research.md` R2.3 (written with the proposals, closed).
   - **Done (2026-11-30):** the in-chat search, the important filter and `get_media_messages` request keys, from the public bundle of build 3.7.5.
 
-- [ ] 0.2 [static] The reply of `search` for an in-chat query, and of `get_media_messages`
+- [x] 0.2 [static] The reply of `search` for an in-chat query, and of `get_media_messages`
   - **Owns:** `research-search.md` and `research-media.md` (new, section "R-bundle" in each), nothing else.
   - **Depends:** none.
   - **Do:** from the public bundle (cookie-less GETs; record the build and URL of each file): how the web client reads the replies: the keys of a message hit and of a media item; whether a cursor for the next page exists for `search` (R2.3 saw only `limit: 100`); the filter object's exact keys for importance and whether the query may be empty with it; whether channels are refused; how `types: image/video` is spelt for the gallery; whether the link items carry a title and favicon. Names and key paths only.
   - **Done when:** each of these is recorded as "bundle shows X (file, symbol)" or "not determined".
+  - **Done (2026-11-30, `ccl/research`):** `research-search.md` and `research-media.md` section "R-bundle", build 3.7.5. **Two findings for the closing tasks:** (1) the web client builds «Важные сообщения» with `get_media_messages` and `types: ["important"]`, **not** with `search` (unit I's request is unit M's, design D2/D4 and the order S, I, M, G need 0.5/0.6 to decide); (2) the wire keys are `prev` / `next` and the picture types are `["image","gallery"]` (no `video`). The note files list the rest.
 
 - [ ] 0.3 [live, reads only] Does `search` answer an in-chat query, with and without the importance filter?
   - **Owns:** `research-search.md` (section "R-search-live"), `crates/yandex-proto/tests/fixtures/` (a sanitised fixture), nothing else.
