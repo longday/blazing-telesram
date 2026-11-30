@@ -20,7 +20,7 @@ A member's name in the panel's member list and the panel's title SHALL each be o
 
 - **GIVEN** a panel whose title does not fit its box
 - **WHEN** the room for it changes (the window is resized and the panel's width follows it)
-- **THEN** where the box is at least as wide as `…` the text is cut shorter when the room shrank and longer when it grew, and ends with `…` inside the box; where the box is narrower than `…` nothing is painted outside the box, the box does not grow and nothing overflows; where the room does not change (a panel of fixed width) the text keeps its cut
+- **THEN** the title is cut shorter when the room shrank and longer when it grew, and keeps its cut where the room does not change (a panel of fixed width); if it still does not fit, the room rule applies (it ends with `…` inside the box when the box is at least as wide as `…`, otherwise nothing is painted outside the box, the box does not grow and nothing overflows); if it now fits, it is shown whole without `…`
 
 #### Scenario: A name that fits is whole
 

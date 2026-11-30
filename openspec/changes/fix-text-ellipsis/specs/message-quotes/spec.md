@@ -14,7 +14,7 @@ A reply quote's author line, a whole-message quote's text, the reply bar's title
 
 - **GIVEN** a whole-message reply whose quote does not fit its block
 - **WHEN** the block's room changes because the window is resized
-- **THEN** where the box is at least as wide as `…` the quote is cut shorter when the room shrank and longer when it grew, and ends with `…` inside the block; where the box is narrower than `…` nothing is painted outside the block, the block does not grow and nothing overflows; where the room does not change the quote keeps its cut
+- **THEN** the quote is cut shorter when the room shrank and longer when it grew, and keeps its cut where the room does not change; if it still does not fit, the room rule applies (it ends with `…` inside the block when the block is at least as wide as `…`, otherwise nothing is painted outside the block, the block does not grow and nothing overflows); if it now fits, it is shown whole without `…`
 
 #### Scenario: A multi-line original reads on one line
 

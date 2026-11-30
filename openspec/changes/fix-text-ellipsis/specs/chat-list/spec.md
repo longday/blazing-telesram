@@ -20,7 +20,7 @@ A chat row's name, typing line, draft preview and last-message preview SHALL eac
 
 - **GIVEN** a row whose preview does not fit its box
 - **WHEN** the room for it changes (the window is resized and the sidebar's width follows it)
-- **THEN** where the box is at least as wide as `…` the text is cut shorter when the room shrank and longer when it grew, and ends with `…` inside the box; where the box is narrower than `…` nothing is painted outside the box, the box does not grow and nothing overflows; where the room does not change the text keeps its cut
+- **THEN** the text is cut shorter when the room shrank and longer when it grew, and keeps its cut where the room does not change; if it still does not fit, the room rule applies (it ends with `…` inside the box when the box is at least as wide as `…`, otherwise nothing is painted outside the box, the box does not grow and nothing overflows); if it now fits, it is shown whole without `…`
 
 #### Scenario: A text that fits is whole
 
