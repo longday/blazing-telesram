@@ -37,3 +37,18 @@ Sample: 6 persons' cards looked at in the screenshots, **28 openings** in all (t
 
 - A card of a deleted account and a card with an error, an offline notice or a not-found state: none of those states is the layout question of 1.2 (the 1.1 tests and UC 7.2 cover them); not observed here.
 - The info-panel member row as the opening surface: UC 7.2 covers it; here the card was opened from the timeline avatar and from the private-chat header avatar.
+
+### Recheck after the fix 1.1b (Integrator, 2026-12-01)
+
+Release build of `main` `9a29ca3` (the merge of `uca/u11b` `cdeb064`; the gate on it in `bt-vm`, own `~/bt/src-IntegrateUcaA`, `--locked --offline`: fmt OK, build 0 warnings, tests 1137 + 381 + 9 + 253 + 87 + 16 + 25, clippy 9, `openspec validate --all --strict` 34 of 34; the directory is removed). Real account, `BT_LOG=debug`, `BT_WRITE_ONLY_CHAT=ucaa-matches-no-chat` (an id that matches no chat). Reads only. Input by CGEvents, window size by System Events, screenshots read and deleted at once. Booleans and counts only; no name, id or value is recorded.
+
+Sample: 2 persons, both with a department line, **4 openings** (the card of each person in the 1180-px window and in the minimum window, 850 px wide; the debug log has 4 `user card mapped` and 4 `user card loaded` lines, every one `found: true`, 5 fields).
+
+| Check | Result |
+|-------|--------|
+| (e) the label «Подразделение» is whole on one line | **true on 4 of 4 openings**, in the wide window and in the minimum one (the label broke into «Подразделе» / «ние» on 5 of 5 cards before the fix) |
+| (e2) the values of «Должность», «Подразделение» and «Почта» start at one x, to the right of the widest label | **true on 4 of 4 openings** |
+| (e3) the other rows are unchanged: the header «Пользователь» with ✕, «Копировать почту», «Копировать ID», «Написать», «Закрыть» all present; Escape closes the card | **true** |
+| (i) writes | the card sent **no write**; `create_` in the log: **0**; 2 `write blocked by BT_WRITE_ONLY_CHAT` (the `seen` markers of the 2 chats opened, none reached the server) and their 2 `read marker failed` WARN lines, 1 `media fetch failed` WARN; no WARN or ERROR line comes from the card |
+
+Observed, not part of 1.1b: a long position value (one of the two persons') is cut at the card's right edge without an ellipsis in both window sizes (`user_card.rs` `line()` gives the value column `.truncate()`; 1.1b did not touch it).
