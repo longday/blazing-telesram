@@ -70,11 +70,12 @@ The order of the write units is **S, then E, then L** everywhere in this change:
   - **Done when:** each fact is written as "checked in the bundle (file, symbol)" or "not determined".
   - **Done (2026-12-01, `cip/research`, merged by the Integrator):** `research-leave.md` "R-bundle" and "Amendments (for 0.7; not applied)". `leave` is a registry call `{chat_id, version}` with the version from `ChatInfo.Version`; the rights come from `MyRole.Rights` bits (`leave`, `change`). Nothing touched the account.
 
-- [ ] 0.6 [live, reads only] Do the chat-list entries carry the rights and a version?
+- [x] 0.6 [live, reads only] Do the chat-list entries carry the rights and a version?
   - **Owns:** `research-leave.md` (section "R-live"), nothing else.
   - **Depends:** 0.5 (the key names to look for); the live slot free; `BT_WRITE_ONLY_CHAT` set to an id that matches no chat.
   - **Do:** with `bt-probe chats --keys` (key paths and kinds only) on a group, a private chat, a channel and the account's own chat: whether the entries carry the rights keys 0.5 named and a version, as booleans per chat kind. Nothing is written; nothing printed contains a name, id or text.
   - **Done when:** `research-leave.md` records the booleans and its "Amendments"; the live slot is released.
+  - **Done (2026-12-01, `cip/live06` `964f870`, merged by the Integrator):** `research-leave.md` "R-live" and its "Amendments (for 0.7; not applied)". Reads only (118 entries: 71 groups, 3 channels, 43 private, 1 own): `MyRole.Rights` is an integer on every entry; bit 1 (`leave`) is set on 70 of 71 groups and all 3 channels and on no private or own chat, bit 4 (`change`) on 33 groups and 1 channel; `ChatInfo.Version` is present on all 74 groups and channels (private and own chats carry `PrivateChatInfo.Version`); `MyRole.Version` is a separate number; **`IsPublic` and `Alias` are in no entry**, so 0.7 decides the access-flag question. The live slot is released.
 
 - [ ] 0.7 Close the research: fix the artifacts
   - **Owns:** `design.md` (D5, D7, D8, D9: «Result» paragraphs), `tasks.md` (2.1, 3.1, 4.1 and the `ChatRights` contract), `specs/chat-members/spec.md` (the wording of the three requirements if the evidence changes a behaviour), `proposal.md` (open questions). **The only task that edits these four files during research.**
