@@ -1,0 +1,3 @@
+disallowed-methods = [
+    { path = "gpui::Styled::truncate", reason = "use `.ellipsized()` (widgets.rs): `truncate()` keeps the first measure of a frame and clips with no ellipsis in a flex item" },
+]
