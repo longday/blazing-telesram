@@ -15946,3 +15946,337 @@ fn a_refreshed_copy_of_another_chat_than_the_open_one_is_not_reported(cx: &mut T
         "the chat is not open any more, nothing is reported for it"
     );
 }
+
+// ---- close the viewer on its free space (VC 1.1) ----
+//
+// Every (re)open here is at index 0, so the position label is `viewer-pos-1-4`: `debug_bounds` keeps the
+// selector of an earlier index after a reopen. Points are computed from the bounds of the overlay and
+// of its controls, never hard-coded.
+
+/// Online, chat "g" with a text message and four pictures, the viewer open at the first picture.
+fn viewer_chat(cx: &mut TestAppContext) -> (Harness, &mut VisualTestContext) {
+    let (h, cx) = harness(cx);
+    h.feed(cx, [ClientEvent::Connection(ConnectionState::Online)]);
+    open_with(&h, cx, vec![text("g", 1), four_pictures()]);
+    open_viewer(&h, cx, ts(2), 0);
+    (h, cx)
+}
+
+/// A point on the dim space left of the picture band, in the middle of its height.
+fn dim_space(cx: &mut VisualTestContext) -> Point<Pixels> {
+    let overlay = bounds(cx, "viewer").expect("the viewer is on screen");
+    point(overlay.left() + px(8.), overlay.center().y)
+}
+
+/// Every place of the overlay that is neither the picture nor a control (design D1).
+fn free_places(cx: &mut VisualTestContext) -> Vec<(&'static str, Point<Pixels>)> {
+    let overlay = bounds(cx, "viewer").expect("the viewer is on screen");
+    let picture = bounds(cx, "viewer-image").unwrap();
+    let prev = bounds(cx, "viewer-prev").unwrap();
+    let close = bounds(cx, "viewer-close").unwrap();
+    let label = bounds(cx, "viewer-pos-1-4").unwrap();
+    vec![
+        ("the dim space left of the picture band", dim_space(cx)),
+        (
+            "the dim space right of the picture band",
+            point(overlay.right() - px(8.), overlay.center().y),
+        ),
+        (
+            "the gap between the previous control and the picture",
+            point((prev.right() + picture.left()) / 2., picture.center().y),
+        ),
+        (
+            "the arrows' column above the previous control",
+            point(prev.center().x, prev.top() - px(10.)),
+        ),
+        (
+            "the band above the picture",
+            point(picture.center().x, picture.top() - px(8.)),
+        ),
+        (
+            "the band below the picture",
+            point(picture.center().x, picture.bottom() + px(8.)),
+        ),
+        (
+            "the empty part of the top bar",
+            point(label.center().x, label.center().y),
+        ),
+        (
+            "the padding of the top bar",
+            point(overlay.left() + px(4.), label.center().y),
+        ),
+        (
+            "the gap between the position label and the close control",
+            point(close.left() - px(6.), close.center().y),
+        ),
+        (
+            "the position label",
+            point(label.left() + px(4.), label.center().y),
+        ),
+        (
+            "the empty part of the bottom bar, left",
+            point(overlay.left() + px(40.), overlay.bottom() - px(32.)),
+        ),
+        (
+            "the empty part of the bottom bar, right",
+            point(overlay.right() - px(40.), overlay.bottom() - px(32.)),
+        ),
+    ]
+}
+
+fn assert_closed(h: &Harness, cx: &mut VisualTestContext, what: &str) {
+    cx.run_until_parked();
+    assert_eq!(viewer_at(h, cx), None, "{what}: the viewer closed");
+    assert!(!blocked(h, cx), "{what}: nothing blocks the chat");
+}
+
+#[gpui::test]
+fn a_click_on_the_free_space_closes_the_viewer(cx: &mut TestAppContext) {
+    let (h, cx) = viewer_chat(cx);
+    for (what, at) in free_places(cx) {
+        open_viewer(&h, cx, ts(2), 0);
+        assert_eq!(viewer_at(&h, cx), Some((ts(2), 0)), "{what}: reopened");
+        cx.simulate_click(at, Modifiers::none());
+        assert_closed(&h, cx, what);
+    }
+
+    // The status text of a running download is free space too.
+    open_viewer(&h, cx, ts(2), 0);
+    click(cx, "viewer-download");
+    h.commands();
+    assert!(shown(cx, "viewer-status"));
+    let status = bounds(cx, "viewer-status").unwrap().center();
+    cx.simulate_click(status, Modifiers::none());
+    assert_closed(&h, cx, "the status text of a running download");
+}
+
+#[gpui::test]
+fn a_click_on_the_picture_or_a_control_keeps_the_viewer_open(cx: &mut TestAppContext) {
+    let (h, cx) = viewer_chat(cx);
+    let still_open = |cx: &mut VisualTestContext, what: &str, index: usize| {
+        cx.run_until_parked();
+        assert_eq!(
+            viewer_at(&h, cx),
+            Some((ts(2), index)),
+            "{what}: the viewer stays open"
+        );
+    };
+
+    click(cx, "viewer-image");
+    still_open(cx, "the picture", 0);
+    click(cx, "viewer-prev");
+    still_open(cx, "the dimmed previous control", 0);
+    click(cx, "viewer-next");
+    still_open(cx, "the next control", 1);
+    click(cx, "viewer-prev");
+    still_open(cx, "the previous control", 0);
+
+    h.commands();
+    click(cx, "viewer-download");
+    still_open(cx, "the download action", 0);
+    assert_eq!(
+        h.commands(),
+        [Command::Download {
+            media: original("v/1"),
+            name: Some("v/1.jpg".into())
+        }],
+        "one download"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = saved_file(&dir, "v1.jpg");
+    saved(&h, cx, &original("v/1"), &path);
+    assert!(shown(cx, "viewer-reveal"));
+    click(cx, "viewer-reveal");
+    still_open(cx, "the reveal action", 0);
+    assert!(h.commands().is_empty(), "revealing is local");
+
+    click(cx, "viewer-close");
+    assert_closed(&h, cx, "the close control");
+}
+
+#[gpui::test]
+fn a_click_on_the_inert_download_keeps_the_viewer_open(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    h.feed(cx, [ClientEvent::Connection(ConnectionState::Offline)]);
+    open_with(&h, cx, vec![four_pictures()]);
+    open_viewer(&h, cx, ts(2), 0);
+    click(cx, "viewer-download");
+    cx.run_until_parked();
+    assert_eq!(viewer_at(&h, cx), Some((ts(2), 0)));
+    assert!(h.commands().is_empty(), "offline: nothing is sent");
+}
+
+#[gpui::test]
+fn only_a_press_and_a_release_on_the_free_space_close_the_viewer(cx: &mut TestAppContext) {
+    let (h, cx) = viewer_chat(cx);
+    h.commands();
+    let overlay = bounds(cx, "viewer").unwrap();
+    let free = dim_space(cx);
+    let other_free = point(overlay.right() - px(8.), overlay.center().y);
+    let picture = bounds(cx, "viewer-image").unwrap().center();
+    let next = bounds(cx, "viewer-next").unwrap().center();
+    let download = bounds(cx, "viewer-download").unwrap().center();
+    let gestures = [
+        ("the picture to the free space", picture, free),
+        ("the download action to the free space", download, free),
+        ("the free space to the picture", free, picture),
+        ("the free space to a control", free, next),
+    ];
+    for (what, from, to) in gestures {
+        press(cx, from, 1, Modifiers::none());
+        release(cx, to);
+        cx.run_until_parked();
+        assert_eq!(
+            viewer_at(&h, cx),
+            Some((ts(2), 0)),
+            "pressed on {what}: the viewer stays open, on the same picture"
+        );
+    }
+    assert!(h.commands().is_empty(), "no download started");
+
+    press(cx, free, 1, Modifiers::none());
+    release(cx, other_free);
+    assert_closed(&h, cx, "two different free points");
+}
+
+#[gpui::test]
+fn the_opening_click_and_a_click_series_do_not_close_the_viewer(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    h.feed(cx, [ClientEvent::Connection(ConnectionState::Online)]);
+    let single = MessageBody::Image {
+        media: media("s/1", MediaKind::Thumbnail),
+        width: 600,
+        height: 1200,
+        caption: None,
+        name: None,
+    };
+    open_with(
+        &h,
+        cx,
+        vec![message("g", 1, "alice", false, single), pictures(4)],
+    );
+
+    click(cx, CELLS[2]);
+    assert_eq!(viewer_at(&h, cx), Some((ts(2), 2)));
+    cx.run_until_parked();
+    assert_eq!(
+        viewer_at(&h, cx),
+        Some((ts(2), 2)),
+        "the click on a cell opens the viewer and does not close it"
+    );
+    cx.simulate_keystrokes("escape");
+    assert_eq!(viewer_at(&h, cx), None);
+
+    click(cx, msg!(1, "image"));
+    cx.run_until_parked();
+    assert_eq!(
+        viewer_at(&h, cx),
+        Some((ts(1), 0)),
+        "the click on the single image opens the viewer and does not close it"
+    );
+
+    // The second click of a series, on the free space: ignored. The next ordinary click closes.
+    let free = dim_space(cx);
+    press(cx, free, 2, Modifiers::none());
+    cx.simulate_event(gpui::MouseUpEvent {
+        position: free,
+        modifiers: Modifiers::none(),
+        button: MouseButton::Left,
+        click_count: 2,
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        viewer_at(&h, cx),
+        Some((ts(1), 0)),
+        "a click with click_count 2 leaves the viewer open"
+    );
+    cx.simulate_click(free, Modifiers::none());
+    assert_closed(&h, cx, "the next ordinary click");
+}
+
+#[gpui::test]
+fn a_right_click_on_the_free_space_leaves_the_viewer_open(cx: &mut TestAppContext) {
+    let (h, cx) = viewer_chat(cx);
+    let free = dim_space(cx);
+    cx.simulate_mouse_down(free, MouseButton::Right, Modifiers::none());
+    cx.simulate_mouse_up(free, MouseButton::Right, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(viewer_at(&h, cx), Some((ts(2), 0)));
+}
+
+#[gpui::test]
+fn the_closing_click_does_not_reach_the_chat_and_the_composer_takes_the_focus(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = harness(cx);
+    h.feed(cx, [ClientEvent::Connection(ConnectionState::Online)]);
+    // Small pictures, so the box leaves most of the chat uncovered by anything but the dim space.
+    let items = ["v/1", "v/2", "v/3", "v/4"]
+        .map(|id| GalleryItem {
+            width: 100,
+            height: 100,
+            ..picture(id)
+        })
+        .to_vec();
+    let small = MessageBody::Gallery {
+        items,
+        caption: None,
+    };
+    open_with(
+        &h,
+        cx,
+        vec![text("g", 1), message("g", 2, "alice", false, small)],
+    );
+    open_viewer(&h, cx, ts(2), 0);
+    // A free point right over the text message beneath the overlay: a corner of its bubble that lies
+    // neither on the picture nor on a control.
+    let message = bounds(cx, msg!(1)).expect("the text message is under the viewer");
+    let covered: Vec<_> = ["viewer-image", "viewer-prev", "viewer-next", "viewer-close"]
+        .into_iter()
+        .map(|selector| bounds(cx, selector).unwrap())
+        .collect();
+    let at = [
+        point(message.left() + px(4.), message.top() + px(4.)),
+        point(message.right() - px(4.), message.top() + px(4.)),
+        point(message.left() + px(4.), message.bottom() - px(4.)),
+        point(message.right() - px(4.), message.bottom() - px(4.)),
+    ]
+    .into_iter()
+    .find(|at| covered.iter().all(|b| !b.contains(at)))
+    .expect("a point of the message is free space");
+    h.commands();
+
+    cx.simulate_click(at, Modifiers::none());
+    assert_closed(&h, cx, "the click over the message");
+    assert!(
+        h.commands().is_empty(),
+        "no command: nothing sent, nothing read"
+    );
+    assert!(!in_mode(&h, cx), "no message mode started");
+    assert_eq!(marked(&h, cx), None);
+    cx.simulate_input("!");
+    assert_eq!(composer_text(&h, cx), "!", "the composer has the focus");
+}
+
+#[gpui::test]
+fn voice_messages_and_videos_open_no_viewer(cx: &mut TestAppContext) {
+    let (h, cx) = voice_chat(
+        cx,
+        vec![
+            voice_message(1, "vo", None),
+            video_message(2, "vf", "clip.mp4", Some(42_000)),
+        ],
+    );
+    open_viewer(&h, cx, ts(1), 0);
+    assert_eq!(viewer_at(&h, cx), None, "a voice message has no viewer");
+    open_viewer(&h, cx, ts(2), 0);
+    assert_eq!(viewer_at(&h, cx), None, "a video has no viewer");
+
+    click(cx, msg!(1, "voice"));
+    cx.run_until_parked();
+    assert_eq!(viewer_at(&h, cx), None, "a click on the voice bubble");
+    click(cx, msg!(2, "video-play"));
+    cx.run_until_parked();
+    assert_eq!(viewer_at(&h, cx), None, "a click on the video card");
+}
