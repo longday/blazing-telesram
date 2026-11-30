@@ -20,7 +20,7 @@ A video card's name and its status line SHALL each be one line. When a text does
 
 - **GIVEN** a video card whose name does not fit its box
 - **WHEN** the room for it changes (the window is resized and the card's width follows it)
-- **THEN** the name is cut shorter when the room shrank by at least a character's width and longer when it grew by at least that, never longer after a shrink and never shorter after a growth, and keeps its cut where the room does not change; if it still does not fit, the room rule applies (it ends with `…` inside the box when the box is at least as wide as `…`, otherwise nothing is painted outside the box, the box does not grow and nothing overflows); if it now fits, it is shown whole without `…`
+- **THEN** the name keeps its cut where the room does not change. While the original still does not fit and the box can hold `…`, narrowing shortens the kept prefix when the previous prefix plus `…` no longer fits; widening lengthens it when a prefix with at least one more whole grapheme plus `…` fits, measured in the same text style. Otherwise the kept prefix may stay unchanged. If the original now fits, it is shown whole without `…`; below the width of `…`, only the room rule applies.
 
 #### Scenario: A name and status that fit are whole
 

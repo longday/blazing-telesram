@@ -14,7 +14,7 @@ A reply quote's author line, a whole-message quote's text, the reply bar's title
 
 - **GIVEN** a whole-message reply whose quote does not fit its block
 - **WHEN** the block's room changes because the window is resized
-- **THEN** the quote is cut shorter when the room shrank by at least a character's width and longer when it grew by at least that, never longer after a shrink and never shorter after a growth, and keeps its cut where the room does not change; if it still does not fit, the room rule applies (it ends with `…` inside the block when the block is at least as wide as `…`, otherwise nothing is painted outside the block, the block does not grow and nothing overflows); if it now fits, it is shown whole without `…`
+- **THEN** the quote keeps its cut where the room does not change. While the original still does not fit and the box can hold `…`, narrowing shortens the kept prefix when the previous prefix plus `…` no longer fits; widening lengthens it when a prefix with at least one more whole grapheme plus `…` fits, measured in the same text style. Otherwise the kept prefix may stay unchanged. If the original now fits, it is shown whole without `…`; below the width of `…`, only the room rule applies.
 
 #### Scenario: A multi-line original reads on one line
 

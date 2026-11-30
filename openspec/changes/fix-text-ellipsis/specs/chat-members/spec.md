@@ -20,7 +20,7 @@ A member's name in the panel's member list and the panel's title SHALL each be o
 
 - **GIVEN** a panel whose title does not fit its box
 - **WHEN** the room for it changes (the window is resized and the panel's width follows it)
-- **THEN** the title is cut shorter when the room shrank by at least a character's width and longer when it grew by at least that, never longer after a shrink and never shorter after a growth, and keeps its cut where the room does not change (a panel of fixed width); if it still does not fit, the room rule applies (it ends with `…` inside the box when the box is at least as wide as `…`, otherwise nothing is painted outside the box, the box does not grow and nothing overflows); if it now fits, it is shown whole without `…`
+- **THEN** the title keeps its cut where the room does not change (a panel of fixed width). While the original still does not fit and the box can hold `…`, narrowing shortens the kept prefix when the previous prefix plus `…` no longer fits; widening lengthens it when a prefix with at least one more whole grapheme plus `…` fits, measured in the same text style. Otherwise the kept prefix may stay unchanged. If the original now fits, it is shown whole without `…`; below the width of `…`, only the room rule applies.
 
 #### Scenario: A name that fits is whole
 
