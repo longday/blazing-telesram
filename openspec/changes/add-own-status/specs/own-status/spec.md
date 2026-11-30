@@ -60,7 +60,7 @@ The duration choice SHALL offer «На 30 минут», «На 1 час», «Н�
 - **THEN** the status lasts until the next local midnight
 
 ### Requirement: Do not disturb turns notifications off
-Setting «Не беспокоить» SHALL also set the account's notification mode to disabled, and setting any other availability SHALL set it to the default. The control SHALL show that notifications are off while the account is in that mode.
+Choosing «Не беспокоить» from the menu SHALL also set the account's notification mode to disabled, and choosing «В сети», «Нет на месте» or «Отвечу позже» SHALL set it to the default. A saved status SHALL keep its own notification mode. The control SHALL show that notifications are off while the account is in the disabled mode, whichever status set it.
 
 #### Scenario: Do not disturb
 - **WHEN** the user sets «Не беспокоить»
@@ -69,6 +69,11 @@ Setting «Не беспокоить» SHALL also set the account's notification 
 #### Scenario: Back to available
 - **WHEN** the user sets «В сети» while in «Не беспокоить»
 - **THEN** the change carries the default notification mode and the control no longer shows notifications off
+
+#### Scenario: A saved status keeps its own mode
+- **GIVEN** a saved status with the disabled notification mode and the availability «Нет на месте»
+- **WHEN** the user applies it
+- **THEN** the change carries the disabled notification mode and the control shows notifications off
 
 ### Requirement: A status changes only on the user's choice and is confirmed
 The client SHALL send a status change only as the direct result of the user choosing it, once per choice, and SHALL NOT resend it automatically. The control SHALL show the new status only after the server has acknowledged the change, showing that it is being sent meanwhile; a refused or failed change SHALL leave the previous status and SHALL show the reason.
@@ -132,11 +137,22 @@ While online the client SHALL follow the account's own status as the server repo
 - **THEN** the control shows «В сети» and nothing is sent
 
 ### Requirement: Status text and emoji are not logged
-The diagnostic log SHALL NOT contain the text or the emoji of a status, neither of the account's own status nor of a saved status. A status change MAY be logged by its kind and outcome only.
+At `debug` and above the diagnostic log SHALL NOT contain the text or the emoji of a status, neither of the account's own status nor of a saved status. A status change SHALL be logged by its kind and outcome only. This does not change the `trace` level, which records raw frames and reply bodies of every read and push as for any other request.
 
 #### Scenario: A change is logged
+- **GIVEN** `BT_LOG=debug`
 - **WHEN** the user sets a status with a text and the diagnostic log is read
 - **THEN** it holds the kind and the outcome of the change and no part of the text or the emoji
+
+#### Scenario: Status reads and pushes are logged
+- **GIVEN** `BT_LOG=debug`
+- **WHEN** the client reads the own status, receives a status push or reads the saved statuses
+- **THEN** the log carries at most a result and a count, never the text or the emoji
+
+#### Scenario: Trace level is not covered
+- **GIVEN** the developer enabled the `trace` level, which records raw frame and reply bodies
+- **WHEN** a status is read, pushed or set
+- **THEN** the raw bodies are logged there as for any other request, and this capability changes nothing about that level
 
 ### Requirement: The control does not claim presence
 The status control and its menu SHALL describe the status the user chose and SHALL NOT present it as whether the account is online to other people. Choosing a status SHALL NOT send a presence heartbeat.
