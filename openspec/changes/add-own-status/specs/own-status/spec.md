@@ -60,7 +60,7 @@ The duration choice SHALL offer «На 30 минут», «На 1 час», «Н�
 - **THEN** the status lasts until the next local midnight
 
 ### Requirement: Do not disturb turns notifications off
-Choosing «Не беспокоить» from the menu SHALL also set the account's notification mode to disabled, and choosing «В сети», «Нет на месте» or «Отвечу позже» SHALL set it to the default. A saved status SHALL keep its own notification mode. The control SHALL show that notifications are off while the account is in the disabled mode, whichever status set it.
+Choosing «Не беспокоить» from the menu SHALL also set the account's notification mode to disabled, and choosing «В сети», «Нет на месте» or «Отвечу позже» SHALL set it to the default. The control SHALL show that notifications are off while the account is in the disabled mode, whichever status set it.
 
 #### Scenario: Do not disturb
 - **WHEN** the user sets «Не беспокоить»
@@ -69,11 +69,6 @@ Choosing «Не беспокоить» from the menu SHALL also set the account'
 #### Scenario: Back to available
 - **WHEN** the user sets «В сети» while in «Не беспокоить»
 - **THEN** the change carries the default notification mode and the control no longer shows notifications off
-
-#### Scenario: A saved status keeps its own mode
-- **GIVEN** a saved status with the disabled notification mode and the availability «Нет на месте»
-- **WHEN** the user applies it
-- **THEN** the change carries the disabled notification mode and the control shows notifications off
 
 ### Requirement: A status changes only on the user's choice and is confirmed
 The client SHALL send a status change only as the direct result of the user choosing it, once per choice, and SHALL NOT resend it automatically. The control SHALL show the new status only after the server has acknowledged the change, showing that it is being sent meanwhile; a refused or failed change SHALL leave the previous status and SHALL show the reason.
@@ -137,7 +132,7 @@ While online the client SHALL follow the account's own status as the server repo
 - **THEN** the control shows «В сети» and nothing is sent
 
 ### Requirement: Status text and emoji are not logged
-At `debug` and above the diagnostic log SHALL NOT contain the text or the emoji of a status, neither of the account's own status nor of a saved status. A status change SHALL be logged by its kind and outcome only. This does not change the `trace` level, which records raw frames and reply bodies of every read and push as for any other request.
+At `debug` and above the diagnostic log SHALL NOT contain the text or the emoji of a status, whether it is the account's own status or a status set elsewhere. A status change SHALL be logged by its kind and outcome only. This does not change the `trace` level, which records raw frames and reply bodies of every read and push as for any other request.
 
 #### Scenario: A change is logged
 - **GIVEN** `BT_LOG=debug`
@@ -146,7 +141,7 @@ At `debug` and above the diagnostic log SHALL NOT contain the text or the emoji 
 
 #### Scenario: Status reads and pushes are logged
 - **GIVEN** `BT_LOG=debug`
-- **WHEN** the client reads the own status, receives a status push or reads the saved statuses
+- **WHEN** the client reads the own status or receives a status push
 - **THEN** the log carries at most a result and a count, never the text or the emoji
 
 #### Scenario: Trace level is not covered
@@ -162,7 +157,7 @@ The status control and its menu SHALL describe the status the user chose and SHA
 - **THEN** no presence heartbeat is sent
 
 ### Requirement: Saved statuses
-The status menu SHALL list the account's saved statuses (at most five, each with its emoji and text) below the four availabilities and a separator, as the server holds them, and SHALL NOT list any when the account has none or they could not be read. Choosing a saved status SHALL open the duration choice; choosing a duration SHALL set that status with its availability, notification mode, emoji and text.
+The status menu SHALL list the account's saved statuses (at most five, with emoji and text) below the four availabilities and a separator, and none when there are none or they could not be read. Choosing one SHALL open the duration choice, then set it with its own availability, notification mode, emoji and text. Its text and emoji SHALL NOT be logged at `debug` and above.
 
 #### Scenario: Saved statuses are listed
 - **GIVEN** the account has two saved statuses
@@ -177,6 +172,16 @@ The status menu SHALL list the account's saved statuses (at most five, each with
 #### Scenario: Apply a saved status
 - **WHEN** the user chooses a saved status and then «На 1 час»
 - **THEN** one status change is sent with that status's availability, notification mode, emoji and text, lasting one hour
+
+#### Scenario: A saved status keeps its own mode
+- **GIVEN** a saved status with the disabled notification mode and the availability «Нет на месте»
+- **WHEN** the user applies it
+- **THEN** the change carries the disabled notification mode and the control shows notifications off
+
+#### Scenario: Saved statuses are not logged
+- **GIVEN** `BT_LOG=debug`
+- **WHEN** the client reads the saved statuses or applies one
+- **THEN** the log carries at most a result and a count, never the text or the emoji
 
 ### Requirement: Applying a saved status changes nothing else
 Applying a saved status SHALL send the status change and nothing else: it SHALL NOT change the order or the content of the saved statuses or any other setting of the account.
