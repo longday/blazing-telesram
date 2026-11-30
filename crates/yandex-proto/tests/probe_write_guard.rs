@@ -229,7 +229,7 @@ fn an_empty_limit_refuses_every_write_command() {
         return;
     }
     let own = own_chat();
-    let commands: [Vec<&str>; 7] = [
+    let commands: [Vec<&str>; 8] = [
         vec!["react-self", "5", "100101"],
         vec!["send-self", "hello"],
         vec!["seen", &own, "5", "--seq", "3"],
@@ -237,6 +237,7 @@ fn an_empty_limit_refuses_every_write_command() {
         vec!["create-private", GUID, "--confirm-create"],
         vec!["create-chat", "Team", GUID, "--confirm-create"],
         vec!["create-channel", "News", "--confirm-create"],
+        vec!["status-set", "away", "--confirm-status"],
     ];
     for args in &commands {
         probe(args, "  ", true).assert_refused(args, "set but empty");
@@ -281,6 +282,82 @@ fn create_channel_usage_errors_exit_with_code_2_before_the_guard_or_a_connection
             "--confirm-create",
             "--confirm-create",
         ],
+    ];
+    for args in &commands {
+        let run = probe(args, &own_chat(), true);
+        let stderr = run.stderr();
+        assert_eq!(run.output.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(stderr.contains("usage: bt-probe"), "{args:?}: {stderr}");
+        assert!(run.output.stdout.is_empty(), "{args:?}");
+        assert_eq!(run.connections, 0, "{args:?}");
+    }
+}
+
+/// A status change has no chat that could match the variable, so any value refuses it, before the
+/// session is read and before any connection.
+#[test]
+fn status_set_is_refused_whatever_the_limit_names() {
+    if !sandbox_ready() {
+        return;
+    }
+    let own = own_chat();
+    let commands: [&[&str]; 4] = [
+        &["status-set", "default", "--confirm-status"],
+        &["status-set", "away", "--minutes", "30", "--confirm-status"],
+        &["status-set", "dnd", "--until-midnight", "--confirm-status"],
+        &["status-set", "busy", "--confirm-status", "--minutes", "5"],
+    ];
+    for args in commands {
+        for limit in [OTHER_CHAT, own.as_str()] {
+            probe(args, limit, false).assert_refused(args, "a status has no chat");
+            probe(args, limit, true).assert_refused(args, "a status has no chat");
+        }
+    }
+}
+
+#[test]
+fn status_set_without_the_flag_prints_the_plan_and_sends_nothing() {
+    if !sandbox_ready() {
+        return;
+    }
+    // No limit, no stored session: nothing is read, nothing is connected, the plan goes to stderr.
+    let args = ["status-set", "dnd", "--minutes", "30"];
+    let run = probe_with_limit(&args, None, false);
+    let stderr = run.stderr();
+    assert_eq!(run.output.status.code(), Some(2), "{stderr}");
+    for needle in [
+        "do not disturb",
+        "notifications off",
+        "30 minutes",
+        "nothing was sent",
+        "--confirm-status",
+    ] {
+        assert!(stderr.contains(needle), "{needle}: {stderr}");
+    }
+    assert!(!stderr.contains("usage: bt-probe"), "{stderr}");
+    assert!(run.output.stdout.is_empty());
+    assert_eq!(run.connections, 0);
+}
+
+#[test]
+fn status_set_usage_errors_exit_with_code_2_before_the_guard_or_a_connection() {
+    if !sandbox_ready() {
+        return;
+    }
+    let commands: [Vec<&str>; 6] = [
+        vec!["status-set"],
+        vec!["status-set", "sleepy", "--confirm-status"],
+        vec!["status-set", "away", "--minutes", "0", "--confirm-status"],
+        vec![
+            "status-set",
+            "away",
+            "--minutes",
+            "5",
+            "--until-midnight",
+            "--confirm-status",
+        ],
+        vec!["status-set", "away", "--text", "hello", "--confirm-status"],
+        vec!["status-set", "away", "--confirm-status", "--confirm-status"],
     ];
     for args in &commands {
         let run = probe(args, &own_chat(), true);

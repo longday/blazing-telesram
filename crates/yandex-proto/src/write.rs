@@ -9,7 +9,13 @@
 //! (send, edit, delete and `SeenMarker` confirmed live there; reply and `Typing` are checked
 //! live by `bt-probe`, see the change `add-sending`). A reaction is `Reaction {ChatId, Timestamp,
 //! Type, Action}`: `Type` is a JSON integer, `Action` 2 (`REPLACE`, also the add) or 1 (`REMOVE`,
-//! without `Type`); see the change `add-message-reactions`.
+//! without `Type`); see the change `add-message-reactions`. The account's own status is
+//! `UserStatus {Availability, NotificationMode, Duration, CustomStatus}`: `NotificationMode` is
+//! always sent (`0` included), `Duration` (whole seconds) and `CustomStatus {Text, Emoji}` only
+//! when the status has an end or a custom text; see the change `add-own-status`.
+
+use std::fmt;
+use std::num::NonZeroU32;
 
 use serde_json::{Value, json};
 
@@ -22,7 +28,8 @@ use crate::wire::int_field;
 pub const WRITE_METHODS: [&str; 1] = ["push"];
 
 /// Every `ClientMessage` variant `WriteRequest` can build.
-pub const CLIENT_MESSAGE_VARIANTS: [&str; 4] = ["Plain", "SeenMarker", "Typing", "Reaction"];
+pub const CLIENT_MESSAGE_VARIANTS: [&str; 5] =
+    ["Plain", "SeenMarker", "Typing", "Reaction", "UserStatus"];
 
 /// `ReactionAction` of the wire: `REMOVE`.
 const REACTION_REMOVE: i64 = 1;
@@ -48,6 +55,87 @@ pub enum ReactionChange {
     Set(i64),
     /// Takes the account's reaction away; the wire form carries no type.
     Remove,
+}
+
+/// `Availability` of the wire: `DEFAULT` 0, `AWAY` 1, `BUSY` 2, `DO_NOT_DISTURB` 3.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Availability {
+    Default,
+    Away,
+    Busy,
+    DoNotDisturb,
+}
+
+impl Availability {
+    fn wire(self) -> u8 {
+        match self {
+            Self::Default => 0,
+            Self::Away => 1,
+            Self::Busy => 2,
+            Self::DoNotDisturb => 3,
+        }
+    }
+}
+
+/// `NotificationMode` of the wire: `DEFAULT` 0, `DISABLED` 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Notifications {
+    Enabled,
+    Disabled,
+}
+
+impl Notifications {
+    fn wire(self) -> u8 {
+        match self {
+            Self::Enabled => 0,
+            Self::Disabled => 1,
+        }
+    }
+}
+
+/// The text and emoji of a custom status. They are the user's own words, so `Debug` names
+/// neither.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CustomStatus {
+    pub text: String,
+    pub emoji: String,
+}
+
+impl fmt::Debug for CustomStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CustomStatus").finish_non_exhaustive()
+    }
+}
+
+/// What a [`WriteRequest::SetStatus`] sets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatusChange {
+    pub availability: Availability,
+    pub notifications: Notifications,
+    /// Whole seconds until the status ends. `None` is a status with no end and leaves the key
+    /// out, as the web client does; it never sends a `0`.
+    pub duration: Option<NonZeroU32>,
+    /// A saved status carries its own text and emoji; the built-in entries have none.
+    pub custom: Option<CustomStatus>,
+}
+
+impl StatusChange {
+    /// One of the four built-in entries: notifications are off for «Не беспокоить» and on for the
+    /// others, and there is no custom text.
+    pub fn builtin(availability: Availability, duration: Option<NonZeroU32>) -> Self {
+        let notifications = match availability {
+            Availability::DoNotDisturb => Notifications::Disabled,
+            Availability::Default | Availability::Away | Availability::Busy => {
+                Notifications::Enabled
+            }
+        };
+        Self {
+            availability,
+            notifications,
+            duration,
+            custom: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -91,6 +179,8 @@ pub enum WriteRequest {
         timestamp: i64,
         change: ReactionChange,
     },
+    /// Sets the account's own status; colleagues see it.
+    SetStatus(StatusChange),
 }
 
 /// Reply refs and, for a fragment quote only, the quote of a `Plain` (a reply is a forward with a
@@ -117,6 +207,7 @@ impl WriteRequest {
             Self::Seen { .. } => "seen",
             Self::Typing { .. } => "typing",
             Self::Reaction { .. } => "reaction",
+            Self::SetStatus(_) => "status",
         }
     }
 
@@ -176,6 +267,19 @@ impl WriteRequest {
                     ReactionChange::Remove => reaction["Action"] = json!(REACTION_REMOVE),
                 }
                 json!({ "Reaction": reaction })
+            }
+            Self::SetStatus(change) => {
+                let mut status = json!({
+                    "Availability": change.availability.wire(),
+                    "NotificationMode": change.notifications.wire(),
+                });
+                if let Some(seconds) = change.duration {
+                    status["Duration"] = json!(seconds.get());
+                }
+                if let Some(custom) = &change.custom {
+                    status["CustomStatus"] = json!({ "Text": custom.text, "Emoji": custom.emoji });
+                }
+                json!({ "UserStatus": status })
             }
         }
     }
@@ -374,6 +478,19 @@ mod tests {
                 timestamp: 7,
                 change: ReactionChange::Remove,
             },
+            status(Availability::Default, None),
+            status(Availability::Away, Some(1800)),
+            status(Availability::Busy, Some(3600)),
+            status(Availability::DoNotDisturb, Some(14_400)),
+            WriteRequest::SetStatus(StatusChange {
+                availability: Availability::Busy,
+                notifications: Notifications::Disabled,
+                duration: NonZeroU32::new(60),
+                custom: Some(CustomStatus {
+                    text: "In a meeting".into(),
+                    emoji: "📅".into(),
+                }),
+            }),
         ];
         // An exhaustive `match`: adding a variant is a compile error until it is listed above.
         for request in &all {
@@ -383,10 +500,18 @@ mod tests {
                 | WriteRequest::Delete { .. }
                 | WriteRequest::Seen { .. }
                 | WriteRequest::Typing { .. }
-                | WriteRequest::Reaction { .. } => {}
+                | WriteRequest::Reaction { .. }
+                | WriteRequest::SetStatus(_) => {}
             }
         }
         all
+    }
+
+    fn status(availability: Availability, seconds: Option<u32>) -> WriteRequest {
+        WriteRequest::SetStatus(StatusChange::builtin(
+            availability,
+            seconds.and_then(NonZeroU32::new),
+        ))
     }
 
     fn frame(request: &WriteRequest) -> RequestFrame {
@@ -743,6 +868,93 @@ mod tests {
         assert!(body["ClientMessage"]["Reaction"].get("Type").is_none());
     }
 
+    /// The web client's `serializeUserStatus`: `NotificationMode` is sent for every status, `0`
+    /// included, and only `Duration` and `CustomStatus` are ever left out.
+    #[test]
+    fn a_status_always_names_its_notification_mode_and_a_duration_only_when_it_ends() {
+        for (availability, code, mode) in [
+            (Availability::Default, 0, 0),
+            (Availability::Away, 1, 0),
+            (Availability::Busy, 2, 0),
+            (Availability::DoNotDisturb, 3, 1),
+        ] {
+            let timed = frame(&status(availability, Some(1800))).body;
+            assert_eq!(
+                timed,
+                envelope(
+                    json!({ "UserStatus": { "Availability": code, "NotificationMode": mode, "Duration": 1800 } })
+                )
+            );
+            assert!(timed["ClientMessage"]["UserStatus"]["Duration"].is_u64());
+
+            let open = frame(&status(availability, None)).body;
+            assert_eq!(
+                open,
+                envelope(
+                    json!({ "UserStatus": { "Availability": code, "NotificationMode": mode } })
+                )
+            );
+            let keys = open["ClientMessage"]["UserStatus"].as_object().unwrap();
+            assert!(keys.contains_key("NotificationMode"), "{availability:?}");
+            assert!(!keys.contains_key("Duration"), "{availability:?}");
+            assert!(!keys.contains_key("CustomStatus"), "{availability:?}");
+        }
+    }
+
+    #[test]
+    fn the_built_in_entries_turn_notifications_off_only_for_do_not_disturb() {
+        for (availability, expected) in [
+            (Availability::Default, Notifications::Enabled),
+            (Availability::Away, Notifications::Enabled),
+            (Availability::Busy, Notifications::Enabled),
+            (Availability::DoNotDisturb, Notifications::Disabled),
+        ] {
+            let change = StatusChange::builtin(availability, None);
+            assert_eq!(change.notifications, expected, "{availability:?}");
+            assert_eq!(change.custom, None);
+        }
+    }
+
+    /// A saved status sends its own mode, whatever the built-in rule would give.
+    #[test]
+    fn a_custom_status_sends_its_own_mode_text_and_emoji() {
+        let request = WriteRequest::SetStatus(StatusChange {
+            availability: Availability::Busy,
+            notifications: Notifications::Disabled,
+            duration: NonZeroU32::new(3600),
+            custom: Some(CustomStatus {
+                text: "In a meeting".into(),
+                emoji: "📅".into(),
+            }),
+        });
+        assert_eq!(
+            frame(&request).body,
+            envelope(json!({ "UserStatus": {
+                "Availability": 2,
+                "NotificationMode": 1,
+                "Duration": 3600,
+                "CustomStatus": { "Text": "In a meeting", "Emoji": "📅" },
+            } }))
+        );
+        assert_eq!(request.kind(), "status");
+    }
+
+    #[test]
+    fn a_custom_status_text_and_emoji_stay_out_of_debug() {
+        let request = WriteRequest::SetStatus(StatusChange {
+            availability: Availability::Away,
+            notifications: Notifications::Enabled,
+            duration: None,
+            custom: Some(CustomStatus {
+                text: "SENTINEL-text".into(),
+                emoji: "SENTINEL-emoji".into(),
+            }),
+        });
+        let debug = format!("{request:?}");
+        assert!(!debug.contains("SENTINEL"), "{debug}");
+        assert!(debug.contains("Away"), "{debug}");
+    }
+
     #[test]
     fn push_is_the_only_write_method_and_the_variants_are_closed() {
         assert_eq!(WRITE_METHODS, ["push"]);
@@ -769,8 +981,10 @@ mod tests {
         );
         assert_eq!(
             CLIENT_MESSAGE_VARIANTS,
-            ["Plain", "SeenMarker", "Typing", "Reaction"]
+            ["Plain", "SeenMarker", "Typing", "Reaction", "UserStatus"]
         );
+        // A presence heartbeat is not a write this client can express.
+        assert!(!CLIENT_MESSAGE_VARIANTS.contains(&"Heartbeat"));
     }
 
     #[test]

@@ -13,9 +13,12 @@
 //! message time of a page) is chained inside the command.
 //! `buckets` is a read too (registry `get_buckets`, no write guard) and prints counts, bucket
 //! names, key paths and value kinds only, never a value.
+//! `status-set` changes the account's own status, which its colleagues see: it sends nothing
+//! without `--confirm-status`, and `BT_WRITE_ONLY_CHAT` set to any value refuses it (a status has
+//! no chat that could match the variable).
 //! Every command that sends a write (`send-self`, `send-reply`, `edit-self`, `delete-self`,
 //! `react-self`, `typing-self`, `seen`, `delete`, `typing`, `create-private`, `create-chat`,
-//! `create-channel`) obeys
+//! `create-channel`, `status-set`) obeys
 //! `BT_WRITE_ONLY_CHAT` like the desktop app: set, it limits writes to the chat it names, and it
 //! refuses every creation. `send-reply` is stricter: it refuses unless the variable is set and
 //! names its `<chat>`; without `--quote` its reply carries no quote (a whole-message reply), and
@@ -26,6 +29,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, IsTerminal, Write};
+use std::num::NonZeroU32;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Mutex;
@@ -48,7 +52,9 @@ use yandex_proto::wire::{
     DEFAULT_EXCLUDED_NAMESPACES, Relation, WireBody, WireChat, WireFile, WireMessage, check_status,
     without_refusal_reason,
 };
-use yandex_proto::write::{Committed, ReactionChange, ReplyRef, WriteRequest};
+use yandex_proto::write::{
+    Availability, Committed, ReactionChange, ReplyRef, StatusChange, WriteRequest,
+};
 use yandex_proto::xiva::{XivaEvent, XivaEvents, without_overload_details};
 use yandex_proto::{Client, ClientConfig, MAX_CHAT_TITLE, ManageError, ProtoError};
 
@@ -73,10 +79,12 @@ const USAGE: &str = "usage: bt-probe me | chats [--keys] | history <chat> [--bef
        bt-probe create-private <guid> --confirm-create
        bt-probe create-chat <title> <guid>... --confirm-create
        bt-probe create-channel <title> --confirm-create
+       bt-probe status-set <availability> [--minutes <n> | --until-midnight] --confirm-status
 the *-self commands refuse any chat but the account's own self chat
 seen reports the message with timestamp <micros> and its own sequence number <n> (both from one history row) as read: the server moves the chat's read position to it. A report without --seq is not accepted: a timestamp-only marker is answered DUPLICATE and moves nothing
 delete removes the message <micros> of <chat> (a write, guarded by BT_WRITE_ONLY_CHAT like seen; it exists to clean up disposable test messages). chat-counters is a read (BT_WRITE_ONLY_CHAT does not apply): it prints `unread` and the numeric and boolean top-level keys of the chat's list entry and of its ChatInfo / PrivateChatInfo object as `path<TAB>value`, then the 14 newest history rows as `msg<TAB>timestamp<TAB>seq<TAB>kind` (seq `-` when absent, kind the body's variant name); never a title, an id or a text
 BT_WRITE_ONLY_CHAT limits every write command to the chat it names: a write to another chat, a set but empty value, and create-private / create-chat / create-channel (a new chat is never the named one) are refused with exit code 2 before any connection or request
+status-set changes the status the account's colleagues see, on the real account, once and never retried. <availability> is default (the plain «В сети»), away, busy or dnd («Не беспокоить», which also turns notifications off); --minutes <n> ends the status after n minutes (at least 1), --until-midnight at the next local midnight by the local UTC offset of now (the offset comes from `date +%z`; across a clock change the end can be an hour off), neither means no end. Without --confirm-status it prints what it would send and exits with code 2 without any request. With --confirm-status the BT_WRITE_ONLY_CHAT guard runs first: set to any value (even an id that matches no chat) it refuses the change with exit code 2 and no connection, because a status has no chat that could match it. It has no text or emoji option. It prints the same status line as the other writes
 send-reply sends a text reply to the message <micros> of <chat> and is a write guarded by BT_WRITE_ONLY_CHAT: it is refused with exit code 2 unless the variable is set and equals <chat> (the chat is required and never defaulted). Without --quote the reply carries no quote (a whole-message reply: the reply refs only, no ForwardedMessageStyles key); the same holds for the --reply of send-self and edit-self. --quote is sent verbatim, uncut, may exceed 200 characters and need not be a substring of the original, so only the private chat of the live check is meant for it
 download takes the file, voice message or the N-th (from 1) image of the message with that timestamp, saves it
 into <dir> (default: the current directory) and refuses to overwrite an existing file
@@ -260,6 +268,14 @@ fn main() -> ExitCode {
             Some(plan) if plan.confirmed => block_on(create_channel(plan)),
             Some(plan) => {
                 eprintln!("{}", channel_refusal(&plan));
+                return ExitCode::from(2);
+            }
+            None => return usage(),
+        },
+        ["status-set", rest @ ..] => match status_set_args(rest) {
+            Some(plan) if plan.confirmed => block_on(status_set(plan)),
+            Some(plan) => {
+                eprintln!("{}", status_refusal(&plan));
                 return ExitCode::from(2);
             }
             None => return usage(),
@@ -2561,6 +2577,183 @@ async fn create_channel(plan: ChannelPlan<'_>) -> Result<(), Failure> {
     Ok(())
 }
 
+/// Where a status ends, as `status-set` states it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StatusEnd {
+    /// No end: the key is left out.
+    Open,
+    /// After this many minutes (at least 1).
+    Minutes(u32),
+    /// At the next local midnight.
+    UntilMidnight,
+}
+
+impl StatusEnd {
+    /// Whole seconds from now to the end, `None` for no end. `now_unix_secs` and the local
+    /// `utc_offset_secs` matter for the midnight only, which is never 0 seconds away: at exactly
+    /// midnight it is the following one (a 0 would mean no end).
+    fn seconds(self, now_unix_secs: i64, utc_offset_secs: i32) -> Option<NonZeroU32> {
+        match self {
+            Self::Open => None,
+            Self::Minutes(minutes) => minutes.checked_mul(60).and_then(NonZeroU32::new),
+            Self::UntilMidnight => {
+                let into_day = (now_unix_secs + i64::from(utc_offset_secs)).rem_euclid(86_400);
+                NonZeroU32::new(u32::try_from(86_400 - into_day).ok()?)
+            }
+        }
+    }
+
+    fn describe(self) -> String {
+        match self {
+            Self::Open => "no end (until it is changed)".to_owned(),
+            Self::Minutes(1) => "after 1 minute".to_owned(),
+            Self::Minutes(minutes) => format!("after {minutes} minutes"),
+            Self::UntilMidnight => "at the next local midnight".to_owned(),
+        }
+    }
+}
+
+/// What `status-set <availability> [--minutes <n> | --until-midnight] [--confirm-status]` asks for.
+#[derive(Debug, PartialEq, Eq)]
+struct StatusPlan {
+    availability: Availability,
+    end: StatusEnd,
+    /// `--confirm-status` was given: send the change.
+    confirmed: bool,
+}
+
+/// An unknown availability word, a count that is not a positive whole number of minutes whose
+/// seconds fit the wire, two ends, a repeated flag or any other flag is a usage error (`None`).
+/// The flags may come in any order after the availability.
+fn status_set_args(args: &[&str]) -> Option<StatusPlan> {
+    let [word, rest @ ..] = args else {
+        return None;
+    };
+    let mut flags = rest;
+    let availability = match *word {
+        "default" => Availability::Default,
+        "away" => Availability::Away,
+        "busy" => Availability::Busy,
+        "dnd" => Availability::DoNotDisturb,
+        _ => return None,
+    };
+    let mut end = None;
+    let mut confirmed = false;
+    loop {
+        match flags {
+            [] => break,
+            ["--confirm-status", rest @ ..] if !confirmed => {
+                confirmed = true;
+                flags = rest;
+            }
+            ["--until-midnight", rest @ ..] if end.is_none() => {
+                end = Some(StatusEnd::UntilMidnight);
+                flags = rest;
+            }
+            ["--minutes", minutes, rest @ ..] if end.is_none() => {
+                let minutes: u32 = minutes.parse().ok()?;
+                if minutes == 0 || minutes.checked_mul(60).is_none() {
+                    return None;
+                }
+                end = Some(StatusEnd::Minutes(minutes));
+                flags = rest;
+            }
+            _ => return None,
+        }
+    }
+    Some(StatusPlan {
+        availability,
+        end: end.unwrap_or(StatusEnd::Open),
+        confirmed,
+    })
+}
+
+/// The refusal printed without `--confirm-status`: everything that would be sent.
+fn status_refusal(plan: &StatusPlan) -> String {
+    let (word, notifications) = match plan.availability {
+        Availability::Default => ("default", "on"),
+        Availability::Away => ("away", "on"),
+        Availability::Busy => ("busy", "on"),
+        Availability::DoNotDisturb => ("do not disturb", "off"),
+    };
+    format!(
+        "status-set would change the status of the real account, which its colleagues see; nothing was sent.\n  availability: {word}, notifications {notifications}\n  end: {}\nRepeat with --confirm-status to send it",
+        plan.end.describe()
+    )
+}
+
+/// A status has no chat that could match the variable, so any value refuses the change.
+fn status_guard(allowed: Option<&str>) -> Result<(), Failure> {
+    match allowed {
+        Some(_) => Err((
+            2,
+            format!(
+                "refusing to change the status: {WRITE_ONLY_VAR} is set, and a status has no chat that could match it; nothing was sent"
+            ),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// The local offset from UTC as `date +%z` prints it (`+0300`, `-0530`), in seconds.
+fn parse_utc_offset(text: &str) -> Option<i32> {
+    let text = text.trim();
+    let (sign, digits) = match text.as_bytes().first()? {
+        b'+' => (1, &text[1..]),
+        b'-' => (-1, &text[1..]),
+        _ => return None,
+    };
+    if digits.len() != 4 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let hours: i32 = digits[..2].parse().ok()?;
+    let minutes: i32 = digits[2..].parse().ok()?;
+    (hours <= 23 && minutes <= 59).then_some(sign * (hours * 3600 + minutes * 60))
+}
+
+/// The seconds `end` lasts from now; only the midnight reads the clock and the local offset.
+fn status_duration(end: StatusEnd) -> Result<Option<NonZeroU32>, Failure> {
+    if end != StatusEnd::UntilMidnight {
+        return Ok(end.seconds(0, 0));
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| (1, format!("the system clock is before 1970: {e}")))?;
+    let now = i64::try_from(now.as_secs()).map_err(|e| (1, format!("the system clock: {e}")))?;
+    let output = std::process::Command::new("date")
+        .arg("+%z")
+        .output()
+        .map_err(|e| {
+            (
+                1,
+                format!("cannot read the local UTC offset (date +%z): {e}; use --minutes"),
+            )
+        })?;
+    let offset = parse_utc_offset(&String::from_utf8_lossy(&output.stdout)).ok_or_else(|| {
+        (
+            1,
+            "cannot read the local UTC offset (date +%z gave no +hhmm); use --minutes".to_owned(),
+        )
+    })?;
+    Ok(end.seconds(now, offset))
+}
+
+/// One `UserStatus` push, sent once and never retried. Reached only with `--confirm-status`; the
+/// guard runs before the clock, the session or any connection.
+async fn status_set(plan: StatusPlan) -> Result<(), Failure> {
+    status_guard(write_only()?.as_deref())?;
+    let duration = status_duration(plan.end)?;
+    let session = load_session()?;
+    let (client, _events) = connect(&session, ClientConfig::production()).await?;
+    eprintln!(
+        "changing the status, duration: {}",
+        duration.map_or_else(|| "none".to_owned(), |s| format!("{s} s"))
+    );
+    let request = WriteRequest::SetStatus(StatusChange::builtin(plan.availability, duration));
+    print_committed(&client.push(request).await.map_err(fail)?);
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum UrlVariant {
     /// `MediaTarget::Original`: what the app's Download sends.
@@ -3809,6 +4002,160 @@ mod tests {
             "bt-probe create-channel <title> --confirm-create",
             "create-private / create-chat / create-channel (a new chat is never the named one)",
             "create-channel creates a channel named <title>",
+        ] {
+            assert!(USAGE.contains(needle), "{needle}");
+        }
+    }
+
+    #[test]
+    fn status_set_names_an_availability_and_at_most_one_end() {
+        for (word, availability) in [
+            ("default", Availability::Default),
+            ("away", Availability::Away),
+            ("busy", Availability::Busy),
+            ("dnd", Availability::DoNotDisturb),
+        ] {
+            assert_eq!(
+                status_set_args(&[word]),
+                Some(StatusPlan {
+                    availability,
+                    end: StatusEnd::Open,
+                    confirmed: false
+                })
+            );
+        }
+        assert_eq!(
+            status_set_args(&["away", "--minutes", "30", "--confirm-status"]),
+            Some(StatusPlan {
+                availability: Availability::Away,
+                end: StatusEnd::Minutes(30),
+                confirmed: true
+            })
+        );
+        assert_eq!(
+            status_set_args(&["dnd", "--confirm-status", "--until-midnight"]),
+            Some(StatusPlan {
+                availability: Availability::DoNotDisturb,
+                end: StatusEnd::UntilMidnight,
+                confirmed: true
+            })
+        );
+        // The largest count whose seconds still fit the wire's `u32`.
+        assert!(status_set_args(&["busy", "--minutes", "71582788"]).is_some());
+    }
+
+    #[test]
+    fn status_set_rejects_what_the_status_cannot_carry() {
+        for args in [
+            &[][..],
+            &["sleepy"],
+            &["--confirm-status"],
+            &["away", "--minutes"],
+            &["away", "--minutes", "0"],
+            &["away", "--minutes", "-5"],
+            &["away", "--minutes", "x"],
+            &["away", "--minutes", "71582789"],
+            &["away", "--minutes", "30", "--until-midnight"],
+            &["away", "--minutes", "30", "--minutes", "5"],
+            &["away", "--until-midnight", "--until-midnight"],
+            &["away", "--confirm-status", "--confirm-status"],
+            &["away", "--text", "hello"],
+            &["away", "busy"],
+        ] {
+            assert_eq!(status_set_args(args), None, "{args:?}");
+        }
+    }
+
+    /// «До конца дня»: whole seconds to the next local midnight, never 0 (which would mean "no
+    /// end"): a choice made at exactly midnight ends at the following one.
+    #[test]
+    fn the_midnight_end_is_whole_seconds_to_the_next_local_midnight_and_never_zero() {
+        const HOUR: i64 = 3600;
+        let midnight_utc = 20_000 * 86_400;
+        let seconds = |now: i64, offset: i32| {
+            StatusEnd::UntilMidnight
+                .seconds(now, offset)
+                .map(std::num::NonZeroU32::get)
+        };
+        // 15:00 local at UTC+3 is 12:00 UTC.
+        assert_eq!(seconds(midnight_utc + 12 * HOUR, 3 * 3600), Some(9 * 3600));
+        // 23:59:59 local at UTC-5 is 04:59:59 UTC the next day.
+        assert_eq!(
+            seconds(midnight_utc + 86_400 + 5 * HOUR - 1, -5 * 3600),
+            Some(1)
+        );
+        // Exactly local midnight.
+        assert_eq!(seconds(midnight_utc, 0), Some(86_400));
+        assert_eq!(seconds(midnight_utc - 3 * HOUR, 3 * 3600), Some(86_400));
+        // Before the epoch the day still divides the same way.
+        assert_eq!(seconds(-1, 0), Some(1));
+    }
+
+    #[test]
+    fn the_other_ends_need_no_clock() {
+        let seconds = |end: StatusEnd| end.seconds(0, 0).map(std::num::NonZeroU32::get);
+        assert_eq!(seconds(StatusEnd::Open), None);
+        assert_eq!(seconds(StatusEnd::Minutes(30)), Some(1800));
+        assert_eq!(seconds(StatusEnd::Minutes(71_582_788)), Some(4_294_967_280));
+    }
+
+    #[test]
+    fn status_set_without_the_flag_prints_what_it_would_send() {
+        let plan = status_set_args(&["dnd", "--minutes", "30"]).unwrap();
+        assert!(!plan.confirmed);
+        let message = status_refusal(&plan);
+        for needle in [
+            "do not disturb",
+            "notifications off",
+            "30 minutes",
+            "colleagues",
+            "nothing was sent",
+            "--confirm-status",
+        ] {
+            assert!(message.contains(needle), "{needle}: {message}");
+        }
+        let plain = status_refusal(&StatusPlan {
+            availability: Availability::Away,
+            end: StatusEnd::Open,
+            confirmed: false,
+        });
+        assert!(plain.contains("away"), "{plain}");
+        assert!(plain.contains("notifications on"), "{plain}");
+        assert!(plain.contains("no end"), "{plain}");
+    }
+
+    #[test]
+    fn the_local_offset_is_read_from_the_plus_hhmm_word() {
+        for (text, seconds) in [
+            ("+0300\n", 10_800),
+            ("-0530", -19_800),
+            ("+0000", 0),
+            ("+0545", 20_700),
+        ] {
+            assert_eq!(parse_utc_offset(text), Some(seconds), "{text:?}");
+        }
+        for text in ["", "0300", "+03", "+0360", "+2400", "UTC", "+03:00"] {
+            assert_eq!(parse_utc_offset(text), None, "{text:?}");
+        }
+    }
+
+    /// A status has no chat that could match the variable, so any value refuses it.
+    #[test]
+    fn any_write_limit_refuses_a_status_change() {
+        assert!(status_guard(None).is_ok());
+        for limit in ["0/0/some-chat", "a status has no chat", "x"] {
+            let (code, message) = status_guard(Some(limit)).unwrap_err();
+            assert_eq!(code, 2);
+            assert!(message.contains("BT_WRITE_ONLY_CHAT"), "{message}");
+            assert!(message.contains("nothing was sent"), "{message}");
+        }
+    }
+
+    #[test]
+    fn the_usage_text_names_status_set_as_a_guarded_write() {
+        for needle in [
+            "bt-probe status-set <availability> [--minutes <n> | --until-midnight] --confirm-status",
+            "status-set changes the status the account's colleagues see",
         ] {
             assert!(USAGE.contains(needle), "{needle}");
         }
