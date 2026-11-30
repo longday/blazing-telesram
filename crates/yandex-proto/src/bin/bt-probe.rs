@@ -1977,9 +1977,9 @@ impl Paging {
         if let (Some(floor), Some(&newest)) = (self.floor, stamps.iter().max()) {
             self.not_older_across_pages |= newest >= floor;
         }
-        for stamp in stamps {
-            self.overlap |= !self.seen.insert(*stamp);
-        }
+        // Overlap is a time a page shares with an earlier page, not one it repeats itself.
+        self.overlap |= stamps.iter().any(|stamp| self.seen.contains(stamp));
+        self.seen.extend(stamps);
         // A row without a time leaves the cursor unknown: paging cannot go on.
         if stamps.len() != rows {
             self.incomplete = true;
@@ -5581,6 +5581,21 @@ mod thread_chain_tests {
         assert_eq!(
             page_order_line(3, &[800, 900]),
             "page order: messages=3 descending=false ascending=unknown"
+        );
+    }
+
+    #[test]
+    fn a_time_repeated_inside_one_page_is_bad_order_not_a_cursor_overlap() {
+        let mut paging = Paging::new(3);
+        assert_eq!(paging.observe(3, &[900, 900, 800]), Some(800));
+        assert_eq!(paging.observe(2, &[700, 600]), Some(600));
+        assert_eq!(paging.observe(0, &[]), None);
+        assert_eq!(
+            paging.lines(),
+            [
+                "-- paging pages=3 messages=5 end-reached=yes stopped=empty-page \
+                 short-page-before-end=true descending=false older-across-pages=true overlap=false"
+            ]
         );
     }
 
