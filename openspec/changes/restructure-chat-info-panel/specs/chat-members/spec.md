@@ -69,9 +69,13 @@ For a chat whose notification state the server reports, the panel SHALL show a �
 - **WHEN** the user chooses «Звук»
 - **THEN** one request to turn them off is sent, and when the server confirms it the control shows them off and the chat list marks the chat as muted
 
-#### Scenario: The server does not confirm
-- **WHEN** the request fails or no confirmation arrives
+#### Scenario: The server refuses
+- **WHEN** the server rejects the request
 - **THEN** the control keeps the state it had and the user is told that the change was not applied
+
+#### Scenario: The outcome is unknown
+- **WHEN** the request was sent and no reply arrived
+- **THEN** the user is told that the outcome is unknown, the chat list is refreshed once, no second request is sent, and the control shows the state of the refreshed entry
 
 #### Scenario: Offline
 - **GIVEN** the client is offline

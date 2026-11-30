@@ -126,7 +126,7 @@ The order of the write units is **S, then E, then L** everywhere in this change:
 - [ ] 2.4 The tile and its tests
   - **Owns:** `info_panel.rs` (the tile row and `info-tile-sound`), `desktop.rs` (the handler), `tests.rs` (section `// ---- chat sound (CIP 2.4) ----`).
   - **Depends:** 2.3.
-  - **Tests (red first):** the tile shows the state; a click sends one command and the tile is disabled until the state arrives; a refused or failed change keeps the old state and shows the reason; offline the tile is disabled and sends nothing; the tile follows a chat-list entry that changes `muted` (no push is decoded, design D7).
+  - **Tests (red first):** the tile shows the state; a click sends one command and the tile is disabled until the state arrives; a refused change keeps the old state and shows that it was not applied; **a lost reply (unknown outcome) shows its own message («результат неизвестен», not «не применено»), refreshes the list once, sends nothing again, and the tile takes the state of the refreshed entry**; offline the tile is disabled and sends nothing; the tile follows a chat-list entry that changes `muted` (no push is decoded, design D7).
   - **Done when:** green; 2.3 and 2.4 form one merge unit.
 
 - [ ] 2.5 [live, approval] App check of «Звук» against G1
