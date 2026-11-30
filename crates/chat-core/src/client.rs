@@ -212,6 +212,11 @@ enum Input {
         token: u64,
         result: Result<Vec<ChatSummary>, BackendError>,
     },
+    /// The answer to the thread-list read numbered `seq`.
+    Threads {
+        seq: u64,
+        result: Result<ThreadList, BackendError>,
+    },
     /// The answer to a pinned-message preview read for `(chat, timestamp)`.
     PinPreview {
         chat: ChatId,
@@ -330,6 +335,15 @@ struct PinRead {
     pending: Option<bool>,
 }
 
+/// The thread-list read that is out.
+struct ThreadsRead {
+    /// Tells its answer from an older one (a read dropped by an account switch).
+    seq: u64,
+    /// The threads a live reply asked this read to find: one of them missing from the answer
+    /// is remembered as outside the list.
+    covers: HashSet<ThreadId>,
+}
+
 struct Engine<B> {
     backend: Arc<B>,
     config: ClientConfig,
@@ -416,6 +430,21 @@ struct Engine<B> {
     /// Per pinned message, `live_seq` when the read whose answer was applied last started:
     /// a history page requested no later than that may hold an older copy and is not applied.
     pin_fresh: HashMap<(ChatId, MessageTs), u64>,
+    /// `LoadThreads` was received: the list is read again whenever the connection is made.
+    threads_requested: bool,
+    /// `LoadThreads` found nothing cached while a connection was being made: its failure, if it
+    /// comes, is the answer.
+    threads_waiting: bool,
+    /// Numbers the thread-list reads.
+    threads_seq: u64,
+    /// The thread-list read that is out; at most one at a time.
+    threads_read: Option<ThreadsRead>,
+    /// A read to start once the one out has answered, and the threads it is for: a reply came in
+    /// that the read out may not hold, or the connection was made again.
+    threads_next: Option<HashSet<ThreadId>>,
+    /// Threads a list read did not return although a reply asked for them: further replies in
+    /// them do not read the list again until the connection is made again.
+    threads_unlisted: HashSet<ThreadId>,
 }
 
 fn post(tx: &Sender<Input>, input: Input) {
@@ -902,6 +931,12 @@ impl<B: Backend> Engine<B> {
             creation_unverified: false,
             pin_inflight: HashMap::new(),
             pin_fresh: HashMap::new(),
+            threads_requested: false,
+            threads_waiting: false,
+            threads_seq: 0,
+            threads_read: None,
+            threads_next: None,
+            threads_unlisted: HashSet::new(),
         }
     }
 
@@ -971,6 +1006,7 @@ impl<B: Backend> Engine<B> {
             Input::Live { epoch, event } if epoch == self.epoch => self.handle_live(event),
             Input::LiveClosed(epoch) if epoch == self.epoch => self.connection_lost(),
             Input::Chats { token, result } => self.handle_reload(token, result),
+            Input::Threads { seq, result } => self.handle_threads(seq, result),
             Input::PinPreview {
                 chat,
                 timestamp,
@@ -1032,33 +1068,8 @@ impl<B: Backend> Engine<B> {
 
     fn handle_command(&mut self, command: Command) -> bool {
         match command {
-            Command::OpenChat(chat) => {
-                let limit = self.config.history_limit;
-                let cached = self
-                    .db(self.cache.history(&chat, None, limit))
-                    .map(|chunk| self.with_outbox(chunk));
-                self.open_chat = Some(chat.clone());
-                self.backend.watch(Some(&chat));
-                let fetch = self.is_online();
-                // With a fetch coming, an empty cache is not worth an (empty) event.
-                match cached {
-                    Some(chunk) if !fetch || !chunk.messages.is_empty() => {
-                        self.emit(ClientEvent::History(chunk))
-                    }
-                    None if !fetch => self.emit(ClientEvent::History(HistoryChunk {
-                        chat: chat.clone(),
-                        messages: Vec::new(),
-                        reached_start: false,
-                        replaces: None,
-                        payloads: Vec::new(),
-                    })),
-                    _ => {}
-                }
-                self.resolve_pin_preview(&chat, false);
-                if fetch {
-                    self.spawn_history(chat, None);
-                }
-            }
+            Command::OpenChat(chat) => self.open(chat),
+            Command::OpenThread(thread) => self.open(ChatId(thread.0)),
             Command::LoadOlder { chat, before } => {
                 if self.is_online() {
                     self.spawn_history(chat, Some(before));
@@ -1113,8 +1124,39 @@ impl<B: Backend> Engine<B> {
                 self.create(Creation::Group { title, users })
             }
             Command::CreateChannel { title } => self.create(Creation::Channel { title }),
+            Command::LoadThreads => self.load_threads(),
         }
         true
+    }
+
+    /// The user opened `chat` (or a thread: its id stands in the chat's place): the cache first,
+    /// then the newest page from the server.
+    fn open(&mut self, chat: ChatId) {
+        let limit = self.config.history_limit;
+        let cached = self
+            .db(self.cache.history(&chat, None, limit))
+            .map(|chunk| self.with_outbox(chunk));
+        self.open_chat = Some(chat.clone());
+        self.backend.watch(Some(&chat));
+        let fetch = self.is_online();
+        // With a fetch coming, an empty cache is not worth an (empty) event.
+        match cached {
+            Some(chunk) if !fetch || !chunk.messages.is_empty() => {
+                self.emit(ClientEvent::History(chunk))
+            }
+            None if !fetch => self.emit(ClientEvent::History(HistoryChunk {
+                chat: chat.clone(),
+                messages: Vec::new(),
+                reached_start: false,
+                replaces: None,
+                payloads: Vec::new(),
+            })),
+            _ => {}
+        }
+        self.resolve_pin_preview(&chat, false);
+        if fetch {
+            self.spawn_history(chat, None);
+        }
     }
 
     fn emit_cached_older(&mut self, chat: ChatId, before: MessageTs) {
@@ -1157,6 +1199,7 @@ impl<B: Backend> Engine<B> {
         if account != self.account {
             self.switch_account(account);
         }
+        without_threads(&mut chats);
         self.carry_pins(&mut chats);
         let stored = self.cache.replace_chats(&chats);
         if self.db(stored).is_some() {
@@ -1175,6 +1218,8 @@ impl<B: Backend> Engine<B> {
 
     fn become_online(&mut self, refresh_chats: bool) {
         self.phase = Phase::Online;
+        self.threads_unlisted.clear();
+        self.threads_waiting = false;
         self.attempt = 0;
         // A connection starts with nothing watched, including after a reconnect.
         self.backend.watch(self.open_chat.as_ref());
@@ -1196,6 +1241,9 @@ impl<B: Backend> Engine<B> {
             });
         }
         self.spawn_catch_up();
+        if self.threads_requested {
+            self.request_threads(None, true);
+        }
         for media in std::mem::take(&mut self.media_deferred) {
             self.fetch_media(media);
         }
@@ -1219,6 +1267,9 @@ impl<B: Backend> Engine<B> {
         self.phase = Phase::Offline;
         self.epoch += 1;
         self.set_connection(ConnectionState::Offline);
+        if std::mem::take(&mut self.threads_waiting) {
+            self.emit(ClientEvent::ThreadsFailed);
+        }
         let factor = 1u32 << self.attempt.min(16);
         let delay = self
             .config
@@ -1265,6 +1316,9 @@ impl<B: Backend> Engine<B> {
         self.members_inflight.clear();
         self.pin_inflight.clear();
         self.pin_fresh.clear();
+        self.threads_read = None;
+        self.threads_next = None;
+        self.threads_unlisted.clear();
         self.profile_inflight = false;
         self.creation_inflight = false;
         self.creation_unverified = false;
@@ -1343,6 +1397,9 @@ impl<B: Backend> Engine<B> {
                     },
                 );
                 self.db(self.cache.upsert_message(&message));
+                if is_thread_id(&message.chat.0) {
+                    return self.thread_message(message, was_cached);
+                }
                 self.emit(ClientEvent::MessageUpserted(message.clone()));
                 self.update_preview(&message);
                 self.follow_pin(&message);
@@ -1384,16 +1441,32 @@ impl<B: Backend> Engine<B> {
                     {
                         *superseded = true;
                     }
-                    self.emit(ClientEvent::ReactionsChanged {
-                        chat,
-                        timestamp,
-                        reactions: message.reactions,
-                    });
+                    if is_thread_id(&chat.0) {
+                        self.emit(ClientEvent::ThreadMessage {
+                            thread: ThreadId(chat.0),
+                            message,
+                        });
+                    } else {
+                        self.emit(ClientEvent::ReactionsChanged {
+                            chat,
+                            timestamp,
+                            reactions: message.reactions,
+                        });
+                    }
                 }
             }
             LiveEvent::MessageDeleted { chat, timestamp } => {
                 self.record_live(&chat, LiveChange::Delete(timestamp));
                 self.db(self.cache.mark_deleted(&chat, timestamp));
+                if is_thread_id(&chat.0) {
+                    if let Some(message) = self.db(self.cache.message(&chat, timestamp)).flatten() {
+                        self.emit(ClientEvent::ThreadMessage {
+                            thread: ThreadId(chat.0),
+                            message,
+                        });
+                    }
+                    return;
+                }
                 self.emit(ClientEvent::MessageDeleted {
                     chat: chat.clone(),
                     timestamp,
@@ -1402,6 +1475,10 @@ impl<B: Backend> Engine<B> {
                 self.follow_pin_deleted(&chat, timestamp);
             }
             LiveEvent::ChatChanged(mut summary) => {
+                // A thread is no chat: the list never holds it.
+                if is_thread_id(&summary.id.0) {
+                    return;
+                }
                 // A summary comes from a chat-list entry: the pin rules of a list refresh apply.
                 if let Some(cached) = self.db(self.cache.chat(&summary.id)).flatten() {
                     carry_pin(&cached, &mut summary);
@@ -1852,6 +1929,7 @@ impl<B: Backend> Engine<B> {
     fn handle_chats(&mut self, result: Result<Vec<ChatSummary>, BackendError>) {
         match result {
             Ok(mut chats) => {
+                without_threads(&mut chats);
                 self.carry_pins(&mut chats);
                 let stored = self.cache.replace_chats(&chats);
                 self.db(stored);
@@ -1864,6 +1942,156 @@ impl<B: Backend> Engine<B> {
             Err(BackendError::SessionExpired) => self.expire(),
             Err(_) => {}
         }
+    }
+
+    // -- threads --------------------------------------------------------------------------
+    // A thread's messages are stored and paged under its id like a chat's, but a thread is never
+    // a chat row, an `Incoming`, a preview or a pin (design D1, D4).
+
+    /// `LoadThreads`: the cached rows at once, then a read of the list. With nothing cached and
+    /// no connection coming there is nothing to show.
+    fn load_threads(&mut self) {
+        self.threads_requested = true;
+        let cached = self.db(self.cache.threads()).unwrap_or_default();
+        if !cached.is_empty() {
+            self.emit(ClientEvent::Threads(cached));
+        } else if !self.is_online() {
+            match self.phase {
+                // A connection is being made: its answer, or its failure, tells the list.
+                Phase::Connecting | Phase::Reconnecting => self.threads_waiting = true,
+                _ => self.emit(ClientEvent::ThreadsFailed),
+            }
+        }
+        if self.is_online() {
+            self.request_threads(None, false);
+        }
+    }
+
+    /// Asks for the thread list; `wanted` is a thread a live reply found missing from it, and
+    /// `again` asks for a read that starts now, not one that is already out. One read is out at a
+    /// time: another is started behind it when this request needs it.
+    fn request_threads(&mut self, wanted: Option<ThreadId>, again: bool) {
+        if !self.is_online() {
+            return;
+        }
+        if let Some(read) = &self.threads_read {
+            let uncovered = wanted.as_ref().is_some_and(|id| !read.covers.contains(id));
+            if again || uncovered {
+                self.threads_next.get_or_insert_default().extend(wanted);
+            }
+            return;
+        }
+        self.start_threads_read(wanted.into_iter().collect());
+    }
+
+    fn start_threads_read(&mut self, covers: HashSet<ThreadId>) {
+        self.threads_seq += 1;
+        let seq = self.threads_seq;
+        self.threads_read = Some(ThreadsRead { seq, covers });
+        let (backend, inputs) = (self.backend.clone(), self.inputs.clone());
+        tokio::spawn(async move {
+            let result = backend.threads().await;
+            post(&inputs, Input::Threads { seq, result });
+        });
+    }
+
+    fn handle_threads(&mut self, seq: u64, result: Result<ThreadList, BackendError>) {
+        let Some(read) = self.threads_read.take_if(|read| read.seq == seq) else {
+            return;
+        };
+        match result {
+            Ok(list) => self.apply_threads(list, &read.covers),
+            Err(BackendError::SessionExpired) => self.expire(),
+            Err(error) => {
+                tracing::debug!(kind = error_kind(&error), "thread list read failed");
+                if self
+                    .db(self.cache.threads())
+                    .is_none_or(|rows| rows.is_empty())
+                {
+                    self.emit(ClientEvent::ThreadsFailed);
+                }
+            }
+        }
+        if let Some(covers) = self.threads_next.take()
+            && self.is_online()
+        {
+            self.start_threads_read(covers);
+        }
+    }
+
+    /// Merges the answer into the cache and emits the whole list the cache holds then. Only a
+    /// complete answer removes cached threads; an incomplete one (an entry was skipped, or the
+    /// server's limit was reached) leaves the threads it does not hold where they are.
+    fn apply_threads(&mut self, list: ThreadList, covers: &HashSet<ThreadId>) {
+        let ThreadList { rows, complete } = list;
+        let listed: HashSet<&ThreadId> = rows.iter().map(|row| &row.id).collect();
+        let missed: Vec<ThreadId> = covers
+            .iter()
+            .filter(|id| !listed.contains(id))
+            .cloned()
+            .collect();
+        self.threads_unlisted.extend(missed);
+        let stored = if complete {
+            let open = self
+                .open_chat
+                .as_ref()
+                .filter(|chat| is_thread_id(&chat.0))
+                .map(|chat| ThreadId(chat.0.clone()));
+            self.cache.replace_threads(&rows, open.as_ref())
+        } else {
+            self.cache.merge_threads(&rows)
+        };
+        let merged = match self.db(stored) {
+            Some(()) => self.db(self.cache.threads()),
+            None => None,
+        };
+        self.emit(ClientEvent::Threads(merged.unwrap_or(rows)));
+    }
+
+    /// A reply of a thread the cached list does not hold: the list is read once for it, unless a
+    /// read already did not return it.
+    fn thread_unknown(&mut self, thread: ThreadId) {
+        if !self.threads_unlisted.contains(&thread) {
+            self.request_threads(Some(thread), false);
+        }
+    }
+
+    /// A message of a thread that arrived live (it is stored already): to the thread's view as
+    /// `ThreadMessage`. The row's numbers move only for a reply that is new to the client: not one
+    /// the cache held (a repeat, an echo), not an edit or a deletion, not one older than the
+    /// thread's last reply, and not one seen while the reconnect's reload settles (design D4).
+    fn thread_message(&mut self, message: Message, was_cached: bool) {
+        let thread = ThreadId(message.chat.0.clone());
+        self.emit(ClientEvent::ThreadMessage {
+            thread: thread.clone(),
+            message: message.clone(),
+        });
+        let Some(mut row) = self.db(self.cache.thread(&thread)).flatten() else {
+            return self.thread_unknown(thread);
+        };
+        let new = !was_cached
+            && !message.edited
+            && !matches!(message.body, MessageBody::Deleted)
+            && !self.incoming_hold
+            && message.timestamp > row.last_ts;
+        if !new {
+            return;
+        }
+        // By one, or up to the reply's own sequence number when that is further.
+        let replies = message
+            .seq
+            .and_then(|seq| u32::try_from(seq).ok())
+            .filter(|&seq| seq > row.replies)
+            .unwrap_or(row.replies.saturating_add(1));
+        if !message.outgoing {
+            row.unread = row
+                .unread
+                .saturating_add(replies.saturating_sub(row.replies));
+        }
+        row.replies = replies;
+        row.last_ts = message.timestamp;
+        self.db(self.cache.upsert_thread(&row));
+        self.emit(ClientEvent::ThreadUpdated(row));
     }
 
     // -- sending --------------------------------------------------------------------------
@@ -3388,6 +3616,11 @@ impl<B: Backend> Engine<B> {
     }
 }
 
+/// Removes the rows that have a thread's id: a thread is no chat, whatever the list says.
+fn without_threads(chats: &mut Vec<ChatSummary>) {
+    chats.retain(|chat| !is_thread_id(&chat.id.0));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3496,6 +3729,15 @@ mod tests {
         chat_list_gates: VecDeque<Arc<tokio::sync::Notify>>,
         /// `chat_list` calls that took a gate (they may still be waiting on it).
         chat_list_waiting: usize,
+        /// Answers of `threads`, one per call, then an empty complete list.
+        threads_results: VecDeque<Result<ThreadList, BackendError>>,
+        /// `threads` calls so far.
+        threads_calls: usize,
+        /// One gate per upcoming `threads` call, taken in call order: the call takes its answer,
+        /// counts itself in `threads_waiting` and waits on its gate.
+        threads_gates: VecDeque<Arc<tokio::sync::Notify>>,
+        /// `threads` calls that took a gate (they may still be waiting on it).
+        threads_waiting: usize,
         /// Answers of `message_preview` per message, repeated on every call; `Ok(None)` when unset.
         preview_results: HashMap<(ChatId, MessageTs), Result<Option<MessagePreview>, BackendError>>,
         /// Every `message_preview` call: chat and message.
@@ -3571,6 +3813,25 @@ mod tests {
                 let gate = s.chat_list_gates.pop_front();
                 if gate.is_some() {
                     s.chat_list_waiting += 1;
+                }
+                (answer, gate)
+            };
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
+            answer
+        }
+        async fn threads(&self) -> Result<ThreadList, BackendError> {
+            let (answer, gate) = {
+                let mut s = self.state();
+                s.threads_calls += 1;
+                let answer = s.threads_results.pop_front().unwrap_or(Ok(ThreadList {
+                    rows: Vec::new(),
+                    complete: true,
+                }));
+                let gate = s.threads_gates.pop_front();
+                if gate.is_some() {
+                    s.threads_waiting += 1;
                 }
                 (answer, gate)
             };
@@ -10990,4 +11251,5 @@ mod tests {
     mod incoming;
     mod pins;
     mod reaction_model;
+    mod threads;
 }

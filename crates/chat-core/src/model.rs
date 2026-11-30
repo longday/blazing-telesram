@@ -100,6 +100,117 @@ pub struct ChatSummary {
     pub pin_action_ts: Option<i64>,
 }
 
+/// The server's id of a thread, whole: `1PP/<ns>/<parent>_<timestamp>`. Thread messages are
+/// stored and paged under it, in the places where a chat id would be, never under the parent
+/// chat's id.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ThreadId(pub String);
+
+/// The parent of a thread: the chat and the timestamp of the message the thread hangs from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadRef {
+    pub parent: ChatId,
+    pub parent_ts: MessageTs,
+}
+
+/// Prefix `1PP` of the thread of a private chat, which has no namespace to count from.
+const PRIVATE_THREAD_PREFIX: u32 = 10;
+
+/// The parts of a thread id (`^1(\d\d)/(\d+)/(.+)_(\d{16})$`), borrowed: the two-digit prefix,
+/// the namespace, the parent as the id spells it, and the parent message timestamp.
+fn split_thread_id(id: &str) -> Option<(u32, &str, &str, MessageTs)> {
+    let (head, rest) = id.split_once('/')?;
+    let prefix = head.strip_prefix('1')?;
+    if prefix.len() != 2 || !prefix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (namespace, tail) = rest.split_once('/')?;
+    if namespace.is_empty() || !namespace.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (parent, stamp) = tail.rsplit_once('_')?;
+    if parent.is_empty() || stamp.len() != 16 || !stamp.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((prefix.parse().ok()?, namespace, parent, stamp.parse().ok()?))
+}
+
+/// Whether `id` has the shape of a thread id; a chat id never does. Equal to
+/// `parse_thread_id(id).is_some()` without building the parent.
+pub fn is_thread_id(id: &str) -> bool {
+    split_thread_id(id).is_some()
+}
+
+/// The parent chat and message of a thread id. Prefix `10` is a private parent (the id spells
+/// it `<guid>_<guid>`); any other prefix `N` (below 100, written as two digits) is the namespace
+/// of the parent `N/<ns>/<uuid>`. `None` for what is not a thread id.
+pub fn parse_thread_id(id: &str) -> Option<ThreadRef> {
+    let (prefix, namespace, parent, parent_ts) = split_thread_id(id)?;
+    let parent = if prefix == PRIVATE_THREAD_PREFIX {
+        parent.to_owned()
+    } else {
+        format!("{prefix}/{namespace}/{parent}")
+    };
+    Some(ThreadRef {
+        parent: ChatId(parent),
+        parent_ts,
+    })
+}
+
+/// The id of the thread of message `parent_ts` in `parent`, the inverse of `parse_thread_id`.
+/// `None` when no id can be derived that parses back to the same pair: a timestamp that is not
+/// 16 digits, a parent namespace above 99, or namespace 10 (its prefix is the private one).
+pub fn thread_id_of(parent: &ChatId, parent_ts: MessageTs) -> Option<ThreadId> {
+    if !(1_000_000_000_000_000..=9_999_999_999_999_999).contains(&parent_ts) {
+        return None;
+    }
+    let id = match parent.0.split_once('/') {
+        None => format!("1{PRIVATE_THREAD_PREFIX}/0/{}_{parent_ts}", parent.0),
+        Some((head, rest)) => {
+            let namespace: u32 = head.parse().ok().filter(|n: &u32| {
+                *n < 100 && *n != PRIVATE_THREAD_PREFIX && n.to_string() == head
+            })?;
+            format!("{}/{rest}_{parent_ts}", 100 + namespace)
+        }
+    };
+    let derived = parse_thread_id(&id)?;
+    (derived.parent == *parent).then_some(ThreadId(id))
+}
+
+/// One row of the thread list. `parent` is `None` while the parent message is unknown (not
+/// inline in the entry, or deleted). `unread` and `replies` come from the server's list and move
+/// only by the engine's arrival accounting between two reads.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ThreadSummary {
+    pub id: ThreadId,
+    pub parent_chat: ChatId,
+    pub parent_chat_title: String,
+    pub parent: Option<Message>,
+    pub replies: u32,
+    pub unread: u32,
+    /// Timestamp of the thread's newest reply; the list is ordered by it, newest first.
+    pub last_ts: MessageTs,
+    /// The sequence number of the last reply the account has seen.
+    pub last_seen_seq: i64,
+    pub muted: bool,
+}
+
+/// What the thread list shows: every row, or the unread ones (muted included).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThreadFilter {
+    All,
+    Unread,
+}
+
+/// The answer of `Backend::threads`. `complete` is true only when the rows are the whole list:
+/// fewer than the server's limit, every entry parsed and mapped. Only a complete list may
+/// remove a cached thread; an incomplete one is merged into the cache.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ThreadList {
+    pub rows: Vec<ThreadSummary>,
+    pub complete: bool,
+}
+
 /// What a member may do in a chat. The server's `role` `"admin"` is `Admin`; every other value,
 /// or none, is `Member`. The order of a member list is not relied on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -634,6 +745,23 @@ pub enum ClientEvent {
     CreationUnverified {
         reason: String,
     },
+    /// The thread list: every thread the cache holds after the answer was merged in (or the
+    /// cache alone, before the request answers), newest reply first. Always the full list, so a
+    /// store may replace what it has with it. Not sent for an empty cache that a request is
+    /// about to fill.
+    Threads(Vec<ThreadSummary>),
+    /// One row of the thread list changed by a new live reply (counts, `last_ts`).
+    ThreadUpdated(ThreadSummary),
+    /// A message of `thread` arrived live or changed (an edit, a deletion as its placeholder
+    /// body, new reactions): the place of the same message in a thread's view. Never a
+    /// `MessageUpserted`, `ChatUpdated` or `Incoming`.
+    ThreadMessage {
+        thread: ThreadId,
+        message: Message,
+    },
+    /// `LoadThreads` found nothing to show: the cache holds no thread and no list was read, the
+    /// request failed or the client is offline.
+    ThreadsFailed,
 }
 
 /// UI to core. Writes are only the user's own actions: send, edit, delete, react, read, typing,
@@ -734,6 +862,12 @@ pub enum Command {
     CreateChannel {
         title: String,
     },
+    /// Show the thread list (read-only): the cached rows at once, then the list read from the
+    /// server, as `Threads`; `ThreadsFailed` when there is nothing to show.
+    LoadThreads,
+    /// The user opened a thread: like `OpenChat` with the thread's id. Its pages load through
+    /// `LoadOlder` and arrive as `History` with the thread id as the chat.
+    OpenThread(ThreadId),
 }
 
 #[cfg(test)]
@@ -1158,5 +1292,57 @@ mod tests {
         let mut emptied = reacted(&[], None, Some(5));
         emptied.inherit_reactions(&cached);
         assert_eq!(emptied.reactions, reacted(&[], None, Some(5)).reactions);
+    }
+
+    const UUID: &str = "9f1c2e44-5b7a-4d0e-8a31-6c2d7e10a001";
+    const TS: MessageTs = 1_700_000_000_000_001;
+
+    #[test]
+    fn thread_ids_round_trip_for_every_kind_of_parent() {
+        for (parent, id) in [
+            (format!("0/0/{UUID}"), format!("100/0/{UUID}_{TS}")),
+            (format!("1/0/{UUID}"), format!("101/0/{UUID}_{TS}")),
+            ("g1_g2".to_owned(), format!("110/0/g1_g2_{TS}")),
+            (format!("42/0/{UUID}"), format!("142/0/{UUID}_{TS}")),
+            (format!("5/12/{UUID}"), format!("105/12/{UUID}_{TS}")),
+        ] {
+            let parent = ChatId(parent);
+            assert_eq!(
+                thread_id_of(&parent, TS),
+                Some(ThreadId(id.clone())),
+                "{id}"
+            );
+            let parsed = parse_thread_id(&id).unwrap();
+            assert_eq!((parsed.parent, parsed.parent_ts), (parent, TS), "{id}");
+            assert!(is_thread_id(&id));
+        }
+    }
+
+    #[test]
+    fn what_is_no_thread_id_is_refused_and_no_id_is_made_for_what_cannot_round_trip() {
+        for not_a_thread in [
+            "100/0/x_123".to_owned(),
+            format!("0/0/{UUID}"),
+            "g1_g2".to_owned(),
+            format!("1000/0/{UUID}_{TS}"),
+            format!("200/0/{UUID}_{TS}"),
+            format!("100/0/{UUID}_{TS}0"),
+            format!("100/x/{UUID}_{TS}"),
+            format!("100/0/_{TS}"),
+            format!("100/0/{UUID}{TS}"),
+            String::new(),
+        ] {
+            assert_eq!(parse_thread_id(&not_a_thread), None, "{not_a_thread}");
+            assert!(!is_thread_id(&not_a_thread), "{not_a_thread}");
+        }
+        let group = ChatId(format!("0/0/{UUID}"));
+        // A timestamp that is not 16 digits; a parent namespace above 99; namespace 10, whose
+        // prefix is the private one; a parent that is itself a thread; an empty private id.
+        assert_eq!(thread_id_of(&group, 123), None);
+        assert_eq!(thread_id_of(&group, 10_000_000_000_000_000), None);
+        assert_eq!(thread_id_of(&ChatId(format!("100/0/{UUID}")), TS), None);
+        assert_eq!(thread_id_of(&ChatId(format!("10/0/{UUID}")), TS), None);
+        assert_eq!(thread_id_of(&ChatId(format!("007/0/{UUID}")), TS), None);
+        assert_eq!(thread_id_of(&ChatId(String::new()), TS), None);
     }
 }

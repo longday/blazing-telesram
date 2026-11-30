@@ -70,3 +70,29 @@ pub fn user_card(guid: &str, name: &str) -> UserCard {
         me: false,
     }
 }
+
+/// The group chat (synthetic uuid) that the threads of `thread` hang from.
+pub const THREAD_PARENT: &str = "0/0/00000000-0000-4000-8000-000000000001";
+
+/// The id of the thread of the message `1_700_000_000_000_000 + n` of `THREAD_PARENT`.
+pub fn thread_id(n: i64) -> String {
+    format!(
+        "100/0/00000000-0000-4000-8000-000000000001_{}",
+        1_700_000_000_000_000 + n
+    )
+}
+
+/// A thread row of `thread_id(n)`: no parent message, not muted, nothing seen.
+pub fn thread(n: i64, last_ts: MessageTs, replies: u32, unread: u32) -> ThreadSummary {
+    ThreadSummary {
+        id: ThreadId(thread_id(n)),
+        parent_chat: ChatId(THREAD_PARENT.into()),
+        parent_chat_title: "chat parent".into(),
+        parent: None,
+        replies,
+        unread,
+        last_ts,
+        last_seen_seq: 0,
+        muted: false,
+    }
+}
