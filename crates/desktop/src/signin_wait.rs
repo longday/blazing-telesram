@@ -297,10 +297,8 @@ mod tests {
         assert_eq!(state(cx, &window), State::Failed(Failure::Other));
     }
 
-    #[gpui::test]
-    fn a_closed_helper_window_quits_and_stores_nothing(cx: &mut TestAppContext) {
-        let (dir, window) = open(cx, || sh("exit 3"));
-        // `settled` would wait for a state change that never comes: wait for the helper to go.
+    /// Lets the executor run until the view has seen its helper end (`helper` is `None` again).
+    fn helper_gone(cx: &mut TestAppContext, window: &WindowHandle<SignInWait>) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while window
             .read_with(cx, |view, _| view.helper.is_some())
@@ -310,6 +308,13 @@ mod tests {
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[gpui::test]
+    fn a_closed_helper_window_quits_and_stores_nothing(cx: &mut TestAppContext) {
+        let (dir, window) = open(cx, || sh("exit 3"));
+        // `settled` would wait for a state change that never comes: wait for the helper to go.
+        helper_gone(cx, &window);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
@@ -334,20 +339,27 @@ mod tests {
 
     /// A verification that fails (refused, no answer) leaves the window on its failure text:
     /// no helper starts until Повторить, and Повторить starts exactly one.
+    ///
+    /// The first helper ends by itself before the verification, as in the app, where `settle` has
+    /// consumed its end before `verified` runs. Dropping a live helper instead leaves its watcher
+    /// task pending, and the end it reports (a kill, `Failed(Other)`) lands at a time that depends
+    /// on whether `sh` had forked `sleep` yet: it overwrote `Rejected` now and then.
     #[gpui::test]
     fn a_rejected_verification_starts_no_helper_until_retry(cx: &mut TestAppContext) {
         static LAUNCHES: AtomicUsize = AtomicUsize::new(0);
         let (dir, window) = open(cx, || {
-            LAUNCHES.fetch_add(1, Ordering::SeqCst);
-            sh("sleep 30")
+            if LAUNCHES.fetch_add(1, Ordering::SeqCst) == 0 {
+                sh("exit 3")
+            } else {
+                // `exec`: the retry's helper is the one process, so dropping it leaves no `sleep`.
+                sh("exec sleep 30")
+            }
         });
         assert_eq!(LAUNCHES.load(Ordering::SeqCst), 1);
+        helper_gone(cx, &window);
         let refused = Some((vec![], Err(BootstrapError::Network("refused".into()))));
         window
-            .update(cx, |view, window, cx| {
-                view.helper = None;
-                view.verified(refused, window, cx);
-            })
+            .update(cx, |view, window, cx| view.verified(refused, window, cx))
             .unwrap();
         assert_eq!(state(cx, &window), State::Rejected);
         // Nothing answered: the same stop.
