@@ -12,6 +12,18 @@ use crate::widgets::{avatar, button};
 use bt_chat_core::model::ConnectionState;
 use gpui::{prelude::*, *};
 
+/// The title of the card's header.
+pub const HEADER_TITLE: &str = "Пользователь";
+
+/// The height of the header line.
+const HEADER_HEIGHT: f32 = 44.;
+
+/// The window's free space above and below the card, so a tall card never touches its edge.
+const WINDOW_MARGIN: f32 = 32.;
+
+/// The value line that the «Копировать почту» action follows.
+const EMAIL_LINE: &str = "user-card-email";
+
 /// What the view shows below the name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Body {
@@ -47,6 +59,31 @@ impl Body {
                 ..
             }
         )
+    }
+
+    /// The labelled lines of a loaded person, in the order they are drawn: the selector of the value, the
+    /// label and the value. A line the server did not give is not in the list, and a deleted account has
+    /// none (`body` clears them).
+    pub fn lines(&self) -> Vec<(&'static str, &'static str, String)> {
+        let Body::Ready {
+            position,
+            department,
+            email,
+            nickname,
+            ..
+        } = self
+        else {
+            return Vec::new();
+        };
+        [
+            ("user-card-position", "Должность", position),
+            ("user-card-department", "Подразделение", department),
+            (EMAIL_LINE, "Почта", email),
+            ("user-card-nickname", "Ник", nickname),
+        ]
+        .into_iter()
+        .filter_map(|(selector, label, value)| Some((selector, label, value.clone()?)))
+        .collect()
     }
 }
 
@@ -112,11 +149,13 @@ fn line(selector: &'static str, label: &'static str, value: String) -> Div {
         )
 }
 
-/// The modal. Debug selectors: `user-card`, `user-card-avatar`, `user-card-name`, `user-card-position`,
-/// `user-card-department`, `user-card-email`, `user-card-nickname` (each with a `-label`),
-/// `user-card-copy-email`, `user-card-copy-id`, `user-card-write`, `user-card-retry`, `user-card-close`,
-/// `user-card-loading`, `user-card-offline`, `user-card-error`, `user-card-error-reason`,
-/// `user-card-notfound`, `user-card-deleted`.
+/// The modal: a header with the title and a close control, a body that scrolls when the window is too
+/// short for it, and the actions below it. Debug selectors: `user-card`, `user-card-panel`,
+/// `user-card-header`, `user-card-header-close`, `user-card-scroll`, `user-card-avatar`,
+/// `user-card-name`, `user-card-position`, `user-card-department`, `user-card-email`,
+/// `user-card-nickname` (each with a `-label`), `user-card-copy-email`, `user-card-copy-id`,
+/// `user-card-write`, `user-card-retry`, `user-card-close`, `user-card-loading`, `user-card-offline`,
+/// `user-card-error`, `user-card-error-reason`, `user-card-notfound`, `user-card-deleted`.
 pub fn render(store: &Entity<ChatStore>, cx: &mut Context<Desktop>) -> Div {
     let state = store.read(cx);
     let Some(view) = state.user_card_state() else {
@@ -131,7 +170,7 @@ pub fn render(store: &Entity<ChatStore>, cx: &mut Context<Desktop>) -> Div {
         _ => (view.seed.name.clone(), view.seed.avatar.as_ref()),
     };
     let name = name.unwrap_or_else(|| "Без имени".into());
-    let header = div()
+    let person = div()
         .flex()
         .flex_col()
         .items_center()
@@ -153,7 +192,34 @@ pub fn render(store: &Entity<ChatStore>, cx: &mut Context<Desktop>) -> Div {
                 .font_weight(FontWeight::MEDIUM)
                 .child(name),
         );
+    let header = div()
+        .debug_selector(|| "user-card-header".into())
+        .h(px(HEADER_HEIGHT))
+        .flex_none()
+        .pl(px(20.))
+        .pr(px(12.))
+        .flex()
+        .items_center()
+        .justify_between()
+        .child(div().font_weight(FontWeight::MEDIUM).child(HEADER_TITLE))
+        .child(
+            div()
+                .id("user-card-header-close")
+                .debug_selector(|| "user-card-header-close".into())
+                .size(px(32.))
+                .flex_none()
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(rgb(MUTED))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(ROW_HOVER)))
+                .child("✕")
+                .on_click(cx.listener(|this, _, _, cx| this.close_user_card(cx))),
+        );
     let write = shown.can_write();
+    let lines = shown.lines();
     let content = match shown {
         Body::Loading => notice("user-card-loading", "Загрузка…").into_any_element(),
         Body::Offline => div()
@@ -187,14 +253,7 @@ pub fn render(store: &Entity<ChatStore>, cx: &mut Context<Desktop>) -> Div {
             .child(notice("user-card-notfound", "Пользователь не найден"))
             .child(retry(cx))
             .into_any_element(),
-        Body::Ready {
-            position,
-            department,
-            email,
-            nickname,
-            deleted,
-            ..
-        } => div()
+        Body::Ready { deleted, .. } => div()
             .flex()
             .flex_col()
             .items_center()
@@ -202,31 +261,19 @@ pub fn render(store: &Entity<ChatStore>, cx: &mut Context<Desktop>) -> Div {
             .when(deleted, |d| {
                 d.child(notice("user-card-deleted", "Аккаунт удалён"))
             })
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .when_some(position, |d, v| {
-                        d.child(line("user-card-position", "Должность", v))
-                    })
-                    .when_some(department, |d, v| {
-                        d.child(line("user-card-department", "Отдел", v))
-                    })
-                    .when_some(email, |d, v| {
-                        d.child(line("user-card-email", "Почта", v)).child(
-                            button("user-card-copy-email", "Копировать почту")
-                                .debug_selector(|| "user-card-copy-email".into())
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.copy_user_card_email(cx)),
-                                ),
-                        )
-                    })
-                    .when_some(nickname, |d, v| {
-                        d.child(line("user-card-nickname", "Ник", v))
-                    }),
-            )
+            .child(div().w_full().flex().flex_col().gap(px(8.)).children(
+                lines.into_iter().flat_map(|(selector, label, value)| {
+                    let copy_email = (selector == EMAIL_LINE).then(|| {
+                        button("user-card-copy-email", "Копировать почту")
+                            .debug_selector(|| "user-card-copy-email".into())
+                            .on_click(cx.listener(|this, _, _, cx| this.copy_user_card_email(cx)))
+                            .into_any_element()
+                    });
+                    [line(selector, label, value).into_any_element()]
+                        .into_iter()
+                        .chain(copy_email)
+                }),
+            ))
             .into_any_element(),
     };
     div()
@@ -237,20 +284,36 @@ pub fn render(store: &Entity<ChatStore>, cx: &mut Context<Desktop>) -> Div {
         .flex()
         .items_center()
         .justify_center()
+        .py(px(WINDOW_MARGIN))
         .bg(rgba(0x000000aa))
         .child(
             div()
+                .debug_selector(|| "user-card-panel".into())
                 .w(px(380.))
-                .p(px(20.))
+                .max_h_full()
                 .rounded(px(12.))
                 .bg(rgb(PANEL))
                 .flex()
                 .flex_col()
-                .gap(px(16.))
                 .child(header)
-                .child(div().flex().flex_col().child(content))
                 .child(
                     div()
+                        .id("user-card-scroll")
+                        .debug_selector(|| "user-card-scroll".into())
+                        .flex_shrink()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .px(px(20.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(16.))
+                        .child(person)
+                        .child(div().flex().flex_col().child(content)),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .p(px(20.))
                         .flex()
                         .justify_between()
                         .gap(px(8.))

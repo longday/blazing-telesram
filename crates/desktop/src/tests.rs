@@ -16379,6 +16379,161 @@ fn the_right_click_menu_of_the_bubble_is_unchanged(cx: &mut TestAppContext) {
     assert!(!card_is_open(&h, cx));
 }
 
+// ---- user card layout (UCA 1.1) ----
+
+/// Анна's card with every line, loaded, in a window of `window` px (width, height).
+fn loaded_card_in(
+    cx: &mut TestAppContext,
+    window: (f32, f32),
+) -> (Harness, &mut VisualTestContext) {
+    let (h, cx) = online_with_people(cx);
+    cx.simulate_resize(size(px(window.0), px(window.1)));
+    let request = open_card(&h, cx, "anna", "Анна");
+    h.feed(cx, [card_answer(request, full_card("anna", "Анна"))]);
+    (h, cx)
+}
+
+/// One wheel step over the card's body; a negative `dy` scrolls towards its end.
+fn wheel_card(cx: &mut VisualTestContext, dy: f32) {
+    let body = bounds(cx, "user-card-scroll").expect("the card body is on screen");
+    cx.simulate_event(ScrollWheelEvent {
+        position: body.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn the_card_has_a_header_in_every_state_and_its_close_control_closes_it(cx: &mut TestAppContext) {
+    let (h, cx) = online_with_people(cx);
+    open_card(&h, cx, "anna", "Анна");
+    assert!(shown(cx, "user-card-loading"), "still loading");
+    assert!(
+        shown(cx, "user-card-header"),
+        "the header does not wait for the record"
+    );
+    assert!(shown(cx, "user-card-header-close"));
+    assert!(
+        y(cx, "user-card-header") < y(cx, "user-card-name"),
+        "the header is above the person"
+    );
+    click(cx, "user-card-header-close");
+    assert!(!card_is_open(&h, cx));
+    assert_eq!(card_view(&h, cx), None, "the store dropped it too");
+    assert!(h.commands().is_empty());
+
+    let request = open_card(&h, cx, "anna", "Анна");
+    h.feed(cx, [card_answer(request, full_card("anna", "Анна"))]);
+    assert!(shown(cx, "user-card-header"));
+    click(cx, "user-card-header-close");
+    assert!(!card_is_open(&h, cx));
+}
+
+#[gpui::test]
+fn a_card_taller_than_the_window_scrolls_its_body_and_keeps_header_and_actions(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = loaded_card_in(cx, (850., 300.));
+    let panel = bounds(cx, "user-card-panel").expect("the card is on screen");
+    assert!(
+        f32::from(panel.size.height) <= 300. - 64.,
+        "the card leaves 64 px of the window free, it is {:?} tall",
+        panel.size.height
+    );
+    assert!(f32::from(panel.origin.y) >= 0. && f32::from(panel.bottom()) <= 300.);
+
+    let header = y(cx, "user-card-header");
+    let close = y(cx, "user-card-close");
+    let copy_id = y(cx, "user-card-copy-id");
+    let first = y(cx, "user-card-position");
+    wheel_card(cx, -60.);
+    assert!(
+        y(cx, "user-card-position") < first - 1.,
+        "the body scrolled"
+    );
+    assert_eq!(y(cx, "user-card-header"), header, "the header stays");
+    assert_eq!(y(cx, "user-card-close"), close, "«Закрыть» stays");
+    assert_eq!(
+        y(cx, "user-card-copy-id"),
+        copy_id,
+        "so does «Копировать ID»"
+    );
+
+    wheel_card(cx, -10_000.);
+    let scroll = bounds(cx, "user-card-scroll").unwrap();
+    // Line heights are fractional pixels; a line may overhang its box by a rounding half pixel.
+    let slack = px(1.);
+    for line in ["user-card-nickname", "user-card-copy-email"] {
+        let at = bounds(cx, line).unwrap();
+        assert!(
+            at.top() >= scroll.top() && at.bottom() <= scroll.bottom() + slack,
+            "{line} is reachable at the end of the body"
+        );
+    }
+    click(cx, "user-card-close");
+    assert!(!card_is_open(&h, cx), "«Закрыть» works after scrolling");
+}
+
+#[gpui::test]
+fn a_card_that_fits_does_not_scroll(cx: &mut TestAppContext) {
+    let (h, cx) = loaded_card_in(cx, (1200., 1400.));
+    let first = y(cx, "user-card-position");
+    let header = y(cx, "user-card-header");
+    wheel_card(cx, -80.);
+    assert_eq!(y(cx, "user-card-position"), first, "nothing to scroll");
+    assert_eq!(y(cx, "user-card-header"), header);
+    let body = bounds(cx, "user-card-scroll").unwrap();
+    let nickname = bounds(cx, "user-card-nickname").unwrap();
+    assert!(
+        nickname.bottom() <= body.bottom() + px(1.),
+        "every line is inside the body with no scrolling"
+    );
+    assert!(card_is_open(&h, cx));
+}
+
+#[test]
+fn the_department_line_is_labelled_podrazdelenie_and_the_header_says_polzovatel() {
+    use crate::user_card::{Body, HEADER_TITLE};
+    let ready = |department: Option<&str>| Body::Ready {
+        name: Some("<name>".into()),
+        position: Some("<position>".into()),
+        department: department.map(Into::into),
+        email: Some("<email>".into()),
+        nickname: Some("<nickname>".into()),
+        deleted: false,
+        me: false,
+    };
+    assert_eq!(HEADER_TITLE, "Пользователь");
+    assert_eq!(
+        ready(Some("<department>")).lines(),
+        [
+            ("user-card-position", "Должность", "<position>".to_string()),
+            (
+                "user-card-department",
+                "Подразделение",
+                "<department>".to_string()
+            ),
+            ("user-card-email", "Почта", "<email>".to_string()),
+            ("user-card-nickname", "Ник", "<nickname>".to_string()),
+        ]
+    );
+    assert_eq!(
+        ready(None)
+            .lines()
+            .iter()
+            .map(|(selector, _, _)| *selector)
+            .collect::<Vec<_>>(),
+        [
+            "user-card-position",
+            "user-card-email",
+            "user-card-nickname"
+        ],
+        "no department, no line and no label"
+    );
+    assert!(Body::Loading.lines().is_empty());
+}
+
 // ---- read marker with seq (SEEN 1.1) ----
 
 fn without_seq(mut m: Message) -> Message {
