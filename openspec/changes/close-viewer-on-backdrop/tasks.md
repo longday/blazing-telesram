@@ -18,7 +18,7 @@ Rules (DEPENDENCIES.md): one owner per file at task granularity, no hunk excepti
 
 ## 1. Close on the free space
 
-- [ ] 1.1 The viewer closes on a click on its free space
+- [x] 1.1 The viewer closes on a click on its free space
   - **Owns:** `crates/desktop/src/viewer.rs` (`render`: a first child `div().id("viewer-backdrop").absolute().size_full().on_click(..)` behind the bands, `.occlude()` on the picture box, on «Закрыть», on the reveal button and on the action button, enabled or inert; `arrow`: `.occlude()` on the button in both branches; `render` keeps returning `Div`), `crates/desktop/src/tests.rs` (one section appended at the tail: `// ---- close the viewer on its free space (VC 1.1) ----`). **Not** `desktop.rs`.
   - **Depends:** MENU 1.6 merged into `main`; `vc/viewer` cut from that `main` (Ordering).
   - **Tests (red first; design D7):**
@@ -36,7 +36,7 @@ Rules (DEPENDENCIES.md): one owner per file at task granularity, no hunk excepti
 
 ## 2. Verification
 
-- [ ] 2.1 Gate and a short **[live]** hand check on the real window
+- [x] 2.1 Gate and a short **[live]** hand check on the real window
   - **Owns:** `research.md` of this change (new; sections "Gate" and "Live check").
   - **Depends:** 1.1; the live slot free for the second half.
   - **Gate (VM `bt-vm`, own `~/bt/src-vc`, `--locked --offline`, the full output of each command saved to a file in the VM and the totals read from that file):** `cargo fmt --all --check`; `cargo build --workspace --all-targets` (0 warnings); `cargo test --workspace` (totals recorded; the baseline per DEPENDENCIES is on `main` at the time; the desktop count rises by the new tests); `cargo clippy --workspace --all-targets` (not above the baseline of 9 warnings at the time; none in `viewer.rs` or the new section); `openspec validate --all --strict`; the diff against `main` read for `allow(` (none).

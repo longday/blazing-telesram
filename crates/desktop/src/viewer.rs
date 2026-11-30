@@ -209,6 +209,7 @@ pub fn render(frame: Frame, cx: &mut Context<Desktop>) -> Div {
         .flex_none()
         .rounded(px(8.))
         .bg(rgb(PLACEHOLDER))
+        .occlude()
         .when_some(preview, |d, path| {
             d.child(
                 img(path)
@@ -224,8 +225,9 @@ pub fn render(frame: Frame, cx: &mut Context<Desktop>) -> Div {
     let action = line.action;
     let reveal = line.reveal;
     let reveal_original = original.clone();
-    let mut act =
-        button(action.selector(), action.label()).debug_selector(move || action.selector().into());
+    let mut act = button(action.selector(), action.label())
+        .debug_selector(move || action.selector().into())
+        .occlude();
     act = if line.enabled {
         act.on_click(cx.listener(move |this, _, _, cx| match action {
             Action::Cancel => this.store.read(cx).cancel_download(&original),
@@ -249,6 +251,22 @@ pub fn render(frame: Frame, cx: &mut Context<Desktop>) -> Div {
         .bg(rgba(0x000000dd))
         .overflow_hidden()
         .child(
+            // The free space: a layer behind the bands that closes the viewer on a click. The picture and
+            // the controls occlude it, so it is hovered, records a press and fires only where the viewer
+            // has nothing of its own. A second click of a series (a double-click on the thumbnail that
+            // opened the viewer) is ignored.
+            div()
+                .id("viewer-backdrop")
+                .debug_selector(|| "viewer-backdrop".into())
+                .absolute()
+                .size_full()
+                .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                    if matches!(event, ClickEvent::Mouse(_)) && event.click_count() == 1 {
+                        this.close_viewer(cx);
+                    }
+                })),
+        )
+        .child(
             div()
                 .h(px(56.))
                 .flex_none()
@@ -265,6 +283,7 @@ pub fn render(frame: Frame, cx: &mut Context<Desktop>) -> Div {
                 .child(
                     button("viewer-close", "Закрыть")
                         .debug_selector(|| "viewer-close".into())
+                        .occlude()
                         .on_click(cx.listener(|this, _, _, cx| this.close_viewer(cx))),
                 ),
         )
@@ -310,6 +329,7 @@ pub fn render(frame: Frame, cx: &mut Context<Desktop>) -> Div {
                     d.child(
                         button("viewer-reveal", reveal_label())
                             .debug_selector(|| "viewer-reveal".into())
+                            .occlude()
                             .text_color(rgb(ACCENT))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.store.update(cx, |store, cx| {
@@ -332,6 +352,7 @@ fn arrow(
 ) -> Stateful<Div> {
     let arrow = button(id, glyph)
         .debug_selector(move || id.into())
+        .occlude()
         .text_size(px(28.))
         .w(px(ARROW_WIDTH))
         .px(px(0.))
