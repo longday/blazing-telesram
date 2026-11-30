@@ -20,7 +20,7 @@ Rules every task follows (DEPENDENCIES.md): one owner per file at task granulari
 ## Merge units
 
 - **Unit M** (menu move; chat and group) = 1.1, 1.2 (tasks merge into `integ/move-create-actions-to-menu`, each after its own gate), 1.4 gate, 1.5 live check, 1.6 merge into `main`. Files: `desktop.rs`, `info_panel.rs`, `new_chat.rs`, `tests.rs`. **Needs no research, sends no new request, is not blocked by any 0.x or 2.x task, and is not blocked by 1.3.** Order inside: 1.1, then 1.2 (both edit `desktop.rs` and `tests.rs`).
-- **1.3** (Escape closes the menu; `desktop.rs`, `desktop/composer.rs`, `tests.rs`) is a separate small merge **after** 1.6 and does **not** block 1.4-1.6. It never runs in parallel with 3.3 (same files): whichever starts second waits for the other's merge. 1.3b exists only if the user answers O6 "also a click outside".
+- **1.3** (Escape closes the menu; `desktop/composer.rs`, `tests.rs`) is a separate small merge **after** 1.6 and does **not** block 1.4-1.6. It never runs in parallel with 3.3 (both edit `tests.rs`): whichever starts second waits for the other's merge. 1.3b (which also edits `desktop.rs`) exists only if the user answers O6 "also a click outside".
 - **Research** 0.1 (done), 0.2, 0.3, 0.4 (docs; `research-channel.md`, `design.md`, `tasks.md`).
 - **2.1** (probe and request, no app code) merges alone to `main` after its own gate: `manage.rs`, `client.rs`, `bin/bt-probe.rs`, `probe_write_guard.rs`, `README.md`; the probe is its consumer (a `lib` `pub` item is no `dead_code`). It touches no file of unit M, so it may run in parallel with M.
 - **2.2** live write, not a code task; merges its notes and fixture alone.
