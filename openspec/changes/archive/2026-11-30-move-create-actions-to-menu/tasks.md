@@ -102,11 +102,12 @@ Rules every task follows (DEPENDENCIES.md): one owner per file at task granulari
   - **Done when:** (a)-(f) are recorded as true/false with screenshot paths; the live slot is released.
   - **Done (2026-11-30, `MenuLive`, `menu/live`):** (a)-(f) true, plus the banner case (the panel below «≡», the second press closes it) and the visible `DIVIDER` separator; `create_chat` request lines 0, writes sent 0, one refusal by the guard; recorded in `research-gate-m.md` "App check M"; screenshots deleted after reading (real names); the live slot is released.
 
-- [ ] 1.6 Merge unit M into `main` (the Integrator)
+- [x] 1.6 Merge unit M into `main` (the Integrator)
   - **Owns:** none (the Integrator writes `DEPENDENCIES.md`, not the unit's author).
   - **Depends:** 1.4, 1.5.
   - **Do:** merge `integ/move-create-actions-to-menu` into `main` `--no-ff`; **the Integrator** records the merge hash in `DEPENDENCIES.md`; rerun `cargo build --workspace --all-targets` and `cargo test --workspace` on `main` in the VM (totals recorded in the merge note). Unit C and 1.3 may now start.
   - **Done when:** `main` carries unit M with a green run; **the menu move has shipped** (private chat and group), whatever the state of 1.3 and unit C.
+  - **Done (2026-11-30, the Integrator; ticked at the archive, it was only recorded in `DEPENDENCIES.md` before):** `integ/move-create-actions-to-menu` `567b0ea` merged into `main` `--no-ff` as **`104a4bf`**; the gate on `main` is in `DEPENDENCIES.md` row 1.6 (macOS 1079/373/9/242/72/12/24, Linux 1076 (1 ignored)/373/12/242/72/12/24, build 0 warnings).
 
 ## 2. Channel request and probe [unit C, first half]
 
@@ -195,13 +196,14 @@ Rules every task follows (DEPENDENCIES.md): one owner per file at task granulari
 
 ## 5. Closing
 
-- [ ] 5.1 `DEPENDENCIES.md` and archive (the Integrator)
+- [x] 5.1 `DEPENDENCIES.md` and archive (the Integrator)
   - **Owns:** `openspec/changes/DEPENDENCIES.md`, `openspec/specs/**` (by the archive command, and the one-line edit of the Purpose of `chat-creation`), the change directory.
   - **Depends:** 1.6, 1.3 (or the user's drop of Escape, O6), 3.6, 4.1 (or the split of 5.2 done and its remainder archived).
   - **Do:** update `DEPENDENCIES.md` (units, hashes, live results); archive with `openspec archive move-create-actions-to-menu` (the deltas sync into `chat-list` and `chat-creation`); then edit the **Purpose** line of `openspec/specs/chat-creation/spec.md` by hand ("a private chat, a group chat or a channel"; skipped after a split); remove the integration branches and worktrees; hand the user the list of what is left for them (leaving the throwaway channel).
   - **Done when:** `openspec validate --all --strict` is green after the archive; the main specs carry exactly the requirements whose implementation is on `main`.
+  - **Done (2026-11-30, `IntegrateMenuFinal`):** `DEPENDENCIES.md` updated (units, hashes, gates, live results, the MENU section marked archived, an «Archived» row added); `openspec archive move-create-actions-to-menu --yes` synced the deltas into `chat-list` and `chat-creation` and moved the change to `openspec/changes/archive/2026-11-30-move-create-actions-to-menu`; the Purpose line of `chat-creation` edited by hand; `openspec validate --all --strict` green after it (the totals are in `DEPENDENCIES.md`); the integration branches `integ/move-create-actions-to-menu` (removed earlier) and `integ/move-create-actions-to-menu-c` (local and `origin`), the task branches `menu/c1`, `menu/c2`, `menu/c3`, `menu/c5` and their worktrees are removed. **Left for the user:** leave the throwaway channel created by 2.2 in the web client (its id is in no repository file).
 
-- [ ] 5.2 The split, only if unit C cannot finish (outcome C, a refused or never approved live creation, or the user drops the channel)
+- [x] 5.2 The split (**not needed**: unit C finished, 2.2 was accepted with outcome A and 3.6 is on `main`; nothing was split and `add-channel-creation` was not created)
   - **Owns:** this change's artifacts, a new change directory `add-channel-creation/`.
   - **Depends:** the decision (2.2 refusal, outcome C or B declined, no approval, or the user's word); nothing of unit C merged into `main` (3.6 not done).
   - **Do:** **before** the archive of M, so that no requirement is published without its implementation: (1) create `openspec/changes/add-channel-creation/` (`openspec new change`) and move into it: `research.md` R1, R2 (channel parts), R5, `research-channel.md`; `design.md` D8, D9, and D10's unit C; `proposal.md`'s unit C text, decisions 6 and 7, O1-O3 and O7; tasks 0.2-0.4, 2.x, 3.x, the channel parts of 4.1 and 5.1; (2) in **this** change remove the unit-C blocks, each named: in `specs/chat-list/spec.md`: the words «Новый канал» from the requirement text and from the scenario "The menu lists the entries in order", the scenario "Open the channel dialog", and "three" becomes "two" in the requirement text and in the "Offline" and "connection drops" scenarios; in `specs/chat-creation/spec.md`: the whole MODIFIED blocks "Explicit confirmation before creating" (it exists only for "and channels") and "Participants come from known people" (it exists only for the channel variant), in "The dialog opens in the variant of its entry" the words naming a channel, and the requirements "Channel", "The channel's access is stated", "Channel results follow the group rules"; in `design.md` D8, D9, D10's unit C and the channel rows and risks; in `proposal.md` the unit C section, its Impact lines, Capabilities text about channels, decisions 6 and 7, O1-O3 and O7; (3) `openspec validate --all --strict` valid for both changes; then 5.1 archives this change with unit M only.

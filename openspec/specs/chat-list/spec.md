@@ -70,17 +70,38 @@ For a non-empty query the sidebar SHALL show the local matches first, unchanged 
 - **WHEN** the search field is empty
 - **THEN** the sidebar shows the filtered chat list only, with no server result sections
 
-### Requirement: New chat entry point
-The sidebar SHALL offer a "Новый чат" action next to the search field that opens the new chat dialog of `chat-creation`. The action SHALL be available only while the client is online.
+### Requirement: Creation entries in the sidebar menu
+The sidebar SHALL offer the creation actions as entries of the menu its «≡» button opens, and none beside the search field. The menu SHALL list, in order: «Новый чат», «Новая группа», «Новый канал», a separator, «Профиль», «Выйти из аккаунта». A creation entry SHALL close the menu and open the `chat-creation` dialog in its own variant. The creation entries SHALL be enabled only while online, otherwise disabled and doing nothing; the account entries SHALL NOT depend on the connection.
+
+#### Scenario: The menu lists the entries in order
+- **WHEN** the user opens the menu with the «≡» button
+- **THEN** it lists «Новый чат», «Новая группа», «Новый канал», a separator, «Профиль» and «Выйти из аккаунта», in that order
 
 #### Scenario: Open the dialog
-- **WHEN** the user presses "Новый чат" while online
-- **THEN** the new chat dialog opens and the chat list is unchanged
+- **WHEN** the user chooses «Новый чат» while online
+- **THEN** the menu closes, the new chat dialog opens in its private chat variant and the chat list is unchanged
+
+#### Scenario: Open the group dialog
+- **WHEN** the user chooses «Новая группа» while online
+- **THEN** the menu closes and the new chat dialog opens in its group variant
+
+#### Scenario: Open the channel dialog
+- **WHEN** the user chooses «Новый канал» while online
+- **THEN** the menu closes and the new chat dialog opens in its channel variant
+
+#### Scenario: No button beside the search field
+- **WHEN** the user looks at the sidebar header
+- **THEN** it has the «≡» button and the search field and no «Новый чат» or other creation control
 
 #### Scenario: Offline
-- **GIVEN** the client is offline
-- **WHEN** the user looks at the sidebar
-- **THEN** "Новый чат" is disabled
+- **GIVEN** the client is offline or still connecting
+- **WHEN** the user opens the menu
+- **THEN** «Новый чат», «Новая группа» and «Новый канал» are shown disabled, pressing one opens nothing, and «Профиль» and «Выйти из аккаунта» work as usual
+
+#### Scenario: The connection drops while the menu is open
+- **GIVEN** the menu is open and the client is online
+- **WHEN** the client goes offline
+- **THEN** the three creation entries become disabled without the menu closing, and when the client is online again they are enabled again
 
 ### Requirement: Created chat appears in the list
 A chat created by the user SHALL appear in the chat list through the normal list refresh, ordered like any other chat, and SHALL be opened for the user.
@@ -121,3 +142,20 @@ A chat SHALL carry the same name in the chat row, in the chat header and in the 
 - **GIVEN** a private chat named «Иван Петров» in the chat list
 - **WHEN** the user opens the new chat dialog
 - **THEN** the person is offered as «Иван Петров»
+
+### Requirement: The sidebar menu closes without a choice
+The menu of the «≡» button SHALL close on Escape, on a second press of the «≡» button and on choosing an entry, without opening anything and without sending anything.
+
+#### Scenario: Escape closes the menu
+- **GIVEN** the menu is open
+- **WHEN** the user presses Escape
+- **THEN** the menu closes and nothing else changes
+
+#### Scenario: Choosing an entry closes the menu
+- **WHEN** the user chooses any entry of the menu
+- **THEN** the menu is closed as the entry's action starts
+
+#### Scenario: The button closes it again
+- **GIVEN** the menu is open
+- **WHEN** the user presses the «≡» button
+- **THEN** the menu closes
