@@ -797,11 +797,6 @@ mod tests {
 
         let capture = Capture::default();
         let _guard = capture.install();
-        // With a single registered dispatcher tracing rebuilds callsite interest from the calling
-        // thread's default, which `set_default` has not installed yet, so a callsite that another
-        // test already hit stays disabled for this capture. A second registered dispatcher makes
-        // it consider all of them.
-        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
         let (base, _) = serve(vec![
             json_response("200 OK", r#"{"token":"t0k-CSRF-VALUE"}"#),
             json_response(
