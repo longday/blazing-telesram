@@ -1,0 +1,19 @@
+{
+  "ClientMessage": {
+    "UserStatus": {
+      "Availability": 3,
+      "NotificationMode": 1,
+      "Duration": 900,
+      "CustomStatus": {
+        "Emoji": "<emoji>",
+        "Text": "synthetic status text"
+      }
+    }
+  },
+  "ServerMessageInfo": {
+    "From": {
+      "Guid": "00000000-0000-4000-8000-000000000001"
+    },
+    "Timestamp": 1700000700000000
+  }
+}

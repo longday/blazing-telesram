@@ -86,6 +86,12 @@ One more read-only command inspects the account's settings buckets (saved status
 bt-probe buckets [--keys]                        # get_buckets: the number of buckets, their names, the saved statuses' count and key paths
 ```
 
+`status-watch` reads the status the account's own guid has on the wire, and it is read-only (a socket `subscribe` to the statuses of that one guid, body type `USER_STATUS`; `BT_WRITE_ONLY_CHAT` does not apply, nothing is written). It keeps the connection for `--seconds <n>` (1 to 3600, default 30) and subscribes again every 50 s, because a subscription lives 60 s. Per subscription it prints `subscribe <k> entries=<n>` and one `status own=<bool> availability=<default|away|busy|dnd> notifications=<on|off> duration=<bool> custom=<bool> set-at=<bool>` line per entry: kinds and booleans only, never a guid, status text, emoji or time. It prints no push: a status push is not decoded yet, so the transport drops it (the push socket's debug log names it as ignored).
+
+```sh
+bt-probe status-watch [--seconds <n>]            # subscribes to the own status and prints it as kinds and booleans
+```
+
 One command changes the real account outside the self chat: `bt-probe create-private <guid> --confirm-create` opens (creating it when missing) the private chat with that user, through the CSRF-guarded `create_private_chat` call, once and never retried. Without `--confirm-create` it prints the target and exits with code 2 without any request. Exit codes: 0 created (the chat id is printed when the reply names one), 1 not sent or rejected (nothing was created), 3 outcome unknown (the chat may exist: check the web client before repeating). The raw reply is logged only at `BT_LOG=yandex_proto::registry=trace`; share it with care.
 
 ```sh

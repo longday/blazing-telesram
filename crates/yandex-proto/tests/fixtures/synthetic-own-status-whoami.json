@@ -1,0 +1,20 @@
+{
+  "CurrentTime": 1700000600000000,
+  "UserInfo": {
+    "DisplayName": "<name>",
+    "Guid": "00000000-0000-4000-8000-000000000001",
+    "PublicName": "<name>"
+  },
+  "UserStatusInfo": {
+    "Timestamp": 1700000000000000,
+    "UserStatus": {
+      "Availability": 1,
+      "CustomStatus": {
+        "Emoji": "<emoji>",
+        "Text": "synthetic status text"
+      },
+      "Duration": 1800,
+      "NotificationMode": 1
+    }
+  }
+}

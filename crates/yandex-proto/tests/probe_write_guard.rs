@@ -666,3 +666,45 @@ fn buckets_usage_errors_exit_with_code_2_before_the_session_or_a_connection() {
         assert_eq!(run.connections, 0, "{args:?}");
     }
 }
+
+#[test]
+fn the_status_watch_read_is_not_gated_by_the_write_limit_and_sends_nothing_without_a_session() {
+    if !sandbox_ready() {
+        return;
+    }
+    // A read (the own-guid subscribe): a limit that names another chat does not refuse it (no
+    // `refusing`, no exit 2); with no stored session it stops at loading it, before any
+    // connection, and prints nothing on stdout.
+    for args in [vec!["status-watch"], vec!["status-watch", "--seconds", "5"]] {
+        let run = probe(&args, OTHER_CHAT, false);
+        let stderr = run.stderr();
+        assert_eq!(run.output.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains("no stored session") && !stderr.contains("refusing"),
+            "{args:?}: {stderr}"
+        );
+        assert!(run.output.stdout.is_empty(), "{args:?}");
+        assert_eq!(run.connections, 0, "{args:?}");
+    }
+}
+
+#[test]
+fn status_watch_usage_errors_exit_with_code_2_before_the_session_or_a_connection() {
+    if !sandbox_ready() {
+        return;
+    }
+    for args in [
+        vec!["status-watch", "--seconds"],
+        vec!["status-watch", "--seconds", "0"],
+        vec!["status-watch", "--seconds", "3601"],
+        vec!["status-watch", "--confirm-status"],
+        vec!["status-watch", "away"],
+    ] {
+        let run = probe(&args, &own_chat(), true);
+        let stderr = run.stderr();
+        assert_eq!(run.output.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(stderr.contains("usage: bt-probe"), "{args:?}: {stderr}");
+        assert!(run.output.stdout.is_empty(), "{args:?}");
+        assert_eq!(run.connections, 0, "{args:?}");
+    }
+}

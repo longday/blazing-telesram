@@ -5,9 +5,10 @@ use yandex_proto::search::parse_search;
 use yandex_proto::wire::{
     DEFAULT_EXCLUDED_NAMESPACES, PushEvent, ReactionAction, Relation, WireBody, WireChatKind,
     WireMemberRole, WireReactionCount, WireReactions, WireReactor, decode_push, namespace_of,
-    parse_chat_list, parse_history, parse_members, parse_profile, parse_reactors, parse_user_card,
-    parse_users,
+    parse_chat_list, parse_history, parse_members, parse_own_status, parse_profile, parse_reactors,
+    parse_status_subscription, parse_user_card, parse_users,
 };
+use yandex_proto::write::{Availability, Notifications};
 
 fn fixture(name: &str) -> Value {
     let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
@@ -46,7 +47,18 @@ fn fixtures_hold_no_credentials() {
         "create-channel",
     ]
     .map(|n| format!("live-{n}"));
-    for name in research.iter().chain(&live).chain(&members) {
+    let synthetic = [
+        "own-status-whoami",
+        "status-subscribe-reply",
+        "push-user-status",
+    ]
+    .map(|n| format!("synthetic-{n}"));
+    for name in research
+        .iter()
+        .chain(&live)
+        .chain(&members)
+        .chain(&synthetic)
+    {
         let text = fixture(&format!("{name}.json")).to_string().to_lowercase();
         for needle in ["session_id", "sessionid2", "csrf", "cookie", "@yandex"] {
             assert!(!text.contains(needle), "{name} contains {needle}");
@@ -1031,5 +1043,56 @@ fn live_whoami_fixture() {
         parse_profile(&raw).unwrap().status_text,
         None,
         "the flat `text` key is not the server's shape"
+    );
+}
+
+/// Synthetic captures of the status shapes (the live ones are task 0.4's): a `whoami` with a
+/// populated `UserStatus`, a `subscribe` reply with `LastMessages[]`, and the status push. The
+/// push stays `Ignored` until task 1.4 gives the decoder its variant, so the transport drops it
+/// and the probe sees it only in the log.
+#[test]
+fn synthetic_own_status_fixtures() {
+    let status = parse_own_status(&fixture("synthetic-own-status-whoami.json")).unwrap();
+    assert_eq!(status.availability, Availability::Away);
+    assert_eq!(status.notifications, Notifications::Disabled);
+    assert_eq!(
+        status.duration_secs.map(std::num::NonZeroU32::get),
+        Some(1800)
+    );
+    assert_eq!(status.set_at_micros, Some(1_700_000_000_000_000));
+    let custom = status.custom.expect("a custom status");
+    assert_eq!(
+        (custom.text.as_str(), custom.emoji.as_str()),
+        ("synthetic status text", "<emoji>")
+    );
+
+    // The unset live shape is the other end of the same reader.
+    let unset = parse_own_status(&fixture("live-whoami.json")).unwrap();
+    assert_eq!(unset.availability, Availability::Default);
+    assert_eq!(unset.custom, None);
+    assert_eq!(unset.duration_secs, None);
+
+    let entries =
+        parse_status_subscription(&fixture("synthetic-status-subscribe-reply.json")).unwrap();
+    assert_eq!(entries.len(), 2, "the heartbeat entry is not a status");
+    assert_eq!(entries[0].guid, "00000000-0000-4000-8000-000000000001");
+    assert_eq!(entries[0].status.availability, Availability::Busy);
+    assert_eq!(entries[0].status.notifications, Notifications::Enabled);
+    assert_eq!(
+        entries[0]
+            .status
+            .duration_secs
+            .map(std::num::NonZeroU32::get),
+        Some(3600)
+    );
+    assert_eq!(entries[0].status.set_at_micros, Some(1_700_000_100_000_000));
+    assert_eq!(entries[1].guid, "00000000-0000-4000-8000-000000000002");
+    assert_eq!(entries[1].status.availability, Availability::Default);
+
+    assert_eq!(
+        decode_push(&fixture("synthetic-push-user-status.json")),
+        Ok(PushEvent::Ignored {
+            kind: "UserStatus".into()
+        })
     );
 }

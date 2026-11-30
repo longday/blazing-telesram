@@ -44,6 +44,9 @@ pub(crate) const SUBSCRIPTION_TTL_MCS: i64 = 60_000_000;
 
 pub(crate) const USER_AGENT: &str = "chats-web/3.22.0";
 
+/// The `MessageBodyTypes` value of a user-status subscription (the web client's `USER_STATUS`).
+pub(crate) const USER_STATUS_BODY_TYPE: u32 = 26;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReadRequest {
     /// Registry HTTP; needs a CSRF token.
@@ -61,6 +64,10 @@ pub enum ReadRequest {
     },
     /// Socket `subscribe` for live events of one chat.
     SubscribeChat { chat: String },
+    /// Socket `subscribe` to the statuses of the listed users (`ToGuids`, body type
+    /// `USER_STATUS`). The reply carries each user's last status in `LastMessages`; the
+    /// subscription lives `TtlMcs`, so a longer watch renews it. An empty list has no frame.
+    SubscribeUserStatuses { guids: Vec<String> },
     /// Registry `search`; works on the bare cookie. One result set per requested entity.
     Search {
         query: String,
@@ -182,7 +189,7 @@ impl ReadRequest {
             Self::Whoami { .. } => "whoami",
             Self::ChatMembers { .. } => "get_chat_members",
             Self::ListReactions { .. } => "list_reactions",
-            Self::SubscribeChat { .. } => "subscribe",
+            Self::SubscribeChat { .. } | Self::SubscribeUserStatuses { .. } => "subscribe",
         }
     }
 
@@ -196,6 +203,7 @@ impl ReadRequest {
             Self::ChatList
             | Self::History { .. }
             | Self::SubscribeChat { .. }
+            | Self::SubscribeUserStatuses { .. }
             | Self::Whoami { .. }
             | Self::ListReactions { .. }
             | Self::ThreadList { .. }
@@ -242,7 +250,8 @@ impl ReadRequest {
         Some(json!({ "method": self.method(), "params": params }).to_string())
     }
 
-    /// `None` for registry requests, and for `SubscribeChat` before the subscription id is known.
+    /// `None` for registry requests, for a subscription before the subscription id is known, and
+    /// for a status subscription of no users.
     pub(crate) fn socket_frame(&self, ctx: &SocketContext<'_>) -> Option<RequestFrame> {
         let mut body = match self {
             Self::ChatList => json!({ "Limit": 1, "ChatDataFilter": {} }),
@@ -312,8 +321,17 @@ impl ReadRequest {
                 "UserAgent": USER_AGENT,
                 "ClientSupportedFeatures": 0,
             }),
-            // Registry requests have no socket frame.
-            Self::RequestUser
+            Self::SubscribeUserStatuses { guids } if !guids.is_empty() => json!({
+                "ToGuids": guids,
+                "TtlMcs": SUBSCRIPTION_TTL_MCS,
+                "MessageBodyTypes": [USER_STATUS_BODY_TYPE],
+                "ClientTransportId": { "XivaSubscriptionId": ctx.subscription_id? },
+                "UserAgent": USER_AGENT,
+                "ClientSupportedFeatures": 0,
+            }),
+            // No socket frame: registry requests, and a status subscription of no users.
+            Self::SubscribeUserStatuses { .. }
+            | Self::RequestUser
             | Self::GetUsersData { .. }
             | Self::Search { .. }
             | Self::ChatMembers { .. }
@@ -354,6 +372,9 @@ mod tests {
             },
             ReadRequest::SubscribeChat {
                 chat: "0/0/c".into(),
+            },
+            ReadRequest::SubscribeUserStatuses {
+                guids: vec!["g-self".into(), "g-other".into()],
             },
             ReadRequest::Search {
                 query: "q".into(),
@@ -418,6 +439,7 @@ mod tests {
                 | ReadRequest::ChatList
                 | ReadRequest::History { .. }
                 | ReadRequest::SubscribeChat { .. }
+                | ReadRequest::SubscribeUserStatuses { .. }
                 | ReadRequest::Search { .. }
                 | ReadRequest::Whoami { .. }
                 | ReadRequest::GetBuckets { .. }
@@ -575,6 +597,60 @@ mod tests {
             (0, 4, "whoami")
         );
         assert_eq!(frame.body, json!({ "Guid": "g-self", "RequestId": "rid" }));
+    }
+
+    /// The web client's `subscribeToUsersStatuses` (research R2): the list key `ToGuids`, the
+    /// body-type list `[26]` (`USER_STATUS`), and the envelope every subscription carries.
+    #[test]
+    fn the_user_status_subscription_is_a_socket_subscribe_with_the_documented_body() {
+        let request = ReadRequest::SubscribeUserStatuses {
+            guids: vec!["g-self".into(), "g-other".into()],
+        };
+        assert_eq!(request.method(), "subscribe");
+        assert_eq!(request.route(), Route::Socket);
+        assert!(request.registry_body().is_none());
+        let ctx = SocketContext {
+            req_id: 9,
+            request_id: "rid",
+            subscription_id: Some("sub"),
+        };
+        let frame = request.socket_frame(&ctx).unwrap();
+        assert_eq!(
+            (frame.service_index, frame.req_id, frame.method.as_str()),
+            (0, 9, "subscribe")
+        );
+        assert_eq!(
+            frame.body,
+            json!({
+                "ToGuids": ["g-self", "g-other"],
+                "TtlMcs": 60_000_000,
+                "MessageBodyTypes": [26],
+                "ClientTransportId": { "XivaSubscriptionId": "sub" },
+                "UserAgent": USER_AGENT,
+                "ClientSupportedFeatures": 0,
+                "RequestId": "rid",
+            })
+        );
+        // The chat form is a different shape: no list, no body types.
+        let chat = ReadRequest::SubscribeChat { chat: "c".into() };
+        let chat = chat.socket_frame(&ctx).unwrap().body;
+        assert!(chat.get("ToGuids").is_none() && chat.get("MessageBodyTypes").is_none());
+    }
+
+    #[test]
+    fn a_user_status_subscription_without_a_target_or_a_subscription_id_has_no_frame() {
+        let ctx = |subscription_id| SocketContext {
+            req_id: 1,
+            request_id: "rid",
+            subscription_id,
+        };
+        let none = ReadRequest::SubscribeUserStatuses { guids: vec![] };
+        assert!(none.socket_frame(&ctx(Some("sub"))).is_none());
+        let one = ReadRequest::SubscribeUserStatuses {
+            guids: vec!["g".into()],
+        };
+        assert!(one.socket_frame(&ctx(None)).is_none());
+        assert!(one.socket_frame(&ctx(Some("sub"))).is_some());
     }
 
     #[test]
