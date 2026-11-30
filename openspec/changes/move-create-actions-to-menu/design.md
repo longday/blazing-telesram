@@ -62,9 +62,9 @@ No keyboard navigation inside the menu (arrows, mnemonics): out of scope (propos
 
 `chat-members` ("Current user's profile") and `user-card` ("Account menu unchanged") call the «≡» menu "the account menu". The menu keeps that identity (it still holds the account entries); the new `chat-list` requirement says "the menu of the «≡» button". Not renamed in the other two specs: no behaviour there changes, and the scenario "Account menu unchanged" stays true and tested (`the_account_menu_still_opens_the_profile`, `tests.rs:15351`).
 
-### D8. The channel: request, dialog, backend (provisional, gated by 0.2 and 2.2)
+### D8. The channel: request, dialog, backend (decided: outcome A, by 0.2/0.4 and the live creation 2.2/2.3)
 
-The facts known before any run are in `research.md` R2; the unknowns in R5. The design is written for **outcome A** and the table says what changes otherwise.
+The facts known before any run are in `research.md` R2; the unknowns in R5. The design was written for **outcome A** and the table says what would have changed otherwise; 2.2 confirmed A ("Live result" below).
 
 - **Request.** A new `ManageRequest::CreateChannel { title }` (not a `channel: bool` on `CreateChat`: a channel with participants stays unrepresentable until observed). Wire method `create_chat` (so `MANAGE_METHODS` and the "disjoint from the allowlist" tests are unchanged), body `{"name": title, "description": "", "permissions": {"users": []}, "group_refs": [], "department_refs": [], "channel": true, "is_public": <Q2>}` in the flag-on form `CreateChat` uses. `<Q2>` is what the web client's channel path sends (0.2); provisionally `true`, the value its wizard starts with (CM D4). Tests pin the exact body, that the method is `create_chat`, and that a `CreateChat` body still has `channel: false`.
 - **Dialog (`Mode::Channel`).** Heading «Новый канал»; the title field (placeholder «Название канала», limit `MAX_CHAT_TITLE`, same `title_ok`); a one-line access note under it stating what the request will send («Публичный канал» or the wording 2.2 justifies; Q2, O2); no search field, no list, no participants, no description; «Отмена» / «Создать»; the same notices (`Sending`, `Failed`, `Unknown`, `Unverified`). «Создать» is enabled for `title_ok` and no creation in flight (`can_create_channel`). Enter in the title field never creates (the field is single-line and Enter is not handled, as in the group variant).
@@ -72,7 +72,7 @@ The facts known before any run are in `research.md` R2; the unknowns in R5. The 
 
 | Outcome of 0.2 and 2.2 | What changes |
 |---|---|
-| **A** (default): the server accepts `channel: true` with no users | as written above |
+| **A** (default; **the result of 2.2, decided by 2.3**): the server accepts `channel: true` with no users | as written above |
 | **B**: it requires at least one user, or the web wizard asks for people for a channel | the user decides (O1): either the channel dialog gets the group's people picker (`CreateChannel { title, users }`, spec "Channel" rewritten by task 2.3 before any UI) or the feature is dropped (5.2) |
 | **C**: the account may not create channels (org rights, a server refusal of `channel: true`) | unit C is split off (5.2); the research stays in the follow-up change |
 | **A, with `is_public` choosable** | the default is the user's answer to O2; the dialog still states the value, no control is added |
@@ -84,6 +84,14 @@ The facts known before any run are in `research.md` R2; the unknowns in R5. The 
 - Access: the web wizard shows no access wording at all. Its dictionary holds `channel.public_channel` «Публичный канал» and `channel.public_info` «Публичные каналы могут попасть в блоки рекомендаций Мессенджера, и их сможет найти каждый. Сообщения в них модерируются по правилам сервиса.», but **no code of the bundle uses them** (the info panel has no switch for a channel either). So the meaning of `is_public: true` for a channel is not shown by code. **Provisional (the user confirms, O2/O3): the access line for `is_public: true` is «Публичный канал» (the web client's own string)**, stated next to the title; O2 asks the user to confirm the value and the wording at the approval of 2.2 (O3). The app never sends `false` in v1; whether the server accepts `false` is unobserved, and 2.2 sends only the value the web client sends.
 - Create right: no channel-specific right in the client; the single «new chat» entry is gated by `CAN_CREATE_CHAT` (bit 0 of the organisation's `Rights`) only for guests of a non-default organisation; the account's fixture holds `Rights: 3` and a group was created live. Row C is not indicated; 2.2 decides.
 - Differences the code cannot settle, left to 2.2: the reply's shape (the bundle reads `{errors, chat}`, a live group answered `data.chat_id`; the parser takes both), the creator's role (the web sets `ADMIN` itself), and whether a channel made without the web client's `X-Ya-Organization-Id` header is org-less like the live group.
+
+**Live result (2.2, 2.3; `research-channel.md` R8, run 2026-11-30, one real `bt-probe create-channel`).** The outcome is **A**; rows B and C are not met, and nothing of D8's text changes:
+- **Accepted.** `channel: true`, `users: []`, `group_refs: []`, `department_refs: []`, `is_public: true`, no organisation header: HTTP 200, `status: ok`, no `errors`. The body of D8 is confirmed as written; an empty people list is accepted, so `CreateChannel { title }` stays without `users` (row B not met, O1 closed). No rule refused the account (row C not met).
+- **Reply.** `data.chat_id` in namespace 1 (`1/0/<uuid>`), `data.channel: true`, `public: true`, an `invite_hash`, `role: admin`, `members_count: 1`, `rights` that include `write`; no `errors`, no `is_public`, no `organization_ids`. The id sits where a group's reply carries it, so `parse_created_chat`, `Client::create_channel` and the engine path need no change, and the "reply names no chat" case (spec scenario "The reply names no channel") remains a defensive path, not the expected one. The sanitised reply is `tests/fixtures/live-create-channel.json` (`live_create_channel_fixture`): 3.2 scripts it as the one reply shape.
+- **The list.** The first read, about a minute after the reply, held the channel (kind `Channel`, newest row, no `OrganizationIds`). How soon it appears is not observed, so the engine keeps the group rule: refresh after the reply, select the id once the list holds it.
+- **Access.** `is_public: true` yielded a public channel with an invite link at once: «Публичный канал» states what the request produces. `false` was never sent and stays unobserved; the app never sends it (v1). The default stays `true`; the user may overturn it (O2).
+- **The creator.** Admin; `bt-probe members` worked for them; history holds one `System { ChatCreatedInfo }` row without text, which the app's history already has a kind for. Nothing to add for any of it. That the creator may post rests on `write` in `rights` and was not tried; it is not part of creating a channel (non-goal).
+- **Unverified, none blocks 3.x:** `is_public: false`, the list latency in seconds, the creator's first post, the «Внешние чаты» placement, the organisation `Rights`.
 
 ### D9. Live verification and the write guard
 
@@ -107,10 +115,10 @@ The probe's own `creation_guard` and the README line already cover `create-chat`
 - [Escape and a click outside: the menu is dismissable by Escape only] → deliberate (D5); the click-outside layer is a window-wide swallowed click and is offered as O6, not built by default.
 - [About twenty test sites name the removed button, the tabs or `open_new_chat`, and a few more the menu (research R4)] → every one is migrated by a named task (1.1, 1.2), each task red first; a test that passed before and fails after for another reason is a defect of the task, not rewritten.
 - [Unit M cannot be checked against the server because it sends nothing new] → by design; its live part is a read-only look (1.5) with `BT_WRITE_ONLY_CHAT` set to an id matching no chat.
-- [The channel path is unobserved: payload, reply, rights] → everything about it is behind 0.2 and 2.2; the app code is written only after 2.2 (D8, D9); the fallback is the split (5.2).
+- [The channel path was unobserved: payload, reply, rights] → observed once by 2.2 (outcome A, D8 "Live result"); the app code is written against the fixture; the fallback is the split (5.2) only if 3.x fails for another reason.
 - [A real channel is created on the user's account and the app cannot delete it] → one probe run, approved, throwaway title, the user leaves the channel in the web client (research R1 says the last subscriber leaving deletes it).
 - [The successful in-app creation is never run live] → scripted tests on the real 2.2 fixture cover the engine, the backend and the dialog; 3.5 proves the guard path live; accepted to avoid a second permanent channel (D9).
-- [`is_public: true` may make the channel reachable by anyone with the link or by search] → the dialog states what it sends (spec "The channel's access is stated"); the user may choose the other value (O2); not guessed.
+- [`is_public: true` makes the channel public with an invite link (R8)] → the dialog states it (spec "The channel's access is stated"); the user may choose the other value (O2); `false` is not guessed.
 
 ## Migration Plan
 
@@ -120,9 +128,9 @@ Additive for data: no schema, cache or wire change in unit M; unit C adds one re
 
 Numbered as in `proposal.md` (same numbers, same meaning).
 
-- **O1** Channel participants (outcome B, D8): decided only if 0.2/2.2 show the server needs them.
-- **O2** Public or private by default for a channel, and the wording of the access line (D8).
-- **O3** Approval of the one live creation (2.2): its throwaway title and the `is_public` value it sends.
+- **O1** Channel participants: **closed by 2.2/2.3** (the server accepts an empty list; the dialog offers no people; a later change may add them).
+- **O2** Public or private by default for a channel, and the wording of the access line (D8): `true` was observed to produce a public channel with an invite link; default `true`, line «Публичный канал»; the user may overturn it.
+- **O3** Approval of the one live creation (2.2): **done** (the run was made with the title and the `is_public` value approved).
 - **O4** The «+» menu of the mockup (calls, folder; other mockup entries): not built here.
 - **O5** Whether the user wants the tabs kept (D3).
 - **O6** Menu dismissal: Escape (default) and, only if wanted, also a click outside (D5, task 1.3b).
