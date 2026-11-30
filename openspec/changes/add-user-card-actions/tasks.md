@@ -35,11 +35,12 @@ At the time of writing (2026-11-30) no active claim holds `user_card.rs`. `deskt
   - **Owns:** `restructure-chat-info-panel/research.md` (R1, R2; closed).
   - **Done (2026-11-30):** every element of the screen compared; the buttons, «Ещё», the lists, the calls and the page flags read from the public bundle of build 3.7.5.
 
-- [ ] 0.2 [static] Presence: the subscribe form, the reply, the update
+- [x] 0.2 [static] Presence: the subscribe form, the reply, the update
   - **Owns:** `research-presence.md` (new, section "R-bundle"), nothing else.
   - **Depends:** none.
   - **Do:** from the archived `add-user-profile-card/research-r2.md` and the public bundle (cookie-less GETs; record the build and URL): the `subscribe` form for a person (the `USER_STATUS` and `HEARTBEAT` kinds), what the reply and the later events carry (online flag, last-seen time, a status text), how the web client unsubscribes, whether the subscription is per person or per list; the i18n keys of the last-seen texts (so the card uses the server's wording if it sends it, or the web client's wording if it formats it); whether the app's socket can express the form (`ReadRequest::SubscribeChat` cannot). Names and key paths only.
   - **Done when:** each is recorded as "bundle shows X (file, symbol)" or "not determined".
+  - **Done (2026-12-01):** `research-presence.md` "R-bundle", build 3.7.5 (`https://yastatic.net/s3/chat-static/telemessenger/_/3.7.5/`): every item "bundle shows" or "not determined"; the socket can express the form with a new `ReadRequest` variant; no server wording, the web client formats the last-seen text.
 
 - [ ] 0.3 [live, reads only] What the server says about one person's presence
   - **Owns:** `research-presence.md` (section "R-live"), a sanitised fixture, nothing else.
@@ -147,17 +148,19 @@ Presence is not a registry read: the heartbeat of another person arrives as a **
 
 ## 5. Calls, video and «Ещё»: research and decision [unit K]
 
-- [ ] 5.1 [static] Calls: the signalling
+- [x] 5.1 [static] Calls: the signalling
   - **Owns:** `research-calls.md` (new, section "R-signalling"), nothing else.
   - **Depends:** none.
   - **Do:** from the public bundle (`calls.chunk.js`, `app.js`; record the build and URL of each file) and the repository's earlier research: the meeting creation request (`create_meeting`, its body keys, the headers it needs: the Telemost environment header and the feature list), the ringing exchange (the outgoing and incoming events, the reasons ACCEPTED, DECLINED, BUSY, TIMEOUT, the timeouts), how a 1:1 call differs from a group meeting, the shape of the call entries in the timeline and in the chat list's last message, the page flags that gate calls (`calls`, `enableTelemostGroupCalls`, `enableTouchCalls`, `enableGoloom`) and what each switches. Names and key paths only; no code copied.
   - **Done when:** each is recorded as "bundle shows X (file, symbol)" or "not determined".
+  - **Done (2026-12-01):** `research-calls.md` "R-signalling", build 3.7.5.
 
-- [ ] 5.2 [static] Calls: the media stack and the options for a desktop client
+- [x] 5.2 [static] Calls: the media stack and the options for a desktop client
   - **Owns:** `research-calls.md` (section "R-media"), nothing else.
   - **Depends:** 5.1 (the file; no code dependency).
   - **Do:** how the web client sets up media (the browser APIs, the vendor's client library and where it comes from, whether it is public, its licence and terms of use, whether a protocol description exists); the options for this client with the **effort, platform cost (macOS, Windows, Linux), permission and privacy cost (microphone and camera consent, nothing starts without the user's action), maintenance and risk** of each: (A) show call events in the timeline only, (B) hand the meeting link to the system browser, (C) a native WebRTC stack with the vendor's signalling, (D) nothing. State plainly what is not known.
   - **Done when:** the four options are in a table with each cell filled or "not determined".
+  - **Done (2026-12-01):** `research-calls.md` "R-media": the four options A-D in one table, every cell filled; the vendor library's licence and terms, the media signalling and the account's flag values are "not determined".
 
 - [ ] 5.3 [live, reads only, needs-user] The call events the account receives
   - **Owns:** `research-calls.md` (section "R-events"), nothing else.
@@ -165,11 +168,12 @@ Presence is not a registry read: the heartbeat of another person arrives as a **
   - **Do:** with the probe's existing read-only socket listen (no new write): record whether a ringing event, a missed-call entry or a call message arrives, the kinds and keys (booleans and key names only, no ids, names or times).
   - **Done when:** recorded, or "no event observed"; the live slot is released.
 
-- [ ] 5.4 [static] «Ещё»: what each item is
+- [x] 5.4 [static] «Ещё»: what each item is
   - **Owns:** `research-more.md` (new), nothing else.
   - **Depends:** none.
   - **Do:** for each item of the web client's menu (report, block and unblock, clear history, hide chat; R2.2): the wire request and its body keys (bundle), the right that allows it, whether the server's reply says anything, whether it can be undone from the web client, whether the state is visible to a reader (a blocked flag in the chat entry), the confirmation text it needs. Writes only: none is called.
   - **Done when:** a table row per item, with "not determined" where it is.
+  - **Done (2026-12-01):** `research-more.md`: a row per item (report, block, unblock, clear history, hide chat); hide chat's wire form is "not determined".
 
 - [ ] 5.5 Decision record and follow-up changes
   - **Owns:** `research-calls.md` (section "Decision"), `research-more.md` (section "Decision"), and, **only for a «go»**, new change directories `add-calls-from-card` and `add-person-<item>` created with `openspec new change` and the usual artifacts. It does **not** edit this change's `proposal.md`, `design.md`, `tasks.md` or spec: the answers to O1 and O6 and the decisions live in the two notes (design D6 describes the research, not its outcome).
