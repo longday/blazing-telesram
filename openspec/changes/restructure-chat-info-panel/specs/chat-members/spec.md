@@ -71,7 +71,7 @@ For a chat whose notification state the server reports, the panel SHALL show a �
 
 #### Scenario: The server refuses
 - **WHEN** the server rejects the request
-- **THEN** the control keeps the state it had and the user is told that the change was not applied
+- **THEN** the control keeps the state it had, the user is told that the change was not applied, the chat list is re-read once and no second request is sent
 
 #### Scenario: The outcome is unknown
 - **WHEN** the request was sent and no reply arrived
@@ -92,7 +92,7 @@ When the server's rights say the account may leave the chat, the panel SHALL off
 
 #### Scenario: Confirm
 - **WHEN** the user chooses «Выйти» and confirms
-- **THEN** exactly one leave request is sent, the panel closes, and the chat leaves the chat list once the server's list no longer has it
+- **THEN** exactly one leave request is sent, and when the server confirms success the panel closes and the chat list is re-read once; the chat leaves the chat list once the server's list no longer has it
 
 #### Scenario: Decline
 - **WHEN** the user chooses «Остаться» or presses Escape in the confirmation
@@ -105,11 +105,11 @@ When the server's rights say the account may leave the chat, the panel SHALL off
 
 #### Scenario: Unknown result
 - **WHEN** the request was sent and no reply arrived
-- **THEN** the user is told the result is unknown, the chat list is refreshed and no second request is sent
+- **THEN** the user is told the result is unknown, the chat list is refreshed once, no second request is sent, the confirmation does not open again by itself and the panel stays open
 
 #### Scenario: Refused
 - **WHEN** the server refuses the request
-- **THEN** the user is told the reason, the chat list is re-read once, no second request is sent and the confirmation does not open again by itself
+- **THEN** the user is told the reason, the chat list is re-read once, no second request is sent, the confirmation does not open again by itself and the panel stays open
 
 #### Scenario: Offline
 - **GIVEN** the client is offline
@@ -121,7 +121,7 @@ When the server's rights allow the account to edit a group chat, the panel SHALL
 
 #### Scenario: Change the title
 - **WHEN** the user enters a new valid title and presses «Сохранить»
-- **THEN** exactly one request is sent, and the panel shows the new title once the server's data carries it
+- **THEN** exactly one request is sent, and when the server confirms it the dialog closes and the panel shows the new title once the server's data carries it
 
 #### Scenario: The description changed meanwhile
 - **GIVEN** another person changed the chat's description after the dialog opened
@@ -152,6 +152,10 @@ When the server's rights allow the account to edit a group chat, the panel SHALL
 #### Scenario: Refused
 - **WHEN** the server refuses the save
 - **THEN** the dialog stays with the user's values and shows the reason, the chat list is re-read once and no second request is sent by itself
+
+#### Scenario: Unknown result
+- **WHEN** the save was sent and no reply arrived
+- **THEN** the user is told the result is unknown, the chat list is refreshed once and no second request is sent by itself; the dialog stays open with the user's values and «Сохранить» is enabled again, and the refreshed values are not forced into the fields
 
 #### Scenario: Not allowed
 - **GIVEN** the server's rights for the chat do not allow the account to edit it, or the chat is a channel
