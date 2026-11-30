@@ -30,7 +30,7 @@ A file card, a voice message, a video card and the image viewer SHALL each offer
 - **THEN** no original is requested, no playback copy is fetched and nothing is written to the Downloads folder
 
 ### Requirement: Destination and file name
-A download SHALL be saved in the user's Downloads folder under the attachment's own name. The name SHALL be reduced to a single file name: path separators, control characters and leading dots SHALL NOT survive, an over-long name SHALL be shortened keeping its extension, and a missing or empty name SHALL be replaced by a generic one. The client SHALL NOT overwrite an existing file: when the name is taken it SHALL add a numeric suffix before the extension.
+A download SHALL be saved in the user's Downloads folder (as the platform defines it, see `cross-platform-runtime`) under the attachment's own name, reduced to a single file name: path separators, control characters and leading dots SHALL NOT survive, an over-long name SHALL be shortened keeping its extension, and a missing or empty name SHALL be replaced by a generic one. The client SHALL NOT overwrite an existing file: when the name is taken it SHALL add a numeric suffix before the extension.
 
 #### Scenario: Plain download
 - **GIVEN** the Downloads folder has no file named `report.pdf`
@@ -50,6 +50,13 @@ A download SHALL be saved in the user's Downloads folder under the attachment's 
 - **GIVEN** the Downloads folder does not exist or cannot be written
 - **WHEN** the user chooses Download
 - **THEN** the download fails with a reason that names the folder problem and nothing is saved
+
+### Requirement: File names valid on the host
+A name that the host file system forbids, in its characters or as a whole, SHALL be replaced so that the saved name is valid on the host (see `cross-platform-runtime`).
+
+#### Scenario: Name the host forbids
+- **WHEN** an attachment named `a:b?.txt` is downloaded on Windows
+- **THEN** the file is saved inside the Downloads folder under a name Windows accepts
 
 ### Requirement: Progress and cancel
 While a download runs, its card (and the viewer for an image) SHALL show the received size and, when the server states it, the total size, and a Cancel action. Cancelling SHALL stop the transfer and remove the unfinished data. Downloads SHALL NOT block history, previews, chat switching or other downloads, and starting several at once SHALL be allowed, with only a few transferring at a time.
@@ -152,39 +159,49 @@ A download SHALL use the signed-in account's session, sending the session cookie
 - **WHEN** the server answers the fetch of a playback copy with a redirect to a different host
 - **THEN** the client follows it without sending the session cookie to that host
 
-### Requirement: Reveal in Finder
-A card whose file or image was saved by a download of the current session, and the image viewer for such an image, SHALL offer «Показать в Finder», which selects the saved file in a Finder window without opening it. The action SHALL be local (no request, no server change, no connection needed) and SHALL NOT be offered otherwise. If the saved file no longer exists, choosing it SHALL reveal nothing and the card SHALL offer Download again.
+### Requirement: Reveal in the file manager
+A card whose file or image was saved by a download of the current session, and the image viewer for such an image, SHALL offer a «Показать» action named after the platform's file manager, which shows the saved file in a file-manager window without opening it. The action SHALL be local (no request, no server change, no connection needed) and SHALL NOT be offered otherwise.
 
 #### Scenario: Reveal a saved file
 - **GIVEN** a file was downloaded and the card shows that it was saved
-- **WHEN** the user chooses «Показать в Finder» on the card
-- **THEN** Finder shows the Downloads folder with that file selected and the file is not opened
+- **WHEN** the user chooses the reveal action on the card
+- **THEN** the file manager shows the Downloads folder, the file is selected where the platform can select it, and the file is not opened
 
 #### Scenario: Reveal from the viewer
 - **GIVEN** the viewer shows an image whose original was downloaded
-- **WHEN** the user chooses «Показать в Finder» in the viewer
-- **THEN** the saved original is selected in Finder
+- **WHEN** the user chooses the reveal action in the viewer
+- **THEN** the saved original is shown in the file manager
 
 #### Scenario: Offline
 - **GIVEN** a file was downloaded and the client is now offline
-- **WHEN** the user chooses «Показать в Finder»
+- **WHEN** the user chooses the reveal action
 - **THEN** the file is revealed and no request is made
 
 #### Scenario: Only when saved
 - **WHEN** a file card is shown before any download, while a download runs, or after a download failed
-- **THEN** it does not offer «Показать в Finder»
+- **THEN** it does not offer the reveal action
 
 #### Scenario: Not after a restart
 - **GIVEN** a file was downloaded in an earlier run of the client
 - **WHEN** its card is shown after the client was restarted
 - **THEN** the card offers Download only, and no file in the Downloads folder is looked up or indexed
 
-#### Scenario: File removed meanwhile
-- **GIVEN** a file was downloaded and the user then deleted or moved it in Finder
-- **WHEN** the user chooses «Показать в Finder»
-- **THEN** nothing is revealed and the card offers Download again
-
 #### Scenario: Download again
 - **GIVEN** a card shows a saved file
 - **WHEN** the user chooses Download again
-- **THEN** a new copy is saved under a non-clashing name and «Показать в Finder» reveals the new copy
+- **THEN** a new copy is saved under a non-clashing name and the reveal action shows the new copy
+
+### Requirement: Reveal label and selection per platform
+The reveal action SHALL read «Показать в Finder» on macOS, «Показать в Проводнике» on Windows and «Показать в папке» on Linux, and SHALL show the file selected where the platform can select it and otherwise show its folder.
+
+#### Scenario: Label follows the platform
+- **WHEN** a card shows a saved file
+- **THEN** the action reads «Показать в Finder» on macOS, «Показать в Проводнике» on Windows and «Показать в папке» on Linux
+
+### Requirement: Reveal of a file that is gone
+If the saved file no longer exists, choosing the reveal action SHALL reveal nothing and the card SHALL offer Download again.
+
+#### Scenario: File removed meanwhile
+- **GIVEN** a file was downloaded and the user then deleted or moved it in the file manager
+- **WHEN** the user chooses the reveal action
+- **THEN** nothing is revealed and the card offers Download again

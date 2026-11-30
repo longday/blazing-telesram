@@ -58,10 +58,10 @@ The desktop app SHALL append every produced record as one JSON object per line t
 - **THEN** the oldest file is deleted and a new file is created
 
 ### Requirement: In-app log window
-The chat window SHALL offer a log view, opened by a toolbar button and by Cmd+Shift+L, that lists recent records (at least the last 2000) with time, level and message, updates while open, and copies all shown records to the clipboard on request.
+The chat window SHALL offer a log view, opened by a toolbar button and by the primary modifier with Shift+L (Cmd+Shift+L on macOS, Ctrl+Shift+L on Linux and Windows), that lists recent records (at least the last 2000) with time, level and message in a monospace font, updates while open, and copies all shown records to the clipboard on request.
 
 #### Scenario: Open the log
-- **WHEN** the user presses Cmd+Shift+L in the chat window
+- **WHEN** the user presses the primary modifier with Shift+L in the chat window
 - **THEN** a log view shows the recent records, newest at the bottom
 
 #### Scenario: New record while open

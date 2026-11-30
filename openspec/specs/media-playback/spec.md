@@ -154,7 +154,7 @@ Choosing play on a video card SHALL fetch a playback copy, showing the received 
 - **THEN** a playback copy is fetched and opened and the downloaded file is not opened
 
 ### Requirement: Playback copy
-The audio or video fetched for playback SHALL be kept as a private local copy in the account's media area, not in the Downloads folder, readable only by the current OS user, named without the attachment's own name. A copy SHALL NOT be presented as a download: no «Сохранено» and no «Показать в Finder». Copies SHALL be removed when the client starts and when the user signs out.
+The audio or video fetched for playback SHALL be kept as a private local copy in the account's media area, not in the Downloads folder, readable only by the current OS user, named without the attachment's own name. A copy SHALL NOT be presented as a download: no «Сохранено» and no reveal action («Показать в Finder», «Показать в Проводнике», «Показать в папке», see `attachment-download`). Copies SHALL be removed when the client starts and when the user signs out.
 
 #### Scenario: Not in Downloads
 - **WHEN** a voice message or video is played
@@ -172,7 +172,12 @@ The audio or video fetched for playback SHALL be kept as a private local copy in
 
 #### Scenario: Not a saved download
 - **WHEN** a video card whose playback copy is on disk is shown
-- **THEN** it does not offer «Показать в Finder» unless the original was downloaded
+- **THEN** it does not offer the reveal action unless the original was downloaded
+
+#### Scenario: A copy that cannot be removed yet
+- **GIVEN** a system player still holds a playback copy open (Windows does not delete an open file)
+- **WHEN** the client starts or the user signs out
+- **THEN** the client carries on, removes what it can, and removes the rest at the next start
 
 ### Requirement: Playback changes nothing on the server
 Playing, pausing, fetching or opening a playback copy SHALL NOT send anything to the server: no read or listened mark, no event, no message. The only request is the fetch of the media itself with the session of the signed-in account, and no cookie, token, query string, file name or local path SHALL appear in log output above `trace`.
