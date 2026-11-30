@@ -1305,7 +1305,6 @@ impl Desktop {
             .map(|view| search_results::render(&view, &self.store, cx));
 
         div()
-            .relative()
             .w(px(SIDEBAR_WIDTH))
             .flex_none()
             .h_full()
@@ -1326,201 +1325,213 @@ impl Desktop {
                         .child(text),
                 )
             })
+            // The panel is anchored to this body, which starts below the connection banner: the banner moves
+            // the header down, and the panel moves with it instead of covering «≡».
             .child(
                 div()
-                    .flex_none()
-                    .p(px(8.))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .id("menu-button")
-                            .debug_selector(|| "menu-button".into())
-                            .size(px(40.))
-                            .flex_none()
-                            .rounded_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(20.))
-                            .text_color(rgb(MUTED))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgb(ROW_HOVER)))
-                            .child("≡")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.menu = if this.menu == AccountMenu::Closed {
-                                    AccountMenu::Open
-                                } else {
-                                    AccountMenu::Closed
-                                };
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        div()
-                            .debug_selector(|| "search".into())
-                            .flex_1()
-                            .min_w_0()
-                            .px(px(12.))
-                            .py(px(7.))
-                            .rounded(px(20.))
-                            .bg(rgb(FIELD))
-                            .key_context("Search")
-                            .child(self.search.clone()),
-                    )
-                    .child(
-                        div()
-                            .id("log-button")
-                            .debug_selector(|| "log-button".into())
-                            .size(px(40.))
-                            .flex_none()
-                            .rounded_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(16.))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgb(ROW_HOVER)))
-                            .child("🐞")
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_log(cx))),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .px(px(8.))
-                    .pb(px(6.))
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(4.))
-                    .children(FILTERS.into_iter().map(|(id, label, filter)| {
-                        let active = self.filter == filter;
-                        div()
-                            .id(id)
-                            .debug_selector(move || id.to_string())
-                            .px(px(10.))
-                            .py(px(4.))
-                            .rounded_full()
-                            .text_size(px(13.))
-                            .cursor_pointer()
-                            .when(active, |d| d.bg(rgb(ROW_SELECTED)).text_color(rgb(INK)))
-                            .when(!active, |d| {
-                                d.text_color(rgb(MUTED)).hover(|s| s.bg(rgb(ROW_HOVER)))
-                            })
-                            .child(label)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.filter = filter;
-                                cx.notify();
-                            }))
-                    })),
-            )
-            .child(match (results, empty) {
-                // Server results below the local rows: one scrolling column, the rows themselves unchanged.
-                (Some(results), empty) => {
-                    let local = match empty {
-                        Some(text) => div()
-                            .debug_selector(|| "chat-list-empty".into())
-                            .flex()
-                            .justify_center()
-                            .py(px(12.))
-                            .text_color(rgb(MUTED))
-                            .child(text),
-                        None => div()
-                            .debug_selector(|| "chat-list".into())
-                            .flex()
-                            .flex_col()
-                            .children(rows.iter().map(|id| self.chat_row(id, cx))),
-                    };
-                    div()
-                        .id("search-scroll")
-                        .debug_selector(|| "search-scroll".into())
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .child(local)
-                        .child(div().border_t_1().border_color(rgb(DIVIDER)).child(results))
-                        .into_any_element()
-                }
-                (None, Some(text)) => div()
-                    .debug_selector(|| "chat-list-empty".into())
-                    .flex_1()
-                    .flex()
-                    .justify_center()
-                    .pt(px(40.))
-                    .text_color(rgb(MUTED))
-                    .child(text)
-                    .into_any_element(),
-                (None, None) => div()
-                    .debug_selector(|| "chat-list".into())
+                    .relative()
                     .flex_1()
                     .min_h_0()
+                    .flex()
+                    .flex_col()
                     .child(
-                        uniform_list(
-                            "chat-list",
-                            count,
-                            cx.processor(move |this, range: Range<usize>, _, cx| {
-                                range
-                                    .filter_map(|ix| rows.get(ix))
-                                    .map(|id| this.chat_row(id, cx))
-                                    .collect::<Vec<_>>()
-                            }),
-                        )
-                        .size_full(),
+                        div()
+                            .flex_none()
+                            .p(px(8.))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .id("menu-button")
+                                    .debug_selector(|| "menu-button".into())
+                                    .size(px(40.))
+                                    .flex_none()
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(20.))
+                                    .text_color(rgb(MUTED))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(ROW_HOVER)))
+                                    .child("≡")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.menu = if this.menu == AccountMenu::Closed {
+                                            AccountMenu::Open
+                                        } else {
+                                            AccountMenu::Closed
+                                        };
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .debug_selector(|| "search".into())
+                                    .flex_1()
+                                    .min_w_0()
+                                    .px(px(12.))
+                                    .py(px(7.))
+                                    .rounded(px(20.))
+                                    .bg(rgb(FIELD))
+                                    .key_context("Search")
+                                    .child(self.search.clone()),
+                            )
+                            .child(
+                                div()
+                                    .id("log-button")
+                                    .debug_selector(|| "log-button".into())
+                                    .size(px(40.))
+                                    .flex_none()
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(16.))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(ROW_HOVER)))
+                                    .child("🐞")
+                                    .on_click(cx.listener(|this, _, _, cx| this.toggle_log(cx))),
+                            ),
                     )
-                    .into_any_element(),
-            })
-            .when(self.menu == AccountMenu::Open, |d| {
-                let online = connection == ConnectionState::Online;
-                d.child(
-                    div()
-                        .absolute()
-                        .top(px(52.))
-                        .left(px(8.))
-                        .w(px(220.))
-                        .occlude()
-                        .p(px(6.))
-                        .rounded(px(10.))
-                        .bg(rgb(FIELD))
-                        .child(menu_entry("menu-new-chat", "Новый чат", online).when(
-                            online,
-                            |entry| {
-                                entry.on_click(cx.listener(|this, _, _, cx| {
-                                    this.choose_creation_entry(Mode::Private, cx)
-                                }))
-                            },
-                        ))
-                        .child(menu_entry("menu-new-group", "Новая группа", online).when(
-                            online,
-                            |entry| {
-                                entry.on_click(cx.listener(|this, _, _, cx| {
-                                    this.choose_creation_entry(Mode::Group, cx)
-                                }))
-                            },
-                        ))
-                        .child(
+                    .child(
+                        div()
+                            .flex_none()
+                            .px(px(8.))
+                            .pb(px(6.))
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(4.))
+                            .children(FILTERS.into_iter().map(|(id, label, filter)| {
+                                let active = self.filter == filter;
+                                div()
+                                    .id(id)
+                                    .debug_selector(move || id.to_string())
+                                    .px(px(10.))
+                                    .py(px(4.))
+                                    .rounded_full()
+                                    .text_size(px(13.))
+                                    .cursor_pointer()
+                                    .when(active, |d| d.bg(rgb(ROW_SELECTED)).text_color(rgb(INK)))
+                                    .when(!active, |d| {
+                                        d.text_color(rgb(MUTED)).hover(|s| s.bg(rgb(ROW_HOVER)))
+                                    })
+                                    .child(label)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.filter = filter;
+                                        cx.notify();
+                                    }))
+                            })),
+                    )
+                    .child(match (results, empty) {
+                        // Server results below the local rows: one scrolling column, the rows themselves unchanged.
+                        (Some(results), empty) => {
+                            let local = match empty {
+                                Some(text) => div()
+                                    .debug_selector(|| "chat-list-empty".into())
+                                    .flex()
+                                    .justify_center()
+                                    .py(px(12.))
+                                    .text_color(rgb(MUTED))
+                                    .child(text),
+                                None => div()
+                                    .debug_selector(|| "chat-list".into())
+                                    .flex()
+                                    .flex_col()
+                                    .children(rows.iter().map(|id| self.chat_row(id, cx))),
+                            };
                             div()
-                                .debug_selector(|| "menu-separator".into())
-                                .h(px(1.))
-                                .mx(px(8.))
-                                .my(px(6.))
-                                .bg(rgb(ROW_HOVER)),
+                                .id("search-scroll")
+                                .debug_selector(|| "search-scroll".into())
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .child(local)
+                                .child(div().border_t_1().border_color(rgb(DIVIDER)).child(results))
+                                .into_any_element()
+                        }
+                        (None, Some(text)) => div()
+                            .debug_selector(|| "chat-list-empty".into())
+                            .flex_1()
+                            .flex()
+                            .justify_center()
+                            .pt(px(40.))
+                            .text_color(rgb(MUTED))
+                            .child(text)
+                            .into_any_element(),
+                        (None, None) => div()
+                            .debug_selector(|| "chat-list".into())
+                            .flex_1()
+                            .min_h_0()
+                            .child(
+                                uniform_list(
+                                    "chat-list",
+                                    count,
+                                    cx.processor(move |this, range: Range<usize>, _, cx| {
+                                        range
+                                            .filter_map(|ix| rows.get(ix))
+                                            .map(|id| this.chat_row(id, cx))
+                                            .collect::<Vec<_>>()
+                                    }),
+                                )
+                                .size_full(),
+                            )
+                            .into_any_element(),
+                    })
+                    .when(self.menu == AccountMenu::Open, |d| {
+                        let online = connection == ConnectionState::Online;
+                        d.child(
+                            div()
+                                .absolute()
+                                .top(px(52.))
+                                .left(px(8.))
+                                .w(px(220.))
+                                .occlude()
+                                .p(px(6.))
+                                .rounded(px(10.))
+                                .bg(rgb(FIELD))
+                                .child(menu_entry("menu-new-chat", "Новый чат", online).when(
+                                    online,
+                                    |entry| {
+                                        entry.on_click(cx.listener(|this, _, _, cx| {
+                                            this.choose_creation_entry(Mode::Private, cx)
+                                        }))
+                                    },
+                                ))
+                                .child(menu_entry("menu-new-group", "Новая группа", online).when(
+                                    online,
+                                    |entry| {
+                                        entry.on_click(cx.listener(|this, _, _, cx| {
+                                            this.choose_creation_entry(Mode::Group, cx)
+                                        }))
+                                    },
+                                ))
+                                .child(
+                                    div()
+                                        .debug_selector(|| "menu-separator".into())
+                                        .h(px(1.))
+                                        .mx(px(8.))
+                                        .my(px(6.))
+                                        .bg(rgb(DIVIDER)),
+                                )
+                                .child(
+                                    button("menu-profile", "Профиль")
+                                        .debug_selector(|| "menu-profile".into())
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.open_profile(cx)),
+                                        ),
+                                )
+                                .child(
+                                    button("menu-sign-out", "Выйти из аккаунта")
+                                        .debug_selector(|| "menu-sign-out".into())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.menu = AccountMenu::ConfirmSignOut;
+                                            cx.notify();
+                                        })),
+                                ),
                         )
-                        .child(
-                            button("menu-profile", "Профиль")
-                                .debug_selector(|| "menu-profile".into())
-                                .on_click(cx.listener(|this, _, _, cx| this.open_profile(cx))),
-                        )
-                        .child(
-                            button("menu-sign-out", "Выйти из аккаунта")
-                                .debug_selector(|| "menu-sign-out".into())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.menu = AccountMenu::ConfirmSignOut;
-                                    cx.notify();
-                                })),
-                        ),
-                )
-            })
+                    }),
+            )
     }
 
     fn chat_row(&self, id: &ChatId, cx: &mut Context<Self>) -> AnyElement {

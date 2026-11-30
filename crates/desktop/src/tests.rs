@@ -6310,15 +6310,30 @@ fn the_menu_panel_is_inside_the_smallest_window_also_with_the_connection_banner(
     }
 }
 
+/// The connection banner pushes the header down; the panel must follow it, or it would cover «≡» and the
+/// button could not close the menu.
 #[gpui::test]
-fn the_menu_button_closes_an_open_menu(cx: &mut TestAppContext) {
-    let (h, cx) = with_connection(cx, ConnectionState::Online);
-    click(cx, "menu-button");
-    assert_eq!(account_menu(&h, cx), AccountMenu::Open);
-    click(cx, "menu-button");
-    assert_eq!(account_menu(&h, cx), AccountMenu::Closed);
-    assert!(!dialog_open(&h, cx));
-    assert!(h.commands().is_empty());
+fn the_menu_button_closes_an_open_menu_with_or_without_the_connection_banner(
+    cx: &mut TestAppContext,
+) {
+    for state in [
+        ConnectionState::Online,
+        ConnectionState::Offline,
+        ConnectionState::Connecting,
+    ] {
+        let (h, cx) = with_connection(cx, state);
+        click(cx, "menu-button");
+        assert_eq!(account_menu(&h, cx), AccountMenu::Open, "{state:?}");
+        let button = bounds(cx, "menu-button").unwrap();
+        assert!(
+            bounds(cx, "menu-new-chat").unwrap().top() >= button.bottom(),
+            "the panel starts below «≡», it does not cover it ({state:?})"
+        );
+        click(cx, "menu-button");
+        assert_eq!(account_menu(&h, cx), AccountMenu::Closed, "{state:?}");
+        assert!(!dialog_open(&h, cx), "{state:?}");
+        assert!(h.commands().is_empty(), "{state:?}");
+    }
 }
 
 #[gpui::test]
