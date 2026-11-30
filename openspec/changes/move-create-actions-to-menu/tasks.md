@@ -93,11 +93,12 @@ Rules every task follows (DEPENDENCIES.md): one owner per file at task granulari
   - **Done (2026-11-30, `menu/m`):** gate of the merged state of unit M recorded in `research-gate-m.md`, "Gate M": all green (fmt, build 0 warnings, tests desktop 1079 on macOS and 1076 + 1 ignored on Linux, clippy 9 at the baseline places, xwin 0 warnings, `openspec validate --all --strict` 27 passed, no `allow(`, no leftover names except the `!shown` assertions). The Integrator repeats it on the integration branch.
   - **Done when:** each result is recorded with its totals under "Gate M" in `research-gate-m.md`; any failure is fixed in the owning task, not here.
 
-- [ ] 1.5 [live, reads only] App check of the menu (the live slot, rule 5)
+- [x] 1.5 [live, reads only] App check of the menu (the live slot, rule 5)
   - **Owns:** `research-gate-m.md` (section "App check M") and screenshots under `.runtime/vm/` (paths reported).
   - **Depends:** 1.4; the slot free.
   - **Do:** release build of the integration branch in the VM; start with `BT_WRITE_ONLY_CHAT` set to **an id that matches no chat**. No account write is made. Record booleans and counts only (no name, text, id): (a) the «≡» menu shows the entries in the order of the spec and one separator, screenshot; (b) no button beside the search field, screenshot; (c) each of «Новый чат» and «Новая группа» opens its dialog with its heading and no tabs, the focus in the first field, screenshots; (d) «≡» closes the open menu; (e) in the group dialog choose a title and one person and press «Создать»: the dialog shows the guard's reason and the log has **no** `create_chat` request line (the log lists kind and outcome only); (f) «Профиль» still opens the profile. Offline cannot be forced in the VM without breaking the session; it is carried by the unit tests (say so). Log lines counted: writes attempted and refused.
   - **Done when:** (a)-(f) are recorded as true/false with screenshot paths; the live slot is released.
+  - **Done (2026-11-30, `MenuLive`, `menu/live`):** (a)-(f) true, plus the banner case (the panel below «≡», the second press closes it) and the visible `DIVIDER` separator; `create_chat` request lines 0, writes sent 0, one refusal by the guard; recorded in `research-gate-m.md` "App check M"; screenshots deleted after reading (real names); the live slot is released.
 
 - [ ] 1.6 Merge unit M into `main` (the Integrator)
   - **Owns:** none (the Integrator writes `DEPENDENCIES.md`, not the unit's author).

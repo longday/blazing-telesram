@@ -23,3 +23,27 @@ Notes:
 - In (c) the only command a creation entry sends is the dialog's own `LoadProfile` (it reads the profile once); no creation command is sent. The old test asserted the same.
 - Review fix [checked]: with the connection banner shown the header sits lower than the panel's old fixed `top(52)` and the panel covered «≡», so the button could not close the menu. The test `the_menu_button_closes_an_open_menu_with_or_without_the_connection_banner` (online, offline, connecting; also asserts `menu-new-chat` starts below «≡») failed on the old code (offline) and passes now. Fix: the sidebar's body is a `relative` container below the banner and holds the panel (design D1). The separator is `DIVIDER` (`ROW_HOVER` on `FIELD` is about 1.03:1). The `!shown` assertions that name `new-chat-button` / `new-chat-mode-*` are excluded from the grep by the wording of 1.1, 1.2 and 1.4.
 - Not measured (no screenshot): how the separator and the panel look; that is task 1.5.
+
+## App check M (task 1.5)
+
+Live app check, reads only, 2026-11-30, agent `MenuLive` (branch `menu/live` from `integ/move-create-actions-to-menu` `49681ed`). Release build of `49681ed` in `bt-vm` (`~/bt/src-MenuLive`, `--locked --offline`, 1 min 31 s, exit 0), run from `target/release/blazing-telesram` with `BT_LOG=debug`, `BT_RUNTIME_DIR=$HOME/bt/.runtime` and **`BT_WRITE_ONLY_CHAT=00000000-0000-0000-0000-000000000000`** (matches no chat), the VM's signed-in session. The window was about 1180 x 795 pt on a 1440 x 900 screen. Clicks by the VM's `click.js`. **No account write was made.** Names, texts and ids are not recorded here.
+
+| | Check | Result |
+|---|---|---|
+| (a) | «≡» opens a menu with «Новый чат», «Новая группа», one separator, «Профиль», «Выйти из аккаунта», in that order (screenshot read) | **true**; the separator is a visible thin `DIVIDER` line between «Новая группа» and «Профиль» (**true**, seen online and with the banner); no channel entry |
+| (b) | no button beside the search field | **true**: only the search field and the existing log (bug) icon at the right; no «Новый чат» button |
+| (c) | «Новый чат» opens a dialog headed «Новый чат», no tabs, the caret in the search field; «Новая группа» opens a dialog headed «Новая группа», no tabs, the caret in the title field, the people search below it | **true** for both (screenshots read) |
+| (d) | «≡» closes the open menu | **true** (online) |
+| (e) | group dialog: a title, one person selected, «Создать» pressed | **true**: the dialog stays open and shows the guard's reason «создание чатов запрещено BT_WRITE_ONLY_CHAT» (red line above the buttons); the log has the one `WARN` line `creation blocked by BT_WRITE_ONLY_CHAT` (`kind: create_chat`) and one `chat creation failed` (`kind: group`, `error: rejected`); **no `create_chat` request line** (the only `create_chat` occurrence in the log is that warning) |
+| (f) | «Профиль» opens the profile card with a «Закрыть» button | **true** |
+| (g) | with the connection banner shown the panel starts below «≡» and a second press of «≡» closes it | **true**: the network was switched off in the VM (`networksetup`, 75 s; the banner «Подключение…» appeared and the header moved down by the banner's height, about 31 pt); the menu opened below «≡» (it does not cover it), «Новый чат» and «Новая группа» are dimmed (disabled), «Профиль» and «Выйти» are not; the second press of «≡» closed the menu. The network was switched back on at once (`curl` to `https://yandex.ru` returned 302 afterwards) |
+
+Both dialogs were closed with «Отмена» and the profile with «Закрыть»; nothing was created.
+
+Log counts (the whole run, 551 lines at the end, including the offline minute): `socket request` `history` 25, `whoami` 2; `registry exchange` `get_users_data` 12; **writes attempted: 1 (the group creation, refused by the guard), writes sent: 0** (no `send`, `edit`, `delete`, `seen`, `create_chat` or any other write method line); writes refused by `BT_WRITE_ONLY_CHAT`: 1. Other `WARN` lines: one `media fetch failed` (HTTP 400 for an avatar).
+
+Notes:
+
+- Offline was forced here with `networksetup` for about a minute; the first attempt (25 s) showed no banner yet, the banner came within 75 s and the session recovered after the network came back. The behaviour of the entries offline and connecting is also carried by the unit tests of 1.2 (d), (e), (h).
+- Screenshots were read and **deleted at once** (they show real names and chat texts: the standing rule); none is kept under `.runtime/vm/`. They were `menu-live-0` to `menu-live-11` (menu, closed menu, the two dialogs, the guard's refusal, the profile, the banner with the menu open and closed).
+- The live slot is released; the app was stopped and `~/bt/src-MenuLive` removed.
