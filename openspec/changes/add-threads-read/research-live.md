@@ -80,3 +80,64 @@ Not on any of the 300 entries: `HistoryStartTsMcs`, `MentionTsMcs`, `LastSeenByM
 - Design D3 field set from the wire: id `ChatId`, last activity `LastTsMcs`, own `LastSeqNo` and `LastSeenByMeSeqNo`, `Muted`, the parent where inline (`ThreadParentMessage`, `ThreadState.LastSeqNo`, `ThreadState.LastTsMcs`), the parent author inside it (`ServerMessageInfo.From`). Not on the wire: the parent chat's title, `HistoryStartTsMcs`, `MentionTsMcs`, a seen position inside `ThreadState`.
 - Reply count of a row is `ThreadState.LastSeqNo` (parent inline) or the entry's `LastSeqNo`; which of the two is larger in practice and what a reply count is when the thread's first reply has sequence number 1 needs values the probe never prints: 2.2 (history of one thread) or the app check A can settle it by counts.
 - `ThreadList.complete` and the cap question: (c).
+
+## R6. A thread's history and the derived id (task 2.2)
+
+Run: 2026-11-30 (VM clock, about 21:00 UTC), `bt-vm`, the VM's own session (`~/bt/.runtime`), agent ThreadsLive22, reads only. `bt-probe` built from `main` `dd72e36` (release, `~/bt/src-ThreadsLive22`, `--locked --offline`, directory removed afterwards). `BT_WRITE_ONLY_CHAT` was set to an id that matches no chat; every command below is a socket `history` read, none sends a write. The live slot is released with this note. Every command ended with exit code 0; the thread read is the one at position 0 of the account's 300 listed threads (R5), so **one thread only**: what is said below about "the thread" is about that one, and a key that is absent from it may still exist on a thread with more or other messages. No id, time, name or text was printed or is noted.
+
+Commands (the probe prints counts, key paths, kinds and closed words only):
+
+| # | Command | Result in one line |
+|---|---------|--------------------|
+| 1 | `thread-history --thread 0 --next-page --limit 5` | first page `messages=2`, second page `messages=0`, `overlap=false second-older=-` (second page empty) |
+| 2 | `thread-history --thread 0 --to-end --limit 20` | `pages=2 messages=2 end-reached=yes stopped=empty-page short-page-before-end=true descending=false older-across-pages=true overlap=false` |
+| 3 | `thread-history --thread 0 --next-page --limit 1` | first page `messages=1`, second page `messages=1`, `overlap=false second-older=true` |
+| 4 | `thread-history --thread 0 --to-end --limit 1` | `pages=3 messages=2 end-reached=yes stopped=empty-page short-page-before-end=false descending=true older-across-pages=true overlap=false` |
+| 5 | `thread-derived refused 0` | `candidates=0`, `answer: unavailable` |
+| 6 | `thread-derived no-thread 0` | `candidates=100`, `thread-state: known=0 unknown=100`, `answer: unknown` (nothing was read) |
+
+### (a) Keys of a thread's history answer (reads 1 and 2: the first page of the thread, two messages)
+
+Top level: `Chats` (array of one entry) and `RequestId`; nothing else (**no `MaxTimestamp`, no `Users`, no cursor key** at the top level or in the entry).
+
+Entry (`Chats[]`): `ChatId` (string), `ApprovedByMe` (bool), `ApproximateOnlineUserCount`, `LastSeqNo`, `LastTsMcs`, `LastSeenByMeSeqNo`, `LastSeenByMeTsMcs`, `LastSeenSeqNo`, `LastSeenTsMcs` (numbers), `Counters` (object, `TotalMessageCount` only: no `HiddenMessageCount` here, which the list entries of R5 carry), `Messages` (array, two elements), `ThreadParentMessage` (object). Not on this entry, though the list entry of R5 has them: `Muted`, `ChatInfo`, `MyRole`, `LastEditTsMcs`, `LastModeratedRange`. The history answer therefore does not carry the thread's mute flag or member data; the list does.
+
+A message (`Chats[].Messages[]`): `Meta.Origin` (number), `ServerMessage` with `ClientMessage.Plain` (`ChatId`, `CustomPayload`, `PayloadId` strings, `Text.MessageText` string), `ReadsCount`, `ReadsVersion` (numbers), `ShowReadsCount` (bool), `RecentUserReads[]` (`Timestamp`, `UserInfo` with `AccountCategory`, `AvatarId`, `DisplayName`, `EmployeeInfos[]`, `Guid`, `PublicName`, `Version`), `ServerMessageInfo` (`From` with `AvatarId`, `DisplayName`, `Guid`, `Version`; `PrevTimestamp`, `SeqNo`, `Timestamp`, `Version`). These are the ordinary history keys the existing parser reads; no key in this union is new. **`ThreadState` is not on either message** (union over the two messages of this thread: `ServerMessageInfo` has no `ThreadState`, no `LastEditTimestamp`; no `Reactions`, `ForwardedMessages` or `MentionedUsers` appear on these two).
+
+### (b) `ThreadParentMessage` inline or not
+
+**Inline**, on the first page (read 1) and also on the second, empty page (the entry of an empty page still carries `ThreadParentMessage`, with `ServerMessageInfo.ThreadState.LastSeqNo` and `.LastTsMcs`, and has no `Messages` key at all). The parent has the same keys as the parent in the list (R5 (a)): `ClientMessage.Plain`, `Reactions[]`, `ReactionsVersion`, `RecentUserReactions[]`, `RecentUserReads[]`, `ReadsCount`, `ReadsVersion`, `ShowReadsCount`, `ServerMessageInfo` (`From`, `PrevTimestamp`, `SeqNo`, `ThreadState` with the two keys `LastSeqNo` and `LastTsMcs`, `Timestamp`, `Version`). So a thread's own history read, as `bt-probe thread-history` sends it, carries the parent and its `ThreadState` without a `ThreadParents` call (for this thread). The values are not printed, so `ThreadState.LastSeqNo` was not compared with the number of messages read: that it is the reply count is not checked here.
+
+### (c) Order, page size, end of paging, cursor
+
+- **Page size is honoured.** `--limit 1` returned one message per page; `--limit 5` and `--limit 20` returned two (the thread has two messages in all: `pages=3 messages=2` at limit 1 and `messages=2` at the other limits). A page cut by the limit with older messages behind it was seen only at limit 1.
+- **Order.** Within a page the rows run **oldest first** (`descending=false ascending=true` for the two-message page, read 1; the other pages hold one row or none, so the probe says both true, which decides nothing). Across pages the **second page is older than the first** (`second-older=true`, `older-across-pages=true`): the first page holds the newest messages and the cursor walks backwards.
+- **The cursor is exclusive.** The second read sets `MaxTimestamp` to the oldest message time of the first page; at limit 1 the second page held the older message and `overlap=false`, so the message at the cursor time did not come back. An inclusive cursor would have repeated it (`overlap=true`).
+- **End of paging.** The end is an **empty page**: with limit 5 and 20 the first page was short (2 < limit, `short-page-before-end=true`) and the next read was empty (`messages=0`, no `Messages` key), and with limit 1 the third read was empty; `end-reached=yes stopped=empty-page` in both runs. Whether a short page by itself ends the thread's history is therefore consistent on this thread (the next read after a short page was empty) but is **not tested** against a thread with more messages than a page.
+- The answer names no `MaxTimestamp`, no next-cursor and no total of the remaining messages; `Counters.TotalMessageCount` exists as a number but its value is not printed, so whether it equals the number of messages is **not observable** with the probe.
+
+### (d) `ThreadState` on messages
+
+**Not on the thread's own messages** (union of two rows, (a)); present only inside `ThreadParentMessage.ServerMessageInfo` as `ThreadState.{LastSeqNo, LastTsMcs}`. Whether a message in a parent chat's own history carries `ThreadState` is **not read here** (no parent chat's history was read) and the one read that could have shown it through the chat list stayed `unknown` (see (f)); task 4.1 (unit B) states that.
+
+### (e) A thread of a namespace the web client's derivation refuses (`thread-derived refused 0`)
+
+`candidates=0`, `answer: unavailable`: **none of the 300 returned list entries has a parent chat in a namespace with a digit other than 0 and 1**, so the probe had no thread to derive an id for and read nothing. Whether the account has such a thread outside the returned list is **not known**: R5 (c) leaves open whether 300 is the whole list or a cap (task 2.1b). Neither the answer for such an id ("answers with data / entity not found / bad request") nor `derivation-matches` was observed. This is **not observed in the returned list**, not a negative result.
+
+### (f) A derived id for a message that has no thread (`thread-derived no-thread 0`)
+
+`candidates=100`, `thread-state: known=0 unknown=100`, `answer: unknown`. The probe reads a derived id only when the message that would be the parent has a usable `ThreadState.LastSeqNo` equal to 0; `unknown` means no usable non-negative `LastSeqNo` was found for the candidate (the key missing or not a valid number), which is not a finding that `ThreadState` is absent from those messages. For all 100 candidates the state was unknown, so **no derived-id history read occurred**. The error kind for a thread with no replies is therefore **not observed**; it stays `unknown`, and nothing is inferred from the list.
+
+### Answers to R3.3, R3.7 and Q7
+
+| Item | Answer from R6 |
+|------|----------------|
+| **R3.3** (`history{ChatId:<thread id>}` for a thread the user belongs to / does not; the error for a thread with no replies; a derived id for a namespace the radix-2 code refuses) | **Belongs to** (a listed thread, the id taken from the list inside the command): answers with data, (a)-(c). **Does not belong to**: not run (the probe reads listed threads, and a derived id only from a chat the account is in); **not observed**. **Thread with no replies**: **not observed** (`unknown`, (f)). **Refused namespace**: **not observed in the returned list** (no candidate, (e)); whether the account has one outside the 300 returned entries is not known. |
+| **R3.7** (history for a thread of a parent in a hidden namespace) | **Not observed**: R5 (e) found no thread with a hidden parent among the 300 returned entries, so there was nothing to read. |
+| **Q7** (id of a thread of a given message, unit B: radix 10, `100 + N`) | **Not settled by evidence.** The recommended answer (radix 10 for any namespace up to 99, falling back to listed threads when the server rejects the id) stands as written; the two reads that would test it, a namespace the radix-2 code refuses and a message with no thread, both ended without a read, (e) and (f). The thread read in (a)-(c) was taken from the list's own id, not derived. |
+
+### Feed for 2.1b, 2.3 and 2.4
+
+- A thread's history read returns the parent inline (with `ThreadState`), the replies as ordinary messages (no `ThreadState` on them), paged newest page first with an exclusive `MaxTimestamp` cursor and an empty page at the end, `Limit` honoured. No new history parser is indicated by the keys (3.1 (d)).
+- `Muted`, `ChatInfo` and `MyRole` are on the list entries (R5) and were not on this thread's history entry: the list is the source of `Muted`.
+- The unit cannot rely on opening a thread by a derived id outside the list until a thread in a refused namespace and a message with no thread are read; neither was observed (no candidate in the returned list, no usable thread state), so 2.4 keeps the recommended answer of Q7 or marks it for the user.
