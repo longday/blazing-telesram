@@ -103,7 +103,7 @@ Rules every task follows (DEPENDENCIES.md): one owner per file at task granulari
 
 ## 2. Channel request and probe [unit C, first half]
 
-- [ ] 2.1 `ManageRequest::CreateChannel` and `bt-probe create-channel` (no app code)
+- [x] 2.1 `ManageRequest::CreateChannel` and `bt-probe create-channel` (no app code)
   - **Owns:** `crates/yandex-proto/src/manage.rs`, `crates/yandex-proto/src/client.rs`, `crates/yandex-proto/src/bin/bt-probe.rs`, `crates/yandex-proto/tests/probe_write_guard.rs`, `README.md` (the probe lines 81 and 83).
   - **Depends:** 0.4 (the body). Not unit M.
   - **Tests (red first; none compiles before the variant exists):** (a) `CreateChannel { title }` has method `create_chat` and the exact body of design D8 as 0.4 fixed it (`name`, `description: ""`, `permissions: {users: []}`, `group_refs: []`, `department_refs: []`, `channel: true`, `is_public: true`); (b) `MANAGE_METHODS` is unchanged and still disjoint from `ALLOWED_METHODS`; a `CreateChat` body still has `channel: false`; (c) `Client::create_channel` sends one guarded request and returns the reply's `chat_id` through `parse_created_chat`, a success without an id is success with none, failures keep their `ManageError` class (the pattern of `create_private_chat_sends_one_guarded_request_...`); (d) the probe: `create-channel <title>` without `--confirm-create` prints the title, `channel: true`, the access value and exits 2 without a request; a blank or over-250 title is refused; `creation_guard` runs first and refuses whenever `BT_WRITE_ONLY_CHAT` is set, even to an id matching no chat (the pattern of `creation_is_refused_whenever_a_limit_is_set`; `probe_write_guard.rs` gets the `create-channel` case); (e) the README's list of guard-obeying commands names `create-channel`.
