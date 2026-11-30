@@ -5,7 +5,7 @@
 //! `groups` and `departments` entries have no modelled shape (design D6) and the panel never invents them.
 
 use crate::desktop::Desktop;
-use crate::new_chat::Candidate;
+use crate::new_chat::{Candidate, Mode};
 use crate::store::{ChatStore, MembersState, UserCardSeed};
 use crate::theme::*;
 use crate::widgets::{avatar, button};
@@ -155,7 +155,7 @@ fn member_row(store: &ChatStore, member: &Member, cx: &Context<Desktop>) -> Div 
                     .text_color(rgb(ACCENT))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        this.open_new_chat(Some(person.clone()), cx)
+                        this.open_new_chat(Mode::Private, Some(person.clone()), cx)
                     })),
             )
         })

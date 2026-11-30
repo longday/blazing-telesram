@@ -314,7 +314,7 @@ impl Desktop {
         if !covered && self.open.is_some() && !self.in_mode(cx) {
             window.focus(&self.compose.input.focus_handle(cx));
         } else if let Some(dialog) = self.new_chat.as_ref() {
-            window.focus(&dialog.search.focus_handle(cx));
+            window.focus(&dialog.first_field().focus_handle(cx));
         } else {
             window.focus(&self.focus);
         }
@@ -558,6 +558,7 @@ impl Desktop {
         };
         self.close_user_card(cx);
         self.open_new_chat(
+            Mode::Private,
             Some(Candidate {
                 user: view.seed.user,
                 name: name.unwrap_or_else(|| "Без имени".into()),
@@ -595,17 +596,24 @@ impl Desktop {
         self.store.read(cx).connection() == ConnectionState::Online
     }
 
-    /// Opens the new chat dialog, with `person` already chosen when it comes from "Написать" (a member row
-    /// or a user card): the person is passed in, so one who is in none of the dialog's lists is not lost.
-    /// A person who already has a private chat with the account gets that chat opened instead; the current
-    /// user is ignored. Ignored while something else covers the chat. The dialog needs the own guid to leave
-    /// the current user out, so it asks for the profile (a read) unless one is loaded.
-    pub(crate) fn open_new_chat(&mut self, person: Option<Candidate>, cx: &mut Context<Self>) {
+    /// Opens the new chat dialog in the variant `mode`; it keeps that variant for its whole life. `person` is
+    /// the one «Написать» (a member row or a user card) passes for a private chat, already chosen: the person
+    /// is passed in, so one who is in none of the dialog's lists is not lost. A person who already has a
+    /// private chat with the account gets that chat opened instead; the current user is ignored. A group
+    /// starts empty and takes no person. Ignored while something else covers the chat. The dialog needs the
+    /// own guid to leave the current user out, so it asks for the profile (a read) unless one is loaded.
+    pub(crate) fn open_new_chat(
+        &mut self,
+        mode: Mode,
+        person: Option<Candidate>,
+        cx: &mut Context<Self>,
+    ) {
         self.menu = AccountMenu::Closed;
         if self.blocked(cx) || self.new_chat.is_some() {
             cx.notify();
             return;
         }
+        let person = person.filter(|_| mode == Mode::Private);
         if let Some(chat) = person
             .as_ref()
             .and_then(|p| new_chat::existing_chat(self.store.read(cx), &p.user))
@@ -629,7 +637,7 @@ impl Desktop {
                 store.load_profile(cx);
             }
         });
-        let mut dialog = NewChat::new(cx);
+        let mut dialog = NewChat::new(mode, cx);
         dialog.chosen = person;
         self.new_chat = Some(dialog);
         cx.notify();
@@ -698,31 +706,6 @@ impl Desktop {
             return;
         };
         dialog.members.retain(|m| m.user != user);
-        self.store
-            .update(cx, |store, cx| store.dismiss_creation(cx));
-        cx.notify();
-    }
-
-    /// Switches between the private and the group variant, keeping what was chosen in each. Locked while a
-    /// creation is in flight. The field of the variant gets the focus.
-    pub(crate) fn set_new_chat_mode(
-        &mut self,
-        mode: Mode,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.creation_in_flight(cx) {
-            return;
-        }
-        let Some(dialog) = self.new_chat.as_mut().filter(|d| d.mode != mode) else {
-            return;
-        };
-        dialog.mode = mode;
-        let field = match mode {
-            Mode::Private => &dialog.search,
-            Mode::Group => &dialog.title,
-        };
-        window.focus(&field.focus_handle(cx));
         self.store
             .update(cx, |store, cx| store.dismiss_creation(cx));
         cx.notify();
@@ -1394,7 +1377,7 @@ impl Desktop {
                                     .hover(|s| s.bg(rgb(ROW_HOVER)))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if this.new_chat_available(cx) {
-                                            this.open_new_chat(None, cx);
+                                            this.open_new_chat(Mode::Private, None, cx);
                                         }
                                     }))
                             })
