@@ -84,11 +84,11 @@ For a chat whose notification state the server reports, the panel SHALL show a �
 - **THEN** the client refuses it without a request and says why
 
 ### Requirement: Leaving a chat
-When the server's rights say the account may leave the chat, the panel SHALL offer «Выйти» («Отписаться» for a channel) and SHALL otherwise not draw it. Choosing it SHALL open a confirmation that names the chat; only the confirmation SHALL send the request, once, and the request SHALL NOT be repeated by the client. A version conflict SHALL re-read the chat and ask again once.
+When the server's rights say the account may leave the chat, the panel SHALL offer «Выйти» («Отписаться» for a channel) and SHALL otherwise not draw it. Choosing it SHALL open a confirmation that names the chat; only the confirmation SHALL send the request, once, and the client SHALL NOT repeat it by itself. A refusal SHALL be shown with its reason and the chat list SHALL be re-read once.
 
 #### Scenario: Confirm
 - **WHEN** the user chooses «Выйти» and confirms
-- **THEN** exactly one leave request is sent, and when the server confirms it the panel closes and the chat leaves the chat list
+- **THEN** exactly one leave request is sent, the panel closes, and the chat leaves the chat list once the server's list no longer has it
 
 #### Scenario: Decline
 - **WHEN** the user chooses «Остаться» or presses Escape in the confirmation
@@ -103,27 +103,48 @@ When the server's rights say the account may leave the chat, the panel SHALL off
 - **WHEN** the request was sent and no reply arrived
 - **THEN** the user is told the result is unknown, the chat list is refreshed and no second request is sent
 
+#### Scenario: Refused
+- **WHEN** the server refuses the request
+- **THEN** the user is told the reason, the chat list is re-read once, no second request is sent and the confirmation does not open again by itself
+
 #### Scenario: Offline
 - **GIVEN** the client is offline
 - **WHEN** the panel is shown
 - **THEN** «Выйти» is disabled and a click opens nothing
 
 ### Requirement: Chat settings
-When the server's rights say the account may edit the chat, the panel SHALL offer «Настройки», which opens a dialog to change the chat's title (non-blank, at most 250 characters) and description (at most 500 characters). «Сохранить» SHALL stay disabled until a value changed and both are valid; pressing Enter in a field SHALL NOT save; saving SHALL send one request that carries the values the dialog shows. The dialog SHALL NOT offer the chat's avatar, members or access.
+When the server's rights allow the account to edit a group chat, the panel SHALL offer «Настройки», a dialog for the title (non-blank, at most 250 characters) and the description (at most 500). «Сохранить» SHALL stay disabled until a value changed and both are valid, and saving SHALL send one request. The dialog SHALL NOT offer the avatar, members or access.
 
 #### Scenario: Change the title
 - **WHEN** the user enters a new valid title and presses «Сохранить»
 - **THEN** exactly one request is sent, and the panel shows the new title once the server's data carries it
 
+#### Scenario: The description changed meanwhile
+- **GIVEN** another person changed the chat's description after the dialog opened
+- **WHEN** the user changes only the title and presses «Сохранить»
+- **THEN** the request carries the new title and the description the server holds now, not the one the dialog showed
+
+#### Scenario: Unchanged value
+- **WHEN** the user changes only one of the two values and presses «Сохранить»
+- **THEN** the request carries the other value as the chat's current server data holds it
+
 #### Scenario: Invalid values
 - **WHEN** the title is blank or longer than 250 characters, or the description is longer than 500
 - **THEN** «Сохранить» is disabled and nothing can be sent
+
+#### Scenario: Enter does not save
+- **WHEN** the user presses Enter in a field
+- **THEN** nothing is sent
 
 #### Scenario: Cancel
 - **WHEN** the user presses «Отмена» or Escape
 - **THEN** nothing is sent
 
+#### Scenario: Refused
+- **WHEN** the server refuses the save
+- **THEN** the dialog stays with the user's values and shows the reason, the chat list is re-read once and no second request is sent by itself
+
 #### Scenario: Not allowed
-- **GIVEN** the server's rights for the chat do not allow the account to edit it
+- **GIVEN** the server's rights for the chat do not allow the account to edit it, or the chat is a channel
 - **WHEN** the panel is shown
 - **THEN** it has no «Настройки»
