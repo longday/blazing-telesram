@@ -1,0 +1,88 @@
+{
+  "Chats": [
+    {
+      "ChatId": "100/0/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa_1784000000001001",
+      "ApprovedByMe": true,
+      "ApproximateOnlineUserCount": 0,
+      "Counters": { "HiddenMessageCount": 0, "TotalMessageCount": 3 },
+      "LastEditTsMcs": 0,
+      "LastModeratedRange": { "Min": 0, "Max": 0 },
+      "LastSeenByMeSeqNo": 1,
+      "LastSeenByMeTsMcs": 1784000000002001,
+      "LastSeenSeqNo": 1,
+      "LastSeenTsMcs": 1784000000002001,
+      "LastSeqNo": 3,
+      "LastTsMcs": 1784000000002003,
+      "Muted": false,
+      "MyRole": { "Role": 1, "Rights": 0, "Version": 1 },
+      "ChatInfo": { "InviteHash": "synthetic-hash-1", "MemberCount": 4, "OrganizationIds": [1], "Version": 1 },
+      "ThreadParentMessage": {
+        "ClientMessage": {
+          "Plain": {
+            "ChatId": "0/0/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            "Text": { "MessageText": "synthetic parent of the group thread" }
+          }
+        },
+        "ReadsCount": 0,
+        "ReadsVersion": 0,
+        "ShowReadsCount": false,
+        "ServerMessageInfo": {
+          "From": { "Guid": "00000000-0000-4000-8000-000000000001", "DisplayName": "Synthetic Anna", "Version": 1 },
+          "Timestamp": 1784000000001001,
+          "SeqNo": 7,
+          "PrevTimestamp": 1784000000000999,
+          "Version": 1,
+          "ThreadState": { "LastSeqNo": 3, "LastTsMcs": 1784000000002003 }
+        }
+      }
+    },
+    {
+      "ChatId": "110/0/00000000-0000-4000-8000-000000000002_00000000-0000-4000-8000-000000000003_1784000000001101",
+      "ApprovedByMe": true,
+      "Counters": { "TotalMessageCount": 5 },
+      "LastSeenByMeSeqNo": 5,
+      "LastSeenByMeTsMcs": 1784000000003005,
+      "LastSeqNo": 5,
+      "LastTsMcs": 1784000000003005,
+      "Muted": true,
+      "MyRole": { "Role": 1, "Rights": 0, "Version": 1 },
+      "ThreadParentMessage": {
+        "ClientMessage": {
+          "Plain": {
+            "ChatId": "00000000-0000-4000-8000-000000000002_00000000-0000-4000-8000-000000000003",
+            "Text": { "MessageText": "synthetic parent of the private thread" }
+          }
+        },
+        "ServerMessageInfo": {
+          "From": { "Guid": "00000000-0000-4000-8000-000000000003", "DisplayName": "Synthetic Boris", "Version": 1 },
+          "Timestamp": 1784000000001101,
+          "SeqNo": 2,
+          "Version": 1,
+          "ThreadState": { "LastSeqNo": 5, "LastTsMcs": 1784000000003005 }
+        }
+      }
+    },
+    {
+      "ChatId": "101/0/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb_1784000000001201",
+      "LastSeqNo": 2,
+      "LastTsMcs": 1784000000004002
+    },
+    {
+      "LastSeenByMeSeqNo": 0,
+      "LastSeqNo": 1,
+      "LastTsMcs": 1784000000005001
+    },
+    {
+      "ChatId": "100/0/cccccccc-cccc-4ccc-8ccc-cccccccccccc_1784000000001301",
+      "LastSeqNo": 1
+    },
+    {
+      "ChatId": "100/0/dddddddd-dddd-4ddd-8ddd-dddddddddddd_1784000000001401",
+      "LastTsMcs": 1784000000006001
+    }
+  ],
+  "RequestId": "00000000-0000-4000-8000-0000000000aa",
+  "Users": [
+    { "Guid": "00000000-0000-4000-8000-000000000001", "AccountCategory": 1, "AccountDeleted": false, "AvatarId": "user_avatar/synthetic/1", "Version": 1 }
+  ]
+}

@@ -3,10 +3,11 @@ use yandex_proto::manage::{created_chat_id, parse_created_chat};
 use yandex_proto::request::SearchEntity;
 use yandex_proto::search::parse_search;
 use yandex_proto::wire::{
-    DEFAULT_EXCLUDED_NAMESPACES, PushEvent, ReactionAction, Relation, WireBody, WireChatKind,
-    WireMemberRole, WireReactionCount, WireReactions, WireReactor, decode_push, namespace_of,
-    parse_chat_list, parse_history, parse_members, parse_own_status, parse_profile, parse_reactors,
-    parse_status_subscription, parse_user_card, parse_users,
+    DEFAULT_EXCLUDED_NAMESPACES, PushEvent, ReactionAction, Relation, THREAD_LIST_LIMIT, WireBody,
+    WireChatKind, WireMemberRole, WireReactionCount, WireReactions, WireReactor, WireThreadState,
+    decode_push, namespace_of, parse_chat_list, parse_history, parse_members, parse_own_status,
+    parse_profile, parse_reactors, parse_status_subscription, parse_threads, parse_user_card,
+    parse_users,
 };
 use yandex_proto::write::{Availability, Notifications};
 
@@ -1095,4 +1096,152 @@ fn synthetic_own_status_fixtures() {
             kind: "UserStatus".into()
         })
     );
+}
+
+/// The thread fixtures are synthetic: no value of the real account, no credential.
+#[test]
+fn thread_fixtures_hold_no_credentials() {
+    for name in ["threads-list", "thread-history"] {
+        let text = fixture(&format!("{name}.json")).to_string().to_lowercase();
+        for needle in ["session_id", "sessionid2", "csrf", "cookie", "@yandex"] {
+            assert!(!text.contains(needle), "{name} contains {needle}");
+        }
+    }
+}
+
+const PRIVATE_THREAD: &str = "110/0/00000000-0000-4000-8000-000000000002_00000000-0000-4000-8000-000000000003_1784000000001101";
+const CHANNEL_THREAD: &str = "101/0/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb_1784000000001201";
+
+/// The synthetic list answer, built from the key paths of `research-live.md` R5: three good
+/// entries in server order (the parent inline on two of them) and three malformed ones.
+#[test]
+fn thread_list_fixture() {
+    let (rows, skipped) = parse_threads(&fixture("threads-list.json"));
+    assert_eq!(skipped, 3, "no ChatId, no LastTsMcs, no LastSeqNo");
+    let ids: Vec<_> = rows.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, [THREAD, PRIVATE_THREAD, CHANNEL_THREAD]);
+
+    let group = &rows[0];
+    assert_eq!(group.last_ts, 1_784_000_000_002_003);
+    assert_eq!((group.last_seq, group.last_seen_seq), (3, 1));
+    assert!(!group.muted);
+    assert_eq!(
+        group.parent_state,
+        Some(WireThreadState {
+            last_seq_no: 3,
+            last_ts_mcs: 1_784_000_000_002_003
+        })
+    );
+    let parent = group
+        .parent
+        .as_ref()
+        .expect("the parent rides on the entry");
+    assert_eq!(parent.chat, "0/0/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+    assert_eq!(parent.timestamp, 1_784_000_000_001_001);
+    assert!(
+        matches!(&parent.body, WireBody::Text(t) if t == "synthetic parent of the group thread")
+    );
+    assert_eq!(
+        parent.from.as_ref().and_then(|f| f.display_name.as_deref()),
+        Some("Synthetic Anna")
+    );
+
+    let private = &rows[1];
+    assert_eq!(private.last_ts, 1_784_000_000_003_005);
+    assert_eq!((private.last_seq, private.last_seen_seq), (5, 5));
+    assert!(private.muted, "Muted: true reads as true");
+    assert_eq!(private.parent_state.map(|s| s.last_seq_no), Some(5));
+    assert_eq!(
+        private.parent.as_ref().map(|p| p.chat.as_str()),
+        Some("00000000-0000-4000-8000-000000000002_00000000-0000-4000-8000-000000000003")
+    );
+}
+
+/// Absent keys: no parent is no error, an absent `LastSeenByMeSeqNo` is 0 and an absent `Muted`
+/// is false (the `parse_chat` rules; the second is an assumption, design D3).
+#[test]
+fn a_thread_entry_without_parent_seen_position_or_mute_flag() {
+    let (rows, _) = parse_threads(&fixture("threads-list.json"));
+    let bare = &rows[2];
+    assert_eq!(bare.id, CHANNEL_THREAD);
+    assert_eq!(bare.parent, None);
+    assert_eq!(bare.parent_state, None);
+    assert_eq!((bare.last_seq, bare.last_seen_seq), (2, 0));
+    assert_eq!(bare.last_ts, 1_784_000_000_004_002);
+    assert!(!bare.muted);
+}
+
+/// A malformed entry never fails the list and is counted, so the adapter can call the list
+/// incomplete; the rows before and after it survive.
+#[test]
+fn a_malformed_thread_entry_is_skipped_and_counted_not_a_failure() {
+    let mut body = fixture("threads-list.json");
+    let entries = body["Chats"].as_array_mut().unwrap();
+    // Keep the first good entry between two bad ones, and add a third bad one in front.
+    let good = entries[0].clone();
+    let bad = entries[3].clone();
+    entries.clear();
+    entries.extend([bad.clone(), good.clone(), bad]);
+    let (rows, skipped) = parse_threads(&body);
+    assert_eq!((rows.len(), skipped), (1, 2));
+    assert_eq!(rows[0].id, THREAD);
+}
+
+/// The limit is the server's: 300 entries per answer (design D4).
+#[test]
+fn the_thread_list_limit_is_three_hundred() {
+    assert_eq!(THREAD_LIST_LIMIT, 300);
+}
+
+const THREAD: &str = "100/0/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa_1784000000001001";
+
+/// A thread's history is an ordinary history page of the thread's id (no new parser): the
+/// replies come oldest first with no `ThreadState` on them, and the parent rides on the entry,
+/// not among the messages. An empty page, which ends paging, is the same entry without `Messages`.
+#[test]
+fn thread_history_parses_through_the_chat_history_parser() {
+    let page = parse_history(&fixture("thread-history.json"), THREAD, 5).unwrap();
+    assert_eq!(page.chat, THREAD);
+    assert_eq!(page.skipped, 0);
+    assert_eq!(
+        page.messages.len(),
+        2,
+        "the parent is not a row of the page"
+    );
+    assert!(page.reached_start, "two rows for a limit of five");
+    let times: Vec<_> = page.messages.iter().map(|m| m.timestamp).collect();
+    assert_eq!(times, [1_784_000_000_002_001, 1_784_000_000_002_002]);
+    assert!(page.messages.iter().all(|m| m.chat == THREAD));
+    assert!(matches!(&page.messages[0].body, WireBody::Text(t) if t == "synthetic first reply"));
+    assert_eq!(page.messages[1].seq_no, Some(2));
+
+    // A full page at its limit does not end paging.
+    let full = parse_history(&fixture("thread-history.json"), THREAD, 2).unwrap();
+    assert!(!full.reached_start);
+
+    // The empty page: the entry keeps `ThreadParentMessage` and has no `Messages` key.
+    let mut empty = fixture("thread-history.json");
+    empty["Chats"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("Messages")
+        .expect("the fixture has replies");
+    assert!(empty["Chats"][0].get("ThreadParentMessage").is_some());
+    let end = parse_history(&empty, THREAD, 2).unwrap();
+    assert!(end.messages.is_empty());
+    assert!(end.reached_start);
+    assert_eq!(end.skipped, 0);
+}
+
+/// A `PLAIN` push whose chat id has the thread shape is an ordinary message push for that id:
+/// nothing in the decoder knows thread ids, and none is needed for the live path.
+#[test]
+fn a_push_for_a_thread_id_is_a_message_upsert_of_that_chat() {
+    let mut push = fixture("live-push-message.json");
+    *push.pointer_mut("/ClientMessage/Plain/ChatId").unwrap() = Value::String(THREAD.into());
+    let Ok(PushEvent::MessageUpserted(message)) = decode_push(&push) else {
+        panic!("a thread reply decodes as a message upsert")
+    };
+    assert_eq!(message.chat, THREAD);
+    assert!(matches!(&message.body, WireBody::Text(t) if t == "live sample text"));
 }

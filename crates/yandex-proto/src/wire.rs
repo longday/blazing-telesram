@@ -334,6 +334,47 @@ pub struct WireHistory {
     pub skipped: usize,
 }
 
+/// The server's cap on one thread-list answer. The same 300 entries came back whatever the
+/// request was (`research-live.md` R5b), so 300 is treated as a limit, not as the account's
+/// number of threads: an answer of exactly this many entries is not known to be the whole list
+/// (design D4). Decided, not proven.
+pub const THREAD_LIST_LIMIT: usize = 300;
+
+/// `ServerMessageInfo.ThreadState` of a thread's parent message. The observed object has these
+/// two keys and no others (`research-live.md` R5 (a)); an omitted one is 0, the way the server
+/// omits a zero elsewhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WireThreadState {
+    /// `LastSeqNo`: the thread's last sequence number, its number of replies.
+    pub last_seq_no: i64,
+    /// `LastTsMcs`: the time of the thread's newest reply.
+    pub last_ts_mcs: Micros,
+}
+
+/// One entry of the thread list (`history` with `Threads: true`), or of a parent lookup.
+/// `HistoryStartTsMcs` and `MentionTsMcs` are on no observed entry and are not read.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WireThread {
+    /// `ChatId`: the thread's own id (a thread is a chat). The pattern of the id is not known
+    /// here; the chat core's `parse_thread_id` refuses what is not one.
+    pub id: String,
+    /// `LastTsMcs`: the time of the thread's newest message.
+    pub last_ts: Micros,
+    /// `LastSeqNo`: the thread's own last sequence number.
+    pub last_seq: i64,
+    /// `LastSeenByMeSeqNo`, 0 when absent: the account's read position in the thread.
+    pub last_seen_seq: i64,
+    /// `Muted`; absent reads as `false`, the rule `parse_chat` applies (not live evidence).
+    pub muted: bool,
+    /// `ThreadParentMessage` through the message parser, when it is on the entry and parses.
+    /// It names its own chat (`Plain.ChatId`, the parent chat), never the thread's id: a parent
+    /// that names none is `None`.
+    pub parent: Option<WireMessage>,
+    /// The parent's `ServerMessageInfo.ThreadState`, read from the parent object whether or not
+    /// the message itself parses.
+    pub parent_state: Option<WireThreadState>,
+}
+
 /// Decoded server push.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PushEvent {
@@ -960,6 +1001,57 @@ pub fn parse_history(body: &Json, chat: &str, limit: u32) -> Result<WireHistory,
         messages,
         skipped,
     })
+}
+
+/// `ServerMessageInfo.ThreadState` of a parent message object: `Some` for an object (an omitted
+/// key is 0), `None` when there is none or it is not an object.
+fn thread_state(parent: &Json) -> Option<WireThreadState> {
+    let state = present(present(parent, "ServerMessageInfo")?, "ThreadState")?;
+    state.is_object().then(|| WireThreadState {
+        last_seq_no: int_field(state, "LastSeqNo").unwrap_or(0),
+        last_ts_mcs: int_field(state, "LastTsMcs").unwrap_or(0),
+    })
+}
+
+/// `None` for an entry that is not an object, that the server refused (`Status` other than 0) or
+/// that lacks a `ChatId` string, a `LastTsMcs` or a `LastSeqNo` number.
+fn parse_thread(entry: &Json) -> Option<WireThread> {
+    if entry
+        .get("Status")
+        .and_then(Json::as_i64)
+        .is_some_and(|s| s != 0)
+    {
+        return None;
+    }
+    let id = string(entry, "ChatId")?;
+    let last_ts = int_field(entry, "LastTsMcs")?;
+    let last_seq = int_field(entry, "LastSeqNo")?;
+    let parent = present(entry, "ThreadParentMessage");
+    Some(WireThread {
+        id,
+        last_ts,
+        last_seq,
+        last_seen_seq: int_field(entry, "LastSeenByMeSeqNo").unwrap_or(0),
+        muted: entry.get("Muted").and_then(Json::as_bool).unwrap_or(false),
+        parent: parent.and_then(|p| parse_server_message(p, None).ok()),
+        parent_state: parent.and_then(thread_state),
+    })
+}
+
+/// The entries of a thread-list or parent-lookup answer, in server order, and the number of
+/// entries left out because they are malformed (see [`parse_thread`]): a bad entry is skipped
+/// and counted, never a failure of the list, so the caller can tell a complete list from a
+/// partial one. A missing or non-array `Chats` reads as no entries; `Client::threads` refuses a
+/// non-array before it gets here.
+pub fn parse_threads(body: &Json) -> (Vec<WireThread>, usize) {
+    let entries = body
+        .get("Chats")
+        .and_then(Json::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let rows: Vec<WireThread> = entries.iter().filter_map(parse_thread).collect();
+    let skipped = entries.len() - rows.len();
+    (rows, skipped)
 }
 
 /// Users from the `data` object of a `get_users_data` reply (`{users: [...]}`, or a bare array).
@@ -3258,5 +3350,106 @@ mod tests {
             parse_reactors(&json!({ "Status": 6 })),
             Err(ProtoError::SessionExpired)
         );
+    }
+
+    fn thread_entry() -> serde_json::Value {
+        json!({ "ChatId": "100/0/x_1784000000000001", "LastTsMcs": 9, "LastSeqNo": 2 })
+    }
+
+    fn parent_with(state: serde_json::Value) -> serde_json::Value {
+        json!({
+            "ClientMessage": { "Plain": { "ChatId": "0/0/x", "Text": { "MessageText": "p" } } },
+            "ServerMessageInfo": { "Timestamp": 5, "ThreadState": state },
+        })
+    }
+
+    #[test]
+    fn a_thread_list_without_entries_is_empty() {
+        for body in [json!({}), json!({ "Chats": [] }), json!({ "Chats": null })] {
+            assert_eq!(parse_threads(&body), (Vec::new(), 0), "{body}");
+        }
+    }
+
+    #[test]
+    fn a_thread_entry_is_skipped_when_it_is_not_an_object_or_the_server_refused_it() {
+        let mut refused = thread_entry();
+        refused["Status"] = json!(4);
+        let body =
+            json!({ "Chats": [thread_entry(), refused, json!("x"), json!(null), json!([1])] });
+        let (rows, skipped) = parse_threads(&body);
+        assert_eq!((rows.len(), skipped), (1, 4));
+    }
+
+    #[test]
+    fn a_thread_entry_needs_a_nonempty_string_id_and_numbers_for_both_counters() {
+        let mut empty_id = thread_entry();
+        empty_id["ChatId"] = json!("");
+        let mut numeric_id = thread_entry();
+        numeric_id["ChatId"] = json!(7);
+        let mut text_time = thread_entry();
+        text_time["LastTsMcs"] = json!("soon");
+        let body = json!({ "Chats": [thread_entry(), empty_id, numeric_id, text_time] });
+        let (rows, skipped) = parse_threads(&body);
+        assert_eq!((rows.len(), skipped), (1, 3));
+        assert_eq!(rows[0].last_seq, 2);
+    }
+
+    #[test]
+    fn thread_state_reads_both_keys_and_zeroes_the_omitted_one() {
+        let mut with_state = thread_entry();
+        with_state["ThreadParentMessage"] = parent_with(json!({ "LastSeqNo": 4, "LastTsMcs": 77 }));
+        let mut empty_state = thread_entry();
+        empty_state["ThreadParentMessage"] = parent_with(json!({}));
+        let mut no_state = thread_entry();
+        no_state["ThreadParentMessage"] = json!({
+            "ClientMessage": { "Plain": { "ChatId": "0/0/x" } },
+            "ServerMessageInfo": { "Timestamp": 5 },
+        });
+        let mut odd_state = thread_entry();
+        odd_state["ThreadParentMessage"] = parent_with(json!("replies"));
+        let (rows, skipped) =
+            parse_threads(&json!({ "Chats": [with_state, empty_state, no_state, odd_state] }));
+        assert_eq!(skipped, 0);
+        assert_eq!(
+            rows.iter().map(|r| r.parent_state).collect::<Vec<_>>(),
+            [
+                Some(WireThreadState {
+                    last_seq_no: 4,
+                    last_ts_mcs: 77
+                }),
+                Some(WireThreadState {
+                    last_seq_no: 0,
+                    last_ts_mcs: 0
+                }),
+                None,
+                None,
+            ]
+        );
+        assert!(rows.iter().all(|r| r.parent.is_some()));
+    }
+
+    #[test]
+    fn a_parent_that_does_not_parse_leaves_the_row_without_one() {
+        let mut no_time = thread_entry();
+        no_time["ThreadParentMessage"] = json!({
+            "ClientMessage": { "Plain": { "ChatId": "0/0/x" } },
+            "ServerMessageInfo": { "ThreadState": { "LastSeqNo": 3, "LastTsMcs": 8 } },
+        });
+        // A parent that names no chat is not given the thread's id as its chat.
+        let mut no_chat = thread_entry();
+        no_chat["ThreadParentMessage"] = json!({
+            "ClientMessage": { "Plain": { "Text": { "MessageText": "p" } } },
+            "ServerMessageInfo": { "Timestamp": 5 },
+        });
+        let mut not_an_object = thread_entry();
+        not_an_object["ThreadParentMessage"] = json!("parent");
+        let (rows, skipped) = parse_threads(&json!({ "Chats": [no_time, no_chat, not_an_object] }));
+        assert_eq!(
+            (rows.len(), skipped),
+            (3, 0),
+            "the row is never dropped for its parent"
+        );
+        assert!(rows.iter().all(|r| r.parent.is_none()));
+        assert_eq!(rows[2].parent_state, None);
     }
 }

@@ -16,8 +16,9 @@ use crate::search::SearchReply;
 use crate::session::Session;
 use crate::wire::{
     DEFAULT_EXCLUDED_NAMESPACES, WireChat, WireHistory, WireMembers, WireOwnStatus, WireProfile,
-    WireReactors, WireUser, WireUserCard, WireUserStatus, parse_members, parse_own_status,
-    parse_profile, parse_reactors, parse_status_subscription, parse_user_card,
+    WireReactors, WireThread, WireUser, WireUserCard, WireUserStatus, parse_members,
+    parse_own_status, parse_profile, parse_reactors, parse_status_subscription, parse_threads,
+    parse_user_card,
 };
 use crate::write::{Committed, WriteRequest};
 use crate::ws::TungsteniteConnector;
@@ -268,6 +269,26 @@ impl Client {
             .await
     }
 
+    /// Every thread the account lists, in server order, and the number of entries the answer
+    /// held that could not be read (design D3). The app's one list body: no `MinTimestamp`,
+    /// `OnlyTimestamps` or `DropPayload` (inert, `research-live.md` R5b) and the parent message
+    /// inline. An answer of [`THREAD_LIST_LIMIT`](crate::wire::THREAD_LIST_LIMIT) entries may be
+    /// cut by the server; deciding that is the caller's. A refused read and an answer whose
+    /// `Chats` is not an array are errors, never an empty list.
+    pub async fn threads(&self) -> Result<(Vec<WireThread>, usize), ProtoError> {
+        thread_rows(&self.threads_raw(None, false, false, false, 0).await?)
+    }
+
+    /// The parent messages of the listed `threads` (one `history` read of those ids), as
+    /// [`Client::threads`] reads its entries; the shape of this answer is not observed live, so
+    /// a row that lacks a counter is counted as skipped, not guessed.
+    pub async fn thread_parents(
+        &self,
+        threads: &[String],
+    ) -> Result<(Vec<WireThread>, usize), ProtoError> {
+        thread_rows(&self.thread_parents_raw(threads).await?)
+    }
+
     /// The unparsed reply to one `history` page of `chat` (`limit` rows older than `before`, the
     /// newest page when `None`): a thread's pages use its id as `chat`. For the probe
     /// (`bt-probe thread-history`); same rules as [`Client::threads_raw`].
@@ -390,6 +411,16 @@ impl Client {
     /// Chats to subscribe for live events (see the live-update assumptions in the design).
     pub fn watch_chats(&self, chats: Vec<String>) {
         self.xiva.watch_chats(chats);
+    }
+}
+
+/// The typed form of a thread-list or parent-lookup answer. An absent (or null) `Chats` is an
+/// account without threads; any other non-array is a protocol error, because reading it as an
+/// empty list would let the caller treat the list as complete.
+fn thread_rows(body: &Json) -> Result<(Vec<WireThread>, usize), ProtoError> {
+    match body.get("Chats") {
+        None | Some(Json::Null | Json::Array(_)) => Ok(parse_threads(body)),
+        Some(_) => Err(ProtoError::Protocol("Chats is not an array".into())),
     }
 }
 
@@ -1064,6 +1095,91 @@ mod tests {
             client.thread_parents_raw(&["a".to_owned()]).await,
             Err(ProtoError::SessionExpired)
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn threads_sends_the_one_list_body_and_returns_the_parsed_rows_and_the_skipped_count() {
+        let reply: Json =
+            serde_json::from_str(include_str!("../tests/fixtures/threads-list.json")).unwrap();
+        let (client, sent) = client_with_replies(vec![reply]).await;
+
+        let (rows, skipped) = client.threads().await.unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            skipped, 3,
+            "the malformed entries are counted, not dropped silently"
+        );
+        assert!(rows[0].parent.is_some() && rows[2].parent.is_none());
+
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 1, "one read, nothing else");
+        let (method, body) = &sent[0];
+        assert_eq!(method, "history");
+        let mut body = body.clone();
+        body.as_object_mut().unwrap().remove("RequestId");
+        assert_eq!(
+            body,
+            json!({"Threads": true, "Limit": 0, "ChatDataFilter": {},
+                   "MessageDataFilter": {"DropThreadParentMessage": false}}),
+            "the app's list body: no MinTimestamp, OnlyTimestamps or DropPayload"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn thread_parents_sends_the_ids_and_returns_the_parsed_rows_and_the_skipped_count() {
+        let reply: Json =
+            serde_json::from_str(include_str!("../tests/fixtures/threads-list.json")).unwrap();
+        let (client, sent) = client_with_replies(vec![reply]).await;
+
+        let (rows, skipped) = client
+            .thread_parents(&["a".to_owned(), "b".to_owned()])
+            .await
+            .unwrap();
+        assert_eq!((rows.len(), skipped), (3, 3));
+
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        let mut body = sent[0].1.clone();
+        body.as_object_mut().unwrap().remove("RequestId");
+        assert_eq!(
+            body,
+            json!({"Threads": true, "ChatIds": ["a", "b"], "ChatDataFilter": {}, "Limit": 0})
+        );
+    }
+
+    /// An answer that is not a list of entries must never read as an empty list: the adapter
+    /// would call it complete and the engine would prune every cached thread.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_or_shapeless_typed_thread_read_is_a_proto_error_and_an_absent_key_is_empty()
+    {
+        let (client, _) = client_with_replies(vec![
+            json!({ "Status": 4, "Details": "gone" }),
+            json!({ "Chats": {} }),
+            json!({ "Chats": "x" }),
+            json!({}),
+            json!({ "Chats": [] }),
+            json!({ "Status": 6 }),
+        ])
+        .await;
+        assert!(matches!(
+            client.threads().await,
+            Err(ProtoError::Protocol(m)) if m.contains("ENTITY_NOT_FOUND")
+        ));
+        assert!(matches!(
+            client.threads().await,
+            Err(ProtoError::Protocol(m)) if m.contains("not an array")
+        ));
+        assert!(matches!(
+            client.thread_parents(&["a".to_owned()]).await,
+            Err(ProtoError::Protocol(m)) if m.contains("not an array")
+        ));
+        // An account without threads may answer with no `Chats` key at all.
+        assert_eq!(client.threads().await, Ok((Vec::new(), 0)));
+        assert_eq!(
+            client.thread_parents(&["a".to_owned()]).await,
+            Ok((Vec::new(), 0))
+        );
+        assert_eq!(client.threads().await, Err(ProtoError::SessionExpired));
     }
 
     #[tokio::test(start_paused = true)]

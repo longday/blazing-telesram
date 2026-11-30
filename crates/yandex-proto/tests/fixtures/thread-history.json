@@ -1,0 +1,77 @@
+{
+  "Chats": [
+    {
+      "ChatId": "100/0/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa_1784000000001001",
+      "ApprovedByMe": true,
+      "ApproximateOnlineUserCount": 0,
+      "Counters": { "TotalMessageCount": 2 },
+      "LastSeenByMeSeqNo": 1,
+      "LastSeenByMeTsMcs": 1784000000002001,
+      "LastSeenSeqNo": 1,
+      "LastSeenTsMcs": 1784000000002001,
+      "LastSeqNo": 2,
+      "LastTsMcs": 1784000000002002,
+      "Messages": [
+        {
+          "Meta": { "Origin": 1 },
+          "ServerMessage": {
+            "ClientMessage": {
+              "Plain": {
+                "ChatId": "100/0/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa_1784000000001001",
+                "CustomPayload": "{}",
+                "PayloadId": "synthetic-payload-1",
+                "Text": { "MessageText": "synthetic first reply" }
+              }
+            },
+            "ReadsCount": 1,
+            "ReadsVersion": 1,
+            "ShowReadsCount": true,
+            "ServerMessageInfo": {
+              "From": { "Guid": "00000000-0000-4000-8000-000000000002", "DisplayName": "Synthetic Olga", "Version": 1 },
+              "Timestamp": 1784000000002001,
+              "SeqNo": 1,
+              "PrevTimestamp": 0,
+              "Version": 1
+            }
+          }
+        },
+        {
+          "Meta": { "Origin": 1 },
+          "ServerMessage": {
+            "ClientMessage": {
+              "Plain": {
+                "ChatId": "100/0/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa_1784000000001001",
+                "CustomPayload": "{}",
+                "PayloadId": "synthetic-payload-2",
+                "Text": { "MessageText": "synthetic second reply" }
+              }
+            },
+            "ServerMessageInfo": {
+              "From": { "Guid": "00000000-0000-4000-8000-000000000001", "DisplayName": "Synthetic Anna", "Version": 1 },
+              "Timestamp": 1784000000002002,
+              "SeqNo": 2,
+              "PrevTimestamp": 1784000000002001,
+              "Version": 1
+            }
+          }
+        }
+      ],
+      "ThreadParentMessage": {
+        "ClientMessage": {
+          "Plain": {
+            "ChatId": "0/0/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            "Text": { "MessageText": "synthetic parent of the group thread" }
+          }
+        },
+        "ServerMessageInfo": {
+          "From": { "Guid": "00000000-0000-4000-8000-000000000001", "DisplayName": "Synthetic Anna", "Version": 1 },
+          "Timestamp": 1784000000001001,
+          "SeqNo": 7,
+          "Version": 1,
+          "ThreadState": { "LastSeqNo": 2, "LastTsMcs": 1784000000002002 }
+        }
+      }
+    }
+  ],
+  "RequestId": "00000000-0000-4000-8000-0000000000bb"
+}
