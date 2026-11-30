@@ -16764,6 +16764,64 @@ fn copying_a_long_email_puts_all_of_it_on_the_clipboard(cx: &mut TestAppContext)
     );
 }
 
+const LONG_NAME: &str =
+    "Анна-Мария Корольевская-Васильевская фон дер Шуленбург-Остроумова-Заречная младшая";
+
+/// The name is one row that ends with `…` inside the card when it is longer than the card.
+fn assert_long_name_ends_inside_the_card(cx: &mut VisualTestContext) {
+    let panel = bounds(cx, "user-card-panel").expect("the card is on screen");
+    let name = bounds(cx, "user-card-name").expect("the name is on screen");
+    let painted = card_value_painted(cx, "user-card-name").unwrap_or_else(|| {
+        panic!(
+            "the name was not painted by a text measured at the width it is painted at: gpui's own \
+             text that does not wrap is sized once, at the first width taffy offers, and gets no `…`"
+        )
+    });
+    assert!(painted.text.ends_with('…'), "{}", painted.text);
+    assert!(painted.text.starts_with("Анна-Мария"), "{}", painted.text);
+    assert!(
+        !painted.text.contains('\n') && painted.text.chars().count() < LONG_NAME.chars().count(),
+        "one cut row: {}",
+        painted.text
+    );
+    assert!(
+        f32::from(painted.width) <= f32::from(name.size.width) + 0.01,
+        "painted {:?} in a name of {:?}",
+        painted.width,
+        name.size.width
+    );
+    assert!(
+        name.left() >= panel.left() && name.right() <= panel.right(),
+        "the name {name:?} is inside the card {panel:?}"
+    );
+    assert!(
+        name.size.height < px(40.),
+        "one row of the 20 px name: {:?}",
+        name.size.height
+    );
+}
+
+#[gpui::test]
+fn a_long_name_ends_with_an_ellipsis_inside_the_card(cx: &mut TestAppContext) {
+    let (_h, cx) = card_of_in(cx, (850., 700.), full_card("anna", LONG_NAME));
+    assert_long_name_ends_inside_the_card(cx);
+}
+
+#[gpui::test]
+fn a_long_name_ends_with_an_ellipsis_in_a_window_narrower_than_the_card(cx: &mut TestAppContext) {
+    let (_h, cx) = card_of_in(cx, (330., 700.), full_card("anna", LONG_NAME));
+    assert_long_name_ends_inside_the_card(cx);
+}
+
+#[gpui::test]
+fn a_name_that_fits_is_painted_whole_without_an_ellipsis(cx: &mut TestAppContext) {
+    let (_h, cx) = card_of_in(cx, (850., 700.), full_card("anna", "Анна"));
+    assert_eq!(
+        card_value_painted(cx, "user-card-name").map(|p| p.text),
+        Some("Анна".to_string())
+    );
+}
+
 // ---- read marker with seq (SEEN 1.1) ----
 
 fn without_seq(mut m: Message) -> Message {

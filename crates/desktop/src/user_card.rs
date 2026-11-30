@@ -211,10 +211,12 @@ pub fn render(store: &Entity<ChatStore>, cx: &mut Context<Desktop>) -> Div {
             div()
                 .debug_selector(|| "user-card-name".into())
                 .max_w_full()
-                .truncate()
+                .overflow_hidden()
                 .text_size(px(20.))
                 .font_weight(FontWeight::MEDIUM)
-                .child(name),
+                // One row of `ClampedText`, as in `line`: gpui's `truncate()` would leave a long name
+                // cut at the card's edge with no `…`.
+                .child(fragment_lines(&bar_text(&name), 1)),
         );
     let header = div()
         .debug_selector(|| "user-card-header".into())
