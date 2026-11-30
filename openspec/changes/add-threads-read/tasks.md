@@ -64,7 +64,7 @@ One signed-in live slot at a time (rule 5). In order: 2.1, 2.2, 2.3 (reads), 3.7
 
 - [ ] 2.1 [live, reads only] The thread list and the chat list
   - **Owns:** `research-live.md` (new; section "R5 thread list"), nothing else.
-  - **Depends:** 1.1 merged; the live slot free; `BT_WRITE_ONLY_CHAT` set to a non-matching id.
+  - **Depends:** 1.1 and 1.2 merged (1.2 makes `--min-ts`'s value reachable without printing it); the live slot free; `BT_WRITE_ONLY_CHAT` set to a non-matching id.
   - **Do:** with `bt-probe threads --keys` run without and with `--drop-parent`, once more with `--min-ts <newest LastTsMcs seen>` (does a page return fewer entries), and with `bt-probe chats --keys`: (a) the key paths and value kinds of a thread chat entry (`LastTsMcs`, `HistoryStartTsMcs`, `LastSeqNo`, `LastSeenByMeSeqNo`, `Muted`, `ThreadParentMessage` or not, `ThreadState` on the parent, `MentionTsMcs`); (b) whether `ThreadParents` is needed when `--drop-parent` is absent; (c) the number of entries and whether a `--min-ts` page returns fewer; (d) whether the ordinary chat-list answer contains entries whose id has the thread shape (a count, no id); (e) whether any thread's parent chat lies in a hidden namespace (a yes/no). Booleans, counts and key paths only: no name, id or text.
   - **Done when:** Q3, Q5, Q9 (partly) and R3.1, R3.2, R3.4 carry what was seen or "not observable" in `research-live.md`; the live slot is released.
 
