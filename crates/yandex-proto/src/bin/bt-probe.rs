@@ -3018,19 +3018,25 @@ fn watch_report(round: usize, entries: &[WireUserStatus], own_guid: &str) -> Vec
     lines
 }
 
-/// Runs `round(k)` for `k` = 1, 2, ... at the times [`status_watch_schedule`] gives, then waits
-/// out the rest of `seconds`. Each subscription lives 60 s from when it is sent, so the waits
-/// run on one clock started before the first subscribe, never from when a reply arrived: a slow
-/// reply cannot push the next subscribe past the lapse (one slower than a whole renewal period
-/// makes the next one due at once). The first error ends the watch without waiting.
+/// Runs `round(k)` for `k` = 1, 2, ... at the times [`status_watch_schedule`] gives and ends
+/// exactly `seconds` after it started. Each subscription lives 60 s from when it is sent, so the
+/// waits run on one clock started before the first subscribe, never from when a reply arrived: a
+/// slow reply cannot push the next subscribe past the lapse (one slower than a whole renewal
+/// period makes the next one due at once). A round still pending at the end is cut there and the
+/// watch ends normally; the first error ends it at once.
 async fn watch_loop<F, Fut>(seconds: u32, mut round: F) -> Result<(), Failure>
 where
     F: FnMut(usize) -> Fut,
     Fut: Future<Output = Result<(), Failure>>,
 {
-    let mut due = tokio::time::Instant::now();
+    let start = tokio::time::Instant::now();
+    let end = start + Duration::from_secs(seconds.into());
+    let mut due = start;
     for (k, wait) in status_watch_schedule(seconds).into_iter().enumerate() {
-        round(k + 1).await?;
+        match tokio::time::timeout_at(end, round(k + 1)).await {
+            Ok(done) => done?,
+            Err(_) => return Ok(()),
+        }
         due += Duration::from_secs(wait.into());
         tokio::time::sleep_until(due).await;
     }
@@ -4701,25 +4707,32 @@ mod tests {
 
     /// The subscription lives 60 s from the moment it is sent, so a renewal is timed from the
     /// start of the watch, not from when the previous reply arrived: a slow reply (the connect
-    /// timeout allows 20 s and more) must not push the next subscribe past the 60 s.
+    /// timeout allows 20 s and more) must not push the next subscribe past the 60 s. And the
+    /// watch ends at exactly `--seconds`, whatever a reply still pending then is doing.
     #[tokio::test(start_paused = true)]
-    async fn renewals_are_sent_on_the_watch_clock_however_slow_the_replies_are() {
+    async fn renewals_are_sent_on_the_watch_clock_and_the_watch_ends_at_its_deadline() {
         for reply_secs in [0, 1, 15, 29] {
             let (sent, total) = timed_watch(120, reply_secs).await;
             assert_eq!(sent, [0, 50, 100], "replies after {reply_secs} s");
-            // The last reply is awaited: the watch ends at the later of the two.
-            assert_eq!(
-                total,
-                120.max(100 + reply_secs),
-                "replies after {reply_secs} s"
-            );
+            assert_eq!(total, 120, "replies after {reply_secs} s");
         }
         let (sent, total) = timed_watch(30, 15).await;
         assert_eq!((sent, total), (vec![0], 30));
-        // A reply slower than a whole renewal period: the next subscribe is due at once.
+        // A reply slower than a whole renewal period: the next subscribe is due at once, and
+        // the one still pending at the end is cut there.
         let (sent, total) = timed_watch(120, 55).await;
         assert_eq!(sent, [0, 55, 110]);
-        assert_eq!(total, 165);
+        assert_eq!(total, 120);
+    }
+
+    /// A reply that never comes ends the watch at its deadline, normally: the transport's own
+    /// request timeout is not the watch's business.
+    #[tokio::test(start_paused = true)]
+    async fn a_reply_that_never_comes_does_not_hold_the_watch_past_its_end() {
+        let (sent, total) = timed_watch(30, 100_000).await;
+        assert_eq!((sent, total), (vec![0], 30));
+        let (sent, total) = timed_watch(1, 100_000).await;
+        assert_eq!((sent, total), (vec![0], 1));
     }
 
     #[tokio::test(start_paused = true)]
