@@ -591,9 +591,17 @@ impl Desktop {
         }
     }
 
-    /// "Новый чат" is offered only while the client is online.
+    /// The creation entries of the menu ("Новый чат", "Новая группа") work only while the client is online.
     fn new_chat_available(&self, cx: &App) -> bool {
         self.store.read(cx).connection() == ConnectionState::Online
+    }
+
+    /// A creation entry of the menu was pressed: the menu closes and the dialog opens in the entry's
+    /// variant. Checked again here, so a press in the frame of a connection drop does nothing.
+    fn choose_creation_entry(&mut self, mode: Mode, cx: &mut Context<Self>) {
+        if self.new_chat_available(cx) {
+            self.open_new_chat(mode, None, cx);
+        }
     }
 
     /// Opens the new chat dialog in the variant `mode`; it keeps that variant for its whole life. `person` is
@@ -1361,29 +1369,6 @@ impl Desktop {
                             .key_context("Search")
                             .child(self.search.clone()),
                     )
-                    .child({
-                        let online = connection == ConnectionState::Online;
-                        div()
-                            .id("new-chat-button")
-                            .debug_selector(|| "new-chat-button".into())
-                            .flex_none()
-                            .px(px(10.))
-                            .py(px(7.))
-                            .rounded(px(20.))
-                            .text_size(px(13.))
-                            .when(online, |d| {
-                                d.cursor_pointer()
-                                    .text_color(rgb(ACCENT))
-                                    .hover(|s| s.bg(rgb(ROW_HOVER)))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if this.new_chat_available(cx) {
-                                            this.open_new_chat(Mode::Private, None, cx);
-                                        }
-                                    }))
-                            })
-                            .when(!online, |d| d.text_color(rgb(MUTED)))
-                            .child("Новый чат")
-                    })
                     .child(
                         div()
                             .id("log-button")
@@ -1486,6 +1471,7 @@ impl Desktop {
                     .into_any_element(),
             })
             .when(self.menu == AccountMenu::Open, |d| {
+                let online = connection == ConnectionState::Online;
                 d.child(
                     div()
                         .absolute()
@@ -1496,6 +1482,30 @@ impl Desktop {
                         .p(px(6.))
                         .rounded(px(10.))
                         .bg(rgb(FIELD))
+                        .child(menu_entry("menu-new-chat", "Новый чат", online).when(
+                            online,
+                            |entry| {
+                                entry.on_click(cx.listener(|this, _, _, cx| {
+                                    this.choose_creation_entry(Mode::Private, cx)
+                                }))
+                            },
+                        ))
+                        .child(menu_entry("menu-new-group", "Новая группа", online).when(
+                            online,
+                            |entry| {
+                                entry.on_click(cx.listener(|this, _, _, cx| {
+                                    this.choose_creation_entry(Mode::Group, cx)
+                                }))
+                            },
+                        ))
+                        .child(
+                            div()
+                                .debug_selector(|| "menu-separator".into())
+                                .h(px(1.))
+                                .mx(px(8.))
+                                .my(px(6.))
+                                .bg(rgb(ROW_HOVER)),
+                        )
                         .child(
                             button("menu-profile", "Профиль")
                                 .debug_selector(|| "menu-profile".into())
@@ -1981,6 +1991,40 @@ fn connection_text(state: ConnectionState) -> Option<&'static str> {
         ConnectionState::Connecting => Some("Подключение…"),
         ConnectionState::Offline => Some("Нет сети · переподключение…"),
     }
+}
+
+/// How a creation entry of the menu looks. An enabled entry is the menu's usual button; a disabled one is
+/// muted and loses the hover and the pointer cursor, because it does nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MenuEntryStyle {
+    pub(crate) muted: bool,
+    pub(crate) interactive: bool,
+}
+
+pub(crate) fn menu_entry_style(enabled: bool) -> MenuEntryStyle {
+    MenuEntryStyle {
+        muted: !enabled,
+        interactive: enabled,
+    }
+}
+
+/// A creation row of the menu (`widgets::button` always has the hover and the pointer, which a disabled row
+/// must not have). The caller adds the click handler to an enabled one only.
+fn menu_entry(id: &'static str, label: &'static str, enabled: bool) -> Stateful<Div> {
+    let style = menu_entry_style(enabled);
+    div()
+        .id(id)
+        .debug_selector(|| id.into())
+        .px(px(14.))
+        .py(px(8.))
+        .rounded(px(8.))
+        .text_size(px(14.))
+        .bg(rgb(FIELD))
+        .when(style.muted, |d| d.text_color(rgb(MUTED)))
+        .when(style.interactive, |d| {
+            d.cursor_pointer().hover(|s| s.bg(rgb(ROW_HOVER)))
+        })
+        .child(label)
 }
 
 /// The line of the pinned-message bar under its label: the author only outside private chats, then the

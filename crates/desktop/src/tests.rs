@@ -6040,10 +6040,24 @@ fn dialog_open(h: &Harness, cx: &mut VisualTestContext) -> bool {
     h.desktop.read_with(cx, |d, _| d.new_chat_is_open())
 }
 
-/// Presses "Новый чат"; the dialog asks for the profile once (to know who "me" is), nothing else.
-fn open_dialog(h: &Harness, cx: &mut VisualTestContext) {
-    click(cx, "new-chat-button");
+/// «≡», then the creation entry of `mode`: how a user opens the dialog. Online only (offline the entry is
+/// disabled).
+fn press_creation_entry(cx: &mut VisualTestContext, mode: Mode) {
+    click(cx, "menu-button");
+    click(
+        cx,
+        match mode {
+            Mode::Private => "menu-new-chat",
+            Mode::Group => "menu-new-group",
+        },
+    );
     cx.run_until_parked();
+}
+
+/// Chooses "Новый чат" in the menu; the dialog asks for the profile once (to know who "me" is), nothing
+/// else.
+fn open_dialog(h: &Harness, cx: &mut VisualTestContext) {
+    press_creation_entry(cx, Mode::Private);
     assert!(dialog_open(h, cx));
     assert_eq!(
         h.commands(),
@@ -6056,12 +6070,10 @@ fn dialog_is_group(h: &Harness, cx: &mut VisualTestContext) -> bool {
     h.desktop.read_with(cx, |d, _| d.new_chat_is_group())
 }
 
-/// Opens the dialog directly in `mode`, with nobody chosen. The profile is asked for at most once, nothing
-/// is created.
+/// Opens the dialog in `mode` through the menu, with nobody chosen. The profile is asked for at most once,
+/// nothing is created.
 fn open_dialog_as(h: &Harness, cx: &mut VisualTestContext, mode: Mode) {
-    h.desktop
-        .update(cx, |d, cx| d.open_new_chat(mode, None, cx));
-    cx.run_until_parked();
+    press_creation_entry(cx, mode);
     assert!(dialog_open(h, cx));
     let commands = h.commands();
     assert!(
@@ -6105,44 +6117,208 @@ fn choose_alice(h: &Harness, cx: &mut VisualTestContext) {
     assert!(h.commands().is_empty(), "choosing a person sends nothing");
 }
 
-#[gpui::test]
-fn new_chat_is_disabled_offline_and_opens_the_dialog_online(cx: &mut TestAppContext) {
-    let (h, cx) = harness_with(
+fn account_menu(h: &Harness, cx: &mut VisualTestContext) -> AccountMenu {
+    h.desktop.read_with(cx, |d, _| d.menu)
+}
+
+/// The people fixture with the connection in `state`, nothing open.
+fn with_connection(
+    cx: &mut TestAppContext,
+    state: ConnectionState,
+) -> (Harness, &mut VisualTestContext) {
+    harness_with(
         cx,
         vec![
             ClientEvent::ChatsReplaced(people_chats()),
-            ClientEvent::Connection(ConnectionState::Offline),
+            ClientEvent::Connection(state),
         ],
         |_, _| {},
+    )
+}
+
+#[gpui::test]
+fn the_menu_lists_the_creation_entries_a_separator_and_the_account_entries_in_order(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = with_connection(cx, ConnectionState::Online);
+    click(cx, "menu-button");
+    let order = [
+        "menu-new-chat",
+        "menu-new-group",
+        "menu-separator",
+        "menu-profile",
+        "menu-sign-out",
+    ]
+    .map(|selector| y(cx, selector));
+    assert!(
+        order.windows(2).all(|pair| pair[0] < pair[1]),
+        "from the top: {order:?}"
     );
     assert!(
-        shown(cx, "new-chat-button"),
-        "the action is beside the search field"
+        !shown(cx, "menu-new-channel"),
+        "no channel entry: the channel is unit C"
     );
-    let (search, button) = (
-        bounds(cx, "search").unwrap(),
-        bounds(cx, "new-chat-button").unwrap(),
-    );
-    assert!(
-        search.right() <= button.left(),
-        "to the right of the search field"
-    );
-    assert!(
-        button.center().y > search.top() && button.center().y < search.bottom(),
-        "on its line"
-    );
-    click(cx, "new-chat-button");
+    assert!(h.commands().is_empty(), "opening the menu sends nothing");
+}
+
+/// `debug_bounds` entries are never removed, so each connection is looked at in a window of its own.
+#[gpui::test]
+fn there_is_no_new_chat_button_beside_the_search_field_and_it_gave_its_room_to_the_search(
+    cx: &mut TestAppContext,
+) {
+    for state in [ConnectionState::Online, ConnectionState::Offline] {
+        let (_h, cx) = with_connection(cx, state);
+        assert!(!shown(cx, "new-chat-button"), "{state:?}");
+        let (search, log) = (
+            bounds(cx, "search").unwrap(),
+            bounds(cx, "log-button").unwrap(),
+        );
+        // The header's gap is 8 px; the old button (a 13 px label, 10 px padding each side, two gaps) stood
+        // in between, so the search field now ends within that gap of the log button.
+        assert!(
+            log.left() - search.right() <= px(9.),
+            "the search field reaches the log button: {search:?} {log:?} ({state:?})"
+        );
+    }
+}
+
+#[gpui::test]
+fn online_the_entries_close_the_menu_and_open_their_variant(cx: &mut TestAppContext) {
+    let (h, cx) = with_connection(cx, ConnectionState::Online);
+    click(cx, "menu-button");
+    assert_eq!(account_menu(&h, cx), AccountMenu::Open);
+    click(cx, "menu-new-chat");
     cx.run_until_parked();
-    assert!(!dialog_open(&h, cx), "offline the action does nothing");
-    assert!(!shown(cx, "new-chat-view"));
+    assert_eq!(account_menu(&h, cx), AccountMenu::Closed);
+    assert!(dialog_open(&h, cx) && !dialog_is_group(&h, cx));
+    assert!(shown(cx, "new-chat-view") && shown(cx, "new-chat-search"));
+    assert_eq!(
+        h.commands(),
+        [Command::LoadProfile],
+        "the dialog reads the profile; nothing is created"
+    );
+    assert!(shown(cx, row!("p")), "the chat list is unchanged");
+    assert_eq!(h.store.read_with(cx, |s, _| s.chat_count()), 3);
+
+    click(cx, "new-chat-cancel");
+    assert!(!dialog_open(&h, cx));
+    click(cx, "menu-button");
+    click(cx, "menu-new-group");
+    cx.run_until_parked();
+    assert_eq!(account_menu(&h, cx), AccountMenu::Closed);
+    assert!(dialog_open(&h, cx) && dialog_is_group(&h, cx));
+    assert!(shown(cx, "new-chat-title"));
+    let commands = h.commands();
+    assert!(
+        commands.iter().all(|c| *c == Command::LoadProfile),
+        "nothing is created: {commands:?}"
+    );
+    assert_eq!(h.store.read_with(cx, |s, _| s.chat_count()), 3);
+}
+
+#[gpui::test]
+fn offline_and_connecting_the_creation_entries_do_nothing_and_the_account_entries_work(
+    cx: &mut TestAppContext,
+) {
+    for state in [ConnectionState::Offline, ConnectionState::Connecting] {
+        let (h, cx) = with_connection(cx, state);
+        click(cx, "menu-button");
+        for entry in ["menu-new-chat", "menu-new-group"] {
+            click(cx, entry);
+            cx.run_until_parked();
+            assert_eq!(
+                account_menu(&h, cx),
+                AccountMenu::Open,
+                "{entry} leaves the menu open ({state:?})"
+            );
+            assert!(!dialog_open(&h, cx), "{entry} ({state:?})");
+            assert!(h.commands().is_empty(), "{entry} ({state:?})");
+        }
+        click(cx, "menu-sign-out");
+        assert_eq!(account_menu(&h, cx), AccountMenu::ConfirmSignOut);
+        assert!(h.commands().is_empty(), "confirmation first");
+        click(cx, "cancel-sign-out");
+        assert_eq!(account_menu(&h, cx), AccountMenu::Closed);
+
+        click(cx, "menu-button");
+        click(cx, "menu-profile");
+        assert!(
+            profile_open(&h, cx),
+            "the profile does not depend on the connection ({state:?})"
+        );
+        assert_eq!(account_menu(&h, cx), AccountMenu::Closed);
+        assert!(!dialog_open(&h, cx));
+    }
+}
+
+#[gpui::test]
+fn the_entries_follow_the_connection_while_the_menu_stays_open(cx: &mut TestAppContext) {
+    let (h, cx) = with_connection(cx, ConnectionState::Online);
+    click(cx, "menu-button");
+    h.feed(cx, [ClientEvent::Connection(ConnectionState::Offline)]);
+    assert_eq!(
+        account_menu(&h, cx),
+        AccountMenu::Open,
+        "a drop does not close the menu"
+    );
+    click(cx, "menu-new-chat");
+    cx.run_until_parked();
+    assert_eq!(account_menu(&h, cx), AccountMenu::Open);
+    assert!(!dialog_open(&h, cx));
     assert!(h.commands().is_empty());
 
     h.feed(cx, [ClientEvent::Connection(ConnectionState::Online)]);
-    open_dialog(&h, cx);
-    assert!(shown(cx, "new-chat-view"));
-    assert!(shown(cx, "new-chat-search"));
-    assert!(shown(cx, row!("p")), "the chat list is unchanged");
-    assert_eq!(h.store.read_with(cx, |s, _| s.chat_count()), 3);
+    assert_eq!(account_menu(&h, cx), AccountMenu::Open);
+    click(cx, "menu-new-group");
+    cx.run_until_parked();
+    assert_eq!(account_menu(&h, cx), AccountMenu::Closed);
+    assert!(dialog_open(&h, cx) && dialog_is_group(&h, cx));
+}
+
+#[test]
+fn a_disabled_menu_entry_is_muted_without_hover_or_pointer() {
+    use crate::desktop::{MenuEntryStyle, menu_entry_style};
+    assert_eq!(
+        menu_entry_style(true),
+        MenuEntryStyle {
+            muted: false,
+            interactive: true
+        }
+    );
+    assert_eq!(
+        menu_entry_style(false),
+        MenuEntryStyle {
+            muted: true,
+            interactive: false
+        }
+    );
+}
+
+#[gpui::test]
+fn the_menu_panel_is_inside_the_smallest_window_also_with_the_connection_banner(
+    cx: &mut TestAppContext,
+) {
+    for state in [ConnectionState::Online, ConnectionState::Offline] {
+        let (_h, cx) = with_connection(cx, state);
+        cx.simulate_resize(size(px(850.), px(560.)));
+        click(cx, "menu-button");
+        let last = bounds(cx, "menu-sign-out").unwrap();
+        assert!(
+            last.bottom() + px(6.) <= px(560.),
+            "the panel's bottom (last row and 6 px padding) is in the window: {last:?} ({state:?})"
+        );
+    }
+}
+
+#[gpui::test]
+fn the_menu_button_closes_an_open_menu(cx: &mut TestAppContext) {
+    let (h, cx) = with_connection(cx, ConnectionState::Online);
+    click(cx, "menu-button");
+    assert_eq!(account_menu(&h, cx), AccountMenu::Open);
+    click(cx, "menu-button");
+    assert_eq!(account_menu(&h, cx), AccountMenu::Closed);
+    assert!(!dialog_open(&h, cx));
+    assert!(h.commands().is_empty());
 }
 
 #[gpui::test]
@@ -6801,8 +6977,7 @@ fn cancel_and_escape_close_the_dialog_without_sending(cx: &mut TestAppContext) {
 /// A second opening in the same window: the profile is known by now, so nothing is requested.
 fn open_dialog_again(h: &Harness, cx: &mut VisualTestContext) {
     h.feed(cx, [ClientEvent::Profile(profile_of(Some("Я"), None))]);
-    click(cx, "new-chat-button");
-    cx.run_until_parked();
+    press_creation_entry(cx, Mode::Private);
     assert!(dialog_open(h, cx));
 }
 
@@ -15413,8 +15588,6 @@ fn nothing_behind_the_card_reacts_and_nothing_opens_over_it(cx: &mut TestAppCont
     assert!(!info_open(&h, cx), "a click on the header reaches nothing");
     click(cx, "menu-button");
     assert_eq!(h.desktop.read_with(cx, |d, _| d.menu), AccountMenu::Closed);
-    click(cx, "new-chat-button");
-    assert!(!dialog_open(&h, cx));
     click(cx, row!("p"));
     assert_eq!(selected_chat(&h, cx), Some(chat_g()));
     h.desktop.update(cx, |d, cx| {
