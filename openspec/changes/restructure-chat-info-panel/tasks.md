@@ -209,14 +209,15 @@ The order of the write units is **S, then E, then L** everywhere in this change:
 ## 5. Close
 
 - [ ] 5.1 Update `DEPENDENCIES.md` and archive
+  - **Depends:** every surviving unit (P and whichever of S, E, L were not split off) merged and its live checks recorded; a unit split off by 5.2 is not waited for and is not archived here.
   - **Owns:** none by this change; **the Integrator** writes the section, the merge hashes and the live results, then `openspec archive restructure-chat-info-panel` (the delta syncs into `chat-members`; its Purpose line is checked by hand).
-  - **Done when:** both changes validate strictly; the archived spec has the four new requirements; #64 gets a comment that «Покинуть чат» is done (or why not), and #71 the mute result.
+  - **Done when:** `openspec validate --all --strict` is green; the archived spec has the requirements of the surviving units (the modified «Chat info panel» and «Viewing changes nothing», «Participants row», and the sound, settings and leave requirements that were not split off); #64 gets a comment that «Покинуть чат» is done (or why not), and #71 the mute result.
 
 - [ ] 5.2 Split off a refused unit (runs at the moment of the decision, never queued behind later work)
   - **Owns:** `design.md`, `tasks.md`, `proposal.md`, `specs/chat-members/spec.md` **inside the exclusive window of the task that triggered it** (0.7; or a refused live write 2.2, 3.2, 4.2, when no closing task is open: 0.7 is done by then) and the new change's directory.
   - **Depends:** only the decision that triggered it. **Not** any later research, unit merge or live task.
-  - **Do:** move the unit's research, design paragraph, tasks and requirement into `add-chat-mute`, `add-chat-settings` or `add-chat-leave`, delete them here, rewrite the "merged or split off" dependencies of the remaining units, archive the rest.
-  - **Done when:** both changes validate strictly and no remaining task waits for the split-off unit.
+  - **Do:** move the unit's research, design paragraph, tasks and requirement into `add-chat-mute`, `add-chat-settings` or `add-chat-leave`, delete them here, rewrite the "merged or split off" dependencies of the remaining units. **The split ends there: it archives nothing.** The surviving units are unfinished; archival is only task 5.1, after they finish.
+  - **Done when:** `openspec validate --all --strict` is green and no remaining task waits for the split-off unit.
 
 ## Order
 

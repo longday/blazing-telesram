@@ -137,7 +137,7 @@ Presence is not a registry read: the heartbeat of another person arrives as a **
 - [ ] 4.1 «Медиа, файлы и ссылки» and «Важные сообщения» on the card
   - **Owns:** `user_card.rs`, `desktop.rs` (`open_chat_panel_at`), `info_panel.rs` (the entry that sets the view), `tests.rs`.
   - **Depends:** `restructure-chat-info-panel` unit P merged; `add-chat-content-lists` units I and M each merged or split off (a row exists only for a merged list; with both split off this unit has nothing to add and is dropped by 6.2).
-  - **Tests (red first):** a person with a private chat in the list gets both rows; choosing one closes the card, opens that chat and shows `media-view` on «Файлы» or `important-list`; a person without a private chat gets neither; the current user's card and a deleted account get none; the card draws no list of its own.
+  - **Tests (red first), for the lists that exist when this task starts (merged, not split off):** a person with a private chat in the list gets the row of each existing list and **no row for a list that is not available** (asserted absent: `user-card-row-media` is absent if the media list is not merged or was split off, `user-card-row-important` likewise); choosing a present row closes the card, opens that chat and shows its destination (`media-view` on «Файлы», or `important-list`); a person without a private chat gets no row; the current user's card and a deleted account get none; the card draws no list of its own. If only one list survives the tests cover that one and the absence of the other; if neither survives this task is dropped by 6.2.
   - **Done when:** green.
 
 - [ ] 4.2 [live] App check of the card rows
@@ -185,14 +185,15 @@ Presence is not a registry read: the heartbeat of another person arrives as a **
 ## 6. Close
 
 - [ ] 6.1 Archive
+  - **Depends:** every surviving unit (A, and R, G, C, K as far as they were not split off or dropped) merged and its live checks recorded; a unit split off by 6.2 is not waited for and is not archived here.
   - **Owns:** none by this change; **the Integrator** adds the section to `DEPENDENCIES.md`, records merge hashes and live results, runs `openspec archive add-user-card-actions` (the delta syncs into `user-card`) and closes #43 and #44 (its common groups; the media tab is `add-chat-content-lists`) with a comment.
   - **Done when:** `openspec validate --all --strict` is green.
 
 - [ ] 6.2 Split off a refused unit (runs at the moment of the decision, never queued behind later research)
   - **Owns:** `design.md`, `tasks.md`, `proposal.md`, `specs/user-card/spec.md` **inside the exclusive window of the task that triggered it** (0.5 for unit R, 0.6 for unit G; or, for a refusal found by a live app check, the moment of that check when no closing task is open) and the new change's directory or a comment on the issue.
   - **Depends:** only the decision that triggered it. **Not** 0.4, 0.6, 3.1, any unit's merge or any live task of another unit.
-  - **Do:** move the unit's tasks, requirement and design paragraph into a change of its own (`add-card-presence`, `add-card-common-chats`) or delete them with a comment on #43 or #44; rewrite the "merged or split off" dependencies of the remaining tasks and the order; archive the rest.
-  - **Done when:** both changes validate strictly and no remaining task waits for the split-off unit.
+  - **Do:** move the unit's tasks, requirement and design paragraph into a change of its own (`add-card-presence`, `add-card-common-chats`) or delete them with a comment on #43 or #44; rewrite the "merged or split off" dependencies of the remaining tasks and the order. **The split ends there: it archives nothing.** The surviving units are unfinished; archival is only task 6.1, after they finish.
+  - **Done when:** `openspec validate --all --strict` is green and no remaining task waits for the split-off unit.
 
 ## Order
 

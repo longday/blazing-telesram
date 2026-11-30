@@ -55,7 +55,7 @@ None.
 
 ## Follow-ups
 
-- If a unit's live check is refused or the server refuses the write from this account, that unit is split off into its own change (`add-chat-mute`, `add-chat-leave`, `add-chat-settings`) with its research, and the others archive without it (task 5.2).
+- If a unit's live check is refused or the server refuses the write from this account, that unit is split off into its own change (`add-chat-mute`, `add-chat-leave`, `add-chat-settings`) with its research, and the others go on and are archived by task 5.1 when they are done (task 5.2 archives nothing).
 - #71 (push on a mute change) is partly answered by 0.3.
 
 ## Decisions

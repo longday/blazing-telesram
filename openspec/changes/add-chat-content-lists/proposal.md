@@ -16,7 +16,7 @@ All three are **reads**: no account is written.
 
 **Unit G: the «Медиа» tab** (pictures and videos as a grid; reuses the thumbnail loading and the viewer of the timeline).
 
-The panel entries of the person card («Медиа, файлы и ссылки», «Важные сообщения» of the person's private chat) are in `add-user-card-actions` unit A and use these views.
+The panel entries of the person card («Медиа, файлы и ссылки», «Важные сообщения» of the person's private chat) are in `add-user-card-actions` unit C and use these views.
 
 ## Capabilities
 

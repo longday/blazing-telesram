@@ -71,4 +71,4 @@ Click opens a dialog (a variant of the new-chat dialog's styling, not its code):
 
 - A write form that the server refuses for this account: the gate (live check) catches it before app code; the unit is then split off (task 5.2).
 - Rights keys that exist in the web client's view model but are absent from this account's list entries: tiles stay hidden; nothing is invented (D5).
-- The panel's tests name `info-members`, `info-count`, `info-partial` (`info_panel.rs:175-176`); after unit P they are drawn in the list view only, so tests that open the panel and read them must open the list first (tasks 1.2 lists the sections).
+- The panel's tests name `info-members`, `info-count`, `info-partial` (`info_panel.rs:175-176`); after unit P they are drawn in the list view only, so tests that open the panel and read them must open the list first (task 1.1 migrates them).

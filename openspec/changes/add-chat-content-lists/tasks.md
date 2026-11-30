@@ -131,15 +131,16 @@ At the time of writing (2026-11-30): `move-create-actions-to-menu` unit C (claim
 ## 5. Close
 
 - [ ] 5.1 Archive
+  - **Depends:** every surviving unit merged and its live checks recorded (a unit split off by 5.2 is not waited for and is not archived here).
   - **Owns:** none by this change; **the Integrator** adds the section to `DEPENDENCIES.md`, records merge hashes and live results, runs `openspec archive add-chat-content-lists` (the new capability `chat-content-lists` is created; its Purpose line is written by hand) and closes #35 and #36 with a comment (and comments #44 that its media tab is done; its common groups are in `add-user-card-actions`).
   - **Done when:** `openspec validate --all --strict` is green.
 
 - [ ] 5.2 Split off a refused unit (runs at the moment of the decision, never queued behind later research)
   - **Owns:** `design.md`, `tasks.md`, `proposal.md`, `specs/chat-content-lists/spec.md` **inside the exclusive window of the task that triggered it** (0.5 or 0.6; or, for a refusal found by a live app check, the moment of that check, when no closing task is open) and the new change's directory.
   - **Depends:** only the decision that triggered it. **Not** 0.4, 0.6, any live task of the other chain or any unit's merge.
-  - **Do:** move the unit's research, design paragraph, tasks and requirement into a change of its own (`add-chat-search-in-chat`, `add-chat-important-list`, `add-chat-media-lists`, as the case may be), delete them here, rewrite the "merged or split off" dependencies of the remaining tasks, archive the rest.
-  - **Done when:** both changes validate strictly and no remaining task waits for the split-off unit.
+  - **Do:** move the unit's research, design paragraph, tasks and requirement into a change of its own (`add-chat-search-in-chat`, `add-chat-important-list`, `add-chat-media-lists`, as the case may be), delete them here, rewrite the "merged or split off" dependencies of the remaining tasks. **The split ends there: it archives nothing.** The surviving units are unfinished; archival is only task 5.1, after they finish.
+  - **Done when:** `openspec validate --all --strict` is green and no remaining task waits for the split-off unit.
 
 ## Order
 
-0.2 (static) at once. Units after unit P of `restructure-chat-info-panel`: S (1.1 → 0.3 live → 1.2 → 1.3), then I, then M (3.1 → 0.4 live → 3.2 → 3.3), then G. Then `add-user-card-actions` unit A uses these views for the person card's rows.
+0.2 (static) at once. Units after unit P of `restructure-chat-info-panel`: S (1.1 → 0.3 live → 1.2 → 1.3), then I, then M (3.1 → 0.4 live → 3.2 → 3.3), then G. Then `add-user-card-actions` unit C uses these views for the person card's rows.
