@@ -27,11 +27,11 @@ None. `message-history` «Unsupported message type» stays true for every other 
 
 Unit C is **one merge**; its files, tasks and the work that holds them today are in `tasks.md` "Unit C: files and holders".
 
-- `crates/yandex-proto`: `wire.rs` (`WireBody::Call`, the decoder branch before `system_body`), `tests/wire_fixtures.rs` and the existing synthetic fixture `tests/fixtures/synthetic-history-calls.json` (a live capture is not possible: the probe prints no values), `bin/bt-probe.rs` and `client.rs` are **not** touched (the probe is done, 1.1).
+- `crates/yandex-proto`: `wire.rs` (`WireBody::Call`, the decoder branch before `System`), `tests/wire_fixtures.rs`, `bin/bt-probe.rs` (**one arm in the exhaustive `body_kind()` match over `WireBody`**, task 2.1; the probe command itself is done, 1.1, and is not changed) and the existing synthetic fixture `tests/fixtures/synthetic-history-calls.json` (a live capture is not possible: the probe prints no values); `client.rs` is **not** touched.
 - `crates/chat-core`: `model.rs` (`MessageBody::Call(CallEntry)`, `CallOutcome`, its text, `preview_text`), `fixtures.rs`, `cache.rs` only if a match needs an arm.
 - `crates/desktop`: `yandex_backend.rs` (`body()` arm, the reason mapping), `timeline.rs` (the row and the right-click rule), `format.rs` (`call_row_text`), `selection.rs` and `composer.rs` (the exhaustive matches: a call row is neither copied nor replied to), `tests.rs`; `desktop.rs` only if a `matches!(.., Deleted)` filter there must exclude a call (named in the claim of 2.4). `alerts.rs` is **not** touched (O2).
 - **No new request, no allow-list change, no write, no `BT_WRITE_ONLY_CHAT` interaction**: the live task 3.1 reads history the app already loads.
-- **File overlaps:** unit C starts only when no active claim holds its files (rule 1, rule 7); today `ELL-1` and the `integ/add-threads-read` unit hold `timeline.rs`, `desktop/composer.rs`, `tests.rs` and `desktop.rs`, and `OS-1.2b` holds `wire.rs` and `tests/wire_fixtures.rs`. `add-join-meeting-link` extends the same files and starts after this change's unit C is merged or split off. This proposal does not edit `DEPENDENCIES.md`: the Integrator records the closing of 0.3.
+- **File overlaps:** unit C starts only when no active claim holds its files (rule 1, rule 7); today `ELL-1` and the `integ/add-threads-read` unit hold `timeline.rs`, `desktop/composer.rs`, `tests.rs` and `desktop.rs`, and `OS-1.2b` holds `wire.rs`, `tests/wire_fixtures.rs` and `bin/bt-probe.rs` (two test literals). `add-join-meeting-link` extends the same files and starts after this change's unit C is merged or split off. This proposal does not edit `DEPENDENCIES.md`: the Integrator records the closing of 0.3.
 
 ## Non-goals
 
