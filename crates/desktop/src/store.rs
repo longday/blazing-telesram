@@ -954,6 +954,8 @@ impl ChatStore {
     /// Opens a thread: the core answers with its newest page, as for a chat. Never marks
     /// anything as read. Older pages are `load_older` of the thread's id as a chat id.
     pub fn select_thread(&mut self, thread: ThreadId, cx: &mut Context<Self>) {
+        // Like any choice of the user, this ends the wait for a created chat.
+        self.pending_open = None;
         if self.selected_thread.as_ref() == Some(&thread) {
             return;
         }
@@ -4694,6 +4696,32 @@ mod tests {
 
             rig.apply(cx, ClientEvent::ChatUpdated(row("p")));
             assert_eq!(rig.selected(cx), Some(chat("a")), "the user's choice wins");
+            assert!(rig.commands().is_empty());
+        }
+
+        #[gpui::test]
+        fn opening_a_thread_cancels_the_wait_for_the_created_chat(cx: &mut TestAppContext) {
+            let rig = Rig::new(cx);
+            rig.list(cx, &["a"]);
+            rig.select(cx, "a");
+            rig.create(cx, "u9");
+            rig.apply(cx, created("p", false));
+            let thread = ThreadId("100/0/p_1700000000000001".into());
+            rig.store
+                .update(cx, |s, cx| s.select_thread(thread.clone(), cx));
+            rig.commands();
+
+            rig.apply(cx, ClientEvent::ChatUpdated(row("p")));
+            rig.list(cx, &["a", "p"]);
+            let (open, selected) = rig.store.read_with(cx, |s, _| {
+                (s.selected_thread().cloned(), s.selected().cloned())
+            });
+            assert_eq!(open, Some(thread), "the thread stays open");
+            assert_eq!(
+                selected,
+                Some(chat("a")),
+                "the created chat is not selected"
+            );
             assert!(rig.commands().is_empty());
         }
 
