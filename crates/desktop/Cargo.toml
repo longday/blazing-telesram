@@ -90,6 +90,6 @@ tempfile = "=3.27.0"
 tokio = { version = "=1.54.1", features = ["macros", "net", "test-util"] }
 tokio-tungstenite = "=0.30.0"
 
-# `truncate()` clips with no ellipsis in a flex item (clippy.toml names the replacement, `Ellipsized`).
+# `truncate()` clips with no ellipsis in a flex item (clippy.toml names the replacement, `.ellipsis(text)`).
 [lints.clippy]
 disallowed_methods = "deny"

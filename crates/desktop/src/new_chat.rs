@@ -318,12 +318,7 @@ fn candidate_row(
             36.,
             format!("{tag}-avatar"),
         ))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .ellipsis(candidate.name.clone()),
-        )
+        .child(div().flex_1().min_w_0().ellipsis(candidate.name.clone()))
         .when(multi && chosen, |row| {
             row.child(
                 div()
@@ -475,12 +470,7 @@ pub fn render(
                     28.,
                     format!("{tag}-avatar"),
                 ))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .ellipsis(member.name.clone()),
-                )
+                .child(div().flex_1().min_w_0().ellipsis(member.name.clone()))
                 .child(
                     div()
                         .id(SharedString::from(remove_tag.clone()))

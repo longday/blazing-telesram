@@ -601,9 +601,8 @@ mod tests {
     mod rendering {
         use super::super::{SearchView, render, view};
         use crate::format::Clock;
-        use crate::widgets::painted::{self, Entry, frames, is_cut_of};
-        use std::collections::HashMap;
         use crate::store::{ChatStore, SearchStatus};
+        use crate::widgets::painted::{self, Entry, frames, is_cut_of};
         use bt_chat_core::model::{
             ChatHit, ChatId, ChatKind, ChatSummary, ClientEvent, Command, MessageHit, PersonHit,
             SearchHits, SearchId, UserId,
@@ -612,6 +611,7 @@ mod tests {
             AppContext, Context, Entity, IntoElement, Modifiers, Render, TestAppContext,
             VisualTestContext, Window, px, size,
         };
+        use std::collections::HashMap;
 
         struct Host {
             store: Entity<ChatStore>,
@@ -851,8 +851,14 @@ mod tests {
                                     assert_eq!(kept, of, "a short text is whole: {entry:?}");
                                 }
                                 if bounds.size.width >= px(8.) && kept != of {
-                                    assert!(kept.ends_with('…'), "a cut text ends with `…`: {entry:?}");
-                                    assert!(*width <= bounds.size.width, "painted inside its box: {entry:?}");
+                                    assert!(
+                                        kept.ends_with('…'),
+                                        "a cut text ends with `…`: {entry:?}"
+                                    );
+                                    assert!(
+                                        *width <= bounds.size.width,
+                                        "painted inside its box: {entry:?}"
+                                    );
                                 }
                             }
                         }
@@ -891,8 +897,8 @@ mod tests {
                 widened_in_a_frame,
                 "a text was measured at two definite widths, the first narrower, in one frame"
             );
-            let picks: [fn(&(f32, usize, usize)) -> usize; 2] = [|k| k.1, |k| k.2];
-            for pick in picks {
+            for which in 0..2 {
+                let pick = |k: &(f32, usize, usize)| if which == 0 { k.1 } else { k.2 };
                 assert!(
                     pick(&kept_at[0]) > pick(&kept_at[1]) && pick(&kept_at[1]) > pick(&kept_at[2]),
                     "the cut follows the window: {kept_at:?}"

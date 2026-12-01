@@ -1,14 +1,14 @@
 //! Writing in the open chat: composer, reply and edit modes, drafts, the message menu, read markers and error toasts.
 
 use super::{AccountMenu, Desktop, OpenTimeline, SIDEBAR_WIDTH, overlay};
-use crate::format::{messages_count, one_line};
+use crate::format::messages_count;
 use crate::input::{InputEvent, TextInput};
 use crate::selection::{
     LEGACY_QUOTE_CHARS, copy_text, eligible, fragment_quote, is_whole, selectable_text, text_of,
 };
 use crate::theme::*;
 use crate::timeline::fragment_lines;
-use crate::widgets::{Ellipsized, Icon, button, icon};
+use crate::widgets::{Ellipsis, Icon, button, icon};
 use bt_chat_core::model::{ChatId, Delivery, Draft, Message, MessageBody, MessageTs, ReplyTarget};
 use bt_chat_core::reactions::{KNOWN, ReactionCode};
 use gpui::{prelude::*, *};
@@ -985,11 +985,10 @@ impl Desktop {
                     .border_color(rgb(ACCENT))
                     .child(
                         div()
-                            .ellipsized()
                             .text_size(px(12.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(ACCENT))
-                            .child(title),
+                            .ellipsis(title),
                     )
                     .child(if fragment {
                         // A fragment shows up to two lines, line breaks kept (D10).
@@ -999,10 +998,9 @@ impl Desktop {
                             .text_color(rgb(MUTED))
                     } else {
                         div()
-                            .ellipsized()
                             .text_size(px(12.))
                             .text_color(rgb(MUTED))
-                            .child(one_line(text))
+                            .ellipsis(text.to_string())
                     }),
             )
             .child(

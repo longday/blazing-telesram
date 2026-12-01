@@ -98,7 +98,9 @@ fn shape(window: &Window, text: SharedString, style: &TextStyle, font_size: Pixe
     Fit {
         #[cfg(test)]
         runs_len: runs.iter().map(|run| run.len).sum(),
-        line: window.text_system().shape_line(text, font_size, &runs, None),
+        line: window
+            .text_system()
+            .shape_line(text, font_size, &runs, None),
     }
 }
 
@@ -221,7 +223,10 @@ pub(crate) mod painted {
 
     /// `kept` is the text or a prefix of it and `…`.
     pub(crate) fn is_cut_of(kept: &str, of: &str) -> bool {
-        kept == of || kept.strip_suffix('…').is_some_and(|prefix| of.starts_with(prefix))
+        kept == of
+            || kept
+                .strip_suffix('…')
+                .is_some_and(|prefix| of.starts_with(prefix))
     }
 }
 
@@ -274,8 +279,9 @@ impl Element for EllipsisLine {
         let font_size = style.font_size.to_pixels(window.rem_size());
         let line_height = style.line_height_in_pixels(window.rem_size());
         let text = self.text.clone();
-        let layout =
-            window.request_measured_layout(Style::default(), move |known, available, window, cx| {
+        let layout = window.request_measured_layout(
+            Style::default(),
+            move |known, available, window, cx| {
                 let room = known.width.or(match available.width {
                     AvailableSpace::Definite(width) => Some(width),
                     _ => None,
@@ -295,7 +301,8 @@ impl Element for EllipsisLine {
                         .unwrap_or(room.map_or(natural, |room| natural.min(room))),
                     known.height.unwrap_or(line_height),
                 )
-            });
+            },
+        );
         (layout, ())
     }
 
@@ -343,23 +350,6 @@ impl Element for EllipsisLine {
         fit.line.paint(bounds.origin, line_height, window, cx).ok();
     }
 }
-
-/// One text row that ends with `…` when it does not fit its box: `text_ellipsis()` on a one-line clamp.
-///
-/// Use it instead of `truncate()` on the element that holds a single text child (a raw `truncate()` fails
-/// `cargo clippy`, see `clippy.toml`). The constraint the name does not carry: gpui 0.2.2 keeps the first
-/// measure of a text that does not wrap, and a flex item is measured at its minimum content first, so
-/// `truncate()` (which sets `whitespace_nowrap`) clips the whole text with no `…` there. This form has no
-/// `whitespace_nowrap`, so the text is measured again when its width is given and is cut for that width.
-/// It does not fold line breaks (a text with `'\n'` paints as several rows): fold the text at its source
-/// (`format::one_line`). Re-check the tests below when gpui is upgraded.
-pub trait Ellipsized: Styled + Sized {
-    fn ellipsized(self) -> Self {
-        self.text_ellipsis().line_clamp(1)
-    }
-}
-
-impl<T: Styled> Ellipsized for T {}
 
 #[derive(Clone, Copy, Debug)]
 pub enum Icon {
@@ -454,7 +444,8 @@ mod tests {
                         Очень длинное название, которое не поместится в строку ни при каком размере окна.";
     const SHORT: &str = "Привет";
     /// One-, two-, three- and four-byte characters and a combining mark, in groups.
-    const MIXED: &str = "Aб日😀e\u{301} Bг月🎉n\u{303} Cд火🚀o\u{308} Dе水🌟u\u{308} Eж木🍀a\u{30a} Fз金🔥i\u{302}";
+    const MIXED: &str =
+        "Aб日😀e\u{301} Bг月🎉n\u{303} Cд火🚀o\u{308} Dе水🌟u\u{308} Eж木🍀a\u{30a} Fз金🔥i\u{302}";
     /// The window's width over one run: a narrowing, a widening and the return to the first size.
     const WIDTHS: [f32; 6] = [1200., 1100., 800., 560., 400., 1200.];
 
@@ -792,7 +783,10 @@ mod tests {
         if f.full <= width {
             assert_eq!(f.kept, text, "a text that fits stays whole: {f:?}");
         } else if width >= f.ellipsis {
-            assert!(f.kept.ends_with('…'), "the text does not end with `…`: {f:?}");
+            assert!(
+                f.kept.ends_with('…'),
+                "the text does not end with `…`: {f:?}"
+            );
             assert!(f.painted <= width, "painted inside the box: {f:?}");
             assert!(
                 f32::from(f.cell.size.height) <= f.line_height + 0.5,
@@ -839,10 +833,7 @@ mod tests {
 
     fn run(cx: &mut TestAppContext, shape: Shape, text: &str, widths: &[f32]) -> Vec<Frame> {
         let (layouts, vcx) = open(cx, shape, text);
-        widths
-            .iter()
-            .map(|w| at(vcx, &layouts, text, *w))
-            .collect()
+        widths.iter().map(|w| at(vcx, &layouts, text, *w)).collect()
     }
 
     #[track_caller]
@@ -875,12 +866,7 @@ mod tests {
         let advance = probe[0].full / 10.;
         let fits = (probe[0].cell_width() / advance).floor() as usize;
         let whole = run(cx, shape, &"m".repeat(fits), &[1200.]);
-        assert_eq!(
-            whole[0].kept,
-            "m".repeat(fits),
-            "just fits: {:?}",
-            whole[0]
-        );
+        assert_eq!(whole[0].kept, "m".repeat(fits), "just fits: {:?}", whole[0]);
         let over = run(cx, shape, &"m".repeat(fits + 1), &[1200.]);
         assert_room_rule(&over[0], &"m".repeat(fits + 1));
         assert!(over[0].kept.ends_with('…'), "one over: {:?}", over[0]);

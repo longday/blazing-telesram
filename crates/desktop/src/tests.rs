@@ -15480,6 +15480,270 @@ fn a_long_quote_and_a_long_author_keep_the_block_to_two_rows_inside_its_width(
     }
 }
 
+/// What the ellipsis element painted inside one region: (text, kept, box width, painted width) each.
+type Inside = Vec<(String, String, f32, f32)>;
+
+/// Resize to `window` and check everything the ellipsis element recorded in that frame: the runs of each
+/// entry belong to its kept text, each kept text is a cut of its own, a box of at least `…` holds what is
+/// painted and a cut text ends with `…`. Returns the texts painted inside `region` (text, kept, box width,
+/// painted width), which must be exactly `texts`, and whether a text was measured at two definite widths,
+/// the first narrower, in one frame.
+fn ellipsis_at(
+    cx: &mut VisualTestContext,
+    region: &'static str,
+    window: f32,
+    texts: &[&str],
+) -> (Inside, bool) {
+    use crate::widgets::painted::{self, Entry, frames, is_cut_of};
+    painted::clear();
+    cx.simulate_resize(size(px(window), px(1400.)));
+    let entries = painted::take();
+    assert!(
+        !entries.is_empty(),
+        "the texts are painted through the ellipsis element (window {window})"
+    );
+    let region = bounds(cx, region).unwrap_or_else(|| panic!("{region} is not on screen"));
+    let mut widened = false;
+    let mut inside = Vec::new();
+    for frame in frames(entries) {
+        let mut seen: std::collections::HashMap<String, Vec<f32>> = Default::default();
+        inside.clear();
+        for entry in &frame {
+            assert_eq!(
+                entry.runs_len(),
+                entry.kept().len(),
+                "the runs belong to the kept text: {entry:?}"
+            );
+            assert!(is_cut_of(entry.kept(), entry.of()), "a cut: {entry:?}");
+            match entry {
+                Entry::Measured {
+                    of, width: Some(w), ..
+                } => {
+                    let earlier = seen.entry(of.clone()).or_default();
+                    widened |= earlier.iter().any(|e| *e < f32::from(*w));
+                    earlier.push(f32::from(*w));
+                }
+                Entry::Measured { .. } => {}
+                Entry::Painted {
+                    of,
+                    bounds,
+                    clip,
+                    kept,
+                    width,
+                    ..
+                } => {
+                    // Whatever the line's width, the clip it is painted through is its cell.
+                    assert!(
+                        clip.left() >= bounds.left() - px(0.5)
+                            && clip.right() <= bounds.right() + px(0.5),
+                        "the text is clipped by its cell: {entry:?}"
+                    );
+                    if bounds.size.width >= px(8.) {
+                        assert!(
+                            *width <= bounds.size.width,
+                            "painted inside its box: {entry:?}"
+                        );
+                        assert!(
+                            kept == of || kept.ends_with('…'),
+                            "a cut text ends with `…`: {entry:?}"
+                        );
+                    }
+                    if region.contains(&bounds.origin) {
+                        inside.push((
+                            of.clone(),
+                            kept.clone(),
+                            f32::from(bounds.size.width),
+                            f32::from(*width),
+                        ));
+                    }
+                }
+            }
+        }
+        let mut found: Vec<&str> = inside.iter().map(|(of, ..)| of.as_str()).collect();
+        found.sort_unstable();
+        let mut want = texts.to_vec();
+        want.sort_unstable();
+        assert_eq!(
+            found, want,
+            "the region paints exactly its texts (window {window})"
+        );
+    }
+    (inside, widened)
+}
+
+/// The kept text of `of` in each frame of `runs` (one per window): a wider box never keeps less, equal boxes
+/// keep the same, and a box of 100 px or more over another keeps strictly more of a text that is cut.
+#[track_caller]
+fn assert_cut_follows_the_box(runs: &[Inside], of: &str) {
+    let cuts: Vec<(f32, &str)> = runs
+        .iter()
+        .map(|texts| {
+            let (_, kept, room, _) = texts.iter().find(|t| t.0 == of).expect("the text");
+            (*room, kept.as_str())
+        })
+        .collect();
+    for (room_a, a) in &cuts {
+        for (room_b, b) in &cuts {
+            if room_a == room_b {
+                assert_eq!(a, b, "equal boxes, equal text: {cuts:?}");
+            } else if room_a < room_b {
+                assert!(
+                    a.chars().count() <= b.chars().count(),
+                    "a wider box never shows less: {cuts:?}"
+                );
+                if room_b - room_a >= 100. {
+                    assert!(
+                        a.chars().count() < b.chars().count(),
+                        "the cut follows the box: {cuts:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The reply bar over the composer with `author` and `quote`, at each of `windows`: what the ellipsis element
+/// painted inside the bar, the bar's size and the close control's offset in the bar and size.
+fn reply_bar_run(
+    cx: &mut TestAppContext,
+    author: &str,
+    quote: &str,
+    windows: &[f32],
+) -> (Vec<Inside>, Vec<[f32; 6]>, bool) {
+    let (h, cx) = harness(cx);
+    open_with(&h, cx, vec![plain(1, "original")]);
+    let target = ReplyTarget {
+        author: Some(author.into()),
+        ..whole_target(1, quote)
+    };
+    h.feed(cx, [refused("ответ", Some(target))]);
+    assert!(shown(cx, "reply-bar"), "the bar is open");
+    let (mut texts, mut geometry, mut widened) = (Vec::new(), Vec::new(), false);
+    for window in windows {
+        let (inside, w) = ellipsis_at(cx, "reply-bar", *window, &[author, quote]);
+        widened |= w;
+        texts.push(inside);
+        let bar = bounds(cx, "reply-bar").expect("the bar");
+        let close = bounds(cx, "reply-bar-close").expect("the close control");
+        geometry.push([
+            f32::from(bar.size.width),
+            f32::from(bar.size.height),
+            f32::from(close.origin.x - bar.origin.x),
+            f32::from(close.origin.y - bar.origin.y),
+            f32::from(close.size.width),
+            f32::from(close.size.height),
+        ]);
+    }
+    (texts, geometry, widened)
+}
+
+#[gpui::test]
+fn the_reply_bar_cuts_a_long_multi_byte_quote_on_fresh_runs_at_every_measure(
+    cx: &mut TestAppContext,
+) {
+    let author = "Очень длинное имя автора сообщения "
+        .repeat(8)
+        .trim_end()
+        .to_string();
+    let quote = "очень длинная цитата целого сообщения "
+        .repeat(12)
+        .trim_end()
+        .to_string();
+    let windows = [1200., 560., 400., 1200.];
+    let (texts, geometry, widened) = reply_bar_run(cx, &author, &quote, &windows);
+    assert!(
+        widened,
+        "the quote was measured at two definite widths, the first narrower, in one frame"
+    );
+    for of in [&author, &quote] {
+        assert_cut_follows_the_box(&texts, of);
+        for inside in &texts {
+            let (_, kept, room, _) = inside.iter().find(|t| t.0 == *of).expect("the text");
+            assert!(
+                *room < 8. || kept.ends_with('…'),
+                "a text longer than any window ends with `…`: {kept:?} in {room} px"
+            );
+        }
+        assert!(
+            texts[0]
+                .iter()
+                .any(|(o, kept, room, _)| o == of && *room >= 8. && kept.ends_with('…')),
+            "at 1200 the box holds `…`"
+        );
+    }
+    // The same bar with a short text: the close control sits where it sits with a long one, so the long
+    // text did not push it out of the bar or change the bar's size, also at a size where the text box is
+    // narrower than `…`.
+    let (short_texts, baseline, _) = reply_bar_run(cx, "ALICE", "short", &windows);
+    for inside in &short_texts {
+        assert!(
+            inside
+                .iter()
+                .all(|(of, kept, room, _)| of == kept || *room < 40.),
+            "a short text is whole in a box that holds it: {inside:?}"
+        );
+    }
+    for ((window, long), short) in windows.iter().zip(&geometry).zip(&baseline) {
+        for (a, b) in long.iter().zip(short) {
+            assert!(
+                (a - b).abs() <= 0.5,
+                "at {window}: bar size and close control {long:?} against the short text's {short:?}"
+            );
+        }
+    }
+}
+
+#[gpui::test]
+fn a_whole_reply_cuts_a_long_multi_byte_quote_on_fresh_runs_at_every_measure(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = harness(cx);
+    cx.simulate_resize(size(px(850.), px(1400.)));
+    let author = "Очень длинное имя автора сообщения "
+        .repeat(8)
+        .trim_end()
+        .to_string();
+    let quote = "очень длинная цитата целого сообщения "
+        .repeat(12)
+        .trim_end()
+        .to_string();
+    let mut long = reply_with(2, &quote, false);
+    long.reply_to.as_mut().unwrap().author = Some(author.clone());
+    open_with(&h, cx, vec![plain(1, "original"), long]);
+    let windows = [850., 560., 400., 850.];
+    let texts: Vec<_> = windows
+        .iter()
+        .map(|window| {
+            ellipsis_at(
+                cx,
+                msg!(2, "reply"),
+                *window,
+                &[author.as_str(), quote.as_str()],
+            )
+        })
+        .collect();
+    assert!(
+        texts.iter().any(|(_, widened)| *widened),
+        "the quote was measured at two definite widths, the first narrower, in one frame"
+    );
+    let texts: Vec<_> = texts.into_iter().map(|(inside, _)| inside).collect();
+    for of in [&author, &quote] {
+        assert_cut_follows_the_box(&texts, of);
+        assert!(
+            texts
+                .iter()
+                .flatten()
+                .filter(|(o, ..)| o == of)
+                .all(|(_, kept, room, _)| *room < 8. || kept.ends_with('…')),
+            "a long text ends with `…`: {texts:?}"
+        );
+    }
+    assert!(
+        texts.iter().flatten().any(|(_, _, room, _)| *room >= 8.),
+        "a box holds `…`"
+    );
+}
+
 #[gpui::test]
 fn re_emitted_marks_long_quotes_and_old_whole_quotes_show_by_their_flag(cx: &mut TestAppContext) {
     let (h, cx) = harness(cx);
