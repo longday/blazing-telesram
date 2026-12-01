@@ -229,7 +229,7 @@ fn an_empty_limit_refuses_every_write_command() {
         return;
     }
     let own = own_chat();
-    let commands: [Vec<&str>; 8] = [
+    let commands: [Vec<&str>; 9] = [
         vec!["react-self", "5", "100101"],
         vec!["send-self", "hello"],
         vec!["seen", &own, "5", "--seq", "3"],
@@ -238,6 +238,7 @@ fn an_empty_limit_refuses_every_write_command() {
         vec!["create-chat", "Team", GUID, "--confirm-create"],
         vec!["create-channel", "News", "--confirm-create"],
         vec!["status-set", "away", "--confirm-status"],
+        vec!["mute", &own, "off", "--confirm-write"],
     ];
     for args in &commands {
         probe(args, "  ", true).assert_refused(args, "set but empty");
@@ -361,6 +362,95 @@ fn status_set_usage_errors_exit_with_code_2_before_the_guard_or_a_connection() {
     ];
     for args in &commands {
         let run = probe(args, &own_chat(), true);
+        let stderr = run.stderr();
+        assert_eq!(run.output.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(stderr.contains("usage: bt-probe"), "{args:?}: {stderr}");
+        assert!(run.output.stdout.is_empty(), "{args:?}");
+        assert_eq!(run.connections, 0, "{args:?}");
+    }
+}
+
+/// A mute writes into one chat's entry, so the limit must name that chat: another chat is refused
+/// before the session is read and before any connection, whatever the word.
+#[test]
+fn mute_is_refused_when_the_limit_names_another_chat() {
+    if !sandbox_ready() {
+        return;
+    }
+    let chat = own_chat();
+    for word in ["off", "on"] {
+        let args = ["mute", chat.as_str(), word, "--confirm-write"];
+        for with_session in [false, true] {
+            probe(&args, OTHER_CHAT, with_session).assert_refused(&args, "nothing was sent");
+            probe(&args, "  ", with_session).assert_refused(&args, "set but empty");
+        }
+    }
+}
+
+#[test]
+fn mute_passes_the_guard_when_the_limit_is_unset_or_names_its_chat() {
+    if !sandbox_ready() {
+        return;
+    }
+    let chat = own_chat();
+    for word in ["off", "on"] {
+        let args = ["mute", chat.as_str(), word, "--confirm-write"];
+        for limit in [None, Some(chat.as_str())] {
+            // No stored session: a command that passed the guard stops at loading it (exit 1, not
+            // the guard's 2), before any connection is made.
+            let run = probe_with_limit(&args, limit, false);
+            let stderr = run.stderr();
+            assert_eq!(run.output.status.code(), Some(1), "{args:?}: {stderr}");
+            assert!(
+                stderr.contains("no stored session") && !stderr.contains("refusing"),
+                "{args:?}: {stderr}"
+            );
+            assert!(run.output.stdout.is_empty(), "{args:?}");
+            assert_eq!(run.connections, 0, "{args:?}");
+        }
+    }
+}
+
+#[test]
+fn mute_without_the_flag_prints_the_plan_and_sends_nothing() {
+    if !sandbox_ready() {
+        return;
+    }
+    // No limit, no stored session: nothing is read, nothing is connected, the plan goes to
+    // stderr and names no chat.
+    let chat = own_chat();
+    for (word, ends) in [("off", "muted"), ("on", "unmuted")] {
+        let args = ["mute", chat.as_str(), word];
+        let run = probe_with_limit(&args, None, false);
+        let stderr = run.stderr();
+        assert_eq!(run.output.status.code(), Some(2), "{stderr}");
+        for needle in ["nothing was sent", "chat_mutings", "--confirm-write", ends] {
+            assert!(stderr.contains(needle), "{needle}: {stderr}");
+        }
+        assert!(!stderr.contains(&chat), "{stderr}");
+        assert!(!stderr.contains("usage: bt-probe"), "{stderr}");
+        assert!(run.output.stdout.is_empty());
+        assert_eq!(run.connections, 0);
+    }
+}
+
+#[test]
+fn mute_usage_errors_exit_with_code_2_before_the_guard_or_a_connection() {
+    if !sandbox_ready() {
+        return;
+    }
+    let chat = own_chat();
+    let commands: [Vec<&str>; 7] = [
+        vec!["mute"],
+        vec!["mute", &chat],
+        vec!["mute", &chat, "--confirm-write"],
+        vec!["mute", &chat, "maybe", "--confirm-write"],
+        vec!["mute", " ", "off", "--confirm-write"],
+        vec!["mute", &chat, "off", "--confirm-create"],
+        vec!["mute", &chat, "off", "--confirm-write", "--confirm-write"],
+    ];
+    for args in &commands {
+        let run = probe(args, &chat, true);
         let stderr = run.stderr();
         assert_eq!(run.output.status.code(), Some(2), "{args:?}: {stderr}");
         assert!(stderr.contains("usage: bt-probe"), "{args:?}: {stderr}");
