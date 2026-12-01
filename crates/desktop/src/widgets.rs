@@ -162,8 +162,9 @@ mod tests {
     // No `gpui::*` glob here: it brings gpui's `test` attribute in, which then expands itself.
     use super::Ellipsized;
     use gpui::{
-        Bounds, Context, IntoElement, Pixels, Render, SharedString, StyledText, TestAppContext,
-        TextLayout, VisualTestContext, Window, div, prelude::*, px, relative, size,
+        AnyElement, App, AvailableSpace, Bounds, Context, Element, ElementId, GlobalElementId,
+        InspectorElementId, IntoElement, LayoutId, Pixels, Render, SharedString, Style, StyledText,
+        TestAppContext, TextLayout, VisualTestContext, Window, div, prelude::*, px, relative, size,
     };
     use std::{cell::RefCell, rc::Rc};
 
@@ -186,6 +187,10 @@ mod tests {
         Centered,
         /// The reply quote: a `max_w(300)` block in a bubble (a shrinking flex item) in a row half the window wide.
         ReplyQuote,
+        /// A search result row: a `flex_1 min_w_0` column of a title row (title, time) and an ellipsized line.
+        SearchRow,
+        /// The quote bar over the composer: a `flex_1 min_w_0` column with a title and a quote, a close box.
+        QuoteBar,
     }
 
     type Slot = Rc<RefCell<Option<TextLayout>>>;
@@ -216,77 +221,10 @@ mod tests {
             keep(&self.layouts.subject, &subject);
             keep(&self.layouts.full, &full);
             keep(&self.layouts.ellipsis, &ellipsis);
-            let cell = || div().debug_selector(|| "cell".into());
-            let row = || {
-                div()
-                    .debug_selector(|| "parent".into())
-                    .flex()
-                    .items_center()
-                    .w_full()
-                    .px(px(8.))
-                    .gap(px(8.))
-            };
-            let avatar = || div().size(px(36.)).flex_none();
-            let shape = match self.shape {
-                Shape::FlexRow => row()
-                    .child(avatar())
-                    .child(cell().flex_1().min_w_0().ellipsized().child(subject))
-                    .into_any_element(),
-                Shape::ChatRow => row()
-                    .child(avatar())
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .child(cell().flex_1().min_w_0().ellipsized().child(subject))
-                                    .child(div().flex_none().child("12:00")),
-                            )
-                            .child(div().child("preview")),
-                    )
-                    .into_any_element(),
-                Shape::Fixed => row()
-                    .child(avatar())
-                    .child(cell().w(px(250.)).flex_none().ellipsized().child(subject))
-                    .into_any_element(),
-                Shape::Centered => div()
-                    .debug_selector(|| "parent".into())
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .w_full()
-                    .child(cell().max_w_full().ellipsized().child(subject))
-                    .into_any_element(),
-                Shape::ReplyQuote => div()
-                    .debug_selector(|| "parent".into())
-                    .flex()
-                    .w(relative(0.5))
-                    .child(
-                        div()
-                            .max_w(px(560.))
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(3.))
-                            .px(px(12.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .max_w(px(300.))
-                                    .pl(px(8.))
-                                    .border_l_2()
-                                    .child(cell().ellipsized().child(subject)),
-                            ),
-                    )
-                    .into_any_element(),
-            };
+            let mut subject = Some(subject);
+            let shape = shape_of(self.shape, &mut || {
+                subject.take().expect("one subject").into_any_element()
+            });
             div()
                 .relative()
                 .size_full()
@@ -308,6 +246,129 @@ mod tests {
                         .whitespace_nowrap()
                         .child(ellipsis),
                 )
+        }
+    }
+
+    /// The shape's tree with `subject` as the text child of each ellipsized element, in document order.
+    fn shape_of(shape: Shape, subject: &mut dyn FnMut() -> AnyElement) -> AnyElement {
+        let cell = || div().debug_selector(|| "cell".into());
+        let row = || {
+            div()
+                .debug_selector(|| "parent".into())
+                .flex()
+                .items_center()
+                .w_full()
+                .px(px(8.))
+                .gap(px(8.))
+        };
+        let avatar = || div().size(px(36.)).flex_none();
+        match shape {
+            Shape::FlexRow => row()
+                .child(avatar())
+                .child(cell().flex_1().min_w_0().ellipsized().child(subject()))
+                .into_any_element(),
+            Shape::ChatRow => row()
+                .child(avatar())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(cell().flex_1().min_w_0().ellipsized().child(subject()))
+                                .child(div().flex_none().child("12:00")),
+                        )
+                        .child(div().child("preview")),
+                )
+                .into_any_element(),
+            Shape::Fixed => row()
+                .child(avatar())
+                .child(cell().w(px(250.)).flex_none().ellipsized().child(subject()))
+                .into_any_element(),
+            Shape::Centered => div()
+                .debug_selector(|| "parent".into())
+                .flex()
+                .flex_col()
+                .items_center()
+                .w_full()
+                .child(cell().max_w_full().ellipsized().child(subject()))
+                .into_any_element(),
+            Shape::ReplyQuote => div()
+                .debug_selector(|| "parent".into())
+                .flex()
+                .w(relative(0.5))
+                .child(
+                    div()
+                        .max_w(px(560.))
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .px(px(12.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .max_w(px(300.))
+                                .pl(px(8.))
+                                .border_l_2()
+                                .child(cell().ellipsized().child(subject())),
+                        ),
+                )
+                .into_any_element(),
+            Shape::SearchRow => row()
+                .px(px(10.))
+                .gap(px(12.))
+                .child(avatar())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(cell().flex_1().min_w_0().ellipsized().child(subject()))
+                                .child(div().flex_none().child("12:00")),
+                        )
+                        .child(div().min_w_0().ellipsized().child(subject())),
+                )
+                .into_any_element(),
+            Shape::QuoteBar => div()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .debug_selector(|| "parent".into())
+                        .flex()
+                        .items_center()
+                        .px(px(16.))
+                        .gap(px(12.))
+                        .child(div().size(px(16.)).flex_none())
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .pl(px(8.))
+                                .border_l(px(3.))
+                                .child(cell().ellipsized().child(subject()))
+                                .child(div().ellipsized().child(subject())),
+                        )
+                        .child(div().flex_none().size(px(28.))),
+                )
+                .into_any_element(),
         }
     }
 
@@ -554,5 +615,172 @@ mod tests {
         let back = at(vcx, &layouts, 400.);
         assert_room_rule(&back, LONG);
         assert_eq!(back.shown, first_cut, "back to the first cut");
+    }
+
+    /// An event of the measure stand-in below.
+    #[derive(Clone, Copy, Debug)]
+    enum Event {
+        /// A frame's layout began (the stand-in is built again, like a text element per frame).
+        Frame,
+        /// The text leaf was measured at this width (`None`: min- or max-content).
+        Measure(Option<f32>),
+    }
+
+    type Log = Rc<RefCell<Vec<Event>>>;
+
+    /// A leaf that is as wide as a very long text and as wide as the room it is given otherwise, and
+    /// records every width taffy measures it at: the sequence gpui's text measure sees.
+    struct Leaf {
+        log: Log,
+    }
+
+    impl IntoElement for Leaf {
+        type Element = Self;
+
+        fn into_element(self) -> Self {
+            self
+        }
+    }
+
+    impl Element for Leaf {
+        type RequestLayoutState = ();
+        type PrepaintState = ();
+
+        fn id(&self) -> Option<ElementId> {
+            None
+        }
+
+        fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+            None
+        }
+
+        fn request_layout(
+            &mut self,
+            _: Option<&GlobalElementId>,
+            _: Option<&InspectorElementId>,
+            window: &mut Window,
+            _: &mut App,
+        ) -> (LayoutId, ()) {
+            self.log.borrow_mut().push(Event::Frame);
+            let log = self.log.clone();
+            let id =
+                window.request_measured_layout(Style::default(), move |known, available, _, _| {
+                    let width = known.width.or(match available.width {
+                        AvailableSpace::Definite(x) => Some(x),
+                        _ => None,
+                    });
+                    log.borrow_mut().push(Event::Measure(width.map(f32::from)));
+                    size(width.map_or(px(2000.), |w| w.min(px(2000.))), px(16.))
+                });
+            (id, ())
+        }
+
+        fn prepaint(
+            &mut self,
+            _: Option<&GlobalElementId>,
+            _: Option<&InspectorElementId>,
+            _: Bounds<Pixels>,
+            _: &mut (),
+            _: &mut Window,
+            _: &mut App,
+        ) {
+        }
+
+        fn paint(
+            &mut self,
+            _: Option<&GlobalElementId>,
+            _: Option<&InspectorElementId>,
+            _: Bounds<Pixels>,
+            _: &mut (),
+            _: &mut (),
+            _: &mut Window,
+            _: &mut App,
+        ) {
+        }
+    }
+
+    struct Sequence {
+        shape: Shape,
+        log: Log,
+    }
+
+    impl Render for Sequence {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let log = self.log.clone();
+            div()
+                .size_full()
+                .text_size(px(13.))
+                .child(shape_of(self.shape, &mut || {
+                    Leaf { log: log.clone() }.into_any_element()
+                }))
+        }
+    }
+
+    /// Within one frame, the widths a truncating text is measured at (a repeat of the width just before
+    /// is a cache hit) that are wider than an earlier one.
+    fn widened(events: &[Event]) -> Vec<Vec<f32>> {
+        let mut bad = Vec::new();
+        for frame in events.split(|e| matches!(e, Event::Frame)) {
+            let mut seen: Vec<f32> = Vec::new();
+            for event in frame {
+                if let Event::Measure(Some(w)) = event
+                    && seen.last() != Some(w)
+                {
+                    seen.push(*w);
+                }
+            }
+            let mut narrowest = f32::MAX;
+            let mut widened = false;
+            for w in &seen {
+                widened |= *w > narrowest;
+                narrowest = narrowest.min(*w);
+            }
+            if widened {
+                bad.push(seen);
+            }
+        }
+        bad
+    }
+
+    /// gpui 0.2.2 shrinks the style runs of a text for good each time it cuts it (`truncate_line` takes
+    /// them by `&mut`, the measure closure keeps them for the frame). A text cut at one width and measured
+    /// again at a wider one is then shaped with runs shorter than itself: the macOS text system slices the
+    /// text by them and panics inside a multi-byte character (found live in the search results and when
+    /// «Ответить» opened the reply bar), the others lose the tail. The test platform ignores the runs, so
+    /// the precondition is tested: no frame measures an ellipsized text at a width wider than an earlier
+    /// one. The model of the search row reproduces it; that of the reply bar does not (its real tree is
+    /// deeper), so the live crash there is not yet covered by a test.
+    #[gpui::test]
+    fn an_ellipsized_text_is_never_measured_wider_after_a_narrower_width_in_one_frame(
+        cx: &mut TestAppContext,
+    ) {
+        let mut found = Vec::new();
+        for shape in [
+            Shape::FlexRow,
+            Shape::ChatRow,
+            Shape::Fixed,
+            Shape::Centered,
+            Shape::ReplyQuote,
+            Shape::SearchRow,
+            Shape::QuoteBar,
+        ] {
+            let log = Log::default();
+            let (_, vcx) = cx.add_window_view({
+                let log = log.clone();
+                move |_, _| Sequence { shape, log }
+            });
+            for width in WIDTHS {
+                log.borrow_mut().clear();
+                vcx.simulate_resize(size(px(width), px(800.)));
+                for widths in widened(&log.borrow()) {
+                    found.push(format!("{shape:?} at {width}: measured at {widths:?}"));
+                }
+            }
+        }
+        assert!(
+            found.is_empty(),
+            "measured wider after narrower:\n{}",
+            found.join("\n")
+        );
     }
 }
