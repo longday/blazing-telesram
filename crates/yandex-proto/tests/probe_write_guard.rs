@@ -750,3 +750,41 @@ fn call_entries_usage_errors_exit_with_code_2_before_the_session_or_a_connection
         assert_eq!(run.connections, 0, "{args:?}");
     }
 }
+
+#[test]
+fn the_meeting_info_read_is_not_gated_by_the_write_limit_and_sends_nothing_without_a_session() {
+    if !sandbox_ready() {
+        return;
+    }
+    // A read (the chat list): a limit that names another chat does not refuse it (no `refusing`,
+    // no exit 2); with no stored session it stops at loading it, before any connection, and
+    // prints nothing on stdout.
+    let run = probe(&["meeting-info"], OTHER_CHAT, false);
+    let stderr = run.stderr();
+    assert_eq!(run.output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("no stored session") && !stderr.contains("refusing"),
+        "{stderr}"
+    );
+    assert!(run.output.stdout.is_empty());
+    assert_eq!(run.connections, 0);
+}
+
+#[test]
+fn meeting_info_usage_errors_exit_with_code_2_before_the_session_or_a_connection() {
+    if !sandbox_ready() {
+        return;
+    }
+    for args in [
+        vec!["meeting-info", "--keys"],
+        vec!["meeting-info", "--chats", "1"],
+        vec!["meeting-info", "stray"],
+    ] {
+        let run = probe(&args, &own_chat(), true);
+        let stderr = run.stderr();
+        assert_eq!(run.output.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(stderr.contains("usage: bt-probe"), "{args:?}: {stderr}");
+        assert!(run.output.stdout.is_empty(), "{args:?}");
+        assert_eq!(run.connections, 0, "{args:?}");
+    }
+}
