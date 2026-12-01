@@ -608,9 +608,10 @@ fn a_failed_first_load_emits_threads_failed() {
 
     load(&h);
 
-    h.next("the failure", |e| *e == ClientEvent::ThreadsFailed);
+    let mut seen = h.until("the failure", |e| *e == ClientEvent::ThreadsFailed);
     h.quiet();
-    assert!(!tags(&h.drain()).contains(&"list"));
+    seen.extend(h.drain());
+    assert!(!tags(&seen).contains(&"list"), "{seen:?}");
 }
 
 #[test]
@@ -1012,10 +1013,10 @@ fn when_the_merge_and_the_cache_read_both_fail_an_incomplete_answer_is_no_list_b
     load(&h);
 
     // The caller leaves its loading state, and is shown no shortened list.
-    h.next("the failure", |e| *e == ClientEvent::ThreadsFailed);
+    let mut seen = h.until("the failure", |e| *e == ClientEvent::ThreadsFailed);
     h.wait_for("the read", |s| s.threads_calls == 1);
     h.quiet();
-    let seen = h.drain();
+    seen.extend(h.drain());
     assert!(!tags(&seen).contains(&"list"), "{seen:?}");
 
     // A complete answer is the whole list, whatever the cache does.
