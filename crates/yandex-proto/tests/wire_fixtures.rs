@@ -2,7 +2,7 @@ use serde_json::Value;
 use yandex_proto::bucket::{BucketWrite, ChatMuting, parse_chat_mutings};
 use yandex_proto::manage::{created_chat_id, parse_created_chat};
 use yandex_proto::request::SearchEntity;
-use yandex_proto::search::parse_search;
+use yandex_proto::search::{parse_in_chat, parse_search};
 use yandex_proto::wire::{
     DEFAULT_EXCLUDED_NAMESPACES, PushEvent, ReactionAction, Relation, WireBody, WireChatKind,
     WireMemberRole, WireOwnStatus, WireReactionCount, WireReactions, WireReactor, decode_push,
@@ -771,6 +771,32 @@ fn live_search_fixture() {
     );
     assert_eq!(without_avatar.avatar_id, None);
     assert_eq!(without_avatar.members_count, Some(5));
+}
+
+/// The messages set of the global capture stands in for an in-chat reply until the live task 0.3
+/// records one: both carry the same item shape (`data` is a bare `ServerMessage`), so the in-chat
+/// parser keeps the five hits of the first chat and drops the two of other chats.
+#[test]
+fn the_in_chat_parser_reads_the_message_hits_of_the_asked_chat_from_the_live_shape() {
+    let raw = fixture("live-search.json");
+    let reply = parse_in_chat(&raw, "0/22/00000000-0000-4000-8000-000000000001").unwrap();
+    assert_eq!(reply.hits.len(), 5);
+    assert_eq!((reply.foreign, reply.skipped), (2, 0));
+    assert!(
+        reply
+            .hits
+            .iter()
+            .all(|h| h.chat == "0/22/00000000-0000-4000-8000-000000000001")
+    );
+    let first = &reply.hits[0];
+    assert_eq!(first.timestamp, 1_790_838_566_171_053);
+    assert!(matches!(&first.body, WireBody::Text(t) if t == "<message text>"));
+    assert_eq!(
+        first.from.as_ref().and_then(|f| f.guid.as_deref()),
+        Some("00000000-0000-4000-8000-000000000002")
+    );
+    let other = parse_in_chat(&raw, "0/22/not-in-the-capture").unwrap();
+    assert_eq!((other.hits.len(), other.foreign), (0, 7));
 }
 
 /// A `get_chat_members` page of a real group (2026-11-24; four users from different groups to

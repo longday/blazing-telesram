@@ -13,7 +13,7 @@ use crate::media::{MediaClient, MediaConfig, MediaTarget};
 use crate::net::HttpSettings;
 use crate::registry::RegistryClient;
 use crate::request::{HISTORY_CHUNK, ReadRequest, SEARCH_LIMIT, SearchEntity};
-use crate::search::SearchReply;
+use crate::search::{InChatReply, SearchReply, parse_in_chat};
 use crate::session::Session;
 use crate::wire::{
     DEFAULT_EXCLUDED_NAMESPACES, WireChat, WireHistory, WireMembers, WireOwnStatus, WireProfile,
@@ -181,6 +181,27 @@ impl Client {
         entities: &[SearchEntity],
     ) -> Result<SearchReply, ProtoError> {
         self.registry.search(query, limit, entities).await
+    }
+
+    /// The messages of one chat that match `query` (registry `search` with `chat_id`, first page
+    /// of up to `limit` hits, `bt-probe search-chat`): one cookie-only read, never a write.
+    /// `important_only` adds the importance filter, with which `query` may be empty. A hit of
+    /// another chat is dropped, see [`parse_in_chat`]. The query goes on the wire and into the
+    /// `trace` log only.
+    pub async fn search_in_chat(
+        &self,
+        chat: &str,
+        query: &str,
+        limit: u32,
+        important_only: bool,
+    ) -> Result<InChatReply, ProtoError> {
+        let request = ReadRequest::SearchInChat {
+            chat: chat.to_owned(),
+            query: query.to_owned(),
+            limit,
+            important_only,
+        };
+        parse_in_chat(&self.registry.execute(&request).await?, chat)
     }
 
     /// The signed-in account's profile (socket `whoami`).
@@ -551,6 +572,44 @@ mod tests {
             client.buckets_raw(0).await.unwrap_err(),
             ProtoError::SessionExpired
         ));
+    }
+
+    /// One cookie-only `search` for one chat; a hit of another chat in the reply is dropped.
+    #[tokio::test]
+    async fn search_in_chat_sends_one_cookie_only_search_for_the_chat_and_keeps_its_hits() {
+        use crate::registry::stub::{json_response, serve};
+        let item = |chat: &str, ts: i64| {
+            json!({ "data": {
+                "ClientMessage": { "Plain": { "ChatId": chat, "Text": { "MessageText": "t" } } },
+                "ServerMessageInfo": { "Timestamp": ts },
+            }})
+        };
+        let reply = json!({ "status": "ok", "data": { "messages": {
+            "items": [item("0/0/c", 5), item("0/0/other", 4)],
+            "total": 2, "limit": 100, "page": 1, "pages": 1,
+        }}})
+        .to_string();
+        let (base, seen) = serve(vec![json_response("200 OK", &reply)]);
+        let client = client_with_registry(&base).await;
+
+        let found = client.search_in_chat("0/0/c", "", 100, true).await.unwrap();
+        assert_eq!(found.hits.len(), 1);
+        assert_eq!(
+            (found.hits[0].chat.as_str(), found.hits[0].timestamp),
+            ("0/0/c", 5)
+        );
+        assert_eq!(found.foreign, 1);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "one request in all");
+        let request = &seen[0];
+        assert!(request.contains(r#""method":"search""#), "{request}");
+        assert!(request.contains(r#""chat_id":"0/0/c""#), "{request}");
+        assert!(request.contains(r#""entities":["messages"]"#), "{request}");
+        assert!(
+            request.contains(r#""messages_filter":{"is_important":true}"#),
+            "{request}"
+        );
+        assert!(!request.to_lowercase().contains("x-csrf-token"));
     }
 
     fn mutings_reply(version: u64, entries: &str) -> String {
