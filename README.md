@@ -98,6 +98,12 @@ bt-probe status-watch [--seconds <n>]            # subscribes to the own status 
 bt-probe call-entries [--chats <n>]              # counts, key paths and enum words of the call and meeting entries
 ```
 
+`meeting-info` reads how the account's chat list carries a running meeting, for the research of `add-join-meeting-link`; it is read-only (one chat list read, so `BT_WRITE_ONLY_CHAT` does not apply, nothing is written) and prints counts, key paths, value kinds, enum words and the shape of the meeting id only, never an id, name, link, time or text, and no connection banner. It prints `meeting-info entries=<n> with-meeting=<m> infos=<k>` (the chat entries, those that carry a `MeetingInfo` key anywhere in them, and the values found), `found at: <path>=<n> ...` (where the key sits in the entry), `kind with-meeting: Private=<n> Group=<n> Channel=<n>`, one `<path><TAB><k>/<infos><TAB><kinds>` line per key path of the `MeetingInfo` values, `Status: <word>=<n> ...` (`absent`, `number:<0 to 99>` or `string:<ENUM_NAME>`: whether the server writes the status as a number or a name), `Status/ParticipantsCount: <word>/<class>=<n> ...` (the class `absent`, `zero`, `positive` or `<other>`), `MeetingId shape: <class>/<length>=<n> ...` (the class `digits`, `word`, `url-j-digits:<common|legal|other>` for exactly `https://<host>/j/<digits>` with the host `telemost.yandex.ru`, `telemost.360.yandex.ru` or another, `url-other`, `other`, `empty`, `absent` or `not-string:<kind>`; the length in characters) and `ChatId equals the entry's id: <n> of <infos>`.
+
+```sh
+bt-probe meeting-info                            # counts, key paths, status words and the id's shape of the chat entries' MeetingInfo
+```
+
 One command changes the real account outside the self chat: `bt-probe create-private <guid> --confirm-create` opens (creating it when missing) the private chat with that user, through the CSRF-guarded `create_private_chat` call, once and never retried. Without `--confirm-create` it prints the target and exits with code 2 without any request. Exit codes: 0 created (the chat id is printed when the reply names one), 1 not sent or rejected (nothing was created), 3 outcome unknown (the chat may exist: check the web client before repeating). The raw reply is logged only at `BT_LOG=yandex_proto::registry=trace`; share it with care.
 
 ```sh

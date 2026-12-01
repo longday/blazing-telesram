@@ -19,6 +19,9 @@
 //! `call-entries` is a read too (socket `history` of the account's chats, so no write guard
 //! applies): it counts the call and meeting entries of the newest history pages and prints
 //! counts, key paths, value kinds and enum words only, never an id, name, time or text.
+//! `meeting-info` is a read too (the chat list, so no write guard applies): it counts the chat
+//! entries that carry a `MeetingInfo` and prints key paths, value kinds, enum words and the shape
+//! of the meeting id (a class and a length) only, never an id, name, link, time or text.
 //! Every command that sends a write (`send-self`, `send-reply`, `edit-self`, `delete-self`,
 //! `react-self`, `typing-self`, `seen`, `delete`, `typing`, `create-private`, `create-chat`,
 //! `create-channel`, `status-set`) obeys
@@ -52,7 +55,7 @@ use yandex_proto::runtime::RuntimeDir;
 use yandex_proto::search::SearchSet;
 use yandex_proto::session::Session;
 use yandex_proto::wire::{
-    DEFAULT_EXCLUDED_NAMESPACES, Relation, WireBody, WireChat, WireFile, WireMessage,
+    DEFAULT_EXCLUDED_NAMESPACES, Relation, WireBody, WireChat, WireChatKind, WireFile, WireMessage,
     WireUserStatus, check_status, without_refusal_reason,
 };
 use yandex_proto::write::{
@@ -85,6 +88,7 @@ const USAGE: &str = "usage: bt-probe me | chats [--keys] | history <chat> [--bef
        bt-probe status-set <availability> [--minutes <n> | --until-midnight] --confirm-status
        bt-probe status-watch [--seconds <n>]
        bt-probe call-entries [--chats <n>]
+       bt-probe meeting-info
 the *-self commands refuse any chat but the account's own self chat
 seen reports the message with timestamp <micros> and its own sequence number <n> (both from one history row) as read: the server moves the chat's read position to it. A report without --seq is not accepted: a timestamp-only marker is answered DUPLICATE and moves nothing
 delete removes the message <micros> of <chat> (a write, guarded by BT_WRITE_ONLY_CHAT like seen; it exists to clean up disposable test messages). chat-counters is a read (BT_WRITE_ONLY_CHAT does not apply): it prints `unread` and the numeric and boolean top-level keys of the chat's list entry and of its ChatInfo / PrivateChatInfo object as `path<TAB>value`, then the 14 newest history rows as `msg<TAB>timestamp<TAB>seq<TAB>kind` (seq `-` when absent, kind the body's variant name); never a title, an id or a text
@@ -112,6 +116,7 @@ thread-derived is read-only (a history read, BT_WRITE_ONLY_CHAT does not apply) 
 buckets is read-only (one registry get_buckets for every bucket, so BT_WRITE_ONLY_CHAT does not apply) and prints shapes, never values: `get_buckets buckets=<n>` (the number of buckets), `buckets: <names>` (the bucket names, sorted, each a plain word or <other>), for custom_user_statuses and preferences whether the bucket is present (and, for the saved statuses, how many entries it holds), then the key paths and value kinds of the reply's envelope and, for each of those two buckets, one `path<TAB>kinds` line per key path (kinds: string, number, bool, object, array[n], null; array elements merged under `path[]`; a map key that is not a plain field name prints as <key>). Any other bucket is named and nothing more: its keys may be ids. No text, emoji, name or id is printed; --keys is accepted and changes nothing
 status-watch is read-only (a socket subscribe to the statuses of the account's own guid, so BT_WRITE_ONLY_CHAT does not apply): it keeps the connection for --seconds <n> (1 to 3600, default 30), subscribing again every 50 s because a subscription lives 60 s, and prints per subscription `subscribe <k> entries=<n>` and one `status own=<bool> availability=<default|away|busy|dnd> notifications=<on|off> duration=<bool> custom=<bool> set-at=<bool>` line per entry: kinds and booleans only, never a guid, text, emoji or time, and no push (a status push is dropped by the transport; it is visible only in the log)
 call-entries is read-only (socket history reads of the account's chats, so BT_WRITE_ONLY_CHAT does not apply) and prints shapes and counts, never a value: it reads the newest history page of the first <n> chats of the list (--chats <n>, at least 1; default every chat) and counts the call and meeting entries in them, the system bodies CallInfo, MeetingStartedMessage, MeetingEndedMessage and PersonalMeetingEndedMessage. The first line is `call-entries chats=<n> unreadable=<n> messages=<n>` (the pages asked for, the pages that could not be read, the history rows seen). Per body kind it prints `<kind> entries=<n> chats=<n>`; for a kind that occurs `<kind> author own=<n> other=<n> none=<n>` (whether the row's sender is the signed-in account, another person or absent: what decides a call's direction), one `<kind><TAB><path><TAB><k>/<n><TAB><kinds>` line per key path of the system message (present in k of the n entries; kinds: string, number, bool, object, array[n], null; a map key that is not a plain field name prints as <key>) and per enum field a line `<kind> Reason|Status|CallType: <word>=<n> ...`, a word being absent, number:<0 to 99> or string:<ENUM_NAME> (anything else <other>: whether the server writes the enums as numbers or as names). For MeetingStartedMessage the last line is `<kind> unmatched=<n> of <m> no-id=<k>`: the started entries whose MeetingId has no MeetingEndedMessage with the same MeetingId and a later time in the same page (the times are compared inside the command and never printed), and those without a MeetingId. No id, name, time or text is printed
+meeting-info is read-only (the chat list over the raw layer, so BT_WRITE_ONLY_CHAT does not apply, nothing is written) and prints shapes and counts, never an id, name, link, time or text: `meeting-info entries=<n> with-meeting=<m> infos=<k>` (the chat entries, those that carry a MeetingInfo key anywhere in them, and the MeetingInfo values found), `found at: <path>=<n> ...` (where the key sits in the entry), `kind with-meeting: Private=<n> Group=<n> Channel=<n>`, one `<path><TAB><k>/<infos><TAB><kinds>` line per key path of the MeetingInfo values (kinds: string, number, bool, object, array[n], null; a map key that is not a plain field name prints as <key>), `Status: <word>=<n> ...` (a word is absent, number:<0 to 99> or string:<ENUM_NAME>, anything else <other>), `Status/ParticipantsCount: <word>/<class>=<n> ...` (the class absent, zero, positive or <other>), `MeetingId shape: <class>/<length>=<n> ...` (the class absent, not-string:<kind>, empty, digits, word for letters, digits, _ and -, url-j-digits:<common|legal|other> for exactly https://<host>/j/<digits> with the host telemost.yandex.ru, telemost.360.yandex.ru or another, url-other or other; the length in characters, 999+ above 999) and `ChatId equals the entry's id: <n> of <infos>`; a histogram with nothing to count prints -
 create-channel creates a channel named <title> on the real account, once and never retried; the payload is the group's with channel true and no participants (description empty, is_public true: a public channel), the web client's own, not yet confirmed against the server. Without --confirm-create it prints the title and the payload values it would send and exits with code 2 without any request; the title must be non-blank and at most 250 characters, and nothing else may follow it except --confirm-create. With --confirm-create the BT_WRITE_ONLY_CHAT guard runs first: set to any value (even an id that matches no chat) it refuses the creation with exit code 2 and no request. Same exit codes as create-private; the channel stays on the account: the user removes or leaves it in the web client";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -295,6 +300,7 @@ fn main() -> ExitCode {
             Some(args) => block_on(call_entries(args)),
             None => return usage(),
         },
+        ["meeting-info"] => block_on(meeting_info()),
         _ => return usage(),
     };
     match result {
@@ -3347,6 +3353,247 @@ async fn call_entries(args: CallEntriesArgs) -> Result<(), Failure> {
     if report.pages > 0 && report.unreadable == report.pages {
         return Err((1, "no chat's history could be read".to_owned()));
     }
+    Ok(())
+}
+
+/// How many levels below a chat entry's top level a `MeetingInfo` key is looked for.
+const MEETING_SEARCH_DEPTH: usize = 6;
+
+/// Every `MeetingInfo` value under `value` with the key path it sits at, in map order: a map key
+/// that is not a plain field name prints as `<key>` and an array's elements as `[]`. A found
+/// value is not searched further, and nothing deeper than `depth` levels is looked at.
+fn find_meeting_infos<'a>(
+    value: &'a serde_json::Value,
+    path: &str,
+    depth: usize,
+    found: &mut Vec<(String, &'a serde_json::Value)>,
+) {
+    use serde_json::Value;
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map {
+                let shown = if is_field_name(key) {
+                    key.as_str()
+                } else {
+                    "<key>"
+                };
+                let here = if path.is_empty() {
+                    shown.to_owned()
+                } else {
+                    format!("{path}.{shown}")
+                };
+                if key == "MeetingInfo" {
+                    found.push((here, child));
+                } else if depth > 0 {
+                    find_meeting_infos(child, &here, depth - 1, found);
+                }
+            }
+        }
+        Value::Array(items) if depth > 0 => {
+            let here = format!("{path}[]");
+            for item in items {
+                find_meeting_infos(item, &here, depth - 1, found);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A participant count as printed: `absent`, `zero`, `positive` or `<other>` (not a number, or
+/// negative), so that no count reaches the output.
+fn participants_class(value: Option<&serde_json::Value>) -> &'static str {
+    match value {
+        None => "absent",
+        Some(value) => match value.as_i64() {
+            Some(0) => "zero",
+            Some(n) if n > 0 => "positive",
+            _ => "<other>",
+        },
+    }
+}
+
+/// The class of a meeting id's text, from a closed vocabulary: `digits`; `url-j-digits:<host>`
+/// for exactly `https://<host>/j/<digits>` with the host `common` (`telemost.yandex.ru`),
+/// `legal` (`telemost.360.yandex.ru`) or `other`; `url-other` for any other `http(s)://` text;
+/// `word` for letters, digits, `_` and `-`; else `other`.
+fn meeting_id_class(text: &str) -> &'static str {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if digits(text) {
+        return "digits";
+    }
+    if let Some(rest) = text.strip_prefix("https://") {
+        let host = rest
+            .split_once("/j/")
+            .filter(|(host, number)| !host.contains('/') && digits(number))
+            .map(|(host, _)| host);
+        return match host {
+            Some("telemost.yandex.ru") => "url-j-digits:common",
+            Some("telemost.360.yandex.ru") => "url-j-digits:legal",
+            Some(_) => "url-j-digits:other",
+            None => "url-other",
+        };
+    }
+    if text.starts_with("http://") {
+        return "url-other";
+    }
+    if text
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        "word"
+    } else {
+        "other"
+    }
+}
+
+/// A `MeetingId` as printed: `<class>/<length>` (the length in characters, `999+` above 999),
+/// or `absent`, `not-string:<kind>` and `empty`. Never the value.
+fn meeting_id_shape(id: Option<&serde_json::Value>) -> String {
+    let Some(id) = id else {
+        return "absent".to_owned();
+    };
+    let Some(text) = id.as_str() else {
+        return format!("not-string:{}", json_type(id));
+    };
+    if text.is_empty() {
+        return "empty".to_owned();
+    }
+    let length = text.chars().count();
+    let length = if length > 999 {
+        "999+".to_owned()
+    } else {
+        length.to_string()
+    };
+    format!("{}/{length}", meeting_id_class(text))
+}
+
+/// The chat kinds of the `kind with-meeting` line, in print order.
+const MEETING_KINDS: [&str; 3] = ["Private", "Group", "Channel"];
+
+/// The counts of a `meeting-info` run: no id, name, link, time or text is kept.
+#[derive(Debug, Default)]
+struct MeetingReport {
+    entries: usize,
+    /// Entries that carry at least one `MeetingInfo`.
+    with_meeting: usize,
+    /// Those entries per chat kind, indexed like [`MEETING_KINDS`].
+    kinds: [usize; 3],
+    /// The `MeetingInfo` values found (an entry may hold more than one).
+    infos: usize,
+    /// Where they were found: the key path of the `MeetingInfo` key in the entry.
+    at: BTreeMap<String, usize>,
+    /// Per key path of the values: how many carry it and the kinds seen there.
+    paths: BTreeMap<String, (usize, BTreeSet<String>)>,
+    status: BTreeMap<String, usize>,
+    status_participants: BTreeMap<String, usize>,
+    id_shapes: BTreeMap<String, usize>,
+    /// Values whose `ChatId` is the id of the entry they sit in.
+    chat_id_matches: usize,
+}
+
+/// `word=<n>` pairs of a histogram, or `-` when it is empty.
+fn counts_line(counts: &BTreeMap<String, usize>) -> String {
+    if counts.is_empty() {
+        return "-".to_owned();
+    }
+    let pairs: Vec<String> = counts.iter().map(|(w, n)| format!("{w}={n}")).collect();
+    pairs.join(" ")
+}
+
+impl MeetingReport {
+    /// Counts one chat entry (`WireChat.raw`, the entry without its `Messages`).
+    fn add(&mut self, chat: &WireChat) {
+        self.entries += 1;
+        let mut found = Vec::new();
+        find_meeting_infos(&chat.raw, "", MEETING_SEARCH_DEPTH, &mut found);
+        if found.is_empty() {
+            return;
+        }
+        self.with_meeting += 1;
+        self.kinds[match chat.kind {
+            WireChatKind::Private => 0,
+            WireChatKind::Group => 1,
+            WireChatKind::Channel => 2,
+        }] += 1;
+        for (at, info) in found {
+            self.infos += 1;
+            *self.at.entry(at).or_default() += 1;
+            let mut shape = Shape::scrubbed();
+            shape.add("MeetingInfo", info);
+            for (path, kinds) in shape.kinds {
+                let (count, seen) = self.paths.entry(path).or_default();
+                *count += 1;
+                seen.extend(kinds);
+            }
+            let status = enum_word(info.get("Status"));
+            let participants = participants_class(info.get("ParticipantsCount"));
+            *self
+                .status_participants
+                .entry(format!("{status}/{participants}"))
+                .or_default() += 1;
+            *self.status.entry(status).or_default() += 1;
+            *self
+                .id_shapes
+                .entry(meeting_id_shape(info.get("MeetingId")))
+                .or_default() += 1;
+            let own = info.get("ChatId").and_then(serde_json::Value::as_str);
+            self.chat_id_matches += usize::from(own == Some(chat.id.as_str()));
+        }
+    }
+
+    fn lines(&self) -> Vec<String> {
+        let mut lines = vec![
+            format!(
+                "meeting-info entries={} with-meeting={} infos={}",
+                self.entries, self.with_meeting, self.infos
+            ),
+            format!("found at: {}", counts_line(&self.at)),
+        ];
+        let kinds: Vec<String> = MEETING_KINDS
+            .iter()
+            .zip(self.kinds)
+            .map(|(name, count)| format!("{name}={count}"))
+            .collect();
+        lines.push(format!("kind with-meeting: {}", kinds.join(" ")));
+        for (path, (count, kinds)) in &self.paths {
+            let kinds: Vec<&str> = kinds.iter().map(String::as_str).collect();
+            lines.push(format!(
+                "{path}\t{count}/{}\t{}",
+                self.infos,
+                kinds.join("|")
+            ));
+        }
+        lines.push(format!("Status: {}", counts_line(&self.status)));
+        lines.push(format!(
+            "Status/ParticipantsCount: {}",
+            counts_line(&self.status_participants)
+        ));
+        lines.push(format!("MeetingId shape: {}", counts_line(&self.id_shapes)));
+        lines.push(format!(
+            "ChatId equals the entry's id: {} of {}",
+            self.chat_id_matches, self.infos
+        ));
+        lines
+    }
+}
+
+/// The report of a `meeting-info` run over the account's chat list.
+fn meeting_report(chats: &[WireChat]) -> Vec<String> {
+    let mut report = MeetingReport::default();
+    for chat in chats {
+        report.add(chat);
+    }
+    report.lines()
+}
+
+/// Reads the chat list and prints how its entries carry a `MeetingInfo` (`meeting-info`). A
+/// read: nothing is written, and no id, name, link, time or text reaches stdout (no connection
+/// banner either).
+async fn meeting_info() -> Result<(), Failure> {
+    let (client, _events, _subscription) =
+        connect_silent(&load_session()?, ClientConfig::production()).await?;
+    let list = client.chat_list().await.map_err(fail)?;
+    print_lines(&meeting_report(&list));
     Ok(())
 }
 
@@ -7594,6 +7841,287 @@ mod call_entries_tests {
             "call-entries is read-only",
             "BT_WRITE_ONLY_CHAT does not apply",
             "No id, name, time or text is printed",
+        ] {
+            assert!(USAGE.contains(needle), "{needle}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod meeting_info_tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    const SENTINEL: &str = "SENTINEL-VALUE";
+    /// An id as the report must never print it.
+    const ID: &str = "98765432101234";
+
+    fn entry(id: &str, kind: WireChatKind, raw: Value) -> WireChat {
+        WireChat {
+            id: id.to_owned(),
+            kind,
+            title: Some(SENTINEL.to_owned()),
+            avatar_id: None,
+            partner_guid: None,
+            last_activity: Some(500),
+            unread: 0,
+            muted: false,
+            pinned: None,
+            pin_action_ts: None,
+            last_message: None,
+            raw,
+        }
+    }
+
+    #[test]
+    fn a_small_list_reports_counts_key_paths_status_and_id_shapes() {
+        let url = "https://telemost.yandex.ru/j/12345678901234";
+        let list = [
+            entry(
+                "c1",
+                WireChatKind::Group,
+                json!({ "ChatId": "c1", "Title": SENTINEL, "MeetingInfo": {
+                    "MeetingId": ID, "ChatId": "c1", "Status": 1, "Version": 5,
+                    "CreateTimestamp": 1_234_567, "ParticipantsCount": 2,
+                    "MaxParticipantsCount": 100, "IsVideoCall": true } }),
+            ),
+            entry(
+                "c2",
+                WireChatKind::Private,
+                json!({ "MeetingInfo": {
+                    "MeetingId": url, "ChatId": SENTINEL, "Status": "ACTIVE",
+                    "ParticipantsCount": 0 } }),
+            ),
+            entry(
+                "c3",
+                WireChatKind::Group,
+                json!({ "ChatId": "c3", "Title": SENTINEL }),
+            ),
+        ];
+        let expected = [
+            "meeting-info entries=3 with-meeting=2 infos=2".to_owned(),
+            "found at: MeetingInfo=2".to_owned(),
+            "kind with-meeting: Private=1 Group=1 Channel=0".to_owned(),
+            "MeetingInfo\t2/2\tobject".to_owned(),
+            "MeetingInfo.ChatId\t2/2\tstring".to_owned(),
+            "MeetingInfo.CreateTimestamp\t1/2\tnumber".to_owned(),
+            "MeetingInfo.IsVideoCall\t1/2\tbool".to_owned(),
+            "MeetingInfo.MaxParticipantsCount\t1/2\tnumber".to_owned(),
+            "MeetingInfo.MeetingId\t2/2\tstring".to_owned(),
+            "MeetingInfo.ParticipantsCount\t2/2\tnumber".to_owned(),
+            "MeetingInfo.Status\t2/2\tnumber|string".to_owned(),
+            "MeetingInfo.Version\t1/2\tnumber".to_owned(),
+            "Status: number:1=1 string:ACTIVE=1".to_owned(),
+            "Status/ParticipantsCount: number:1/positive=1 string:ACTIVE/zero=1".to_owned(),
+            format!(
+                "MeetingId shape: digits/{}=1 url-j-digits:common/{}=1",
+                ID.len(),
+                url.len()
+            ),
+            "ChatId equals the entry's id: 1 of 2".to_owned(),
+        ];
+        assert_eq!(meeting_report(&list), expected);
+    }
+
+    #[test]
+    fn a_list_without_a_meeting_reports_zero_counts_and_dashes() {
+        let list = [
+            entry("c1", WireChatKind::Group, json!({ "ChatId": "c1" })),
+            entry("c2", WireChatKind::Channel, Value::Null),
+        ];
+        assert_eq!(
+            meeting_report(&list),
+            [
+                "meeting-info entries=2 with-meeting=0 infos=0",
+                "found at: -",
+                "kind with-meeting: Private=0 Group=0 Channel=0",
+                "Status: -",
+                "Status/ParticipantsCount: -",
+                "MeetingId shape: -",
+                "ChatId equals the entry's id: 0 of 0",
+            ]
+        );
+        assert_eq!(
+            meeting_report(&[])[0],
+            "meeting-info entries=0 with-meeting=0 infos=0"
+        );
+    }
+
+    #[test]
+    fn a_meeting_info_is_found_wherever_the_entry_nests_it_and_named_by_its_scrubbed_path() {
+        let info = json!({ "MeetingId": ID, "Status": 2 });
+        let list = [
+            entry(
+                "c1",
+                WireChatKind::Group,
+                json!({ "ChatInfo": { "MeetingInfo": info } }),
+            ),
+            entry(
+                "c2",
+                WireChatKind::Group,
+                json!({ "Extra": [{ "MeetingInfo": info }, { "MeetingInfo": info }] }),
+            ),
+            entry(
+                "c3",
+                WireChatKind::Group,
+                json!({ "0123456789abcdef0123456789abcdef": { "MeetingInfo": info },
+                        "SENTINEL-KEY": { "MeetingInfo": info } }),
+            ),
+            // The value of a found MeetingInfo is not searched again.
+            entry(
+                "c4",
+                WireChatKind::Group,
+                json!({ "MeetingInfo": { "MeetingInfo": info } }),
+            ),
+        ];
+        let lines = meeting_report(&list);
+        assert_eq!(lines[0], "meeting-info entries=4 with-meeting=4 infos=6");
+        assert_eq!(
+            lines[1],
+            "found at: <key>.MeetingInfo=2 ChatInfo.MeetingInfo=1 Extra[].MeetingInfo=2 MeetingInfo=1"
+        );
+    }
+
+    #[test]
+    fn a_meeting_info_that_is_not_an_object_is_still_a_counted_find_of_its_own_kind() {
+        let list = [
+            entry("c1", WireChatKind::Group, json!({ "MeetingInfo": null })),
+            entry(
+                "c2",
+                WireChatKind::Group,
+                json!({ "MeetingInfo": SENTINEL }),
+            ),
+        ];
+        let lines = meeting_report(&list);
+        assert_eq!(lines[0], "meeting-info entries=2 with-meeting=2 infos=2");
+        assert!(lines.contains(&"MeetingInfo\t2/2\tnull|string".to_owned()));
+        assert!(lines.contains(&"Status: absent=2".to_owned()), "{lines:#?}");
+        assert!(lines.contains(&"MeetingId shape: absent=2".to_owned()));
+    }
+
+    #[test]
+    fn the_id_shape_is_a_closed_class_and_a_length_never_the_value() {
+        let shape = |value: Value| meeting_id_shape(Some(&value));
+        assert_eq!(meeting_id_shape(None), "absent");
+        assert_eq!(shape(json!(5)), "not-string:number");
+        assert_eq!(shape(json!(null)), "not-string:null");
+        assert_eq!(shape(json!("")), "empty");
+        assert_eq!(shape(json!("123")), "digits/3");
+        assert_eq!(shape(json!("abc-DEF_9")), "word/9");
+        assert_eq!(
+            shape(json!("https://telemost.yandex.ru/j/777")),
+            "url-j-digits:common/32"
+        );
+        assert_eq!(
+            shape(json!("https://telemost.360.yandex.ru/j/777")),
+            "url-j-digits:legal/36"
+        );
+        assert_eq!(
+            shape(json!("https://elsewhere.example/j/777")),
+            "url-j-digits:other/31"
+        );
+        // A link of another form, whatever its host, is `url-other`.
+        for other in [
+            "https://telemost.yandex.ru/j/777?x=1",
+            "https://telemost.yandex.ru/j/",
+            "https://telemost.yandex.ru/j/7a",
+            "https://telemost.yandex.ru/x/777",
+            "https://a/b/j/777",
+            "https://",
+            "http://telemost.yandex.ru/j/777",
+        ] {
+            assert_eq!(
+                shape(json!(other)),
+                format!("url-other/{}", other.len()),
+                "{other}"
+            );
+        }
+        // Anything else is `other`; the length counts characters, and a long id prints `999+`.
+        assert_eq!(shape(json!("a b")), "other/3");
+        assert_eq!(shape(json!("яндекс")), "other/6");
+        assert_eq!(shape(json!("a/b")), "other/3");
+        assert_eq!(shape(json!("1".repeat(999))), "digits/999");
+        assert_eq!(shape(json!("1".repeat(1000))), "digits/999+");
+    }
+
+    #[test]
+    fn the_participant_count_prints_as_a_class() {
+        let class = |value: Value| participants_class(Some(&value));
+        assert_eq!(participants_class(None), "absent");
+        assert_eq!(class(json!(0)), "zero");
+        assert_eq!(class(json!(1)), "positive");
+        assert_eq!(class(json!(250)), "positive");
+        assert_eq!(class(json!(-1)), "<other>");
+        assert_eq!(class(json!(1.5)), "<other>");
+        assert_eq!(class(json!("2")), "<other>");
+        assert_eq!(class(json!(null)), "<other>");
+    }
+
+    #[test]
+    fn status_words_come_from_the_closed_vocabulary_of_the_call_report() {
+        let list = [entry(
+            "c1",
+            WireChatKind::Group,
+            json!({ "MeetingInfo": { "Status": SENTINEL, "ParticipantsCount": 3 } }),
+        )];
+        let lines = meeting_report(&list);
+        assert!(
+            lines.contains(&"Status: string:<other>=1".to_owned()),
+            "{lines:#?}"
+        );
+        assert!(lines.contains(&"Status/ParticipantsCount: string:<other>/positive=1".to_owned()));
+    }
+
+    #[test]
+    fn no_id_name_link_time_or_text_reaches_the_output() {
+        let hostile = |id: Value| {
+            json!({
+                "ChatId": SENTINEL,
+                "Title": SENTINEL,
+                "SENTINEL-KEY-0123456789abcdef": SENTINEL,
+                "MeetingInfo": {
+                    "MeetingId": id,
+                    "ChatId": SENTINEL,
+                    "Status": SENTINEL,
+                    "ParticipantsCount": SENTINEL,
+                    "CreateTimestamp": 123_456_789_i64,
+                    "SENTINEL-KEY-0123456789abcdef": SENTINEL,
+                    "Participants": [SENTINEL, { "DisplayName": SENTINEL }],
+                },
+            })
+        };
+        let list: Vec<WireChat> = [
+            json!(ID),
+            json!(SENTINEL),
+            json!("https://telemost.yandex.ru/j/98765432101234"),
+            json!("https://evil-SENTINEL.example/j/98765432101234"),
+            json!("https://telemost.yandex.ru/j/98765432101234?token=SENTINEL"),
+            json!({ "MeetingId": SENTINEL }),
+        ]
+        .into_iter()
+        .map(|id| entry(SENTINEL, WireChatKind::Group, hostile(id)))
+        .collect();
+        let text = meeting_report(&list).join("\n");
+        assert!(!text.to_lowercase().contains("sentinel"), "{text}");
+        assert!(
+            !text.contains(ID) && !text.contains("98765432101234"),
+            "{text}"
+        );
+        assert!(!text.contains("123456789"), "{text}");
+        assert!(!text.contains("telemost"), "{text}");
+        assert!(!text.contains("evil"), "{text}");
+        // The shapes still show.
+        assert!(text.contains("MeetingInfo.CreateTimestamp"), "{text}");
+        assert!(text.contains("MeetingInfo.<key>"), "{text}");
+    }
+
+    #[test]
+    fn the_usage_text_lists_meeting_info_as_a_counts_only_read_the_write_limit_does_not_gate() {
+        for needle in [
+            "bt-probe meeting-info",
+            "meeting-info is read-only",
+            "BT_WRITE_ONLY_CHAT does not apply",
+            "never an id, name, link, time or text",
         ] {
             assert!(USAGE.contains(needle), "{needle}");
         }
