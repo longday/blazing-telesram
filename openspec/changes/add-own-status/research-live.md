@@ -32,3 +32,50 @@ Neither `whoami` nor `get_users_data` (their full key paths were read) carries `
 1. Unit S parses the buckets reply by the record name, never by position, and treats an absent `custom_user_statuses` record as "no saved statuses" (an account that never saved one may not have the record; the probe reports `present=false` for that).
 2. `availability` and `notification_mode` are numbers in the saved entries, as in the push (R2); no string form was seen.
 3. The own status, when set, is **not known** to appear in the profile record (only the unset state was read); 0.4 observes `UserStatusInfo.UserStatus`'s keys after the one write, whether the own-guid `subscribe` carries it and whether the profile record then gains a key.
+
+## R8. The one real status write (task 0.4, live, user-approved)
+
+**Setup.** 2026-12-01, VM `bt-vm`, release `bt-probe` built from `main` `e4c6fdb` (`os/live04`, no code change), the app's stored session, `--locked --offline`. Approval (the user, 2026-12-01) covered exactly: the refusal check, `status-watch`, **one** `status-set away --minutes 30 --confirm-status` with `BT_WRITE_ONLY_CHAT` unset for that command only (never retried), **one** reset `status-set default --confirm-status`, and a read. **Two writes in all, no other account write**: no «Не беспокоить», no text, no emoji; every other command ran with the variable set to an id matching no chat. The web client was **not** opened as an observer (not run). Raw logs (`BT_LOG=info,yandex_proto::xiva=trace`, which hold ids and values) stayed in a 0700 directory of the VM and were deleted after the key paths and booleans below were taken from them; the build directory is removed too. Only key names, value kinds, booleans and closed words are recorded.
+
+### Steps and results
+
+1. **Before:** `user-keys <own guid> --whoami`: `UserStatusInfo` = `Timestamp` (number), `UserStatus` (object, no keys): no status, as in R7.
+2. **Refusal check** (variable set): `status-set away --minutes 30 --confirm-status` exited **2**, stderr one line naming `BT_WRITE_ONLY_CHAT` and «nothing was sent», stdout empty, **no `connecting` and no request line** in its debug log. Passed.
+3. **`status-watch`** started (130 s, own-guid `subscribe`, renewed every 50 s) in a second connection, then **the one write** from a third (variable unset, `--minutes 30`, probe stderr `duration: 1800 s`): exit **0**, stdout `ack status=1 message-info=true timestamp-mcs=true`.
+4. **`user-keys --whoami` after the write**: two new key paths, `UserStatusInfo.UserStatus.Availability` (number) and `UserStatusInfo.UserStatus.Duration` (number); nothing else changed.
+5. **Watcher:** see R6 3 below.
+6. **Reset:** a second watcher (70 s) was started first, then `status-set default --confirm-status` once: exit **0**, `ack status=1 message-info=true timestamp-mcs=true`. A `whoami` read after it: `UserStatusInfo` = `Timestamp` (number), `UserStatus` (object, **no keys**), and the key-path list is **identical** to step 1 (`diff` empty). **The account is left with no status.** The `subscribe` reply of the second watcher, 50 s later, carried the empty `UserStatus` too.
+
+### R6 1: the populated own `UserStatus` (answered)
+
+- `whoami.UserStatusInfo.UserStatus` = **`Availability`** (number, `1` for «Нет на месте», as the frame sent) and **`Duration`** (number, **seconds**: the value is exactly the 1800 sent). **No `NotificationMode` key and no `CustomStatus` key**: no custom status was sent, and the `NotificationMode: 0` the app's frame carries (the web client sends it explicitly) is **not echoed** in `whoami`, the push or the subscribe reply: the server drops a zero; the reader (`1` is `Disabled`, anything else `Enabled`) already covers it.
+- `UserStatusInfo.Timestamp` (number, 16 digits, microseconds) **equals the reply's `MessageInfo.TimestampMcs` and the push's `ServerMessageInfo.Timestamp`**: true. `CurrentTime` (number, 16 digits, microseconds, the same clock): the difference to `Timestamp` was the elapsed time since the write, as expected. So the acknowledged timestamp is the exact `set_at` and the end is `set_at + Duration` seconds on the server's clock (design D5).
+- The unset state after the reset is `UserStatus: {}` again, but its `Timestamp` is now the **reset's** timestamp (the same value as the reset's reply and push), so `Timestamp` is "when the last status write happened", set or cleared.
+
+### R6 2: is `push` with `UserStatus` accepted (answered: yes)
+
+- **Accepted for this account, with no flag problem**: the frame of 1.1 (`Availability` 1, `Duration` 1800, `NotificationMode` 0, no custom status) gave a reply with exactly three top-level keys: **`DebugInfo`** (object: `Attempts`, `BalancerAddress`, `ProcessingTimeMcs`, `SuccessfulAttemptTimeMcs`, `WorkerAddress`), **`MessageInfo`** (object, **one key `TimestampMcs`**, number) and **`Status`** (number **`1`**, committed). Neither `MessageInfo.Timestamp` nor any other id key. The reset reply has the same keys and `Status` 1. The research's rule (web client: `Status` 1, 8, 9 or absent is success) is consistent: only `1` was seen.
+- So the three flags (R7, «not observable by a read») are **on for this account for the status and the 30-minute duration**: the write is the decision R7 named. **Not observed:** a custom status, a «Не беспокоить» and any other duration.
+
+### R6 3: the push and the `subscribe` (answered)
+
+- A **`UserStatus` push arrives** on the own-guid subscription of **another** connection: exactly one per write, `ClientMessage.UserStatus` (`Availability`, `Duration` after the write; an **empty object** after the reset) and `ServerMessageInfo` (`From.Guid`, `Timestamp`, the same value as the reply's `TimestampMcs`); no `SeqNo`. The transport dropped it as `Ignored` (`push ignored` at `debug`, the body at `trace`), as the task predicted. **The writer's own connection receives the same push too, before the reply to its `push`.**
+- **The `subscribe` reply carries the current status**: `LastMessages` has **exactly one entry for the own guid** (`ClientMessage.UserStatus`, `ServerMessageInfo.From.Guid`, `ServerMessageInfo.Timestamp`; no other keys), also **before any write** (`UserStatus: {}` with an older `Timestamp`), after the write (`Availability`, `Duration`) and after the reset (`{}`, the reset's `Timestamp`). The probe's line therefore reads `set-at=true` even for no status. The renewal rounds at 50 s showed the changed state, so a re-subscribe is a valid re-read after a missed push.
+- **Not observed:** that the user's web client shows the status (not opened); the `get_users_data` profile record of the own guid while a status is set (not read; R7's question stays open, and unit S does not rely on it).
+
+### R6 6: the server's treatment of a `Duration` (in part)
+
+One duration only: **1800 s was accepted and stored unchanged (seconds)**. **Not observed:** a clamp or a refusal of a long or very short duration, and what the server does when the duration elapses (the reset came minutes before the end), so whether `whoami` keeps an elapsed status stays **[INFERENCE]**: the client computes the expiry itself (R2, design D5), as planned.
+
+### Other observations
+
+- **The bucket `status` of R7 is the mute state, not the availability.** A `StateSync` push (`ClientMessage.StateSync.Data`, a base64 JSON object whose `data` is a bucket record) naming the bucket **`status`** arrived on the watcher's connection **43 ms after the set push and 45 ms after the reset push**; its `bucket_value` has two keys, `mute_deadline` and `mute_mode`, both numbers, and `version` is a number. It carries **no availability, duration or text** key. Whether the status write causes it is **[INFERENCE]** from the timing (twice); the writer's connection received none. The only other `StateSync` seen in the runs was one for the bucket `folders` (unrelated). Unit S ignores it.
+- The fixture of this run is `crates/yandex-proto/tests/fixtures/live-own-status.json` (sanitised: keys and kinds as observed, placeholder guid, timestamps, addresses and timings that keep the observed relations); its test is in `tests/wire_fixtures.rs`.
+
+### Findings for 0.5 and the later tasks
+
+1. D5 can use the acknowledged `MessageInfo.TimestampMcs` as `set_at` (it equals the later `UserStatusInfo.Timestamp`); expiry is `set_at + Duration` s; `Duration` is seconds on the wire and `CurrentTime` is on the same microsecond clock.
+2. The read after a write may not rely on `NotificationMode` being present: after the write sent with `0` the key is absent everywhere, so `Enabled` is "key absent". Whether the server returns the key for `1` (a «Не беспокоить» write) is **not observed** **[INFERENCE: it drops the zero, so it probably keeps the one]**.
+3. 1.4's `PushEvent::UserStatus` reads `ClientMessage.UserStatus` and `ServerMessageInfo.{From.Guid, Timestamp}`; an empty object means "no status" and must not be dropped (it is the reset).
+4. A status push also reaches the writer's own connection before the reply: the engine must treat the push and the acknowledgement as one change (same `Timestamp`), not two.
+5. A re-subscribe of the own guid is the re-read after a reconnect (design D3's `LoadOwnStatus`); `whoami` gives the same state.
