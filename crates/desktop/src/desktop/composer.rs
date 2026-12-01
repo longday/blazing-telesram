@@ -1,7 +1,7 @@
 //! Writing in the open chat: composer, reply and edit modes, drafts, the message menu, read markers and error toasts.
 
 use super::{AccountMenu, Desktop, OpenTimeline, SIDEBAR_WIDTH, overlay};
-use crate::format::messages_count;
+use crate::format::{messages_count, one_line};
 use crate::input::{InputEvent, TextInput};
 use crate::selection::{
     LEGACY_QUOTE_CHARS, copy_text, eligible, fragment_quote, is_whole, selectable_text, text_of,
@@ -1000,7 +1000,7 @@ impl Desktop {
                         div()
                             .text_size(px(12.))
                             .text_color(rgb(MUTED))
-                            .ellipsis(text.to_string())
+                            .ellipsis(one_line(text))
                     }),
             )
             .child(

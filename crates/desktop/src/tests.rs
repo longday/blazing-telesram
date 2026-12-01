@@ -15705,6 +15705,31 @@ fn the_reply_bar_cuts_a_long_multi_byte_quote_on_fresh_runs_at_every_measure(
 }
 
 #[gpui::test]
+fn the_reply_bar_quote_reads_spaces_as_one_and_does_not_start_with_one(cx: &mut TestAppContext) {
+    use crate::widgets::painted::{self, Entry};
+    // No line break: the element's own fold does not run, so the bar folds the spaces itself (design D3).
+    let quote = "   spaced   out    quote  ";
+    let (h, cx) = harness(cx);
+    open_with(&h, cx, vec![plain(1, "original")]);
+    h.feed(cx, [refused("ответ", Some(whole_target(1, quote)))]);
+    assert!(shown(cx, "reply-bar"), "the bar is open");
+    painted::clear();
+    cx.simulate_resize(size(px(1200.), px(1400.)));
+    let bar = bounds(cx, "reply-bar").expect("the bar");
+    let kept: Vec<String> = painted::take()
+        .into_iter()
+        .filter_map(|e| match e {
+            Entry::Painted { kept, bounds, .. } if bar.contains(&bounds.origin) => Some(kept),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        kept.iter().any(|k| k == "spaced out quote"),
+        "the bar's quote line is the text with each run of spaces folded to one and none at the ends: {kept:?}"
+    );
+}
+
+#[gpui::test]
 fn a_whole_reply_cuts_a_long_multi_byte_quote_on_fresh_runs_at_every_measure(
     cx: &mut TestAppContext,
 ) {
