@@ -1183,6 +1183,8 @@ fn live_own_status_fixture() {
     for clock in [
         None,
         Some(serde_json::json!("x")),
+        Some(serde_json::json!("1795000144052697")),
+        Some(serde_json::json!(1795000144052697.0)),
         Some(serde_json::json!(1.5)),
     ] {
         let strip = |reply: &str| {

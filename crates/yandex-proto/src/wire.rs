@@ -1235,6 +1235,12 @@ fn read_user_status(
     }
 }
 
+/// A reply's `CurrentTime`: a JSON integer only (a digit string or a whole float is no clock),
+/// unlike the time fields of a message, which the micros reader is lenient about.
+fn reply_clock(body: &Json) -> Option<Micros> {
+    present(body, "CurrentTime").and_then(Json::as_i64)
+}
+
 /// The account's own status from a `whoami` reply. `UserStatusInfo.UserStatus` is `{}` while no
 /// status is set, which reads as the default availability with nothing else; a reply without
 /// `UserStatusInfo` or without its `UserStatus` object is an error, not "no status".
@@ -1249,7 +1255,7 @@ pub fn parse_own_status(body: &Json) -> Result<WireOwnStatus, ProtoError> {
     Ok(read_user_status(
         user_status,
         int_field(info, "Timestamp"),
-        int_field(body, "CurrentTime"),
+        reply_clock(body),
     ))
 }
 
@@ -1264,7 +1270,7 @@ pub fn parse_status_subscription(body: &Json) -> Result<Vec<WireUserStatus>, Pro
     let messages = messages.as_array().ok_or_else(|| {
         ProtoError::Protocol("status subscription reply: LastMessages is not an array".into())
     })?;
-    let server_time_micros = int_field(body, "CurrentTime");
+    let server_time_micros = reply_clock(body);
     Ok(messages
         .iter()
         .filter_map(|message| {
@@ -2928,7 +2934,15 @@ mod tests {
                 .iter()
                 .all(|e| e.status.server_time_micros == Some(77))
         );
-        for unusable in [json!("x"), json!(1.5), json!(null), json!([1]), json!({})] {
+        for unusable in [
+            json!("x"),
+            json!("77"),
+            json!(1.5),
+            json!(77.0),
+            json!(null),
+            json!([1]),
+            json!({}),
+        ] {
             assert_eq!(
                 own(Some(unusable.clone())).server_time_micros,
                 None,
