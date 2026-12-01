@@ -708,3 +708,45 @@ fn status_watch_usage_errors_exit_with_code_2_before_the_session_or_a_connection
         assert_eq!(run.connections, 0, "{args:?}");
     }
 }
+
+#[test]
+fn the_call_entries_read_is_not_gated_by_the_write_limit_and_sends_nothing_without_a_session() {
+    if !sandbox_ready() {
+        return;
+    }
+    // A read (socket history of the account's chats): a limit that names another chat does not
+    // refuse it (no `refusing`, no exit 2); with no stored session it stops at loading it,
+    // before any connection, and prints nothing on stdout.
+    for args in [vec!["call-entries"], vec!["call-entries", "--chats", "3"]] {
+        let run = probe(&args, OTHER_CHAT, false);
+        let stderr = run.stderr();
+        assert_eq!(run.output.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains("no stored session") && !stderr.contains("refusing"),
+            "{args:?}: {stderr}"
+        );
+        assert!(run.output.stdout.is_empty(), "{args:?}");
+        assert_eq!(run.connections, 0, "{args:?}");
+    }
+}
+
+#[test]
+fn call_entries_usage_errors_exit_with_code_2_before_the_session_or_a_connection() {
+    if !sandbox_ready() {
+        return;
+    }
+    for args in [
+        vec!["call-entries", "--chats"],
+        vec!["call-entries", "--chats", "0"],
+        vec!["call-entries", "--chats", "x"],
+        vec!["call-entries", "--chats", "1", "--chats", "2"],
+        vec!["call-entries", "stray"],
+    ] {
+        let run = probe(&args, &own_chat(), true);
+        let stderr = run.stderr();
+        assert_eq!(run.output.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(stderr.contains("usage: bt-probe"), "{args:?}: {stderr}");
+        assert!(run.output.stdout.is_empty(), "{args:?}");
+        assert_eq!(run.connections, 0, "{args:?}");
+    }
+}

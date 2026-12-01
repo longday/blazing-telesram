@@ -16,6 +16,9 @@
 //! `status-set` changes the account's own status, which its colleagues see: it sends nothing
 //! without `--confirm-status`, and `BT_WRITE_ONLY_CHAT` set to any value refuses it (a status has
 //! no chat that could match the variable).
+//! `call-entries` is a read too (socket `history` of the account's chats, so no write guard
+//! applies): it counts the call and meeting entries of the newest history pages and prints
+//! counts, key paths, value kinds and enum words only, never an id, name, time or text.
 //! Every command that sends a write (`send-self`, `send-reply`, `edit-self`, `delete-self`,
 //! `react-self`, `typing-self`, `seen`, `delete`, `typing`, `create-private`, `create-chat`,
 //! `create-channel`, `status-set`) obeys
@@ -81,6 +84,7 @@ const USAGE: &str = "usage: bt-probe me | chats [--keys] | history <chat> [--bef
        bt-probe create-channel <title> --confirm-create
        bt-probe status-set <availability> [--minutes <n> | --until-midnight] --confirm-status
        bt-probe status-watch [--seconds <n>]
+       bt-probe call-entries [--chats <n>]
 the *-self commands refuse any chat but the account's own self chat
 seen reports the message with timestamp <micros> and its own sequence number <n> (both from one history row) as read: the server moves the chat's read position to it. A report without --seq is not accepted: a timestamp-only marker is answered DUPLICATE and moves nothing
 delete removes the message <micros> of <chat> (a write, guarded by BT_WRITE_ONLY_CHAT like seen; it exists to clean up disposable test messages). chat-counters is a read (BT_WRITE_ONLY_CHAT does not apply): it prints `unread` and the numeric and boolean top-level keys of the chat's list entry and of its ChatInfo / PrivateChatInfo object as `path<TAB>value`, then the 14 newest history rows as `msg<TAB>timestamp<TAB>seq<TAB>kind` (seq `-` when absent, kind the body's variant name); never a title, an id or a text
@@ -107,6 +111,7 @@ chats --keys also prints `thread ids: shaped=<n> other=<n> parent-hidden=<yes|no
 thread-derived is read-only (a history read, BT_WRITE_ONLY_CHAT does not apply) and reads one thread id built inside the command, never typed or printed: `refused <n>` takes the thread at position <n> among the account's listed threads whose parent namespace has a digit other than 0 and 1 (the namespace the web client's radix-2 derivation refuses), checks that deriving the id again from its parent by radix 10 gives the same id (`derivation-matches=<true|false>`) and reads it; `no-thread <n>` takes the chat at position <n> among the chats whose newest message has a derivable thread id that the account's thread list does not name and whose message does not carry ThreadState.LastSeqNo above 0 (a message with replies has a thread even when the list does not name it). The candidates whose message says LastSeqNo is 0 come first, then those whose message says nothing usable about it; `thread-state: known=<n> unknown=<n>` counts the two. It derives the id by radix 10 and reads it only when the chosen candidate's message says LastSeqNo is 0; otherwise it prints `answer: unknown` and reads nothing. It prints `candidates=<n>` and `answer: <words>`, one of: `answers with data messages=<n>`, `answers without messages`, `refused status <n> <NAME>` (also when only the chat entry of the reply carries the status), `refused (other protocol error)`, `network error`, `other error`, `unknown` (the thread state of the chosen candidate is not known) or `unavailable` (no candidate at all, exit 0); the server's reason is never printed
 buckets is read-only (one registry get_buckets for every bucket, so BT_WRITE_ONLY_CHAT does not apply) and prints shapes, never values: `get_buckets buckets=<n>` (the number of buckets), `buckets: <names>` (the bucket names, sorted, each a plain word or <other>), for custom_user_statuses and preferences whether the bucket is present (and, for the saved statuses, how many entries it holds), then the key paths and value kinds of the reply's envelope and, for each of those two buckets, one `path<TAB>kinds` line per key path (kinds: string, number, bool, object, array[n], null; array elements merged under `path[]`; a map key that is not a plain field name prints as <key>). Any other bucket is named and nothing more: its keys may be ids. No text, emoji, name or id is printed; --keys is accepted and changes nothing
 status-watch is read-only (a socket subscribe to the statuses of the account's own guid, so BT_WRITE_ONLY_CHAT does not apply): it keeps the connection for --seconds <n> (1 to 3600, default 30), subscribing again every 50 s because a subscription lives 60 s, and prints per subscription `subscribe <k> entries=<n>` and one `status own=<bool> availability=<default|away|busy|dnd> notifications=<on|off> duration=<bool> custom=<bool> set-at=<bool>` line per entry: kinds and booleans only, never a guid, text, emoji or time, and no push (a status push is dropped by the transport; it is visible only in the log)
+call-entries is read-only (socket history reads of the account's chats, so BT_WRITE_ONLY_CHAT does not apply) and prints shapes and counts, never a value: it reads the newest history page of the first <n> chats of the list (--chats <n>, at least 1; default every chat) and counts the call and meeting entries in them, the system bodies CallInfo, MeetingStartedMessage, MeetingEndedMessage and PersonalMeetingEndedMessage. The first line is `call-entries chats=<n> unreadable=<n> messages=<n>` (the pages asked for, the pages that could not be read, the history rows seen). Per body kind it prints `<kind> entries=<n> chats=<n>`; for a kind that occurs `<kind> author own=<n> other=<n> none=<n>` (whether the row's sender is the signed-in account, another person or absent: what decides a call's direction), one `<kind><TAB><path><TAB><k>/<n><TAB><kinds>` line per key path of the system message (present in k of the n entries; kinds: string, number, bool, object, array[n], null; a map key that is not a plain field name prints as <key>) and per enum field a line `<kind> Reason|Status|CallType: <word>=<n> ...`, a word being absent, number:<0 to 99> or string:<ENUM_NAME> (anything else <other>: whether the server writes the enums as numbers or as names). For MeetingStartedMessage the last line is `<kind> unmatched=<n> of <m> no-id=<k>`: the started entries whose MeetingId has no MeetingEndedMessage with the same MeetingId and a later time in the same page (the times are compared inside the command and never printed), and those without a MeetingId. No id, name, time or text is printed
 create-channel creates a channel named <title> on the real account, once and never retried; the payload is the group's with channel true and no participants (description empty, is_public true: a public channel), the web client's own, not yet confirmed against the server. Without --confirm-create it prints the title and the payload values it would send and exits with code 2 without any request; the title must be non-blank and at most 250 characters, and nothing else may follow it except --confirm-create. With --confirm-create the BT_WRITE_ONLY_CHAT guard runs first: set to any value (even an id that matches no chat) it refuses the creation with exit code 2 and no request. Same exit codes as create-private; the channel stays on the account: the user removes or leaves it in the web client";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -284,6 +289,10 @@ fn main() -> ExitCode {
         },
         ["status-watch", rest @ ..] => match status_watch_args(rest) {
             Some(seconds) => block_on(status_watch(seconds)),
+            None => return usage(),
+        },
+        ["call-entries", rest @ ..] => match call_entries_args(rest) {
+            Some(args) => block_on(call_entries(args)),
             None => return usage(),
         },
         _ => return usage(),
@@ -3064,6 +3073,281 @@ async fn status_watch(seconds: u32) -> Result<(), Failure> {
         Ok(())
     })
     .await
+}
+
+/// The arguments after `call-entries`.
+#[derive(Debug, PartialEq, Eq)]
+struct CallEntriesArgs {
+    /// How many chats of the list are read; `None` is every chat.
+    chats: Option<usize>,
+}
+
+/// The arguments after `call-entries`: none, or `--chats <n>` once with `n` at least 1. Anything
+/// else is a usage error (`None`).
+fn call_entries_args(args: &[&str]) -> Option<CallEntriesArgs> {
+    match args {
+        [] => Some(CallEntriesArgs { chats: None }),
+        ["--chats", count] => Some(CallEntriesArgs {
+            chats: Some(count.parse().ok().filter(|n| *n >= 1)?),
+        }),
+        _ => None,
+    }
+}
+
+/// The system-message bodies that are call or meeting entries, in the order the report lists them.
+const CALL_KINDS: [&str; 4] = [
+    "CallInfo",
+    "MeetingStartedMessage",
+    "MeetingEndedMessage",
+    "PersonalMeetingEndedMessage",
+];
+const CALL_STARTED: usize = 1;
+const CALL_ENDED: usize = 2;
+
+/// The enum fields whose values the report counts.
+const CALL_ENUM_FIELDS: [&str; 3] = ["Reason", "Status", "CallType"];
+
+/// An enum field's value as printed, from a closed vocabulary: `absent`, `number:<0 to 99>` or
+/// `string:<ENUM_NAME>` (an upper-case name or a one or two digit string); anything else prints
+/// as `<form>:<other>`, so a free-text value never reaches the output.
+fn enum_word(value: Option<&serde_json::Value>) -> String {
+    use serde_json::Value;
+    let Some(value) = value else {
+        return "absent".to_owned();
+    };
+    match value {
+        Value::Number(number) => match number.as_i64().filter(|n| (0..=99).contains(n)) {
+            Some(n) => format!("number:{n}"),
+            None => "number:<other>".to_owned(),
+        },
+        Value::String(word) => {
+            let bytes = word.as_bytes();
+            let name = (1..=32).contains(&bytes.len())
+                && bytes[0].is_ascii_uppercase()
+                && bytes
+                    .iter()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_');
+            let digits = (1..=2).contains(&bytes.len()) && bytes.iter().all(u8::is_ascii_digit);
+            if name || digits {
+                format!("string:{word}")
+            } else {
+                "string:<other>".to_owned()
+            }
+        }
+        other => format!("{}:<other>", json_type(other)),
+    }
+}
+
+/// What the report keeps of one body kind.
+#[derive(Debug, Default)]
+struct CallKind {
+    entries: usize,
+    /// Pages that hold at least one entry of the kind.
+    chats: usize,
+    own: usize,
+    other: usize,
+    no_author: usize,
+    /// Per key path of the system message: the entries that carry it and the kinds seen there.
+    paths: BTreeMap<String, (usize, BTreeSet<String>)>,
+    /// Per field of [`CALL_ENUM_FIELDS`]: the count of each printed word.
+    enums: [BTreeMap<String, usize>; 3],
+}
+
+/// The counts of a `call-entries` run: no id, name, time or text is kept.
+#[derive(Debug, Default)]
+struct CallReport {
+    pages: usize,
+    unreadable: usize,
+    messages: usize,
+    kinds: [CallKind; 4],
+    started_unmatched: usize,
+    started_without_id: usize,
+}
+
+impl CallKind {
+    /// Counts one entry: its sender (`own`: the account or another, `None` for none), the key
+    /// paths of its system message and the words of its enum fields.
+    fn add(
+        &mut self,
+        system: &serde_json::Value,
+        body: Option<&serde_json::Value>,
+        own: Option<bool>,
+    ) {
+        self.entries += 1;
+        match own {
+            Some(true) => self.own += 1,
+            Some(false) => self.other += 1,
+            None => self.no_author += 1,
+        }
+        let mut shape = Shape::scrubbed();
+        shape.add_root(system);
+        for (path, kinds) in shape.kinds {
+            let (count, seen) = self.paths.entry(path).or_default();
+            *count += 1;
+            seen.extend(kinds);
+        }
+        for (words, field) in self.enums.iter_mut().zip(CALL_ENUM_FIELDS) {
+            let word = enum_word(body.and_then(|body| body.get(field)));
+            *words.entry(word).or_default() += 1;
+        }
+    }
+}
+
+/// The call body of one history row (`ServerMessage.ClientMessage.SystemMessage`): the position
+/// of its kind in [`CALL_KINDS`] and the system message around it. A row of any other kind, with
+/// no system message or with another system body is `None`.
+fn call_system_message(row: &serde_json::Value) -> Option<(usize, &serde_json::Value)> {
+    let system = row
+        .get("ServerMessage")?
+        .get("ClientMessage")?
+        .get("SystemMessage")?;
+    let object = system.as_object()?;
+    let kind = CALL_KINDS
+        .iter()
+        .position(|kind| object.contains_key(*kind))?;
+    Some((kind, system))
+}
+
+impl CallReport {
+    /// Counts the call entries of one history reply; `own_guid` tells the account's rows from
+    /// the others'.
+    fn add_page(&mut self, page: &serde_json::Value, own_guid: &str) {
+        use serde_json::Value;
+        self.pages += 1;
+        let mut seen = [false; CALL_KINDS.len()];
+        for entry in chat_entries(page) {
+            let rows = entry
+                .get("Messages")
+                .and_then(Value::as_array)
+                .map_or(&[][..], Vec::as_slice);
+            self.messages += rows.len();
+            // Started entries and ended entries as (MeetingId, time). The time stays inside this
+            // function: it only orders a start against an end.
+            let (mut started, mut ended) = (Vec::new(), Vec::new());
+            for row in rows {
+                let Some((index, system)) = call_system_message(row) else {
+                    continue;
+                };
+                seen[index] = true;
+                let body = system.get(CALL_KINDS[index]);
+                let meeting = body
+                    .and_then(|body| body.get("MeetingId"))
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty());
+                let at = row
+                    .get("ServerMessage")
+                    .and_then(|message| message.get("ServerMessageInfo"))
+                    .and_then(|info| info.get("Timestamp"))
+                    .and_then(json_micros);
+                match index {
+                    CALL_STARTED => started.push((meeting, at)),
+                    CALL_ENDED => ended.extend(meeting.map(|id| (id, at))),
+                    _ => {}
+                }
+                let from = row
+                    .get("ServerMessage")
+                    .and_then(|message| message.get("ServerMessageInfo"))
+                    .and_then(|info| info.get("From"))
+                    .and_then(|from| from.get("Guid"))
+                    .and_then(Value::as_str);
+                self.kinds[index].add(system, body, from.map(|guid| guid == own_guid));
+            }
+            // A start is closed by an ended entry of its MeetingId that is later than it. When
+            // either row has no time the order is unknown and the id alone closes it.
+            for (meeting, started_at) in started {
+                match meeting {
+                    None => self.started_without_id += 1,
+                    Some(id) => {
+                        let closed = ended.iter().any(|&(ended_id, ended_at)| {
+                            ended_id == id
+                                && match (started_at, ended_at) {
+                                    (Some(started), Some(ended)) => ended > started,
+                                    _ => true,
+                                }
+                        });
+                        self.started_unmatched += usize::from(!closed);
+                    }
+                }
+            }
+        }
+        for (kind, seen) in self.kinds.iter_mut().zip(seen) {
+            kind.chats += usize::from(seen);
+        }
+    }
+
+    /// Counts a page that could not be read.
+    fn add_unreadable(&mut self) {
+        self.pages += 1;
+        self.unreadable += 1;
+    }
+
+    /// The report: the totals, then per body kind its counts, sender split, key paths and enum
+    /// words (and, for a started group call, how many have no ended entry).
+    fn lines(&self) -> Vec<String> {
+        let mut lines = vec![format!(
+            "call-entries chats={} unreadable={} messages={}",
+            self.pages, self.unreadable, self.messages
+        )];
+        for (index, (name, kind)) in CALL_KINDS.iter().zip(&self.kinds).enumerate() {
+            lines.push(format!(
+                "{name} entries={} chats={}",
+                kind.entries, kind.chats
+            ));
+            if kind.entries == 0 {
+                continue;
+            }
+            lines.push(format!(
+                "{name} author own={} other={} none={}",
+                kind.own, kind.other, kind.no_author
+            ));
+            for (path, (count, kinds)) in &kind.paths {
+                let kinds: Vec<&str> = kinds.iter().map(String::as_str).collect();
+                lines.push(format!(
+                    "{name}\t{path}\t{count}/{}\t{}",
+                    kind.entries,
+                    kinds.join("|")
+                ));
+            }
+            for (field, words) in CALL_ENUM_FIELDS.iter().zip(&kind.enums) {
+                let words: Vec<String> = words
+                    .iter()
+                    .map(|(word, count)| format!("{word}={count}"))
+                    .collect();
+                lines.push(format!("{name} {field}: {}", words.join(" ")));
+            }
+            if index == CALL_STARTED {
+                lines.push(format!(
+                    "{name} unmatched={} of {} no-id={}",
+                    self.started_unmatched, kind.entries, self.started_without_id
+                ));
+            }
+        }
+        lines
+    }
+}
+
+/// Reads the newest history page of the first chats of the list and prints the call report
+/// (`call-entries`). A read: nothing is written, no chat id reaches stdout (`connect_silent`).
+async fn call_entries(args: CallEntriesArgs) -> Result<(), Failure> {
+    let session = load_session()?;
+    let own = session.identity.guid.clone();
+    let (client, _events, _subscription) =
+        connect_silent(&session, ClientConfig::production()).await?;
+    let list = client.chat_list().await.map_err(fail)?;
+    let take = args.chats.unwrap_or(list.len());
+    let mut report = CallReport::default();
+    for chat in list.iter().take(take) {
+        match client.history_raw(&chat.id, None, HISTORY_CHUNK).await {
+            Ok(page) if reply_refusal(&page).is_none() => report.add_page(&page, &own),
+            Err(ProtoError::SessionExpired) => return Err(fail(ProtoError::SessionExpired)),
+            _ => report.add_unreadable(),
+        }
+    }
+    print_lines(&report.lines());
+    if report.pages > 0 && report.unreadable == report.pages {
+        return Err((1, "no chat's history could be read".to_owned()));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6985,6 +7269,331 @@ mod buckets_tests {
             "bt-probe buckets [--keys]",
             "buckets is read-only",
             "BT_WRITE_ONLY_CHAT does not apply",
+        ] {
+            assert!(USAGE.contains(needle), "{needle}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod call_entries_tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    const SENTINEL: &str = "SENTINEL-VALUE";
+    const OWN: &str = "own-guid";
+    const OTHER: &str = "other-guid";
+
+    /// A history row at `timestamp` whose system message is `system`, sent by `from` (a guid,
+    /// none for a row without a sender).
+    fn call_row_at(timestamp: i64, from: Option<&str>, system: Value) -> Value {
+        let mut info = json!({ "Timestamp": timestamp });
+        if let Some(guid) = from {
+            info["From"] = json!({ "Guid": guid, "DisplayName": SENTINEL });
+        }
+        json!({ "ServerMessage": {
+            "ClientMessage": { "SystemMessage": system },
+            "ServerMessageInfo": info,
+        } })
+    }
+
+    /// `call_row_at` at a fixed time, for rows whose order does not matter.
+    fn call_row(from: Option<&str>, system: Value) -> Value {
+        call_row_at(1_000_000, from, system)
+    }
+
+    /// A history reply of one chat.
+    fn page(rows: Vec<Value>) -> Value {
+        json!({ "Chats": [{ "ChatId": SENTINEL, "Messages": rows }] })
+    }
+
+    fn report(pages: &[Value]) -> Vec<String> {
+        let mut report = CallReport::default();
+        for page in pages {
+            report.add_page(page, OWN);
+        }
+        report.lines()
+    }
+
+    #[test]
+    fn call_entries_takes_no_argument_or_one_chat_count_from_one() {
+        assert_eq!(
+            call_entries_args(&[]),
+            Some(CallEntriesArgs { chats: None })
+        );
+        assert_eq!(
+            call_entries_args(&["--chats", "5"]),
+            Some(CallEntriesArgs { chats: Some(5) })
+        );
+        for bad in [
+            &["--chats"][..],
+            &["--chats", "0"],
+            &["--chats", "-1"],
+            &["--chats", "x"],
+            &["--chats", "1", "--chats", "2"],
+            &["--chats", "5", "stray"],
+            &["stray"],
+            &["--keys"],
+        ] {
+            assert_eq!(call_entries_args(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_small_history_reports_counts_authors_paths_and_enum_words() {
+        let lines = report(&[page(vec![
+            call_row(
+                Some(OWN),
+                json!({ "CallInfo": { "CallGuid": SENTINEL, "Status": 1, "Duration": 30 } }),
+            ),
+            call_row(
+                Some(OTHER),
+                json!({ "PersonalMeetingEndedMessage": {
+                    "MeetingId": SENTINEL, "Reason": "TIMEOUT", "DurationSeconds": 0 } }),
+            ),
+            call_row(
+                Some(OWN),
+                json!({ "PersonalMeetingEndedMessage": {
+                    "MeetingId": SENTINEL, "Reason": 2, "CallType": "AUDIO", "DurationSeconds": 312 } }),
+            ),
+        ])]);
+        let expected = [
+            "call-entries chats=1 unreadable=0 messages=3",
+            "CallInfo entries=1 chats=1",
+            "CallInfo author own=1 other=0 none=0",
+            "CallInfo\tCallInfo\t1/1\tobject",
+            "CallInfo\tCallInfo.CallGuid\t1/1\tstring",
+            "CallInfo\tCallInfo.Duration\t1/1\tnumber",
+            "CallInfo\tCallInfo.Status\t1/1\tnumber",
+            "CallInfo Reason: absent=1",
+            "CallInfo Status: number:1=1",
+            "CallInfo CallType: absent=1",
+            "MeetingStartedMessage entries=0 chats=0",
+            "MeetingEndedMessage entries=0 chats=0",
+            "PersonalMeetingEndedMessage entries=2 chats=1",
+            "PersonalMeetingEndedMessage author own=1 other=1 none=0",
+            "PersonalMeetingEndedMessage\tPersonalMeetingEndedMessage\t2/2\tobject",
+            "PersonalMeetingEndedMessage\tPersonalMeetingEndedMessage.CallType\t1/2\tstring",
+            "PersonalMeetingEndedMessage\tPersonalMeetingEndedMessage.DurationSeconds\t2/2\tnumber",
+            "PersonalMeetingEndedMessage\tPersonalMeetingEndedMessage.MeetingId\t2/2\tstring",
+            "PersonalMeetingEndedMessage\tPersonalMeetingEndedMessage.Reason\t2/2\tnumber|string",
+            "PersonalMeetingEndedMessage Reason: number:2=1 string:TIMEOUT=1",
+            "PersonalMeetingEndedMessage Status: absent=2",
+            "PersonalMeetingEndedMessage CallType: absent=1 string:AUDIO=1",
+        ];
+        assert_eq!(lines, expected);
+    }
+
+    #[test]
+    fn a_started_group_call_without_an_ended_entry_of_its_id_is_unmatched() {
+        let started = |id: Option<&str>, from: Option<&str>| {
+            let body = id.map_or_else(|| json!({}), |id| json!({ "MeetingId": id }));
+            call_row(from, json!({ "MeetingStartedMessage": body }))
+        };
+        let lines = report(&[page(vec![
+            started(Some("g-1"), Some(OTHER)),
+            started(Some("g-2"), Some(OWN)),
+            call_row_at(
+                2_000_000,
+                None,
+                json!({ "MeetingEndedMessage": { "MeetingId": "g-2" } }),
+            ),
+            started(None, Some(OTHER)),
+            // An ended entry of another id does not match g-1.
+            call_row(
+                None,
+                json!({ "MeetingEndedMessage": { "MeetingId": "g-3" } }),
+            ),
+        ])]);
+        assert!(
+            lines.contains(&"MeetingStartedMessage unmatched=1 of 3 no-id=1".to_owned()),
+            "{lines:#?}"
+        );
+        assert!(
+            lines.contains(&"MeetingStartedMessage author own=1 other=2 none=0".to_owned()),
+            "{lines:#?}"
+        );
+        assert!(
+            lines.contains(&"MeetingEndedMessage author own=0 other=0 none=2".to_owned()),
+            "{lines:#?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.starts_with("CallInfo unmatched")),
+            "{lines:#?}"
+        );
+    }
+
+    #[test]
+    fn a_started_entry_is_matched_within_its_own_page_only() {
+        let started = call_row(
+            Some(OTHER),
+            json!({ "MeetingStartedMessage": { "MeetingId": "g-1" } }),
+        );
+        let ended = call_row(
+            None,
+            json!({ "MeetingEndedMessage": { "MeetingId": "g-1" } }),
+        );
+        let lines = report(&[page(vec![started]), page(vec![ended])]);
+        assert!(
+            lines.contains(&"MeetingStartedMessage unmatched=1 of 1 no-id=0".to_owned()),
+            "{lines:#?}"
+        );
+        // Two pages, each holding one kind: the chat counts are per kind.
+        assert!(lines.contains(&"call-entries chats=2 unreadable=0 messages=2".to_owned()));
+        assert!(lines.contains(&"MeetingStartedMessage entries=1 chats=1".to_owned()));
+        assert!(lines.contains(&"MeetingEndedMessage entries=1 chats=1".to_owned()));
+    }
+
+    #[test]
+    fn only_an_ended_entry_later_than_the_start_closes_it_whatever_the_row_order() {
+        let id = json!({ "MeetingId": "g-1" });
+        let started = |at| call_row_at(at, Some(OTHER), json!({ "MeetingStartedMessage": id }));
+        let ended = |at| call_row_at(at, None, json!({ "MeetingEndedMessage": id }));
+        let unmatched = |rows: Vec<Value>| {
+            let lines = report(&[page(rows)]);
+            lines
+                .into_iter()
+                .find(|line| line.starts_with("MeetingStartedMessage unmatched="))
+                .unwrap()
+        };
+        // An older end of the same id does not close a newer start (a server that sends the
+        // newest row first or last gives the same answer).
+        let open = "MeetingStartedMessage unmatched=1 of 1 no-id=0";
+        assert_eq!(unmatched(vec![ended(1), started(2)]), open);
+        assert_eq!(unmatched(vec![started(2), ended(1)]), open);
+        // A later end closes it.
+        let closed = "MeetingStartedMessage unmatched=0 of 1 no-id=0";
+        assert_eq!(unmatched(vec![started(1), ended(2)]), closed);
+        assert_eq!(unmatched(vec![ended(2), started(1)]), closed);
+        // An end at the very time of the start is not later.
+        assert_eq!(unmatched(vec![started(3), ended(3)]), open);
+        // The same id started again after an end: the second start is open, the first closed.
+        assert_eq!(
+            unmatched(vec![started(1), ended(2), started(3)]),
+            "MeetingStartedMessage unmatched=1 of 2 no-id=0"
+        );
+    }
+
+    #[test]
+    fn rows_that_are_not_call_entries_are_only_counted_as_messages() {
+        let text = json!({ "ServerMessage": {
+            "ClientMessage": { "Plain": { "ChatId": SENTINEL, "Text": { "MessageText": SENTINEL } } },
+            "ServerMessageInfo": { "Timestamp": 5 },
+        } });
+        let lines = report(&[page(vec![
+            text,
+            call_row(Some(OTHER), json!({ "ParticipantsChangedDiffV2": {} })),
+            json!({ "ServerMessage": { "ServerMessageInfo": { "Timestamp": 7, "Deleted": true } } }),
+        ])]);
+        assert_eq!(lines[0], "call-entries chats=1 unreadable=0 messages=3");
+        for kind in CALL_KINDS {
+            assert!(
+                lines.contains(&format!("{kind} entries=0 chats=0")),
+                "{kind}: {lines:#?}"
+            );
+        }
+        assert_eq!(lines.len(), 5, "{lines:#?}");
+    }
+
+    #[test]
+    fn unreadable_pages_and_replies_without_chats_are_counted_not_fatal() {
+        let mut report = CallReport::default();
+        report.add_unreadable();
+        report.add_page(&json!({ "Chats": [] }), OWN);
+        report.add_page(&json!({ "status": "ok" }), OWN);
+        assert_eq!(
+            report.lines()[0],
+            "call-entries chats=3 unreadable=1 messages=0"
+        );
+    }
+
+    #[test]
+    fn a_body_with_nothing_readable_is_still_a_counted_entry() {
+        let lines = report(&[page(vec![
+            call_row(Some(OTHER), json!({ "PersonalMeetingEndedMessage": {} })),
+            call_row(Some(OTHER), json!({ "CallInfo": SENTINEL })),
+        ])]);
+        assert!(lines.contains(&"PersonalMeetingEndedMessage entries=1 chats=1".to_owned()));
+        assert!(lines.contains(&"CallInfo entries=1 chats=1".to_owned()));
+        assert!(
+            lines.contains(&"PersonalMeetingEndedMessage Reason: absent=1".to_owned()),
+            "{lines:#?}"
+        );
+        assert!(
+            lines.contains(&"CallInfo\tCallInfo\t1/1\tstring".to_owned()),
+            "{lines:#?}"
+        );
+    }
+
+    #[test]
+    fn enum_words_come_from_a_closed_vocabulary() {
+        let word = |value: Value| enum_word(Some(&value));
+        assert_eq!(enum_word(None), "absent");
+        assert_eq!(word(json!(0)), "number:0");
+        assert_eq!(word(json!(5)), "number:5");
+        assert_eq!(word(json!(99)), "number:99");
+        assert_eq!(word(json!(100)), "number:<other>");
+        assert_eq!(word(json!(-1)), "number:<other>");
+        assert_eq!(word(json!(1.5)), "number:<other>");
+        assert_eq!(word(json!("USER_DISCONNECTED")), "string:USER_DISCONNECTED");
+        assert_eq!(word(json!("2")), "string:2");
+        assert_eq!(word(json!("123")), "string:<other>");
+        assert_eq!(word(json!("declined")), "string:<other>");
+        assert_eq!(word(json!("SENTINEL-VALUE")), "string:<other>");
+        assert_eq!(word(json!("A".repeat(33))), "string:<other>");
+        assert_eq!(word(json!("")), "string:<other>");
+        assert_eq!(word(json!(true)), "bool:<other>");
+        assert_eq!(word(json!(null)), "null:<other>");
+        assert_eq!(word(json!({ "x": 1 })), "object:<other>");
+        assert_eq!(word(json!([1])), "array:<other>");
+    }
+
+    #[test]
+    fn no_id_name_time_or_text_reaches_the_output() {
+        let body = |kind: &str| {
+            json!({
+                "ChatId": SENTINEL,
+                "PayloadId": SENTINEL,
+                kind: {
+                    "MeetingId": SENTINEL,
+                    "CallGuid": SENTINEL,
+                    "Reason": SENTINEL,
+                    "Status": SENTINEL,
+                    "CallType": SENTINEL,
+                    "DurationSeconds": SENTINEL,
+                    "Duration": 123_456_789_i64,
+                    "SENTINEL-KEY-0123456789abcdef": SENTINEL,
+                    "Names": [SENTINEL, { "DisplayName": SENTINEL }],
+                },
+                "GenericMessage": { "MessageText": SENTINEL },
+            })
+        };
+        let rows: Vec<Value> = CALL_KINDS
+            .iter()
+            .flat_map(|kind| {
+                [
+                    call_row(Some(OWN), body(kind)),
+                    call_row(Some(OTHER), body(kind)),
+                ]
+            })
+            .collect();
+        let text = report(&[page(rows)]).join("\n");
+        assert!(!text.to_lowercase().contains("sentinel"), "{text}");
+        assert!(!text.contains(OWN) && !text.contains(OTHER), "{text}");
+        assert!(!text.contains("123456789"), "{text}");
+        // The shapes still show.
+        assert!(text.contains("DurationSeconds"), "{text}");
+        assert!(text.contains("<key>"), "{text}");
+        assert!(text.contains("Reason: string:<other>=2"), "{text}");
+    }
+
+    #[test]
+    fn the_usage_text_lists_call_entries_as_a_counts_only_read_the_write_limit_does_not_gate() {
+        for needle in [
+            "bt-probe call-entries [--chats <n>]",
+            "call-entries is read-only",
+            "BT_WRITE_ONLY_CHAT does not apply",
+            "No id, name, time or text is printed",
         ] {
             assert!(USAGE.contains(needle), "{needle}");
         }
