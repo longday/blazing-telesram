@@ -94,6 +94,8 @@ fn dummy_session(dir: &RuntimeDir) {
 struct Run {
     output: Output,
     connections: usize,
+    /// The `BT_WRITE_ONLY_CHAT` the run had, when it was set.
+    limit: Option<String>,
 }
 
 impl Run {
@@ -101,6 +103,9 @@ impl Run {
         String::from_utf8_lossy(&self.output.stderr).into_owned()
     }
 
+    /// The run was refused by the guard: exit code 2, `needle` on stderr, nothing on stdout, no
+    /// connection, and no chat id on stderr: neither the limit nor a chat the command was given
+    /// (an id is an account's data, and stderr is logged).
     fn assert_refused(&self, args: &[&str], needle: &str) {
         let stderr = self.stderr();
         assert_eq!(self.output.status.code(), Some(2), "{args:?}: {stderr}");
@@ -108,6 +113,17 @@ impl Run {
             stderr.contains("BT_WRITE_ONLY_CHAT") && stderr.contains(needle),
             "{args:?}: {stderr}"
         );
+        let ids = args
+            .iter()
+            .copied()
+            .chain(self.limit.as_deref())
+            .filter(|value| value.contains('/') || (value.len() >= 16 && value.contains('_')));
+        for id in ids {
+            assert!(
+                !stderr.contains(id),
+                "{args:?}: stderr names {id}: {stderr}"
+            );
+        }
         assert!(
             self.output.stdout.is_empty(),
             "{args:?}: {}",
@@ -159,6 +175,7 @@ fn probe_with_limit(args: &[&str], limit: Option<&str>, with_session: bool) -> R
     Run {
         output,
         connections,
+        limit: limit.map(str::to_owned),
     }
 }
 
@@ -181,7 +198,7 @@ fn self_writes_to_a_chat_the_limit_does_not_name_are_refused_before_any_connecti
         &["typing-self"],
     ];
     for args in commands {
-        probe(args, OTHER_CHAT, true).assert_refused(args, OTHER_CHAT);
+        probe(args, OTHER_CHAT, true).assert_refused(args, "nothing was sent");
     }
 }
 
@@ -481,7 +498,7 @@ fn send_reply_is_refused_unless_the_limit_names_its_chat() {
         // Unset: unlike the other writes, no limit does not mean "allowed".
         for with_session in [false, true] {
             probe_with_limit(args, None, with_session).assert_refused(args, "not set");
-            probe(args, OTHER_CHAT, with_session).assert_refused(args, OTHER_CHAT);
+            probe(args, OTHER_CHAT, with_session).assert_refused(args, "nothing was sent");
             probe(args, "  ", with_session).assert_refused(args, "set but empty");
         }
     }
