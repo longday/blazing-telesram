@@ -1003,7 +1003,8 @@ mod tests {
                 "whoami",
                 "get_chat_members",
                 "list_reactions",
-                "get_buckets"
+                "get_buckets",
+                "get_media_messages"
             ]
         );
     }

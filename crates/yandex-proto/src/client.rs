@@ -10,9 +10,10 @@ use crate::bucket::{ChatMutings, parse_chat_mutings};
 use crate::error::ProtoError;
 use crate::manage::{CreatedChat, ManageError, ManageRequest, created_chat_id, parse_created_chat};
 use crate::media::{MediaClient, MediaConfig, MediaTarget};
+use crate::media_list::{MediaPage, parse_media_list};
 use crate::net::HttpSettings;
 use crate::registry::RegistryClient;
-use crate::request::{HISTORY_CHUNK, ReadRequest, SEARCH_LIMIT, SearchEntity};
+use crate::request::{HISTORY_CHUNK, MediaKind, ReadRequest, SEARCH_LIMIT, SearchEntity};
 use crate::search::{InChatReply, SearchReply, parse_in_chat};
 use crate::session::Session;
 use crate::wire::{
@@ -202,6 +203,44 @@ impl Client {
             important_only,
         };
         parse_in_chat(&self.registry.execute(&request).await?, chat)
+    }
+
+    /// One page of the chat's files, links, pictures or important messages (registry
+    /// `get_media_messages`, one cookie-only read, never a write): up to `limit` items older than
+    /// the pivot `before`, a microsecond timestamp, which is the previous page's
+    /// [`MediaPage::next_pivot`]. `None` asks for the newest page the way the web client does,
+    /// with the pivot `now - 1`. A row of another chat is dropped, see [`parse_media_list`].
+    pub async fn media_messages(
+        &self,
+        chat: &str,
+        kind: MediaKind,
+        before: Option<i64>,
+        limit: u32,
+    ) -> Result<MediaPage, ProtoError> {
+        parse_media_list(
+            &self.media_raw(chat, kind, before, limit).await?,
+            chat,
+            kind,
+        )
+    }
+
+    /// The unparsed `data` object of [`Client::media_messages`], for the probe's shape research
+    /// (`bt-probe media`); it carries names and texts, so it is never logged above `trace`.
+    pub async fn media_raw(
+        &self,
+        chat: &str,
+        kind: MediaKind,
+        before: Option<i64>,
+        limit: u32,
+    ) -> Result<Json, ProtoError> {
+        self.registry
+            .execute(&ReadRequest::MediaMessages {
+                chat: chat.to_owned(),
+                kind,
+                before: Some(media_pivot(before, now_micros())),
+                limit,
+            })
+            .await
     }
 
     /// The signed-in account's profile (socket `whoami`).
@@ -456,6 +495,20 @@ impl Client {
     }
 }
 
+/// The pivot of a `get_media_messages` read: the caller's cursor, or for the first page `now - 1`
+/// microseconds, the web client's own choice.
+fn media_pivot(before: Option<i64>, now_micros: i64) -> i64 {
+    before.unwrap_or(now_micros - 1)
+}
+
+fn now_micros() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            i64::try_from(since.as_micros()).unwrap_or(i64::MAX)
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -610,6 +663,84 @@ mod tests {
             "{request}"
         );
         assert!(!request.to_lowercase().contains("x-csrf-token"));
+    }
+
+    #[test]
+    fn the_first_media_page_pivots_one_microsecond_before_now_and_a_later_one_at_its_cursor() {
+        assert_eq!(
+            media_pivot(None, 1_784_117_592_261_030),
+            1_784_117_592_261_029
+        );
+        assert_eq!(
+            media_pivot(Some(1_700_000_000_000_000), 1_784_117_592_261_030),
+            1_700_000_000_000_000
+        );
+        // The clock is read in microseconds, not milliseconds or seconds.
+        let now = now_micros();
+        assert!(
+            (1_700_000_000_000_000..10_000_000_000_000_000).contains(&now),
+            "{now}"
+        );
+    }
+
+    /// One cookie-only `get_media_messages` for one chat and kind; a row of another chat is
+    /// dropped, and the first page carries a pivot although the caller gave none.
+    #[tokio::test]
+    async fn media_messages_sends_one_cookie_only_read_for_the_chat_and_drops_foreign_rows() {
+        use crate::registry::stub::{json_response, serve};
+        let row = |chat: &str, ts: i64, id: &str| {
+            json!({ "ServerMessage": {
+                "ClientMessage": { "Plain": { "ChatId": chat, "MiscFile": { "FileInfo": { "Id2": id, "Name": "n", "Size": 1 } } } },
+                "ServerMessageInfo": { "Timestamp": ts },
+            }})
+        };
+        let reply = json!({ "status": "ok", "data": {
+            "info": { "has_prev": true, "has_next": false },
+            "messages": [row("0/0/other", 4, "b/x"), row("0/0/c", 5, "b/y")],
+            "metadata": [{}, {}],
+        }})
+        .to_string();
+        let (base, seen) = serve(vec![
+            json_response("200 OK", &reply),
+            json_response("200 OK", &reply),
+        ]);
+        let client = client_with_registry(&base).await;
+
+        let page = client
+            .media_messages("0/0/c", MediaKind::File, None, 40)
+            .await
+            .unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(
+            (page.foreign, page.has_prev, page.next_pivot()),
+            (1, Some(true), Some(3))
+        );
+        let again = client
+            .media_messages("0/0/c", MediaKind::File, Some(3), 40)
+            .await
+            .unwrap();
+        assert_eq!(again.items.len(), 1);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        for request in seen.iter() {
+            assert!(
+                request.contains(r#""method":"get_media_messages""#),
+                "{request}"
+            );
+            assert!(request.contains(r#""chat_id":"0/0/c""#), "{request}");
+            assert!(request.contains(r#""types":["file"]"#), "{request}");
+            assert!(
+                request.contains(r#""prev":40"#) && request.contains(r#""next":0"#),
+                "{request}"
+            );
+            assert!(!request.to_lowercase().contains("x-csrf-token"));
+        }
+        assert!(
+            seen[0].contains(r#""pivot_id":17"#),
+            "a pivot of now: {}",
+            seen[0]
+        );
+        assert!(seen[1].contains(r#""pivot_id":3"#), "{}", seen[1]);
     }
 
     fn mutings_reply(version: u64, entries: &str) -> String {

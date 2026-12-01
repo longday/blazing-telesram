@@ -249,8 +249,8 @@ mod tests {
                 "{method} is a manage call"
             );
         }
-        // The read side did not grow and the manage list is the creation pair.
-        assert_eq!(ALLOWED_METHODS.len(), 9);
+        // The read side holds reads only and the manage list is the creation pair.
+        assert_eq!(ALLOWED_METHODS.len(), 10);
         assert!(ALLOWED_METHODS.contains(&"get_buckets"));
         assert_eq!(MANAGE_METHODS, ["create_chat", "create_private_chat"]);
     }

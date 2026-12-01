@@ -8,6 +8,7 @@ pub mod frame;
 pub mod log;
 pub mod manage;
 pub mod media;
+pub mod media_list;
 mod net;
 pub mod registry;
 pub mod request;

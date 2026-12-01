@@ -1,0 +1,62 @@
+{
+  "_synthetic": "Built from the documented get_media_messages reply (info, messages oldest first, metadata parallel to messages); no live reply was read. Placeholders only.",
+  "info": { "has_prev": false, "has_next": false },
+  "messages": [
+    {
+      "ServerMessage": {
+        "ClientMessage": {
+          "Plain": {
+            "ChatId": "0/0/00000000-0000-4000-8000-0000000000c1",
+            "Text": { "MessageText": "synthetic text one" }
+          }
+        },
+        "ServerMessageInfo": {
+          "Timestamp": 1000000100,
+          "From": { "Guid": "00000000-0000-4000-8000-0000000000a1", "DisplayName": "Synthetic Sender" }
+        }
+      }
+    },
+    {
+      "ServerMessage": {
+        "ClientMessage": {
+          "Plain": {
+            "ChatId": "0/0/00000000-0000-4000-8000-0000000000c2",
+            "Text": { "MessageText": "synthetic text two" }
+          }
+        },
+        "ServerMessageInfo": {
+          "Timestamp": 1000000200,
+          "From": { "Guid": "00000000-0000-4000-8000-0000000000a2", "DisplayName": "Synthetic Stranger" }
+        }
+      }
+    },
+    {
+      "ServerMessage": {
+        "ClientMessage": {
+          "Plain": {
+            "ChatId": "0/0/00000000-0000-4000-8000-0000000000c1",
+            "Text": { "MessageText": "synthetic text three" }
+          }
+        },
+        "ServerMessageInfo": {
+          "Timestamp": 1000000300,
+          "From": { "Guid": "00000000-0000-4000-8000-0000000000a2", "DisplayName": "Synthetic Other" }
+        }
+      }
+    }
+  ],
+  "metadata": [
+    {
+      "links": ["https://one.example/a"],
+      "preview": { "title": "Synthetic page one", "description": "unused", "favicon": "unused" }
+    },
+    {
+      "links": ["https://elsewhere.example/"],
+      "preview": { "title": "Synthetic elsewhere" }
+    },
+    {
+      "links": ["https://two.example/b", "https://three.example/c"],
+      "preview": [{ "title": "Synthetic page two" }, {}]
+    }
+  ]
+}

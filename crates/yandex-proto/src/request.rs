@@ -17,7 +17,7 @@ use crate::frame::RequestFrame;
 pub const HISTORY_CHUNK: u32 = 50;
 
 /// Every method name `ReadRequest` can put on the wire.
-pub const ALLOWED_METHODS: [&str; 9] = [
+pub const ALLOWED_METHODS: [&str; 10] = [
     "request_user",
     "get_users_data",
     "history",
@@ -27,6 +27,7 @@ pub const ALLOWED_METHODS: [&str; 9] = [
     "get_chat_members",
     "list_reactions",
     "get_buckets",
+    "get_media_messages",
 ];
 
 /// Reactor entries per `list_reactions` page: the web client's `2 x 15`. Provisional until the
@@ -42,6 +43,15 @@ pub const SEARCH_LIMIT: u32 = 10;
 /// Rows requested from an in-chat `search`: the web client's own `limit` for it. The reply has no
 /// paging cursor, so this is also the most one query can show.
 pub const IN_CHAT_SEARCH_LIMIT: u32 = 100;
+
+/// Rows per `get_media_messages` page: what the web client asks for in the panel's files, links
+/// and important lists (the picture grid asks 36). The largest honoured value is not determined
+/// (research 0.4 reads it).
+pub const MEDIA_PAGE: u32 = 40;
+
+/// The favicon size the links tab asks for in `link_options` (the web client's value; the app
+/// does not fetch the icon).
+const MEDIA_FAVICON_SIZE: u32 = 120;
 
 /// Lifetime of one app-level chat subscription (the web client's `TtlMcs`).
 pub(crate) const SUBSCRIPTION_TTL_MCS: i64 = 60_000_000;
@@ -86,6 +96,18 @@ pub enum ReadRequest {
         query: String,
         limit: u32,
         important_only: bool,
+    },
+    /// Registry `get_media_messages`; works on the bare cookie. One page of the chat's messages of
+    /// one [`MediaKind`], newest first after the reader's reversal: up to `limit` items older than
+    /// the pivot `before` (a microsecond timestamp; `prev` counts older items and `next` is
+    /// always 0). `before: None` leaves `pivot_id` out, which the web client never does (its first
+    /// page is `now - 1`, as [`crate::Client::media_messages`] sends it). No query, no message
+    /// filter and no invite hash is sent; the link options are sent for [`MediaKind::Link`] only.
+    MediaMessages {
+        chat: String,
+        kind: MediaKind,
+        before: Option<i64>,
+        limit: u32,
     },
     /// Socket `whoami`: the profile of the signed-in account (`guid` is the session's own).
     Whoami { guid: String },
@@ -173,6 +195,29 @@ impl SearchEntity {
     }
 }
 
+/// What `get_media_messages` lists. The wire `types` values are the web client's
+/// (`research-media.md`): `["file"]`, `["link"]`, `["image","gallery"]` and `["important"]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaKind {
+    File,
+    Link,
+    /// Pictures and multi-picture messages. No `video` type exists in the web client.
+    Media,
+    /// The messages marked important: the web client's «Важные сообщения» list.
+    Important,
+}
+
+impl MediaKind {
+    pub fn wire_types(self) -> &'static [&'static str] {
+        match self {
+            Self::File => &["file"],
+            Self::Link => &["link"],
+            Self::Media => &["image", "gallery"],
+            Self::Important => &["important"],
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Route {
     Registry { csrf: bool },
@@ -202,6 +247,7 @@ impl ReadRequest {
             Self::Whoami { .. } => "whoami",
             Self::ChatMembers { .. } => "get_chat_members",
             Self::ListReactions { .. } => "list_reactions",
+            Self::MediaMessages { .. } => "get_media_messages",
             Self::SubscribeChat { .. } | Self::SubscribeUserStatuses { .. } => "subscribe",
         }
     }
@@ -213,6 +259,7 @@ impl ReadRequest {
             | Self::Search { .. }
             | Self::SearchInChat { .. }
             | Self::ChatMembers { .. }
+            | Self::MediaMessages { .. }
             | Self::GetBuckets { .. } => Route::Registry { csrf: false },
             Self::ChatList
             | Self::History { .. }
@@ -254,6 +301,30 @@ impl ReadRequest {
                 });
                 if *important_only {
                     params["messages_filter"] = json!({ "is_important": true });
+                }
+                params
+            }
+            Self::MediaMessages {
+                chat,
+                kind,
+                before,
+                limit,
+            } => {
+                let mut params = json!({
+                    "chat_id": chat,
+                    "prev": limit,
+                    "next": 0,
+                    "types": kind.wire_types(),
+                });
+                if let Some(pivot) = before {
+                    params["pivot_id"] = Value::from(*pivot);
+                }
+                if *kind == MediaKind::Link {
+                    params["link_options"] = json!({
+                        "favicon_size": MEDIA_FAVICON_SIZE,
+                        "multiple_links": true,
+                        "filter_links": true,
+                    });
                 }
                 params
             }
@@ -366,6 +437,7 @@ impl ReadRequest {
             | Self::GetUsersData { .. }
             | Self::Search { .. }
             | Self::SearchInChat { .. }
+            | Self::MediaMessages { .. }
             | Self::ChatMembers { .. }
             | Self::GetBuckets { .. } => return None,
         };
@@ -475,6 +547,30 @@ mod tests {
             ReadRequest::ThreadParents {
                 threads: vec!["0/0/c_1784117592261029".into(), "1/0/d_1".into()],
             },
+            ReadRequest::MediaMessages {
+                chat: "0/0/c".into(),
+                kind: MediaKind::File,
+                before: Some(1_784_117_592_261_029),
+                limit: MEDIA_PAGE,
+            },
+            ReadRequest::MediaMessages {
+                chat: "0/0/c".into(),
+                kind: MediaKind::Link,
+                before: None,
+                limit: 5,
+            },
+            ReadRequest::MediaMessages {
+                chat: "0/0/c".into(),
+                kind: MediaKind::Media,
+                before: Some(1),
+                limit: 36,
+            },
+            ReadRequest::MediaMessages {
+                chat: "0/0/c".into(),
+                kind: MediaKind::Important,
+                before: Some(1),
+                limit: MEDIA_PAGE,
+            },
         ];
         for request in &all {
             match request {
@@ -491,7 +587,8 @@ mod tests {
                 | ReadRequest::ChatMembers { .. }
                 | ReadRequest::ListReactions { .. }
                 | ReadRequest::ThreadList { .. }
-                | ReadRequest::ThreadParents { .. } => {}
+                | ReadRequest::ThreadParents { .. }
+                | ReadRequest::MediaMessages { .. } => {}
             }
         }
         all
@@ -609,10 +706,11 @@ mod tests {
                 "whoami",
                 "get_chat_members",
                 "list_reactions",
-                "get_buckets"
+                "get_buckets",
+                "get_media_messages"
             ]
         );
-        assert_eq!(ALLOWED_METHODS.len(), 9);
+        assert_eq!(ALLOWED_METHODS.len(), 10);
         assert!(
             !ALLOWED_METHODS.contains(&"set_bucket"),
             "the bucket write is not a read (a closed write set of its own, unit E)"
@@ -621,6 +719,106 @@ mod tests {
             !ALLOWED_METHODS.contains(&"get_group_members"),
             "answers bad_request for every shape"
         );
+    }
+
+    #[test]
+    fn the_media_read_is_on_the_allowlist_and_is_no_write() {
+        assert!(ALLOWED_METHODS.contains(&"get_media_messages"));
+        assert!(!looks_mutating("get_media_messages"));
+    }
+
+    fn media_params(request: &ReadRequest) -> Value {
+        let body: Value = serde_json::from_str(&request.registry_body().unwrap()).unwrap();
+        assert_eq!(body["method"], "get_media_messages");
+        body["params"].clone()
+    }
+
+    fn media(kind: MediaKind, before: Option<i64>) -> ReadRequest {
+        ReadRequest::MediaMessages {
+            chat: "0/0/c".into(),
+            kind,
+            before,
+            limit: MEDIA_PAGE,
+        }
+    }
+
+    #[test]
+    fn a_files_page_is_a_cookie_only_registry_read_of_the_items_older_than_the_pivot() {
+        let request = media(MediaKind::File, Some(1_784_117_592_261_029));
+        assert_eq!(MEDIA_PAGE, 40);
+        assert_eq!(request.method(), "get_media_messages");
+        assert_eq!(request.route(), Route::Registry { csrf: false });
+        assert_eq!(
+            media_params(&request),
+            json!({
+                "chat_id": "0/0/c",
+                "pivot_id": 1_784_117_592_261_029_i64,
+                "prev": 40,
+                "next": 0,
+                "types": ["file"],
+            })
+        );
+        let ctx = SocketContext {
+            req_id: 1,
+            request_id: "rid",
+            subscription_id: Some("sub"),
+        };
+        assert!(request.socket_frame(&ctx).is_none());
+    }
+
+    #[test]
+    fn the_page_size_is_prev_and_next_is_always_zero() {
+        let request = ReadRequest::MediaMessages {
+            chat: "0/0/c".into(),
+            kind: MediaKind::File,
+            before: Some(9),
+            limit: 7,
+        };
+        let params = media_params(&request);
+        assert_eq!((&params["prev"], &params["next"]), (&json!(7), &json!(0)));
+    }
+
+    #[test]
+    fn only_the_links_page_carries_the_link_options() {
+        let links = media_params(&media(MediaKind::Link, Some(9)));
+        assert_eq!(links["types"], json!(["link"]));
+        assert_eq!(
+            links["link_options"],
+            json!({ "favicon_size": 120, "multiple_links": true, "filter_links": true })
+        );
+        for kind in [MediaKind::File, MediaKind::Media, MediaKind::Important] {
+            assert!(
+                media_params(&media(kind, Some(9)))
+                    .get("link_options")
+                    .is_none(),
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_picture_and_important_pages_name_the_web_clients_types_and_send_no_query_or_filter() {
+        let pictures = media_params(&media(MediaKind::Media, Some(9)));
+        assert_eq!(pictures["types"], json!(["image", "gallery"]));
+        let important = media_params(&media(MediaKind::Important, Some(9)));
+        assert_eq!(important["types"], json!(["important"]));
+        for params in [pictures, important] {
+            let keys: Vec<&str> = params
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            for absent in ["query", "messages_filter", "invite_hash"] {
+                assert!(!keys.contains(&absent), "{absent} is sent: {keys:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn no_pivot_means_no_pivot_key() {
+        let params = media_params(&media(MediaKind::File, None));
+        assert!(params.get("pivot_id").is_none(), "{params}");
     }
 
     #[test]

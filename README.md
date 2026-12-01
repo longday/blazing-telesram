@@ -110,6 +110,12 @@ bt-probe meeting-info                            # counts, key paths, status wor
 bt-probe search-chat <chat> <query> [--important]   # counts and booleans of one in-chat search
 ```
 
+`media` reads one page of a chat's content list, for the research of `add-chat-content-lists`: `files`, `links`, `media` (pictures) or `important`. It is read-only (one registry `get_media_messages` with the chat id on the bare cookie, so `BT_WRITE_ONLY_CHAT` does not apply, nothing is written) and prints counts, key paths, value kinds and yes/no words only, never an id, name, address, time or text: the rows, items, other-chat and skipped counts, the reply's `has_prev`/`has_next` (true, false or absent), whether the rows run oldest first, whether `metadata` is parallel to `messages`, what the items hold, then the reply's key paths. The first page is the newest (pivot now minus one) with `--limit <n>` rows (default 40); `--next-page` reads a second page at the pivot of the first page's oldest row minus one and says whether it holds older rows only. Its log stops at `debug` whatever `BT_LOG` says.
+
+```sh
+bt-probe media <chat> files|links|media|important [--limit <n>] [--next-page]   # counts and words of one content-list page
+```
+
 One command changes the real account outside the self chat: `bt-probe create-private <guid> --confirm-create` opens (creating it when missing) the private chat with that user, through the CSRF-guarded `create_private_chat` call, once and never retried. Without `--confirm-create` it prints the target and exits with code 2 without any request. Exit codes: 0 created (the chat id is printed when the reply names one), 1 not sent or rejected (nothing was created), 3 outcome unknown (the chat may exist: check the web client before repeating). The raw reply is logged only at `BT_LOG=yandex_proto::registry=trace`; share it with care.
 
 ```sh

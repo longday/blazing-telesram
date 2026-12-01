@@ -1,7 +1,8 @@
 use serde_json::Value;
 use yandex_proto::bucket::{BucketWrite, ChatMuting, parse_chat_mutings};
 use yandex_proto::manage::{created_chat_id, parse_created_chat};
-use yandex_proto::request::SearchEntity;
+use yandex_proto::media_list::{MediaItem, parse_media_list};
+use yandex_proto::request::{MediaKind, SearchEntity};
 use yandex_proto::search::{parse_in_chat, parse_search};
 use yandex_proto::wire::{
     DEFAULT_EXCLUDED_NAMESPACES, PushEvent, ReactionAction, Relation, WireBody, WireChatKind,
@@ -54,6 +55,8 @@ fn fixtures_hold_no_credentials() {
         "status-subscribe-reply",
         "push-user-status",
         "buckets-chat-mutings",
+        "media-files",
+        "media-links",
     ]
     .map(|n| format!("synthetic-{n}"));
     for name in research
@@ -1274,4 +1277,83 @@ fn synthetic_buckets_fixture_yields_the_muting_record_and_nothing_else() {
     let mut without = data.clone();
     without["buckets"].as_array_mut().unwrap().remove(1);
     assert!(parse_chat_mutings(&without).is_err());
+}
+
+const MEDIA_CHAT: &str = "0/0/00000000-0000-4000-8000-0000000000c1";
+
+/// A synthetic `get_media_messages` reply of the files list (no live reply was read): the page
+/// is newest first, an item has the name, size, sender, time and handle, a file of another chat is
+/// dropped, and the next page starts one microsecond before the oldest row.
+#[test]
+fn synthetic_media_files_fixture_yields_file_items_of_the_asked_chat() {
+    let data = fixture("synthetic-media-files.json");
+    let page = parse_media_list(&data, MEDIA_CHAT, MediaKind::File).unwrap();
+    assert_eq!((page.rows, page.foreign, page.skipped), (3, 1, 0));
+    let files: Vec<_> = page
+        .items
+        .iter()
+        .map(|item| match item {
+            MediaItem::File(file) => file,
+            other => panic!("not a file item: {other:?}"),
+        })
+        .collect();
+    assert_eq!(files.len(), 2);
+    assert_eq!(files[0].timestamp, 1_000_000_300);
+    assert_eq!(files[0].file.name.as_deref(), Some("file-b.zip"));
+    assert_eq!(files[0].file.size, None);
+    assert_eq!(
+        files[0]
+            .from
+            .as_ref()
+            .and_then(|s| s.display_name.as_deref()),
+        Some("Synthetic Other")
+    );
+    assert_eq!(files[1].timestamp, 1_000_000_100);
+    assert_eq!(files[1].file.name.as_deref(), Some("file-a.pdf"));
+    assert_eq!(files[1].file.size, Some(1024));
+    assert_eq!(
+        files[1].file.id,
+        "synthetic-bucket/00000000-0000-4000-8000-00000000f001"
+    );
+    assert!(files.iter().all(|file| !file.forwarded));
+    // The next page asks for what is older than the oldest row of the reply.
+    assert_eq!(page.oldest, Some(1_000_000_100));
+    assert_eq!(page.next_pivot(), Some(1_000_000_099));
+    assert_eq!(page.has_prev, Some(true));
+    assert!(page.more(40));
+}
+
+/// The same for the links list: one item per address of a row's `metadata.links`, the title of the
+/// preview at the address's position, a row of another chat dropped with its addresses.
+#[test]
+fn synthetic_media_links_fixture_yields_one_item_per_address() {
+    let data = fixture("synthetic-media-links.json");
+    let page = parse_media_list(&data, MEDIA_CHAT, MediaKind::Link).unwrap();
+    assert_eq!((page.rows, page.foreign, page.skipped), (3, 1, 0));
+    let links: Vec<_> = page
+        .items
+        .iter()
+        .map(|item| match item {
+            MediaItem::Link(link) => (link.timestamp, link.address.as_str(), link.title.as_deref()),
+            other => panic!("not a link item: {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        links,
+        [
+            (
+                1_000_000_300,
+                "https://two.example/b",
+                Some("Synthetic page two")
+            ),
+            (1_000_000_300, "https://three.example/c", None),
+            (
+                1_000_000_100,
+                "https://one.example/a",
+                Some("Synthetic page one")
+            ),
+        ]
+    );
+    assert_eq!(page.next_pivot(), Some(1_000_000_099));
+    assert!(!page.more(40));
 }
