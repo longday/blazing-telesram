@@ -7,7 +7,7 @@ Shows the calls and meetings that happened in a chat as what they are, in the ti
 ## ADDED Requirements
 
 ### Requirement: A call entry is one line in the timeline
-A chat entry that records a personal call or a group meeting (the three bodies `PersonalMeetingEndedMessage`, `MeetingStartedMessage` and `MeetingEndedMessage`) SHALL be shown as one muted, centred line with its send time, not as a message bubble and not as an unsupported-type placeholder. The line SHALL name the call's outcome when the entry states it. It SHALL have no author line, no avatar, no reactions and no read marker. An entry of the older call engine (the body `CallInfo`) is not one of these: it SHALL keep showing the unsupported-type placeholder, as every other type the client does not decode.
+A chat entry that records a personal call or a group meeting (the bodies `PersonalMeetingEndedMessage`, `MeetingStartedMessage` and `MeetingEndedMessage`) SHALL be shown as one muted, centred line with its send time, not as a message bubble and not as an unsupported-type placeholder. The line SHALL name the call's outcome when the entry states it. It SHALL have no author line, no avatar, no reactions and no read marker.
 
 #### Scenario: A completed call
 - **GIVEN** a chat entry of a personal call that ended after talking, lasting 5 minutes 12 seconds
@@ -32,11 +32,6 @@ A chat entry that records a personal call or a group meeting (the three bodies `
 - **GIVEN** a personal call entry whose system message also carries a flag beside the call body, such as one that says the unread counter is incremented
 - **WHEN** the chat is shown
 - **THEN** a call line is shown, not the unsupported-type placeholder
-
-#### Scenario: An entry of the older call engine
-- **GIVEN** a chat entry whose system body is `CallInfo`, the older call engine's
-- **WHEN** the chat is shown
-- **THEN** the unsupported-type placeholder is shown for it, as before this change
 
 #### Scenario: No bubble
 - **WHEN** a call line is shown between two messages
@@ -63,6 +58,14 @@ A group-call entry SHALL be shown as one line: when it records the start of a ca
 - **GIVEN** a chat that holds the start entry and the end entry of one group call
 - **WHEN** the chat is shown
 - **THEN** each entry is its own line, in the order of their send times, and neither is merged into the other
+
+### Requirement: Entries of the older call engine stay unsupported
+An entry of the older call engine (the system body `CallInfo`) SHALL keep showing the unsupported-type placeholder, as every other type the client does not decode; only the three bodies of the first requirement are call lines.
+
+#### Scenario: An entry of the older call engine
+- **GIVEN** a chat entry whose system body is `CallInfo`, the older call engine's
+- **WHEN** the chat is shown
+- **THEN** the unsupported-type placeholder is shown for it, as before this change
 
 ### Requirement: An unknown call detail reads as a neutral line
 When a personal call entry's end reason is missing or is a value the client does not know, the line SHALL NOT state an outcome it cannot know: it SHALL read «Звонок» (or «Видеозвонок» when the entry is a video call) and SHALL NOT be replaced by the unsupported-type placeholder. A personal call entry whose type is missing SHALL be a video call; one whose type is a value the client does not know SHALL NOT.
