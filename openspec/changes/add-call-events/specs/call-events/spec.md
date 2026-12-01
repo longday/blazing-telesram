@@ -7,7 +7,7 @@ Shows the calls and meetings that happened in a chat as what they are, in the ti
 ## ADDED Requirements
 
 ### Requirement: A call entry is one line in the timeline
-A chat entry that records a call or a meeting SHALL be shown as one muted, centred line with its send time, not as a message bubble and not as an unsupported-type placeholder. The line SHALL name the call's outcome when the entry states it. It SHALL have no author line, no avatar, no reactions and no read marker.
+A chat entry that records a personal call or a group meeting (the three bodies `PersonalMeetingEndedMessage`, `MeetingStartedMessage` and `MeetingEndedMessage`) SHALL be shown as one muted, centred line with its send time, not as a message bubble and not as an unsupported-type placeholder. The line SHALL name the call's outcome when the entry states it. It SHALL have no author line, no avatar, no reactions and no read marker. An entry of the older call engine (the body `CallInfo`) is not one of these: it SHALL keep showing the unsupported-type placeholder, as every other type the client does not decode.
 
 #### Scenario: A completed call
 - **GIVEN** a chat entry of a personal call that ended after talking, lasting 5 minutes 12 seconds
@@ -32,6 +32,11 @@ A chat entry that records a call or a meeting SHALL be shown as one muted, centr
 - **GIVEN** a personal call entry whose system message also carries a flag beside the call body, such as one that says the unread counter is incremented
 - **WHEN** the chat is shown
 - **THEN** a call line is shown, not the unsupported-type placeholder
+
+#### Scenario: An entry of the older call engine
+- **GIVEN** a chat entry whose system body is `CallInfo`, the older call engine's
+- **WHEN** the chat is shown
+- **THEN** the unsupported-type placeholder is shown for it, as before this change
 
 #### Scenario: No bubble
 - **WHEN** a call line is shown between two messages
@@ -107,9 +112,9 @@ Wherever the client shows a one-line preview of a message (the chat list, search
 - **THEN** the chat's last-message line reads «Пропущенный звонок»
 
 #### Scenario: Not the unsupported form
-- **GIVEN** the last entry of a chat is a call entry
+- **GIVEN** the last entry of a chat is a personal call or group-meeting entry
 - **WHEN** the chat list is shown
-- **THEN** the line does not read `[PersonalMeetingEndedMessage]` or any other server type name
+- **THEN** the line does not read `[PersonalMeetingEndedMessage]`, `[MeetingStartedMessage]` or `[MeetingEndedMessage]`
 
 #### Scenario: Notification
 - **GIVEN** a call entry arrives as a new message while the notification rules allow a notification
