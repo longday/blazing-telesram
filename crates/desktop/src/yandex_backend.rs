@@ -16,9 +16,10 @@ use yandex_proto::media::{AvatarSize, MediaTarget};
 use yandex_proto::search::SearchItems;
 use yandex_proto::session::Session;
 use yandex_proto::wire::{
-    PushEvent, ReactionAction, Relation, WireBody, WireChat, WireChatKind, WireFile, WireMember,
-    WireMemberRole, WireMembers, WireMessage, WireProfile, WireReactions, WireReactorEntry,
-    WireReactors, WireSender, WireUser, WireUserCard, refusal_reason, without_refusal_reason,
+    PushEvent, ReactionAction, Relation, THREAD_LIST_LIMIT, WireBody, WireChat, WireChatKind,
+    WireFile, WireMember, WireMemberRole, WireMembers, WireMessage, WireProfile, WireReactions,
+    WireReactorEntry, WireReactors, WireSender, WireThread, WireUser, WireUserCard, namespace_of,
+    refusal_reason, without_refusal_reason,
 };
 use yandex_proto::write::{Committed, ReactionChange, ReplyRef, WriteRequest};
 use yandex_proto::xiva::{XivaEvent, XivaEvents};
@@ -776,6 +777,129 @@ impl Backend for YandexBackend {
         .await?;
         let users = self.users.lock().unwrap();
         Ok(Some(message_preview_of(&message(&found, &me, &users))))
+    }
+
+    async fn threads(&self) -> Result<ThreadList, BackendError> {
+        let (client, me) = self.client()?;
+        let (wire, skipped) = client.threads().await.map_err(backend_error)?;
+        let mut listed = listed_threads(wire, skipped, &self.config.excluded_namespaces);
+        let missing = threads_without_parent(&listed.rows);
+        if !missing.is_empty() {
+            // One read for every parent the list did not carry. A refused session ends the
+            // read; any other failure leaves those rows without a parent and the list
+            // incomplete (the next load asks again).
+            match client.thread_parents(&missing).await {
+                Ok((found, _)) => adopt_parents(&mut listed.rows, found),
+                Err(ProtoError::SessionExpired) => return Err(BackendError::SessionExpired),
+                Err(_) => {
+                    listed.complete = false;
+                    tracing::debug!(asked = missing.len(), "thread parents read failed");
+                }
+            }
+        }
+        let wanted: Vec<String> = (listed.rows.iter())
+            .filter_map(|(row, _)| row.parent.as_ref()?.from.as_ref()?.guid.clone())
+            .collect();
+        Users {
+            client: &client,
+            cache: &self.users,
+        }
+        .load(wanted)
+        .await?;
+        let list = {
+            let users = self.users.lock().unwrap();
+            let known = self.known.lock().unwrap();
+            thread_list(&listed, &me, &users, &known.titles)
+        };
+        tracing::debug!(
+            rows = list.rows.len(),
+            skipped,
+            complete = list.complete,
+            "threads"
+        );
+        Ok(list)
+    }
+}
+
+/// The rows of a thread list answer that map to threads, and whether they are the whole list.
+struct ListedThreads {
+    rows: Vec<(WireThread, ThreadRef)>,
+    complete: bool,
+}
+
+/// Keeps the rows with a thread id the model accepts whose parent chat is not in a hidden
+/// namespace. Incomplete when the list may be cut (a full answer, or any entry the protocol
+/// layer skipped) or a row had to be dropped for its id; a hidden-namespace row is no loss.
+fn listed_threads(wire: Vec<WireThread>, skipped: usize, excluded: &[u32]) -> ListedThreads {
+    let mut complete = skipped == 0 && wire.len() + skipped < THREAD_LIST_LIMIT;
+    let mut rows = Vec::with_capacity(wire.len());
+    for row in wire {
+        let Some(parent) = parse_thread_id(&row.id) else {
+            complete = false;
+            continue;
+        };
+        let hidden = namespace_of(&parent.parent.0).is_some_and(|space| excluded.contains(&space));
+        if !hidden {
+            rows.push((row, parent));
+        }
+    }
+    ListedThreads { rows, complete }
+}
+
+/// The ids of the rows whose list entry carried no parent message.
+fn threads_without_parent(rows: &[(WireThread, ThreadRef)]) -> Vec<String> {
+    (rows.iter())
+        .filter(|(row, _)| row.parent.is_none())
+        .map(|(row, _)| row.id.clone())
+        .collect()
+}
+
+/// Gives each asked row the parent message of the lookup's answer for the same thread. The
+/// thread state stays that of the list entry: the number of replies is never taken from an
+/// answer whose shape is not observed live. A row the answer left out keeps no parent.
+fn adopt_parents(rows: &mut [(WireThread, ThreadRef)], found: Vec<WireThread>) {
+    let mut found: HashMap<String, WireMessage> = found
+        .into_iter()
+        .filter_map(|row| Some((row.id, row.parent?)))
+        .collect();
+    for (row, _) in rows.iter_mut().filter(|(row, _)| row.parent.is_none()) {
+        row.parent = found.remove(&row.id);
+    }
+}
+
+/// The title of a thread's parent chat when the chat list does not know the chat.
+const UNTITLED_PARENT: &str = "Без названия";
+
+/// The reply count is the larger of the entry's last number and the inline parent's thread
+/// state; what the account has not seen is the difference, never below zero.
+fn thread_list(
+    listed: &ListedThreads,
+    me: &str,
+    users: &HashMap<String, WireUser>,
+    titles: &HashMap<String, String>,
+) -> ThreadList {
+    let rows = (listed.rows.iter())
+        .map(|(row, parent)| {
+            let replies = row
+                .parent_state
+                .map_or(row.last_seq, |state| state.last_seq_no.max(row.last_seq));
+            ThreadSummary {
+                id: ThreadId(row.id.clone()),
+                parent_chat: parent.parent.clone(),
+                parent_chat_title: (titles.get(&parent.parent.0))
+                    .map_or_else(|| UNTITLED_PARENT.to_owned(), Clone::clone),
+                parent: row.parent.as_ref().map(|m| message(m, me, users)),
+                replies: u32::try_from(replies.max(0)).unwrap_or(u32::MAX),
+                unread: u32::try_from((replies - row.last_seen_seq).max(0)).unwrap_or(u32::MAX),
+                last_ts: row.last_ts,
+                last_seen_seq: row.last_seen_seq,
+                muted: row.muted,
+            }
+        })
+        .collect();
+    ThreadList {
+        rows,
+        complete: listed.complete,
     }
 }
 
@@ -5301,7 +5425,10 @@ mod tests {
             // Nothing seen, nothing about muting: every reply is unread, the thread is not muted.
             with_parent(thread_entry(&id(5), 2), THREAD_PARENT_CHAT, "p", None),
         ];
-        for (entry, seen) in entries.iter_mut().zip([Some(4), Some(1), Some(0), Some(8), None]) {
+        for (entry, seen) in entries
+            .iter_mut()
+            .zip([Some(4), Some(1), Some(0), Some(8), None])
+        {
             if let Some(seen) = seen {
                 entry["LastSeenByMeSeqNo"] = seen.into();
             }
@@ -5481,11 +5608,8 @@ mod tests {
             "looked up",
             Some(99),
         );
-        let (backend, sent) = threads_backend(vec![
-            threads_reply(entries),
-            threads_reply(vec![looked_up]),
-        ])
-        .await;
+        let (backend, sent) =
+            threads_backend(vec![threads_reply(entries), threads_reply(vec![looked_up])]).await;
 
         let list = backend.threads().await.unwrap();
         {
@@ -5506,11 +5630,276 @@ mod tests {
             .collect();
         assert_eq!(
             parents,
-            [Some("inline".to_owned()), Some("looked up".to_owned()), None]
+            [
+                Some("inline".to_owned()),
+                Some("looked up".to_owned()),
+                None
+            ]
         );
         assert_eq!(
             list.rows[1].replies, 4,
             "the number counts the parent's state only when the entry carried the parent"
         );
+    }
+
+    /// The adapter of `threads_backend` behind a backend that answers nothing else, so that the
+    /// real engine can run over it.
+    struct OnlineAdapter {
+        adapter: YandexBackend,
+        live: Mutex<Option<async_channel::Sender<LiveEvent>>>,
+    }
+
+    fn unscripted<T>() -> Result<T, BackendError> {
+        Err(BackendError::Protocol("not scripted".into()))
+    }
+
+    impl Backend for OnlineAdapter {
+        async fn bootstrap(&self) -> Result<UserId, BackendError> {
+            Ok(UserId("me".into()))
+        }
+        async fn chat_list(&self) -> Result<Vec<ChatSummary>, BackendError> {
+            Ok(Vec::new())
+        }
+        async fn threads(&self) -> Result<ThreadList, BackendError> {
+            self.adapter.threads().await
+        }
+        async fn history(
+            &self,
+            _: &ChatId,
+            _: Option<MessageTs>,
+            _: usize,
+        ) -> Result<HistoryChunk, BackendError> {
+            unscripted()
+        }
+        async fn fetch_media(&self, _: &MediaRef) -> Result<Vec<u8>, BackendError> {
+            unscripted()
+        }
+        async fn download(
+            &self,
+            _: &MediaRef,
+            _: &mut (dyn Write + Send),
+            _: &(dyn Fn(u64, Option<u64>) + Send + Sync),
+        ) -> Result<u64, BackendError> {
+            unscripted()
+        }
+        async fn subscribe(&self) -> Result<async_channel::Receiver<LiveEvent>, BackendError> {
+            let (sender, receiver) = async_channel::unbounded();
+            *self.live.lock().unwrap() = Some(sender);
+            Ok(receiver)
+        }
+        fn watch(&self, _: Option<&ChatId>) {}
+        async fn send_text(
+            &self,
+            _: &ChatId,
+            _: &PayloadId,
+            _: &str,
+            _: Option<&ReplyTarget>,
+        ) -> Result<Option<MessageTs>, BackendError> {
+            unscripted()
+        }
+        async fn edit(
+            &self,
+            _: &ChatId,
+            _: MessageTs,
+            _: &str,
+            _: Option<&ReplyTarget>,
+            _: bool,
+        ) -> Result<(), BackendError> {
+            unscripted()
+        }
+        async fn delete(&self, _: &ChatId, _: MessageTs) -> Result<(), BackendError> {
+            unscripted()
+        }
+        async fn react(
+            &self,
+            _: &ChatId,
+            _: MessageTs,
+            _: Option<ReactionCode>,
+        ) -> Result<(), BackendError> {
+            unscripted()
+        }
+        async fn mark_seen(&self, _: &ChatId, _: MessageTs, _: i64) -> Result<(), BackendError> {
+            unscripted()
+        }
+        async fn typing(&self, _: &ChatId) -> Result<(), BackendError> {
+            unscripted()
+        }
+        async fn search(&self, _: &str, _: usize) -> Result<SearchHits, BackendError> {
+            unscripted()
+        }
+        async fn members(&self, _: &ChatSummary) -> Result<ChatMembers, BackendError> {
+            unscripted()
+        }
+        async fn profile(&self) -> Result<Profile, BackendError> {
+            unscripted()
+        }
+        async fn user_card(&self, _: &UserId) -> Result<Option<UserCard>, BackendError> {
+            unscripted()
+        }
+        async fn reactors(
+            &self,
+            _: &ChatId,
+            _: MessageTs,
+            _: Option<MessageTs>,
+            _: usize,
+        ) -> Result<ReactorsPage, BackendError> {
+            unscripted()
+        }
+        async fn create_private_chat(&self, _: &UserId) -> Result<Option<ChatId>, CreateError> {
+            Err(CreateError::Failed(BackendError::Protocol(
+                "not scripted".into(),
+            )))
+        }
+        async fn create_group_chat(
+            &self,
+            _: &str,
+            _: &[UserId],
+        ) -> Result<Option<ChatId>, CreateError> {
+            Err(CreateError::Failed(BackendError::Protocol(
+                "not scripted".into(),
+            )))
+        }
+        async fn create_channel(&self, _: &str) -> Result<Option<ChatId>, CreateError> {
+            Err(CreateError::Failed(BackendError::Protocol(
+                "not scripted".into(),
+            )))
+        }
+        async fn message_preview(
+            &self,
+            _: &ChatId,
+            _: MessageTs,
+        ) -> Result<Option<MessagePreview>, BackendError> {
+            unscripted()
+        }
+    }
+
+    /// The next thread list the engine emits.
+    async fn next_threads(events: &async_channel::Receiver<ClientEvent>) -> Vec<ThreadSummary> {
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(30), events.recv())
+                .await
+                .expect("a thread list within 30 s")
+                .expect("the engine is running");
+            match event {
+                ClientEvent::Threads(rows) => return rows,
+                ClientEvent::ThreadsFailed => panic!("the list failed"),
+                _ => {}
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn a_cached_thread_the_answer_did_not_return_stays_in_the_engines_list_and_in_the_store(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::store::ChatStore;
+        use bt_chat_core::{ChatClient, ClientConfig as CoreConfig};
+        use gpui::AppContext;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let entry = |tag: i64| {
+            with_parent(
+                thread_entry(&thread_chat(tag), tag),
+                THREAD_PARENT_CHAT,
+                "p",
+                None,
+            )
+        };
+        let lists = rt.block_on(async {
+            let (adapter, _) = threads_backend(vec![
+                // Three threads, the whole list.
+                threads_reply((1..=3).map(entry).collect()),
+                // Thread 2 as a malformed entry in a successful answer.
+                threads_reply(vec![
+                    entry(1),
+                    serde_json::json!({ "ChatId": thread_chat(2) }),
+                ]),
+                // 300 entries, none of them thread 2 or 3.
+                threads_reply((101..=400).map(entry).collect()),
+            ])
+            .await;
+            let config = CoreConfig::new(
+                dir.path(),
+                dir.path().join("session.json"),
+                UserId("me".into()),
+            );
+            let client = ChatClient::spawn(
+                OnlineAdapter {
+                    adapter,
+                    live: Mutex::new(None),
+                },
+                config,
+            )
+            .unwrap();
+            let events = client.events();
+            loop {
+                let event = tokio::time::timeout(Duration::from_secs(30), events.recv())
+                    .await
+                    .expect("the engine goes online")
+                    .expect("the engine is running");
+                if matches!(event, ClientEvent::Connection(ConnectionState::Online)) {
+                    break;
+                }
+            }
+            let mut lists = Vec::new();
+            client.send(Command::LoadThreads);
+            lists.push(next_threads(&events).await);
+            // The second load: the cache, then the answer with the malformed entry.
+            client.send(Command::LoadThreads);
+            lists.push(next_threads(&events).await);
+            lists.push(next_threads(&events).await);
+            // The third: the cache, then the answer of exactly 300 entries.
+            client.send(Command::LoadThreads);
+            lists.push(next_threads(&events).await);
+            lists.push(next_threads(&events).await);
+            lists
+        });
+
+        let numbers =
+            |rows: &[ThreadSummary]| rows.iter().map(|r| r.id.0.clone()).collect::<Vec<_>>();
+        let ids = |tags: &[i64]| tags.iter().map(|&t| thread_chat(t)).collect::<Vec<_>>();
+        assert_eq!(numbers(&lists[0]), ids(&[3, 2, 1]), "newest reply first");
+        let merged = &lists[2];
+        assert_eq!(
+            numbers(merged),
+            ids(&[3, 2, 1]),
+            "the thread of the malformed entry keeps its row"
+        );
+        let replies_of = |rows: &[ThreadSummary], tag: i64| {
+            rows.iter()
+                .find(|r| r.id.0 == thread_chat(tag))
+                .map(|r| r.replies)
+        };
+        assert_eq!(replies_of(merged, 2), Some(2), "and its cached numbers");
+        let big = &lists[4];
+        assert_eq!(big.len(), 303);
+        assert!(replies_of(big, 2).is_some() && replies_of(big, 3).is_some());
+
+        // The store, fed the engine's events, holds what they hold.
+        let (_events_tx, events_rx) = async_channel::unbounded();
+        let (command_tx, _commands) = async_channel::unbounded();
+        let store = cx.new(|cx| ChatStore::new(events_rx, command_tx, cx));
+        let held = |cx: &mut gpui::TestAppContext| {
+            store.read_with(cx, |s, _| {
+                s.threads()
+                    .rows
+                    .iter()
+                    .map(|r| r.id.0.clone())
+                    .collect::<Vec<_>>()
+            })
+        };
+        for (index, list) in lists.iter().enumerate() {
+            store.update(cx, |s, cx| s.apply(ClientEvent::Threads(list.clone()), cx));
+            if index == 2 {
+                assert_eq!(held(cx), ids(&[3, 2, 1]));
+            }
+        }
+        let held = held(cx);
+        assert_eq!(held.len(), 303);
+        assert!(held.contains(&thread_chat(2)) && held.contains(&thread_chat(3)));
     }
 }

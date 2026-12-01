@@ -6,7 +6,8 @@ use bt_chat_core::model::{
     ChatId, ChatKind, ChatMembers, ChatSummary, ClientEvent, Command, ConnectionState, Delivery,
     DownloadFailure, Draft, HistoryChunk, MediaKind, MediaRef, Message, MessageBody,
     MessagePreview, MessageTs, PayloadId, PinnedMessage, Profile, Reactor, ReactorsPage,
-    ReplyTarget, SearchFailure, SearchHits, SearchId, UserCard, UserId,
+    ReplyTarget, SearchFailure, SearchHits, SearchId, ThreadFilter, ThreadId, ThreadSummary,
+    UserCard, UserId,
 };
 use bt_chat_core::reactions::{ReactionCode, Reactions};
 use gpui::{Context, EventEmitter, Task};
@@ -52,6 +53,69 @@ impl ChatFilter {
             Self::Channels => chat.kind == ChatKind::Channel,
             Self::Unread => chat.unread > 0,
         }
+    }
+}
+
+/// The thread list as the store holds it (design D5), newest reply first. A thread's own
+/// messages are a `Timeline` in the store's timeline map under the thread's id, like a chat's.
+#[derive(Debug, Default)]
+pub struct ThreadsState {
+    /// A list has arrived, from the cache or from the server.
+    pub loaded: bool,
+    pub rows: Vec<ThreadSummary>,
+    /// `LoadThreads` found nothing to show; cleared by the next list and by a new request. Rows
+    /// already held stay.
+    pub error: bool,
+}
+
+impl ThreadsState {
+    /// The number of threads with unread replies that are not muted: what the sidebar entry
+    /// shows (a muted thread keeps its own unread mark but is not counted).
+    pub fn unread_total(&self) -> u32 {
+        let count = (self.rows.iter()).filter(|row| row.unread > 0 && !row.muted);
+        u32::try_from(count.count()).unwrap_or(u32::MAX)
+    }
+
+    /// Rows matching the filter and the query (case-insensitive substring of the parent chat's
+    /// name, the parent's author or the parent's text), in list order. `Unread` keeps every
+    /// unread row, muted ones included.
+    pub fn visible(&self, query: &str, filter: ThreadFilter) -> Vec<&ThreadSummary> {
+        let query = query.trim().to_lowercase();
+        let has = |text: &str| text.to_lowercase().contains(&query);
+        let matches = |row: &ThreadSummary| {
+            query.is_empty()
+                || has(&row.parent_chat_title)
+                || row.parent.as_ref().is_some_and(|parent| {
+                    (parent.author_name.as_deref()).is_some_and(has)
+                        || has(&parent.body.preview_text())
+                })
+        };
+        (self.rows.iter())
+            .filter(|row| (filter == ThreadFilter::All || row.unread > 0) && matches(row))
+            .collect()
+    }
+
+    /// The list the core holds: the whole of it, so it replaces what is shown.
+    fn replace(&mut self, rows: Vec<ThreadSummary>) {
+        self.rows = rows;
+        self.sort();
+        self.loaded = true;
+        self.error = false;
+    }
+
+    /// One row changed: it replaces the held one in place, or joins the list (the core only
+    /// reports rows its cache holds), and the list is ordered again.
+    fn update(&mut self, row: ThreadSummary) {
+        match self.rows.iter_mut().find(|held| held.id == row.id) {
+            Some(held) => *held = row,
+            None => self.rows.push(row),
+        }
+        self.sort();
+    }
+
+    fn sort(&mut self) {
+        self.rows
+            .sort_by(|a, b| (Reverse(a.last_ts), &a.id).cmp(&(Reverse(b.last_ts), &b.id)));
     }
 }
 
@@ -377,6 +441,12 @@ pub struct ChatStore {
     refresh: RefreshSchedule,
     /// The timer of `refresh`; replacing or dropping it cancels the wait.
     refresh_timer: Option<Task<()>>,
+    /// The thread list (design D5). Held apart from `chats`: no thread is a chat row.
+    threads: ThreadsState,
+    /// The open thread. The core has one open conversation at a time, so opening a thread
+    /// replaces the chat in it; `selected` stays the user's chat and is opened again when the
+    /// thread closes.
+    selected_thread: Option<ThreadId>,
 }
 
 impl EventEmitter<StoreEvent> for ChatStore {}
@@ -423,6 +493,8 @@ impl ChatStore {
             next_request: 0,
             refresh: RefreshSchedule::default(),
             refresh_timer: None,
+            threads: ThreadsState::default(),
+            selected_thread: None,
         }
     }
 
@@ -449,6 +521,8 @@ impl ChatStore {
         self.pending_open = None;
         self.drafts.clear();
         self.typing.clear();
+        self.threads = ThreadsState::default();
+        self.selected_thread = None;
     }
 
     pub fn apply(&mut self, event: ClientEvent, cx: &mut Context<Self>) {
@@ -622,6 +696,12 @@ impl ChatStore {
             ClientEvent::CreationUnverified { reason } => {
                 self.creation_failed(CreationState::Unverified { reason }, cx)
             }
+            ClientEvent::Threads(rows) => self.threads.replace(rows),
+            ClientEvent::ThreadUpdated(row) => self.threads.update(row),
+            // The message carries the thread's id as its chat, so the thread's timeline is
+            // kept by the code that keeps a chat's.
+            ClientEvent::ThreadMessage { message, .. } => self.upsert(message, cx),
+            ClientEvent::ThreadsFailed => self.threads.error = true,
         }
         cx.notify();
     }
@@ -644,7 +724,8 @@ impl ChatStore {
     pub fn select(&mut self, chat: ChatId, cx: &mut Context<Self>) {
         // Any choice of the user ends the wait for a created chat.
         self.pending_open = None;
-        if self.selected.as_ref() == Some(&chat) {
+        let thread_open = self.selected_thread.take().is_some();
+        if self.selected.as_ref() == Some(&chat) && !thread_open {
             return;
         }
         if let Some(timeline) = self.timelines.get_mut(&chat) {
@@ -852,6 +933,45 @@ impl ChatStore {
     /// `badge_total` of the chats held now.
     pub fn badge_count(&self) -> u32 {
         badge_total(&self.chats)
+    }
+
+    pub fn threads(&self) -> &ThreadsState {
+        &self.threads
+    }
+
+    /// Asks the core for the thread list: the cached rows first, then the server's. Also the
+    /// retry after a failure.
+    pub fn load_threads(&mut self, cx: &mut Context<Self>) {
+        self.threads.error = false;
+        self.send(Command::LoadThreads);
+        cx.notify();
+    }
+
+    pub fn selected_thread(&self) -> Option<&ThreadId> {
+        self.selected_thread.as_ref()
+    }
+
+    /// Opens a thread: the core answers with its newest page, as for a chat. Never marks
+    /// anything as read. Older pages are `load_older` of the thread's id as a chat id.
+    pub fn select_thread(&mut self, thread: ThreadId, cx: &mut Context<Self>) {
+        if self.selected_thread.as_ref() == Some(&thread) {
+            return;
+        }
+        self.selected_thread = Some(thread.clone());
+        self.send(Command::OpenThread(thread));
+        cx.notify();
+    }
+
+    /// Closes the open thread. The core's open conversation goes back to the chat the user
+    /// had selected, if any.
+    pub fn close_thread(&mut self, cx: &mut Context<Self>) {
+        if self.selected_thread.take().is_none() {
+            return;
+        }
+        if let Some(chat) = self.selected.clone() {
+            self.send(Command::OpenChat(chat));
+        }
+        cx.notify();
     }
 
     pub fn selected(&self) -> Option<&ChatId> {
@@ -5764,7 +5884,11 @@ mod tests {
         #[test]
         fn the_search_matches_the_parent_chat_author_and_text_ignoring_case() {
             let list = state(vec![
-                parented(titled(row(1, 50, 1, false), "Alpha"), "Ann Lee", "Deploy plan"),
+                parented(
+                    titled(row(1, 50, 1, false), "Alpha"),
+                    "Ann Lee",
+                    "Deploy plan",
+                ),
                 parented(titled(row(2, 40, 0, false), "Beta"), "Bob", "lunch at noon"),
                 titled(row(3, 30, 3, false), "Design review"),
                 titled(row(4, 20, 0, false), "Релиз"),
@@ -5775,11 +5899,15 @@ mod tests {
             assert_eq!(found("DEPLOY"), [1], "the parent's text");
             assert_eq!(found("  bob "), [2], "the query is trimmed");
             assert_eq!(found("NOON"), [2]);
-            assert_eq!(found("design"), [3], "a row with no parent matches by its chat");
+            assert_eq!(
+                found("design"),
+                [3],
+                "a row with no parent matches by its chat"
+            );
             assert_eq!(found("РЕЛИЗ"), [4], "case folding is not ASCII only");
             assert_eq!(found("nothing like it"), Vec::<i64>::new());
             // The filter and the query both apply.
-            assert_eq!(numbers(&list.visible("a", ThreadFilter::Unread)), [1, 3]);
+            assert_eq!(numbers(&list.visible("e", ThreadFilter::Unread)), [1, 3]);
         }
 
         struct Rig {
@@ -5878,7 +6006,11 @@ mod tests {
         ) {
             let rig = Rig::new(cx);
             assert!(rig.store.read_with(cx, |s, _| !s.threads().loaded));
-            let list = vec![row(1, 10, 0, false), row(2, 30, 0, false), row(3, 20, 0, false)];
+            let list = vec![
+                row(1, 10, 0, false),
+                row(2, 30, 0, false),
+                row(3, 20, 0, false),
+            ];
             rig.apply(cx, ClientEvent::Threads(list));
             assert_eq!(rig.order(cx), [2, 3, 1]);
             assert!(rig.store.read_with(cx, |s, _| s.threads().loaded));
@@ -5970,7 +6102,10 @@ mod tests {
             let rig = Rig::new(cx);
             rig.apply(cx, thread_message(1, reply(1, 3, "c")));
             assert!(rig.take_events().is_empty());
-            assert!(rig.store.read_with(cx, |s, _| s.timeline(&thread_chat(1)).is_none()));
+            assert!(
+                rig.store
+                    .read_with(cx, |s, _| s.timeline(&thread_chat(1)).is_none())
+            );
         }
 
         fn chat_row(tag: &str, unread: u32, muted: bool) -> ChatSummary {
@@ -6026,7 +6161,10 @@ mod tests {
             assert_eq!((before.1, before.2), (2, 3));
 
             rig.open_thread_page(cx, 1);
-            rig.apply(cx, ClientEvent::Threads(vec![row(1, 10, 4, false), row(2, 5, 9, false)]));
+            rig.apply(
+                cx,
+                ClientEvent::Threads(vec![row(1, 10, 4, false), row(2, 5, 9, false)]),
+            );
             rig.apply(cx, ClientEvent::ThreadUpdated(row(1, 20, 5, false)));
             rig.apply(cx, thread_message(1, reply(1, 3, "new")));
             rig.apply(cx, ClientEvent::ThreadsFailed);
@@ -6062,14 +6200,20 @@ mod tests {
         ) {
             let rig = Rig::new(cx);
             let chat = ChatId("a".into());
-            rig.apply(cx, ClientEvent::ChatsReplaced(vec![chat_row("a", 0, false)]));
+            rig.apply(
+                cx,
+                ClientEvent::ChatsReplaced(vec![chat_row("a", 0, false)]),
+            );
             rig.store.update(cx, |s, cx| s.select(chat.clone(), cx));
             assert_eq!(rig.commands(), [Command::OpenChat(chat.clone())]);
 
             rig.store.update(cx, |s, cx| s.select_thread(tid(1), cx));
             assert_eq!(rig.commands(), [Command::OpenThread(tid(1))]);
             rig.store.update(cx, |s, cx| s.select_thread(tid(1), cx));
-            assert!(rig.commands().is_empty(), "the same thread is not asked twice");
+            assert!(
+                rig.commands().is_empty(),
+                "the same thread is not asked twice"
+            );
             let (thread, selected) = rig.store.read_with(cx, |s, _| {
                 (s.selected_thread().cloned(), s.selected().cloned())
             });
@@ -6077,7 +6221,10 @@ mod tests {
 
             rig.store.update(cx, |s, cx| s.close_thread(cx));
             assert_eq!(rig.commands(), [Command::OpenChat(chat)]);
-            assert!(rig.store.read_with(cx, |s, _| s.selected_thread().is_none()));
+            assert!(
+                rig.store
+                    .read_with(cx, |s, _| s.selected_thread().is_none())
+            );
             rig.store.update(cx, |s, cx| s.close_thread(cx));
             assert!(rig.commands().is_empty());
 
@@ -6094,14 +6241,20 @@ mod tests {
         ) {
             let rig = Rig::new(cx);
             let chat = ChatId("a".into());
-            rig.apply(cx, ClientEvent::ChatsReplaced(vec![chat_row("a", 0, false)]));
+            rig.apply(
+                cx,
+                ClientEvent::ChatsReplaced(vec![chat_row("a", 0, false)]),
+            );
             rig.store.update(cx, |s, cx| s.select(chat.clone(), cx));
             rig.store.update(cx, |s, cx| s.select_thread(tid(1), cx));
             rig.commands();
 
             rig.store.update(cx, |s, cx| s.select(chat.clone(), cx));
             assert_eq!(rig.commands(), [Command::OpenChat(chat)]);
-            assert!(rig.store.read_with(cx, |s, _| s.selected_thread().is_none()));
+            assert!(
+                rig.store
+                    .read_with(cx, |s, _| s.selected_thread().is_none())
+            );
         }
 
         #[gpui::test]
