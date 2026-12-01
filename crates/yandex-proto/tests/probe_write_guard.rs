@@ -202,6 +202,33 @@ fn self_writes_to_a_chat_the_limit_does_not_name_are_refused_before_any_connecti
     }
 }
 
+/// `--chat` naming another chat is an error of its own, whatever the limit: before any connection,
+/// and without naming the chat asked for (stderr is logged).
+#[test]
+fn a_self_command_told_another_chat_is_refused_without_naming_it() {
+    if !sandbox_ready() {
+        return;
+    }
+    let commands: [&[&str]; 5] = [
+        &["send-self", "hello", "--chat", OTHER_CHAT],
+        &["edit-self", "5", "hello", "--chat", OTHER_CHAT],
+        &["delete-self", "5", "--chat", OTHER_CHAT],
+        &["react-self", "5", "100101", "--chat", OTHER_CHAT],
+        &["typing-self", "--chat", OTHER_CHAT],
+    ];
+    for args in commands {
+        for limit in [None, Some(OTHER_CHAT)] {
+            let run = probe_with_limit(args, limit, true);
+            let stderr = run.stderr();
+            assert_eq!(run.output.status.code(), Some(2), "{args:?}: {stderr}");
+            assert!(stderr.contains("self chat only"), "{args:?}: {stderr}");
+            assert!(!stderr.contains(OTHER_CHAT), "{args:?}: {stderr}");
+            assert!(run.output.stdout.is_empty(), "{args:?}");
+            assert_eq!(run.connections, 0, "{args:?}");
+        }
+    }
+}
+
 #[test]
 fn named_chat_writes_are_refused_before_the_session_or_any_connection() {
     if !sandbox_ready() {

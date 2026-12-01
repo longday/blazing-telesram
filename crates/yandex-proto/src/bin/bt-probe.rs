@@ -458,13 +458,15 @@ fn self_chat(guid: &str) -> String {
 }
 
 /// The chat a `*-self` command acts on. `--chat` exists only so that naming another chat is an
-/// error instead of a silent redirect.
+/// error instead of a silent redirect. The refusal does not name the chat asked for: a chat id is
+/// the account's data and stderr is logged.
 fn resolve_self_chat(requested: Option<&str>, guid: &str) -> Result<String, String> {
     let own = self_chat(guid);
     match requested {
-        Some(chat) if chat != own => Err(format!(
-            "refusing {chat}: the *-self commands act on the self chat only"
-        )),
+        Some(chat) if chat != own => Err(
+            "refusing a chat other than the self chat: the *-self commands act on the self chat only"
+                .to_owned(),
+        ),
         _ => Ok(own),
     }
 }
@@ -4443,6 +4445,11 @@ mod tests {
         ] {
             let error = resolve_self_chat(Some(other), GUID).unwrap_err();
             assert!(error.contains("self chat only"), "{other}: {error}");
+            // The chat asked for is not named: stderr is logged.
+            assert!(
+                other.is_empty() || !error.contains(other),
+                "{other}: {error}"
+            );
         }
     }
 
@@ -4583,6 +4590,7 @@ mod tests {
         assert_eq!(chat_flag(&["--chat", "c"]), Some(Some("c")));
         let error = resolve_self_chat(Some("0/0/some-group"), GUID).unwrap_err();
         assert!(error.contains("self chat only"), "{error}");
+        assert!(!error.contains("some-group"), "{error}");
         assert_eq!(
             resolve_self_chat(None, GUID).unwrap(),
             format!("{GUID}_{GUID}")
@@ -4948,6 +4956,7 @@ mod tests {
         let (code, message) =
             guarded_self_chat(Some("0/0/some-group"), GUID, Some("0/0/some-group")).unwrap_err();
         assert_eq!((code, message.contains("self chat only")), (2, true));
+        assert!(!message.contains("some-group"), "{message}");
     }
 
     #[test]
