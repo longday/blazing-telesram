@@ -5,9 +5,9 @@ use yandex_proto::request::SearchEntity;
 use yandex_proto::search::parse_search;
 use yandex_proto::wire::{
     DEFAULT_EXCLUDED_NAMESPACES, PushEvent, ReactionAction, Relation, WireBody, WireChatKind,
-    WireMemberRole, WireReactionCount, WireReactions, WireReactor, decode_push, namespace_of,
-    parse_chat_list, parse_history, parse_members, parse_own_status, parse_profile, parse_reactors,
-    parse_status_subscription, parse_user_card, parse_users,
+    WireMemberRole, WireOwnStatus, WireReactionCount, WireReactions, WireReactor, decode_push,
+    namespace_of, parse_chat_list, parse_history, parse_members, parse_own_status, parse_profile,
+    parse_reactors, parse_status_subscription, parse_user_card, parse_users,
 };
 use yandex_proto::write::{Availability, Notifications};
 
@@ -1063,6 +1063,7 @@ fn synthetic_own_status_fixtures() {
         Some(1800)
     );
     assert_eq!(status.set_at_micros, Some(1_700_000_000_000_000));
+    assert_eq!(status.server_time_micros, Some(1_700_000_600_000_000));
     let custom = status.custom.expect("a custom status");
     assert_eq!(
         (custom.text.as_str(), custom.emoji.as_str()),
@@ -1074,6 +1075,7 @@ fn synthetic_own_status_fixtures() {
     assert_eq!(unset.availability, Availability::Default);
     assert_eq!(unset.custom, None);
     assert_eq!(unset.duration_secs, None);
+    assert_eq!(unset.server_time_micros, Some(1_700_000_000_000_000));
 
     let entries =
         parse_status_subscription(&fixture("synthetic-status-subscribe-reply.json")).unwrap();
@@ -1089,6 +1091,12 @@ fn synthetic_own_status_fixtures() {
         Some(3600)
     );
     assert_eq!(entries[0].status.set_at_micros, Some(1_700_000_100_000_000));
+    assert!(
+        entries
+            .iter()
+            .all(|e| e.status.server_time_micros == Some(1_700_000_600_000_000)),
+        "every entry carries the reply's CurrentTime"
+    );
     assert_eq!(entries[1].guid, "00000000-0000-4000-8000-000000000002");
     assert_eq!(entries[1].status.availability, Availability::Default);
 
@@ -1109,6 +1117,14 @@ fn synthetic_own_status_fixtures() {
 fn live_own_status_fixture() {
     let capture = fixture("live-own-status.json");
     let acknowledged = |reply: &str| capture[reply]["MessageInfo"]["TimestampMcs"].as_i64();
+    let current_time = |reply: &str| capture[reply]["CurrentTime"].as_i64();
+    // A subscribe entry and a `whoami` of the same write differ only in the clock of their reply.
+    let same_but_the_clock = |entry: &WireOwnStatus, whoami: &WireOwnStatus| {
+        WireOwnStatus {
+            server_time_micros: whoami.server_time_micros,
+            ..entry.clone()
+        } == *whoami
+    };
     let guid = "00000000-0000-4000-8000-000000000001";
 
     let away = parse_own_status(&capture["whoami_away"]).unwrap();
@@ -1121,6 +1137,8 @@ fn live_own_status_fixture() {
     assert_eq!(away.custom, None);
     assert_eq!(away.set_at_micros, acknowledged("set_reply"));
     assert!(away.set_at_micros.is_some());
+    assert_eq!(away.server_time_micros, current_time("whoami_away"));
+    assert!(away.server_time_micros > away.set_at_micros);
 
     let before = parse_status_subscription(&capture["subscribe_before"]).unwrap();
     assert_eq!(before.len(), 1);
@@ -1131,11 +1149,20 @@ fn live_own_status_fixture() {
         before[0].status.set_at_micros.is_some(),
         "an unset status still carries a Timestamp"
     );
+    assert_eq!(
+        before[0].status.server_time_micros,
+        current_time("subscribe_before")
+    );
+    assert!(before[0].status.server_time_micros.is_some());
 
     let subscribed = parse_status_subscription(&capture["subscribe_away"]).unwrap();
     assert_eq!(subscribed.len(), 1);
     assert_eq!(subscribed[0].guid, guid);
-    assert_eq!(subscribed[0].status, away);
+    assert_eq!(
+        subscribed[0].status.server_time_micros,
+        current_time("subscribe_away")
+    );
+    assert!(same_but_the_clock(&subscribed[0].status, &away));
 
     let reset = parse_own_status(&capture["whoami_reset"]).unwrap();
     assert_eq!(reset.availability, Availability::Default);
@@ -1143,9 +1170,44 @@ fn live_own_status_fixture() {
     assert_eq!(reset.custom, None);
     assert_eq!(reset.set_at_micros, acknowledged("reset_reply"));
     assert!(reset.set_at_micros > away.set_at_micros);
+    assert_eq!(reset.server_time_micros, current_time("whoami_reset"));
     let after = parse_status_subscription(&capture["subscribe_reset"]).unwrap();
     assert_eq!(after.len(), 1);
-    assert_eq!(after[0].status, reset);
+    assert_eq!(
+        after[0].status.server_time_micros,
+        current_time("subscribe_reset")
+    );
+    assert!(same_but_the_clock(&after[0].status, &reset));
+
+    // A reply that carries no (or an unusable) clock gives `None`, not an error.
+    for clock in [
+        None,
+        Some(serde_json::json!("x")),
+        Some(serde_json::json!("1795000144052697")),
+        Some(serde_json::json!(1795000144052697.0)),
+        Some(serde_json::json!(1.5)),
+    ] {
+        let strip = |reply: &str| {
+            let mut body = capture[reply].clone();
+            match &clock {
+                Some(value) => body["CurrentTime"] = value.clone(),
+                None => {
+                    body.as_object_mut().unwrap().remove("CurrentTime");
+                }
+            }
+            body
+        };
+        let own = parse_own_status(&strip("whoami_away")).unwrap();
+        assert_eq!(own.server_time_micros, None, "{clock:?}");
+        assert_eq!(own.set_at_micros, away.set_at_micros, "{clock:?}");
+        let entries = parse_status_subscription(&strip("subscribe_away")).unwrap();
+        assert_eq!(entries.len(), 1, "{clock:?}");
+        assert_eq!(entries[0].status.server_time_micros, None, "{clock:?}");
+        assert_eq!(
+            entries[0].status.set_at_micros, away.set_at_micros,
+            "{clock:?}"
+        );
+    }
 }
 
 /// A synthetic `get_buckets` reply (the live record of `chat_mutings` was never read: the probe

@@ -5520,6 +5520,7 @@ mod tests {
                         emoji: "sentinel-emoji".into(),
                     }),
                     set_at_micros: Some(1_795_444_073_973_086),
+                    server_time_micros: Some(1_795_444_074_000_000),
                 },
             },
             WireUserStatus {
@@ -5530,6 +5531,7 @@ mod tests {
                     duration_secs: None,
                     custom: None,
                     set_at_micros: None,
+                    server_time_micros: None,
                 },
             },
         ];
