@@ -233,5 +233,5 @@ A saved status SHALL offer «Изменить» and «Удалить». Changing
 #### Scenario: Remove the saved copy of the current status
 - **GIVEN** the current status was applied from a saved status
 - **WHEN** the user removes that saved status and confirms
-- **THEN** the client sends exactly one request, the removal of the saved status
+- **THEN** the client sends exactly one write, the removal of the saved status, and no status-change write
 - **AND** the current status stays as it was and is still shown
