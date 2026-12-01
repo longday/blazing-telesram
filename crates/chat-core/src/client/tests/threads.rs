@@ -941,3 +941,82 @@ fn a_merge_keeps_the_cached_parent_when_the_row_has_none_and_replaces_it_when_it
     assert_eq!(parent_text(&list(&h)[0]), "new parent");
     assert_eq!(parent_text(&row(&h, 1)), "new parent");
 }
+
+/// Seeds `rows` with the cache's `threads` table made to refuse writes (`refuse`) or to be gone
+/// (`!refuse`), then starts online.
+fn started_with_a_broken_thread_table(rows: Vec<ThreadSummary>, refuse: bool) -> Harness {
+    let h = start(
+        move |s, dir| {
+            seed(dir, &rows, &[]);
+            s.chats = vec![chat(THREAD_PARENT, Some(5), None)];
+            let sql = if refuse {
+                "CREATE TRIGGER refuse BEFORE INSERT ON threads BEGIN SELECT RAISE(ABORT, 'disk full'); END;"
+            } else {
+                "DROP TABLE threads"
+            };
+            rusqlite::Connection::open(crate::paths::cache_path(dir, &account()))
+                .unwrap()
+                .execute_batch(sql)
+                .unwrap();
+        },
+        50,
+    );
+    h.online();
+    settle(&h);
+    h
+}
+
+#[test]
+fn when_the_merge_cannot_be_stored_the_emitted_list_is_the_cache_with_the_answer_laid_over_it() {
+    let mut with_parent = thread(1, 30, 1, 0);
+    with_parent.parent = Some(msg(THREAD_PARENT, 1_700_000_000_000_001, "parent"));
+    let h = started_with_a_broken_thread_table(
+        vec![with_parent, thread(2, 20, 1, 0), thread(3, 10, 1, 0)],
+        true,
+    );
+    let has_parent = |rows: &[ThreadSummary], n: i64| {
+        rows.iter()
+            .find(|r| r.id == th(n))
+            .is_some_and(|r| r.parent.is_some())
+    };
+
+    // An incomplete answer holds thread 2 alone: the list still holds all three, thread 2 as
+    // the server said it, thread 1 with the parent the cache knew.
+    answer(&h, vec![thread(2, 50, 9, 1)], false);
+    load(&h);
+    list(&h);
+    let shown = list(&h);
+    assert_eq!(ids(&shown), thread_ids(&[2, 1, 3]));
+    assert_eq!(numbers(&shown[0]), (9, 1, 50));
+    assert!(has_parent(&shown, 1));
+
+    // A complete answer without thread 1 is the whole list; a row of it keeps its cached parent.
+    answer(&h, vec![thread(1, 60, 4, 0)], true);
+    load(&h);
+    list(&h);
+    let shown = list(&h);
+    assert_eq!(ids(&shown), thread_ids(&[1]));
+    assert!(has_parent(&shown, 1));
+
+    // Nothing was written.
+    assert_eq!(ids(&h.cache().threads().unwrap()), thread_ids(&[1, 2, 3]));
+    assert_eq!(numbers(&row(&h, 2)), (1, 0, 20));
+}
+
+#[test]
+fn when_the_merge_and_the_cache_read_both_fail_an_incomplete_answer_emits_no_list() {
+    let h = started_with_a_broken_thread_table(vec![thread(1, 30, 1, 0)], false);
+    answer(&h, vec![thread(2, 50, 9, 1)], false);
+
+    load(&h);
+
+    h.wait_for("the read", |s| s.threads_calls == 1);
+    h.quiet();
+    let seen = h.drain();
+    assert!(tags(&seen).is_empty(), "{seen:?}");
+
+    // A complete answer is the whole list, whatever the cache does.
+    answer(&h, vec![thread(2, 50, 9, 1)], true);
+    load(&h);
+    assert_eq!(ids(&list(&h)), thread_ids(&[2]));
+}

@@ -2021,7 +2021,11 @@ impl<B: Backend> Engine<B> {
 
     /// Merges the answer into the cache and emits the whole list the cache holds then. Only a
     /// complete answer removes cached threads; an incomplete one (an entry was skipped, or the
-    /// server's limit was reached) leaves the threads it does not hold where they are.
+    /// server's limit was reached) leaves the threads it does not hold where they are. When the
+    /// cache cannot store the merge, the list emitted is the cache as it was with the answer laid
+    /// over it in memory; with the cache unreadable too, a complete answer (the whole list) is
+    /// emitted as it is and an incomplete one is not emitted at all: a shortened list would
+    /// make the store drop threads the cache still holds.
     fn apply_threads(&mut self, list: ThreadList, covers: &HashSet<ThreadId>) {
         let ThreadList { rows, complete } = list;
         let listed: HashSet<&ThreadId> = rows.iter().map(|row| &row.id).collect();
@@ -2031,21 +2035,25 @@ impl<B: Backend> Engine<B> {
             .cloned()
             .collect();
         self.threads_unlisted.extend(missed);
+        let open = self
+            .open_chat
+            .as_ref()
+            .filter(|chat| is_thread_id(&chat.0))
+            .map(|chat| ThreadId(chat.0.clone()));
         let stored = if complete {
-            let open = self
-                .open_chat
-                .as_ref()
-                .filter(|chat| is_thread_id(&chat.0))
-                .map(|chat| ThreadId(chat.0.clone()));
             self.cache.replace_threads(&rows, open.as_ref())
         } else {
             self.cache.merge_threads(&rows)
         };
-        let merged = match self.db(stored) {
-            Some(()) => self.db(self.cache.threads()),
-            None => None,
+        let stored = self.db(stored).is_some();
+        let shown = match (self.db(self.cache.threads()), stored) {
+            (Some(all), true) => Some(all),
+            (Some(cached), false) => Some(overlay_threads(cached, rows, complete, open.as_ref())),
+            (None, _) => complete.then_some(rows),
         };
-        self.emit(ClientEvent::Threads(merged.unwrap_or(rows)));
+        if let Some(shown) = shown {
+            self.emit(ClientEvent::Threads(shown));
+        }
     }
 
     /// A reply of a thread the cached list does not hold: the list is read once for it, unless a
@@ -3620,6 +3628,38 @@ impl<B: Backend> Engine<B> {
 /// Removes the rows that have a thread's id: a thread is no chat, whatever the list says.
 fn without_threads(chats: &mut Vec<ChatSummary>) {
     chats.retain(|chat| !is_thread_id(&chat.id.0));
+}
+
+/// What `replace_threads` (a complete answer) or `merge_threads` would leave in the cache, built
+/// in memory from the `cached` rows: the answer's rows, each with the cached parent when it has
+/// none, plus the cached rows an incomplete answer does not hold (a complete one keeps only the
+/// `open` thread's). Newest last reply first, as `Cache::threads` orders.
+fn overlay_threads(
+    cached: Vec<ThreadSummary>,
+    rows: Vec<ThreadSummary>,
+    complete: bool,
+    open: Option<&ThreadId>,
+) -> Vec<ThreadSummary> {
+    let mut by_id: HashMap<ThreadId, ThreadSummary> = cached
+        .into_iter()
+        .map(|row| (row.id.clone(), row))
+        .collect();
+    let rows: Vec<ThreadSummary> = rows
+        .into_iter()
+        .map(|mut row| {
+            if row.parent.is_none() {
+                row.parent = by_id.get(&row.id).and_then(|cached| cached.parent.clone());
+            }
+            row
+        })
+        .collect();
+    if complete {
+        by_id.retain(|id, _| open == Some(id));
+    }
+    by_id.extend(rows.into_iter().map(|row| (row.id.clone(), row)));
+    let mut shown: Vec<ThreadSummary> = by_id.into_values().collect();
+    shown.sort_by(|a, b| b.last_ts.cmp(&a.last_ts).then_with(|| a.id.cmp(&b.id)));
+    shown
 }
 
 #[cfg(test)]
