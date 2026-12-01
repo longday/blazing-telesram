@@ -182,6 +182,41 @@ pub fn parse_search(data: &Json, requested: &[SearchEntity]) -> Result<SearchRep
     })
 }
 
+/// The reply of an in-chat `search`: the messages set as the server sent it, and the hits that
+/// belong to the chat that was asked.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct InChatReply {
+    /// The messages set with its paging envelope and the raw items.
+    pub set: SearchSet,
+    /// The hits of the asked chat, in the server's order.
+    pub hits: Vec<WireSearchMessage>,
+    /// Items without an address, left out of `hits`.
+    pub skipped: usize,
+    /// Hits whose chat is another one than the one asked, left out of `hits`.
+    pub foreign: usize,
+}
+
+/// Reads the `data` object of a `search` that asked for the messages of `chat` only. The set must
+/// be well formed, otherwise `ProtoError::Protocol` (as in [`parse_search`], naming no value). A
+/// hit of another chat is dropped and counted: the server is not trusted to scope the query, and
+/// a list of one chat must never show a line of another.
+pub fn parse_in_chat(data: &Json, chat: &str) -> Result<InChatReply, ProtoError> {
+    let reply = parse_search(data, &[SearchEntity::Messages])?;
+    let decoded = reply.decoded.messages.len();
+    let hits: Vec<WireSearchMessage> = reply
+        .decoded
+        .messages
+        .into_iter()
+        .filter(|hit| hit.chat == chat)
+        .collect();
+    Ok(InChatReply {
+        foreign: decoded - hits.len(),
+        skipped: reply.decoded.skipped,
+        set: reply.messages,
+        hits,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -360,5 +395,47 @@ mod tests {
         let hit = message_hit(&item).unwrap();
         assert!(hit.from.is_none());
         assert!(!matches!(hit.body, WireBody::Text(_)));
+    }
+
+    #[test]
+    fn an_in_chat_reply_yields_chat_time_sender_and_text_of_the_asked_chat_only() {
+        let data = json!({ "messages": set(json!([
+            message_item(Some("0/22/c"), Some(9)),
+            message_item(Some("0/22/other"), Some(8)),
+            message_item(Some("0/22/c"), Some(7)),
+            message_item(None, Some(6)),
+            { "entity": "message" },
+        ]), 5) });
+        let reply = parse_in_chat(&data, "0/22/c").unwrap();
+        let [first, second] = reply.hits.as_slice() else {
+            panic!("{:?}", reply.hits)
+        };
+        assert_eq!((first.chat.as_str(), first.timestamp), ("0/22/c", 9));
+        assert_eq!((second.chat.as_str(), second.timestamp), ("0/22/c", 7));
+        assert!(matches!(&first.body, WireBody::Text(t) if t == "hello"));
+        assert_eq!(
+            first.from.as_ref().and_then(|f| f.display_name.as_deref()),
+            Some("Ann")
+        );
+        assert_eq!((reply.foreign, reply.skipped), (1, 2));
+        // The server's envelope and its raw items stay as received.
+        assert_eq!((reply.set.total, reply.set.limit), (5, 10));
+        assert_eq!(reply.set.items.len(), 5);
+    }
+
+    #[test]
+    fn an_in_chat_reply_needs_a_messages_set_and_names_no_value_when_it_is_malformed() {
+        for bad in [
+            json!({}),
+            json!({ "users": set(json!([]), 0) }),
+            json!({ "messages": { "items": "secret text", "total": 1, "limit": 1, "page": 1, "pages": 1 } }),
+            json!([]),
+        ] {
+            let err = parse_in_chat(&bad, "0/22/c").unwrap_err();
+            assert!(
+                matches!(&err, ProtoError::Protocol(m) if !m.contains("secret")),
+                "{err:?}"
+            );
+        }
     }
 }

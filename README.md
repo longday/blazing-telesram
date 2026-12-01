@@ -104,6 +104,12 @@ bt-probe call-entries [--chats <n>]              # counts, key paths and enum wo
 bt-probe meeting-info                            # counts, key paths, status words and the id's shape of the chat entries' MeetingInfo
 ```
 
+`search-chat` searches the messages of one chat, for the research of `add-chat-content-lists`; it is read-only (one registry `search` with the chat id on the bare cookie, so `BT_WRITE_ONLY_CHAT` does not apply, nothing is written) and prints counts and booleans only, never an id, name, time, text or the query. The query may be empty; `--important` adds the importance filter (`messages_filter.is_important`). It asks for the first page of 100 and prints `search-chat items=<n> hits=<n> foreign=<n> skipped=<n> limit=<n> full=<bool>` (the reply's items, those of the asked chat, those of another chat that are dropped, those without an address, the asked limit, whether the reply is full), `search-chat envelope total=<n> limit=<n> page=<n> pages=<n>`, `search-chat order newest-first=<true|false|unknown>` and `search-chat bodies text=<n> other=<n>`. A refusal prints the server's error code and nothing else. Stderr is private too: the log of this command stops at `debug` whatever `BT_LOG` says, because the registry logs a whole reply body at `trace` (`BT_LOG=yandex_proto::registry=trace` has no effect here); a sanitised fixture of a live reply has to come from another route than this command's output.
+
+```sh
+bt-probe search-chat <chat> <query> [--important]   # counts and booleans of one in-chat search
+```
+
 One command changes the real account outside the self chat: `bt-probe create-private <guid> --confirm-create` opens (creating it when missing) the private chat with that user, through the CSRF-guarded `create_private_chat` call, once and never retried. Without `--confirm-create` it prints the target and exits with code 2 without any request. Exit codes: 0 created (the chat id is printed when the reply names one), 1 not sent or rejected (nothing was created), 3 outcome unknown (the chat may exist: check the web client before repeating). The raw reply is logged only at `BT_LOG=yandex_proto::registry=trace`; share it with care.
 
 ```sh

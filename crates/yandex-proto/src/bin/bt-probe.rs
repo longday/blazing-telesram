@@ -13,6 +13,9 @@
 //! message time of a page) is chained inside the command.
 //! `buckets` is a read too (registry `get_buckets`, no write guard) and prints counts, bucket
 //! names, key paths and value kinds only, never a value.
+//! `search-chat` is a read too (registry `search` of the messages of one chat, no write guard) and
+//! prints counts and booleans only, never an id, name, time, text or the query. Its log stops at
+//! `debug` whatever `BT_LOG` says: the registry logs a whole reply body at `trace`.
 //! `status-set` changes the account's own status, which its colleagues see: it sends nothing
 //! without `--confirm-status`, and `BT_WRITE_ONLY_CHAT` set to any value refuses it (a status has
 //! no chat that could match the variable).
@@ -46,17 +49,20 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
-use tracing::error;
+use tracing::{Level, Metadata, Subscriber, error};
+use tracing_subscriber::EnvFilter;
+use tracing_subscriber::filter::filter_fn;
+use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
 use yandex_proto::bootstrap::{RegistryEndpoints, bootstrap};
 use yandex_proto::media::{Exchange, MediaClient, MediaConfig, MediaTarget};
 use yandex_proto::request::{
-    HISTORY_CHUNK, MEMBERS_PAGE, REACTORS_PAGE, SEARCH_LIMIT, SearchEntity,
+    HISTORY_CHUNK, IN_CHAT_SEARCH_LIMIT, MEMBERS_PAGE, REACTORS_PAGE, SEARCH_LIMIT, SearchEntity,
 };
 use yandex_proto::runtime::RuntimeDir;
-use yandex_proto::search::SearchSet;
+use yandex_proto::search::{InChatReply, SearchSet};
 use yandex_proto::session::Session;
 use yandex_proto::wire::{
     DEFAULT_EXCLUDED_NAMESPACES, Relation, WireBody, WireChat, WireChatKind, WireFile, WireMessage,
@@ -81,6 +87,7 @@ const USAGE: &str = "usage: bt-probe me | chats [--keys] | history <chat> [--bef
        bt-probe delete <chat> <micros> | chat-counters <chat>
        bt-probe download <chat> <micros> [--item N] [--to <dir>] [--url original|plain]
        bt-probe search <query> [--entities messages,users,chats] [--limit <n>]
+       bt-probe search-chat <chat> <query> [--important]
        bt-probe whoami | members <chat>
        bt-probe reactors <chat> <micros> [--before <micros>] [--limit <n>]
        bt-probe threads [--keys] [--min-ts <micros> | --since-newest | --after-newest] [--drop-parent] [--only-timestamps] [--drop-payload] [--limit <n>]
@@ -108,6 +115,7 @@ into <dir> (default: the current directory) and refuses to overwrite an existing
 download --url is the playback research request: it asks for one URL variant (original: file_shortterm/{id}?attach=true, plain: file_shortterm/{id}), needs --to <dir> that already exists and is owner only (the sample directory: the bytes are message content, nothing else is saved under a name that shows them) and prints only status, landed host, content-type, content-length, accept-ranges, whether content-disposition is present, bytes received and sha256; a non-2xx answer reads no body, prints the same lines and exits 1
 log filter: BT_LOG (default info), e.g. BT_LOG=yandex_proto=debug or BT_LOG=yandex_proto::xiva=trace
 search is read-only: per entity it prints total/limit/page/pages and the raw items, one JSON per line (the query is not echoed or logged above trace; items carry names and message text)
+search-chat is read-only (one registry search of the messages of <chat>, first page of 100, so BT_WRITE_ONLY_CHAT does not apply, nothing is written) and prints counts and booleans only, never an id, name, time, text or the query: `items` (what the reply holds), `hits` (of <chat>), `foreign` (of another chat, dropped), `skipped` (no address), the asked limit and `full` (items equal the limit), the envelope's total/limit/page/pages, whether the hits run newest first (true, false or unknown) and how many are plain text. <query> may be empty; --important adds the importance filter (`messages_filter.is_important`). Its log stops at debug whatever BT_LOG says (the registry logs a whole reply body at trace, and BT_LOG cannot lift this ceiling)
 react-self puts the reaction <code> (a positive integer, the web client's reaction type) on the self-chat message with that timestamp, or takes the account's reaction away with `remove`; it sends one write push and prints the same status line as the other *-self commands. history lists a row's reactions after its text: code x count, the version, the recent reactors (user:code)
 whoami, members and reactors are read-only and print the parsed reply (`{:#?}`) on stdout (guids and display names; the header line goes to stderr). members asks get_chat_members for the first page of 50 users and answers group chats only
 reactors is read-only (a socket list_reactions, so BT_WRITE_ONLY_CHAT does not apply): it prints one page of the users who reacted to the message with that timestamp in <chat>, in server order; --before <micros> asks for the page older than that cursor, --limit <n> (at least 1, default 30) sets the page size. It always sends Mode 0; there is no --mode
@@ -131,27 +139,57 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
 type Failure = (u8, String);
 
-/// Installs the stderr logger; the error names `BT_LOG` when its value is not a filter.
-fn init_logging() -> Result<(), String> {
+/// Whether a command's whole output, stderr log included, must hold nothing of the account's
+/// data. The registry logs a complete reply body (ids, times, texts) at `trace`, so these
+/// commands run under a log ceiling that `BT_LOG` cannot lift.
+fn counts_only(args: &[&str]) -> bool {
+    matches!(args, ["search-chat", ..])
+}
+
+/// The subscriber of the probe: the `BT_LOG` filter, the dependency ceiling and, for a
+/// `counts_only` command, a ceiling of `debug` for every crate (`debug` records carry methods,
+/// hosts, statuses and durations, no value of a reply).
+fn logger<W>(
+    filter: EnvFilter,
+    counts_only: bool,
+    writer: W,
+    ansi: bool,
+) -> impl Subscriber + Send + Sync
+where
+    W: for<'a> MakeWriter<'a> + Send + Sync + 'static,
+{
     tracing_subscriber::registry()
-        .with(yandex_proto::log::filter_from_env()?)
+        .with(filter)
         .with(yandex_proto::log::dependency_cap())
+        .with(filter_fn(move |meta: &Metadata<'_>| {
+            !counts_only || *meta.level() != Level::TRACE
+        }))
         .with(
             tracing_subscriber::fmt::layer()
-                .with_writer(std::io::stderr)
-                .with_ansi(std::io::stderr().is_terminal()),
+                .with_writer(writer)
+                .with_ansi(ansi),
         )
-        .try_init()
-        .map_err(|e| format!("cannot install the logger: {e}"))
+}
+
+/// Installs the stderr logger; the error names `BT_LOG` when its value is not a filter.
+fn init_logging(args: &[&str]) -> Result<(), String> {
+    logger(
+        yandex_proto::log::filter_from_env()?,
+        counts_only(args),
+        std::io::stderr,
+        std::io::stderr().is_terminal(),
+    )
+    .try_init()
+    .map_err(|e| format!("cannot install the logger: {e}"))
 }
 
 fn main() -> ExitCode {
-    if let Err(message) = init_logging() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    if let Err(message) = init_logging(&args) {
         eprintln!("bt-probe: {message}");
         return ExitCode::from(2);
     }
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args.as_slice() {
         ["me"] => block_on(me()),
         ["chats", flags @ ..] => match chats_mode(flags) {
@@ -234,6 +272,10 @@ fn main() -> ExitCode {
         },
         ["search", query, flags @ ..] => match search_flags(flags) {
             Some(flags) => block_on(search(query, flags)),
+            None => return usage(),
+        },
+        ["search-chat", rest @ ..] => match search_chat_args(rest) {
+            Some(args) => block_on(search_chat(args)),
             None => return usage(),
         },
         ["whoami"] => block_on(whoami()),
@@ -1123,6 +1165,93 @@ async fn search(query: &str, flags: SearchFlags) -> Result<(), Failure> {
             SearchEntity::Chats => &reply.chats,
         };
         print_search_set(entity, set);
+    }
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct SearchChatArgs {
+    chat: String,
+    query: String,
+    important_only: bool,
+}
+
+/// `<chat> <query> [--important]`: the chat is not empty, the query may be (the importance filter
+/// is asked with none), and the flag appears at most once.
+fn search_chat_args(rest: &[&str]) -> Option<SearchChatArgs> {
+    let [chat, query, flags @ ..] = rest else {
+        return None;
+    };
+    let important_only = match flags {
+        [] => false,
+        ["--important"] => true,
+        _ => return None,
+    };
+    (!chat.is_empty()).then(|| SearchChatArgs {
+        chat: (*chat).to_owned(),
+        query: (*query).to_owned(),
+        important_only,
+    })
+}
+
+/// Whether the hits run newest first: `true` when every step goes down (or stays), `false` when
+/// every step goes up, `unknown` for fewer than two different times or a mixed order.
+fn newest_first(hits: &[yandex_proto::search::WireSearchMessage]) -> &'static str {
+    let down = hits.windows(2).all(|w| w[0].timestamp >= w[1].timestamp);
+    let up = hits.windows(2).all(|w| w[0].timestamp <= w[1].timestamp);
+    match (down, up) {
+        (true, false) => "true",
+        (false, true) => "false",
+        _ => "unknown",
+    }
+}
+
+/// The report of one `search-chat`: counts and booleans, nothing the reply carries as a value.
+fn in_chat_report(reply: &InChatReply, limit: u32) -> Vec<String> {
+    let items = reply.set.items.len();
+    let texts = reply
+        .hits
+        .iter()
+        .filter(|hit| matches!(hit.body, WireBody::Text(_)))
+        .count();
+    vec![
+        format!(
+            "search-chat items={items} hits={} foreign={} skipped={} limit={limit} full={}",
+            reply.hits.len(),
+            reply.foreign,
+            reply.skipped,
+            items == limit as usize,
+        ),
+        format!(
+            "search-chat envelope total={} limit={} page={} pages={}",
+            reply.set.total, reply.set.limit, reply.set.page, reply.set.pages
+        ),
+        format!(
+            "search-chat order newest-first={}",
+            newest_first(&reply.hits)
+        ),
+        format!(
+            "search-chat bodies text={texts} other={}",
+            reply.hits.len() - texts
+        ),
+    ]
+}
+
+/// One registry `search` of one chat (HTTP, bare cookie): the first page, reported as counts.
+async fn search_chat(args: SearchChatArgs) -> Result<(), Failure> {
+    let (client, _events) =
+        Client::start(&load_session()?, ClientConfig::production()).map_err(fail)?;
+    let reply = client
+        .search_in_chat(
+            &args.chat,
+            &args.query,
+            IN_CHAT_SEARCH_LIMIT,
+            args.important_only,
+        )
+        .await
+        .map_err(fail)?;
+    for line in in_chat_report(&reply, IN_CHAT_SEARCH_LIMIT) {
+        println!("{line}");
     }
     Ok(())
 }
@@ -6209,6 +6338,276 @@ mod search_tests {
         ] {
             assert_eq!(search_flags(bad), None, "{bad:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod search_chat_tests {
+    use serde_json::json;
+    use yandex_proto::search::parse_in_chat;
+
+    use super::*;
+
+    const SENTINEL: &str = "SENTINEL-4f9c";
+
+    #[test]
+    fn the_arguments_are_a_chat_a_query_that_may_be_empty_and_at_most_one_important_flag() {
+        assert_eq!(
+            search_chat_args(&["0/0/c", "word"]),
+            Some(SearchChatArgs {
+                chat: "0/0/c".into(),
+                query: "word".into(),
+                important_only: false
+            })
+        );
+        assert_eq!(
+            search_chat_args(&["0/0/c", "", "--important"]),
+            Some(SearchChatArgs {
+                chat: "0/0/c".into(),
+                query: String::new(),
+                important_only: true
+            })
+        );
+        for bad in [
+            &[][..],
+            &["0/0/c"],
+            &["", "word"],
+            &["0/0/c", "word", "--important", "--important"],
+            &["0/0/c", "word", "--limit", "3"],
+            &["0/0/c", "word", "stray"],
+        ] {
+            assert_eq!(search_chat_args(bad), None, "{bad:?}");
+        }
+    }
+
+    fn item(chat: &str, ts: i64, body: serde_json::Value) -> serde_json::Value {
+        let mut plain = json!({ "ChatId": chat });
+        plain
+            .as_object_mut()
+            .unwrap()
+            .extend(body.as_object().unwrap().clone());
+        json!({ "data": {
+            "ClientMessage": { "Plain": plain },
+            "ServerMessageInfo": { "Timestamp": ts, "From": { "Guid": SENTINEL, "DisplayName": SENTINEL } },
+        }})
+    }
+
+    fn text(chat: &str, ts: i64) -> serde_json::Value {
+        item(chat, ts, json!({ "Text": { "MessageText": SENTINEL } }))
+    }
+
+    fn reply(items: Vec<serde_json::Value>, limit: u64) -> InChatReply {
+        let data = json!({ "messages": {
+            "items": items, "total": items.len(), "limit": limit, "page": 1, "pages": 1,
+        }});
+        parse_in_chat(&data, SENTINEL).unwrap()
+    }
+
+    #[test]
+    fn the_report_is_counts_and_booleans() {
+        let items = vec![
+            text(SENTINEL, 1_234_567_890),
+            item(
+                SENTINEL,
+                1_234_567_880,
+                json!({ "Sticker": { "Id": SENTINEL } }),
+            ),
+            text(SENTINEL, 1_234_567_870),
+            text("0/22/other", 1_234_567_860),
+            json!({ "entity": "message" }),
+        ];
+        assert_eq!(
+            in_chat_report(&reply(items, 5), 5),
+            [
+                "search-chat items=5 hits=3 foreign=1 skipped=1 limit=5 full=true",
+                "search-chat envelope total=5 limit=5 page=1 pages=1",
+                "search-chat order newest-first=true",
+                "search-chat bodies text=2 other=1",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_short_reply_is_not_full_and_the_order_is_named_only_when_it_is_seen() {
+        let line = |lines: Vec<String>, at: usize| lines[at].clone();
+        let up = reply(vec![text(SENTINEL, 1), text(SENTINEL, 2)], 10);
+        assert_eq!(
+            line(in_chat_report(&up, 10), 2),
+            "search-chat order newest-first=false"
+        );
+        assert!(line(in_chat_report(&up, 10), 0).ends_with("limit=10 full=false"));
+        let one = reply(vec![text(SENTINEL, 1)], 10);
+        assert_eq!(
+            line(in_chat_report(&one, 10), 2),
+            "search-chat order newest-first=unknown"
+        );
+        let mixed = reply(
+            vec![text(SENTINEL, 2), text(SENTINEL, 3), text(SENTINEL, 1)],
+            10,
+        );
+        assert_eq!(
+            line(in_chat_report(&mixed, 10), 2),
+            "search-chat order newest-first=unknown"
+        );
+        let none = reply(vec![], 10);
+        assert_eq!(
+            line(in_chat_report(&none, 10), 0),
+            "search-chat items=0 hits=0 foreign=0 skipped=0 limit=10 full=false"
+        );
+    }
+
+    #[test]
+    fn no_id_name_time_or_text_reaches_the_report() {
+        let items = vec![text(SENTINEL, 1_234_567_890), text(SENTINEL, 1_234_567_880)];
+        let report = in_chat_report(&reply(items, 2), 2).join("\n");
+        assert!(!report.to_lowercase().contains("sentinel"), "{report}");
+        assert!(!report.contains("1234567"), "{report}");
+    }
+
+    #[test]
+    fn the_usage_text_lists_search_chat_as_a_counts_only_read_the_write_limit_does_not_gate() {
+        for needle in [
+            "bt-probe search-chat <chat> <query> [--important]",
+            "search-chat is read-only",
+            "BT_WRITE_ONLY_CHAT does not apply",
+            "never an id, name, time, text or the query",
+            "BT_LOG cannot lift this ceiling",
+        ] {
+            assert!(USAGE.contains(needle), "{needle}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod search_chat_log_tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, LazyLock, Mutex};
+
+    use serde_json::json;
+    use tracing::Dispatch;
+    use tracing::subscriber::NoSubscriber;
+    use yandex_proto::session::{Identity, Session};
+
+    use super::*;
+
+    const SENTINEL: &str = "SENTINEL-4f9c";
+
+    /// A second dispatcher that lives as long as the process: with exactly one registered,
+    /// a callsite first hit by a thread without a default is cached as disabled for all threads,
+    /// and a capture installed by a test running at the same time would miss the record.
+    static ANCHOR: LazyLock<Dispatch> = LazyLock::new(|| Dispatch::new(NoSubscriber::default()));
+
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl Capture {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+    }
+
+    impl Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl MakeWriter<'_> for Capture {
+        type Writer = Capture;
+
+        fn make_writer(&self) -> Capture {
+            self.clone()
+        }
+    }
+
+    /// An HTTP stub that answers its one request with `body`; returns its base URL.
+    fn serve(body: String) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut vec![0u8; 16384]);
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            );
+        });
+        base
+    }
+
+    /// What the probe's logger writes during one real `search_in_chat` against the stub when
+    /// `BT_LOG` asks for everything (`trace`).
+    async fn log_of_one_search(counts_only: bool) -> String {
+        LazyLock::force(&ANCHOR);
+        let reply = json!({ "status": "ok", "data": { "messages": {
+            "items": [{ "data": {
+                "ClientMessage": { "Plain": { "ChatId": SENTINEL, "Text": { "MessageText": SENTINEL } } },
+                "ServerMessageInfo": { "Timestamp": 1_234_567_890_i64 },
+            }}],
+            "total": 1, "limit": 100, "page": 1, "pages": 1,
+        }}})
+        .to_string();
+        let base = serve(reply);
+        let mut config = ClientConfig::production();
+        config.xiva.base_url = "ws://127.0.0.1:1/v2".into();
+        config.registry.api_url = format!("{base}/api/");
+        config.registry.csrf_url = format!("{base}/csrf/");
+        let session = Session {
+            cookies: vec![],
+            identity: Identity {
+                uid: None,
+                guid: "g".into(),
+                display_name: None,
+            },
+        };
+        let capture = Capture::default();
+        let filter = yandex_proto::log::parse_filter(Some("trace")).unwrap();
+        let _guard =
+            tracing::subscriber::set_default(logger(filter, counts_only, capture.clone(), false));
+        let (client, _events) = Client::start(&session, config).unwrap();
+        let found = client
+            .search_in_chat(SENTINEL, SENTINEL, IN_CHAT_SEARCH_LIMIT, true)
+            .await
+            .unwrap();
+        assert_eq!(found.hits.len(), 1);
+        capture.text()
+    }
+
+    #[test]
+    fn only_search_chat_is_a_counts_only_command() {
+        assert!(counts_only(&["search-chat", "0/0/c", "q"]));
+        assert!(counts_only(&["search-chat"]));
+        for other in [&[][..], &["search", "q"], &["history", "0/0/c"], &["me"]] {
+            assert!(!counts_only(other), "{other:?}");
+        }
+    }
+
+    /// The control: without the ceiling `BT_LOG=trace` does put the whole reply on the log, so
+    /// the test below proves the ceiling and not a quiet registry.
+    #[tokio::test]
+    async fn without_the_ceiling_trace_logs_the_whole_reply_body() {
+        let log = log_of_one_search(false).await;
+        assert!(log.contains(SENTINEL), "{log}");
+        assert!(log.contains("1234567890"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn search_chat_logs_no_id_time_or_text_even_at_trace() {
+        let log = log_of_one_search(true).await;
+        assert!(!log.to_lowercase().contains("sentinel"), "{log}");
+        assert!(!log.contains("1234567890"), "{log}");
+        assert!(!log.contains("registry reply body"), "{log}");
+        // The ceiling is `debug`, not silence: the exchange record still shows.
+        assert!(log.contains("registry exchange"), "{log}");
     }
 }
 

@@ -39,6 +39,10 @@ pub const MEMBERS_PAGE: u32 = 50;
 /// Rows per result set requested from `search` (the server default), the same for every entity.
 pub const SEARCH_LIMIT: u32 = 10;
 
+/// Rows requested from an in-chat `search`: the web client's own `limit` for it. The reply has no
+/// paging cursor, so this is also the most one query can show.
+pub const IN_CHAT_SEARCH_LIMIT: u32 = 100;
+
 /// Lifetime of one app-level chat subscription (the web client's `TtlMcs`).
 pub(crate) const SUBSCRIPTION_TTL_MCS: i64 = 60_000_000;
 
@@ -73,6 +77,15 @@ pub enum ReadRequest {
         query: String,
         limit: u32,
         entities: Vec<SearchEntity>,
+    },
+    /// Registry `search` of the messages of one chat; works on the bare cookie. `important_only`
+    /// adds `messages_filter: { is_important: true }` (the key is never sent as `false`), and an
+    /// empty `query` is legal with it, as in the web client. No invite hash is sent.
+    SearchInChat {
+        chat: String,
+        query: String,
+        limit: u32,
+        important_only: bool,
     },
     /// Socket `whoami`: the profile of the signed-in account (`guid` is the session's own).
     Whoami { guid: String },
@@ -185,7 +198,7 @@ impl ReadRequest {
             | Self::History { .. }
             | Self::ThreadList { .. }
             | Self::ThreadParents { .. } => "history",
-            Self::Search { .. } => "search",
+            Self::Search { .. } | Self::SearchInChat { .. } => "search",
             Self::Whoami { .. } => "whoami",
             Self::ChatMembers { .. } => "get_chat_members",
             Self::ListReactions { .. } => "list_reactions",
@@ -198,6 +211,7 @@ impl ReadRequest {
             Self::RequestUser => Route::Registry { csrf: true },
             Self::GetUsersData { .. }
             | Self::Search { .. }
+            | Self::SearchInChat { .. }
             | Self::ChatMembers { .. }
             | Self::GetBuckets { .. } => Route::Registry { csrf: false },
             Self::ChatList
@@ -226,6 +240,23 @@ impl ReadRequest {
                 "limit": limit,
                 "entities": entities.iter().map(|e| e.wire_name()).collect::<Vec<_>>(),
             }),
+            Self::SearchInChat {
+                chat,
+                query,
+                limit,
+                important_only,
+            } => {
+                let mut params = json!({
+                    "query": query,
+                    "limit": limit,
+                    "entities": [SearchEntity::Messages.wire_name()],
+                    "chat_id": chat,
+                });
+                if *important_only {
+                    params["messages_filter"] = json!({ "is_important": true });
+                }
+                params
+            }
             Self::ChatMembers {
                 chat,
                 limit,
@@ -334,6 +365,7 @@ impl ReadRequest {
             | Self::RequestUser
             | Self::GetUsersData { .. }
             | Self::Search { .. }
+            | Self::SearchInChat { .. }
             | Self::ChatMembers { .. }
             | Self::GetBuckets { .. } => return None,
         };
@@ -384,6 +416,18 @@ mod tests {
                     SearchEntity::Users,
                     SearchEntity::Chats,
                 ],
+            },
+            ReadRequest::SearchInChat {
+                chat: "0/0/c".into(),
+                query: "q".into(),
+                limit: IN_CHAT_SEARCH_LIMIT,
+                important_only: false,
+            },
+            ReadRequest::SearchInChat {
+                chat: "0/0/c".into(),
+                query: String::new(),
+                limit: 10,
+                important_only: true,
             },
             ReadRequest::Whoami {
                 guid: "g-self".into(),
@@ -441,6 +485,7 @@ mod tests {
                 | ReadRequest::SubscribeChat { .. }
                 | ReadRequest::SubscribeUserStatuses { .. }
                 | ReadRequest::Search { .. }
+                | ReadRequest::SearchInChat { .. }
                 | ReadRequest::Whoami { .. }
                 | ReadRequest::GetBuckets { .. }
                 | ReadRequest::ChatMembers { .. }
@@ -796,6 +841,75 @@ mod tests {
             subscription_id: Some("sub"),
         };
         assert!(request.socket_frame(&ctx).is_none());
+    }
+
+    fn registry_params(request: &ReadRequest) -> Value {
+        let body: Value = serde_json::from_str(&request.registry_body().unwrap()).unwrap();
+        assert_eq!(body["method"], "search");
+        body["params"].clone()
+    }
+
+    #[test]
+    fn a_plain_in_chat_search_names_the_chat_and_the_messages_entity_and_no_filter() {
+        let request = ReadRequest::SearchInChat {
+            chat: "0/0/c".into(),
+            query: "q".into(),
+            limit: IN_CHAT_SEARCH_LIMIT,
+            important_only: false,
+        };
+        assert_eq!(IN_CHAT_SEARCH_LIMIT, 100);
+        assert_eq!(request.method(), "search");
+        assert!(ALLOWED_METHODS.contains(&"search"));
+        assert_eq!(request.route(), Route::Registry { csrf: false });
+        assert_eq!(
+            registry_params(&request),
+            json!({ "query": "q", "limit": 100, "entities": ["messages"], "chat_id": "0/0/c" })
+        );
+        let ctx = SocketContext {
+            req_id: 1,
+            request_id: "rid",
+            subscription_id: Some("sub"),
+        };
+        assert!(request.socket_frame(&ctx).is_none());
+    }
+
+    #[test]
+    fn the_importance_filter_is_sent_only_when_asked_and_never_as_false() {
+        let important = ReadRequest::SearchInChat {
+            chat: "0/0/c".into(),
+            query: String::new(),
+            limit: 40,
+            important_only: true,
+        };
+        assert_eq!(
+            registry_params(&important),
+            json!({
+                "query": "",
+                "limit": 40,
+                "entities": ["messages"],
+                "chat_id": "0/0/c",
+                "messages_filter": { "is_important": true },
+            })
+        );
+        let plain = ReadRequest::SearchInChat {
+            chat: "0/0/c".into(),
+            query: "word".into(),
+            limit: 40,
+            important_only: false,
+        };
+        assert!(registry_params(&plain).get("messages_filter").is_none());
+    }
+
+    #[test]
+    fn the_global_search_never_carries_a_chat_id_or_a_filter() {
+        let request = ReadRequest::Search {
+            query: "q".into(),
+            limit: SEARCH_LIMIT,
+            entities: vec![SearchEntity::Messages],
+        };
+        let params = registry_params(&request);
+        assert!(params.get("chat_id").is_none(), "{params}");
+        assert!(params.get("messages_filter").is_none(), "{params}");
     }
 
     #[test]
