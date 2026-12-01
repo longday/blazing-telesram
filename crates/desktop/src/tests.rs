@@ -15486,14 +15486,16 @@ type Inside = Vec<(String, String, f32, f32)>;
 /// Resize to `window` and check everything the ellipsis element recorded in that frame: the runs of each
 /// entry belong to its kept text, each kept text is a cut of its own, a box of at least `…` holds what is
 /// painted and a cut text ends with `…`. Returns the texts painted inside `region` (text, kept, box width,
-/// painted width), which must be exactly `texts`, and whether a text was measured at two definite widths,
-/// the first narrower, in one frame.
+/// painted width), which must be exactly the `author` and the `quote`, and whether the `quote` was measured
+/// at two definite widths, the first narrower, in one frame (the other texts of the window do not count).
 fn ellipsis_at(
     cx: &mut VisualTestContext,
     region: &'static str,
     window: f32,
-    texts: &[&str],
+    author: &str,
+    quote: &str,
 ) -> (Inside, bool) {
+    let texts = [author, quote];
     use crate::widgets::painted::{self, Entry, frames, is_cut_of};
     painted::clear();
     cx.simulate_resize(size(px(window), px(1400.)));
@@ -15518,7 +15520,7 @@ fn ellipsis_at(
             match entry {
                 Entry::Measured {
                     of, width: Some(w), ..
-                } => {
+                } if of == quote => {
                     let earlier = seen.entry(of.clone()).or_default();
                     widened |= earlier.iter().any(|e| *e < f32::from(*w));
                     earlier.push(f32::from(*w));
@@ -15609,7 +15611,7 @@ fn reply_bar_run(
     author: &str,
     quote: &str,
     windows: &[f32],
-) -> (Vec<Inside>, Vec<[f32; 6]>, bool) {
+) -> (Vec<Inside>, Vec<[f32; 6]>) {
     let (h, cx) = harness(cx);
     open_with(&h, cx, vec![plain(1, "original")]);
     let target = ReplyTarget {
@@ -15618,10 +15620,9 @@ fn reply_bar_run(
     };
     h.feed(cx, [refused("ответ", Some(target))]);
     assert!(shown(cx, "reply-bar"), "the bar is open");
-    let (mut texts, mut geometry, mut widened) = (Vec::new(), Vec::new(), false);
+    let (mut texts, mut geometry) = (Vec::new(), Vec::new());
     for window in windows {
-        let (inside, w) = ellipsis_at(cx, "reply-bar", *window, &[author, quote]);
-        widened |= w;
+        let (inside, _) = ellipsis_at(cx, "reply-bar", *window, author, quote);
         texts.push(inside);
         let bar = bounds(cx, "reply-bar").expect("the bar");
         let close = bounds(cx, "reply-bar-close").expect("the close control");
@@ -15634,7 +15635,7 @@ fn reply_bar_run(
             f32::from(close.size.height),
         ]);
     }
-    (texts, geometry, widened)
+    (texts, geometry)
 }
 
 #[gpui::test]
@@ -15650,10 +15651,20 @@ fn the_reply_bar_cuts_a_long_multi_byte_quote_on_fresh_runs_at_every_measure(
         .trim_end()
         .to_string();
     let windows = [1200., 560., 400., 1200.];
-    let (texts, geometry, widened) = reply_bar_run(cx, &author, &quote, &windows);
+    let (texts, geometry) = reply_bar_run(cx, &author, &quote, &windows);
+    // The premise. In the bar's own tree (a `flex_1 min_w_0` column in a `flex` bar) the quote is measured
+    // once, at the width of its box, in a frame: it is not measured at two definite widths in one frame as
+    // the shapes of `widgets` and the whole-reply block are. What the bar gives is the sizes it is cut for,
+    // each from the original text: the box takes at least three different widths over the windows.
+    let mut rooms: Vec<f32> = texts
+        .iter()
+        .map(|inside| inside.iter().find(|t| t.0 == quote).expect("the quote").2)
+        .collect();
+    rooms.sort_by(f32::total_cmp);
+    rooms.dedup();
     assert!(
-        widened,
-        "the quote was measured at two definite widths, the first narrower, in one frame"
+        rooms.len() >= 3,
+        "the quote's box takes at least three widths over the windows: {rooms:?}"
     );
     for of in [&author, &quote] {
         assert_cut_follows_the_box(&texts, of);
@@ -15674,7 +15685,7 @@ fn the_reply_bar_cuts_a_long_multi_byte_quote_on_fresh_runs_at_every_measure(
     // The same bar with a short text: the close control sits where it sits with a long one, so the long
     // text did not push it out of the bar or change the bar's size, also at a size where the text box is
     // narrower than `…`.
-    let (short_texts, baseline, _) = reply_bar_run(cx, "ALICE", "short", &windows);
+    let (short_texts, baseline) = reply_bar_run(cx, "ALICE", "short", &windows);
     for inside in &short_texts {
         assert!(
             inside
@@ -15713,14 +15724,7 @@ fn a_whole_reply_cuts_a_long_multi_byte_quote_on_fresh_runs_at_every_measure(
     let windows = [850., 560., 400., 850.];
     let texts: Vec<_> = windows
         .iter()
-        .map(|window| {
-            ellipsis_at(
-                cx,
-                msg!(2, "reply"),
-                *window,
-                &[author.as_str(), quote.as_str()],
-            )
-        })
+        .map(|window| ellipsis_at(cx, msg!(2, "reply"), *window, &author, &quote))
         .collect();
     assert!(
         texts.iter().any(|(_, widened)| *widened),

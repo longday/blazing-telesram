@@ -834,7 +834,7 @@ mod tests {
                         match entry {
                             Entry::Measured {
                                 of, width: Some(w), ..
-                            } => {
+                            } if *of == title || *of == author => {
                                 let earlier = seen.entry(of.clone()).or_default();
                                 widened_in_a_frame |= earlier.iter().any(|e| *e < f32::from(*w));
                                 earlier.push(f32::from(*w));
