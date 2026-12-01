@@ -6,7 +6,7 @@
 use crate::format::{Clock, chat_time, one_line};
 use crate::store::{ChatStore, SearchState, SearchStatus};
 use crate::theme::*;
-use crate::widgets::avatar;
+use crate::widgets::{Ellipsized, avatar};
 use bt_chat_core::model::{ChatId, ChatKind, MediaRef, MessageTs, SearchFailure, UserId};
 use gpui::{prelude::*, *};
 
@@ -297,7 +297,7 @@ fn row_view(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .truncate()
+                                .ellipsized()
                                 .text_size(px(15.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .child(title),
@@ -349,12 +349,17 @@ impl Line {
     }
 
     fn into_element(self) -> Div {
-        div()
+        let line = div()
             .min_w_0()
             .text_size(px(14.))
-            .text_color(rgb(self.color))
-            .line_clamp(self.clamp)
-            .child(self.text)
+            .text_color(rgb(self.color));
+        // A one-row line ends with `…`; the message text keeps its two rows (`line_clamp` alone paints no `…`).
+        let line = if self.clamp == 1 {
+            line.ellipsized()
+        } else {
+            line.line_clamp(self.clamp)
+        };
+        line.child(self.text)
     }
 }
 

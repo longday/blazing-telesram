@@ -15389,6 +15389,97 @@ fn a_fragment_reply_shows_up_to_three_lines_and_a_whole_reply_one(cx: &mut TestA
     assert!(!shown(cx, msg!(5, "reply-fragment")));
 }
 
+// ---- text ellipsis (ELL 1.4) ----
+
+fn block_width(cx: &mut VisualTestContext, selector: &'static str) -> Pixels {
+    bounds(cx, selector)
+        .unwrap_or_else(|| panic!("{selector} is not on screen"))
+        .size
+        .width
+}
+
+#[gpui::test]
+fn a_whole_reply_to_a_multi_line_message_quotes_one_text_row_at_every_size(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = harness(cx);
+    cx.simulate_resize(size(px(850.), px(1400.)));
+    let first = "первая строка длинной цитаты ".repeat(6);
+    open_with(
+        &h,
+        cx,
+        vec![
+            plain(1, "original"),
+            reply_with(2, "short\nmore text", false),
+            reply_with(3, "short more text", false),
+            reply_with(4, &format!("{first}\nвторая строка"), false),
+            reply_with(5, &format!("{first} вторая строка"), false),
+        ],
+    );
+    let heights = |cx: &mut VisualTestContext| {
+        [2, 3, 4, 5].map(|i| {
+            let selector = match i {
+                2 => msg!(2, "reply"),
+                3 => msg!(3, "reply"),
+                4 => msg!(4, "reply"),
+                _ => msg!(5, "reply"),
+            };
+            quote_height(cx, selector)
+        })
+    };
+    let wide = heights(cx);
+    let width_wide = block_width(cx, msg!(5, "reply"));
+    cx.simulate_resize(size(px(560.), px(1400.)));
+    let narrow = heights(cx);
+    assert!(
+        block_width(cx, msg!(5, "reply")) < width_wide,
+        "the narrowed window shrinks the block"
+    );
+    for height in wide.into_iter().chain(narrow) {
+        assert!(
+            (height - wide[1]).abs() <= px(1.),
+            "a line break in the quoted message reads as a space, one author row and one text row at \
+             every size: {wide:?} / {narrow:?}"
+        );
+    }
+}
+
+#[gpui::test]
+fn a_long_quote_and_a_long_author_keep_the_block_to_two_rows_inside_its_width(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = harness(cx);
+    cx.simulate_resize(size(px(850.), px(1400.)));
+    let long = "очень длинная цитата целого сообщения ".repeat(12);
+    let mut long_both = reply_with(3, &long, false);
+    long_both.reply_to.as_mut().unwrap().author = Some("Очень длинное имя автора ".repeat(8));
+    open_with(
+        &h,
+        cx,
+        vec![
+            plain(1, "original"),
+            reply_with(2, "short", false),
+            long_both,
+        ],
+    );
+    for window in [850., 560.] {
+        cx.simulate_resize(size(px(window), px(1400.)));
+        let (short, long) = (
+            quote_height(cx, msg!(2, "reply")),
+            quote_height(cx, msg!(3, "reply")),
+        );
+        assert!(
+            (long - short).abs() <= px(1.),
+            "at {window}: a short original is one text row and a long one does not wrap: {short:?} / {long:?}"
+        );
+        let width = block_width(cx, msg!(3, "reply"));
+        assert!(
+            width <= px(300.5),
+            "at {window}: the block is no wider than its max_w: {width:?}"
+        );
+    }
+}
+
 #[gpui::test]
 fn re_emitted_marks_long_quotes_and_old_whole_quotes_show_by_their_flag(cx: &mut TestAppContext) {
     let (h, cx) = harness(cx);

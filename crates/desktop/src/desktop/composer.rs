@@ -8,7 +8,7 @@ use crate::selection::{
 };
 use crate::theme::*;
 use crate::timeline::fragment_lines;
-use crate::widgets::{Icon, button, icon};
+use crate::widgets::{Ellipsized, Icon, button, icon};
 use bt_chat_core::model::{ChatId, Delivery, Draft, Message, MessageBody, MessageTs, ReplyTarget};
 use bt_chat_core::reactions::{KNOWN, ReactionCode};
 use gpui::{prelude::*, *};
@@ -985,7 +985,7 @@ impl Desktop {
                     .border_color(rgb(ACCENT))
                     .child(
                         div()
-                            .truncate()
+                            .ellipsized()
                             .text_size(px(12.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(ACCENT))
@@ -999,7 +999,7 @@ impl Desktop {
                             .text_color(rgb(MUTED))
                     } else {
                         div()
-                            .truncate()
+                            .ellipsized()
                             .text_size(px(12.))
                             .text_color(rgb(MUTED))
                             .child(one_line(text))

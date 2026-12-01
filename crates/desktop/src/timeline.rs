@@ -3,7 +3,7 @@
 use crate::desktop::{Desktop, PickState};
 use crate::format::{
     Clock, avatar_color, clock_time, day_key, day_label, duration_label, duration_size_line,
-    fit_thumbnail, human_size,
+    fit_thumbnail, human_size, one_line,
 };
 use crate::player::{PlayFailure, Player, VoiceKey, VoicePhase, VoiceView, failure_label};
 use crate::selection::{Pos, eligible, fragment_quote, snap};
@@ -11,7 +11,7 @@ use crate::store::{ChatStore, DownloadState, UserCardSeed};
 use crate::text_lines::{caret_for, glyph_for, highlight_rects, paragraphs_of};
 use crate::theme::*;
 use crate::viewer::{Action, ActionLine, action_line, reveal_label};
-use crate::widgets::avatar;
+use crate::widgets::{Ellipsized, avatar};
 use crate::yandex_backend::is_video_name;
 use bt_chat_core::model::{
     ChatId, ChatKind, ConnectionState, Delivery, DownloadFailure, GalleryItem, MediaRef, Message,
@@ -746,7 +746,7 @@ fn reply_quote(ts: i64, quote: &ReplyQuote) -> Div {
         .when_some(quote.author.as_ref(), |d, author| {
             d.child(
                 div()
-                    .truncate()
+                    .ellipsized()
                     .text_size(px(13.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(ACCENT))
@@ -760,7 +760,7 @@ fn reply_quote(ts: i64, quote: &ReplyQuote) -> Div {
                 .text_color(rgb(MUTED))
                 .debug_selector(move || format!("msg-{ts}-reply-fragment"))
         } else {
-            text.truncate().child(quote.text.clone())
+            text.ellipsized().child(one_line(&quote.text))
         })
 }
 
@@ -1106,7 +1106,7 @@ fn file_card(
                 .flex_col()
                 .child(
                     div()
-                        .truncate()
+                        .ellipsized()
                         .text_size(px(14.))
                         .font_weight(FontWeight::MEDIUM)
                         .child(name.to_string()),
@@ -1252,7 +1252,7 @@ fn video_card(
                 .flex_col()
                 .child(
                     div()
-                        .truncate()
+                        .ellipsized()
                         .text_size(px(14.))
                         .font_weight(FontWeight::MEDIUM)
                         .child(probe::video_name(ts, name)),
@@ -1261,7 +1261,7 @@ fn video_card(
                     div()
                         .debug_selector(move || format!("msg-{ts}-video-status"))
                         .h(px(16.))
-                        .truncate()
+                        .ellipsized()
                         .text_size(px(12.))
                         .text_color(rgb(MUTED))
                         .child(probe::video_line(ts, face.line)),
@@ -1719,7 +1719,7 @@ fn action_row(ctx: &RowContext, ts: i64, original: MediaRef, name: &str, line: A
                 .debug_selector(move || format!("msg-{ts}-{kind}"))
                 .flex_1()
                 .min_w_0()
-                .truncate()
+                .ellipsized()
                 .text_color(rgb(MUTED))
                 .child(text)
         }))

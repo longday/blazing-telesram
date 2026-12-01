@@ -8,7 +8,7 @@ use crate::desktop::Desktop;
 use crate::new_chat::{Candidate, Mode};
 use crate::store::{ChatStore, MembersState, UserCardSeed};
 use crate::theme::*;
-use crate::widgets::{avatar, button};
+use crate::widgets::{Ellipsized, avatar, button};
 use bt_chat_core::model::{ChatId, ChatKind, ConnectionState, Member, MemberRole};
 use gpui::{prelude::*, *};
 use std::ops::Range;
@@ -174,7 +174,7 @@ fn member_row(store: &ChatStore, member: &Member, cx: &Context<Desktop>) -> Div 
                         .debug_selector(move || name_tag)
                         .flex_1()
                         .min_w_0()
-                        .truncate()
+                        .ellipsized()
                         .child(name),
                 ),
         )
@@ -424,7 +424,7 @@ pub fn render(
                         .child(
                             div()
                                 .debug_selector(|| "info-title".into())
-                                .truncate()
+                                .ellipsized()
                                 .font_weight(FontWeight::MEDIUM)
                                 .child(title),
                         )
