@@ -5678,4 +5678,451 @@ mod tests {
             assert_eq!(rig.view(cx).unwrap().generation, 3);
         }
     }
+
+    // ---- the thread list (THREADS 3.3) ----
+
+    mod threads {
+        use super::*;
+        use gpui::{AppContext, Entity, Subscription, TestAppContext};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        fn tid(n: i64) -> ThreadId {
+            ThreadId(format!("100/0/p_{}", 1_700_000_000_000_000 + n))
+        }
+
+        /// The `n` a thread id was made from.
+        fn number(id: &ThreadId) -> i64 {
+            id.0.rsplit('_').next().unwrap().parse::<i64>().unwrap() - 1_700_000_000_000_000
+        }
+
+        fn row(n: i64, last_ts: i64, unread: u32, muted: bool) -> ThreadSummary {
+            ThreadSummary {
+                id: tid(n),
+                parent_chat: ChatId("0/0/p".into()),
+                parent_chat_title: format!("Chat {n}"),
+                parent: None,
+                replies: unread + 1,
+                unread,
+                last_ts,
+                last_seen_seq: 1,
+                muted,
+            }
+        }
+
+        fn titled(mut row: ThreadSummary, title: &str) -> ThreadSummary {
+            row.parent_chat_title = title.into();
+            row
+        }
+
+        fn parented(mut row: ThreadSummary, author: &str, text: &str) -> ThreadSummary {
+            let mut parent = msg(row.last_ts, text);
+            parent.chat = row.parent_chat.clone();
+            parent.author_name = Some(author.into());
+            row.parent = Some(parent);
+            row
+        }
+
+        fn state(rows: Vec<ThreadSummary>) -> ThreadsState {
+            ThreadsState {
+                rows,
+                ..Default::default()
+            }
+        }
+
+        fn numbers(rows: &[&ThreadSummary]) -> Vec<i64> {
+            rows.iter().map(|r| number(&r.id)).collect()
+        }
+
+        #[test]
+        fn the_unread_total_counts_unmuted_threads_with_unread_replies() {
+            let rows = vec![
+                row(1, 10, 2, false),
+                row(2, 20, 0, false),
+                row(3, 30, 5, true),
+                row(4, 40, 1, false),
+            ];
+            assert_eq!(state(rows).unread_total(), 2);
+            assert_eq!(state(vec![]).unread_total(), 0);
+            assert_eq!(state(vec![row(1, 1, 9, true)]).unread_total(), 0);
+            assert_eq!(state(vec![row(1, 1, 0, false)]).unread_total(), 0);
+        }
+
+        #[test]
+        fn the_unread_filter_keeps_unread_rows_muted_ones_included() {
+            let list = state(vec![
+                row(1, 40, 2, false),
+                row(2, 30, 0, false),
+                row(3, 20, 5, true),
+                row(4, 10, 0, true),
+            ]);
+            assert_eq!(numbers(&list.visible("", ThreadFilter::All)), [1, 2, 3, 4]);
+            assert_eq!(numbers(&list.visible("", ThreadFilter::Unread)), [1, 3]);
+            assert_eq!(numbers(&list.visible("  ", ThreadFilter::Unread)), [1, 3]);
+        }
+
+        #[test]
+        fn the_search_matches_the_parent_chat_author_and_text_ignoring_case() {
+            let list = state(vec![
+                parented(titled(row(1, 50, 1, false), "Alpha"), "Ann Lee", "Deploy plan"),
+                parented(titled(row(2, 40, 0, false), "Beta"), "Bob", "lunch at noon"),
+                titled(row(3, 30, 3, false), "Design review"),
+                titled(row(4, 20, 0, false), "Релиз"),
+            ]);
+            let found = |query: &str| numbers(&list.visible(query, ThreadFilter::All));
+            assert_eq!(found("ALPHA"), [1], "the parent chat's name");
+            assert_eq!(found("ann lee"), [1], "the parent's author");
+            assert_eq!(found("DEPLOY"), [1], "the parent's text");
+            assert_eq!(found("  bob "), [2], "the query is trimmed");
+            assert_eq!(found("NOON"), [2]);
+            assert_eq!(found("design"), [3], "a row with no parent matches by its chat");
+            assert_eq!(found("РЕЛИЗ"), [4], "case folding is not ASCII only");
+            assert_eq!(found("nothing like it"), Vec::<i64>::new());
+            // The filter and the query both apply.
+            assert_eq!(numbers(&list.visible("a", ThreadFilter::Unread)), [1, 3]);
+        }
+
+        struct Rig {
+            store: Entity<ChatStore>,
+            commands: Receiver<Command>,
+            events: Rc<RefCell<Vec<StoreEvent>>>,
+            _client: Sender<ClientEvent>,
+            _subscription: Subscription,
+        }
+
+        impl Rig {
+            fn new(cx: &mut TestAppContext) -> Self {
+                let (client, event_rx) = async_channel::unbounded();
+                let (command_tx, commands) = async_channel::unbounded();
+                let store = cx.new(|cx| ChatStore::new(event_rx, command_tx, cx));
+                let events = Rc::new(RefCell::new(Vec::new()));
+                let log = events.clone();
+                let subscription = cx.update(|cx| {
+                    cx.subscribe(&store, move |_, event: &StoreEvent, _| {
+                        log.borrow_mut().push(event.clone())
+                    })
+                });
+                Self {
+                    store,
+                    commands,
+                    events,
+                    _client: client,
+                    _subscription: subscription,
+                }
+            }
+
+            fn apply(&self, cx: &mut TestAppContext, event: ClientEvent) {
+                self.store.update(cx, |s, cx| s.apply(event, cx));
+            }
+
+            fn commands(&self) -> Vec<Command> {
+                std::iter::from_fn(|| self.commands.try_recv().ok()).collect()
+            }
+
+            fn take_events(&self) -> Vec<StoreEvent> {
+                std::mem::take(&mut *self.events.borrow_mut())
+            }
+
+            fn order(&self, cx: &mut TestAppContext) -> Vec<i64> {
+                self.store.read_with(cx, |s, _| {
+                    s.threads().rows.iter().map(|r| number(&r.id)).collect()
+                })
+            }
+
+            fn rows(&self, cx: &mut TestAppContext) -> Vec<ThreadSummary> {
+                self.store.read_with(cx, |s, _| s.threads().rows.clone())
+            }
+
+            /// The thread `n` with the messages 1 and 2 loaded.
+            fn open_thread_page(&self, cx: &mut TestAppContext, n: i64) {
+                let chunk = HistoryChunk {
+                    chat: thread_chat(n),
+                    messages: vec![reply(n, 1, "a"), reply(n, 2, "b")],
+                    reached_start: true,
+                    replaces: None,
+                    payloads: vec![],
+                };
+                self.apply(cx, ClientEvent::History(chunk));
+            }
+
+            fn messages(&self, cx: &mut TestAppContext, chat: &ChatId) -> Vec<Message> {
+                self.store.read_with(cx, |s, _| {
+                    s.timeline(chat)
+                        .map(|t| t.messages.clone())
+                        .unwrap_or_default()
+                })
+            }
+        }
+
+        /// A thread's id as the chat id its messages and pages go under.
+        fn thread_chat(n: i64) -> ChatId {
+            ChatId(tid(n).0)
+        }
+
+        fn reply(n: i64, ts: i64, text: &str) -> Message {
+            let mut message = msg(ts, text);
+            message.chat = thread_chat(n);
+            message
+        }
+
+        fn thread_message(n: i64, message: Message) -> ClientEvent {
+            ClientEvent::ThreadMessage {
+                thread: tid(n),
+                message,
+            }
+        }
+
+        #[gpui::test]
+        fn the_list_holds_the_rows_newest_reply_first_and_an_update_replaces_in_place(
+            cx: &mut TestAppContext,
+        ) {
+            let rig = Rig::new(cx);
+            assert!(rig.store.read_with(cx, |s, _| !s.threads().loaded));
+            let list = vec![row(1, 10, 0, false), row(2, 30, 0, false), row(3, 20, 0, false)];
+            rig.apply(cx, ClientEvent::Threads(list));
+            assert_eq!(rig.order(cx), [2, 3, 1]);
+            assert!(rig.store.read_with(cx, |s, _| s.threads().loaded));
+
+            // A reply makes the thread the newest: it moves to the front, none is added.
+            rig.apply(cx, ClientEvent::ThreadUpdated(row(1, 40, 3, false)));
+            assert_eq!(rig.order(cx), [1, 2, 3]);
+            assert_eq!(rig.rows(cx)[0], row(1, 40, 3, false));
+
+            // A change that keeps the time keeps the place.
+            rig.apply(cx, ClientEvent::ThreadUpdated(row(2, 30, 7, true)));
+            assert_eq!(rig.order(cx), [1, 2, 3]);
+            assert_eq!(rig.rows(cx)[1], row(2, 30, 7, true));
+        }
+
+        #[gpui::test]
+        fn equal_times_keep_a_stable_order(cx: &mut TestAppContext) {
+            let rig = Rig::new(cx);
+            rig.apply(
+                cx,
+                ClientEvent::Threads(vec![row(3, 10, 0, false), row(1, 10, 0, false)]),
+            );
+            assert_eq!(rig.order(cx), [1, 3]);
+            rig.apply(cx, ClientEvent::ThreadUpdated(row(3, 10, 1, false)));
+            assert_eq!(rig.order(cx), [1, 3]);
+        }
+
+        #[gpui::test]
+        fn an_update_of_a_row_the_list_does_not_hold_joins_it_and_a_new_list_replaces_all(
+            cx: &mut TestAppContext,
+        ) {
+            let rig = Rig::new(cx);
+            rig.apply(cx, ClientEvent::Threads(vec![row(1, 10, 0, false)]));
+            rig.apply(cx, ClientEvent::ThreadUpdated(row(2, 20, 1, false)));
+            assert_eq!(rig.order(cx), [2, 1]);
+
+            rig.apply(cx, ClientEvent::Threads(vec![row(3, 5, 0, false)]));
+            assert_eq!(rig.order(cx), [3], "the core's list is the whole list");
+        }
+
+        #[gpui::test]
+        fn a_thread_message_appends_edits_in_place_and_is_deleted_like_a_chat_message(
+            cx: &mut TestAppContext,
+        ) {
+            let rig = Rig::new(cx);
+            rig.open_thread_page(cx, 1);
+            rig.take_events();
+            let thread = thread_chat(1);
+            let timeline = |change| StoreEvent::Timeline {
+                chat: thread.clone(),
+                change,
+            };
+            let delta = |appended, touched| {
+                timeline(TimelineChange::Delta {
+                    prepended: 0,
+                    appended,
+                    touched,
+                })
+            };
+
+            rig.apply(cx, thread_message(1, reply(1, 3, "c")));
+            assert_eq!(rig.take_events(), [delta(1, vec![])]);
+            let stamps = |ms: &[Message]| ms.iter().map(|m| m.timestamp).collect::<Vec<_>>();
+            assert_eq!(stamps(&rig.messages(cx, &thread)), [1, 2, 3]);
+
+            let mut edited = reply(1, 2, "B");
+            edited.edited = true;
+            rig.apply(cx, thread_message(1, edited));
+            assert_eq!(rig.take_events(), [delta(0, vec![1])]);
+            let messages = rig.messages(cx, &thread);
+            assert_eq!(messages[1].body, MessageBody::Text("B".into()));
+            assert!(messages[1].edited);
+            assert_eq!(messages.len(), 3);
+
+            // The same message again: nothing changes, nothing is emitted.
+            rig.apply(cx, thread_message(1, messages[1].clone()));
+            assert!(rig.take_events().is_empty());
+
+            // A deletion arrives as the message with its placeholder body.
+            let mut gone = reply(1, 3, "c");
+            gone.body = MessageBody::Deleted;
+            rig.apply(cx, thread_message(1, gone));
+            assert_eq!(rig.take_events(), [delta(0, vec![2])]);
+            assert_eq!(rig.messages(cx, &thread)[2].body, MessageBody::Deleted);
+        }
+
+        #[gpui::test]
+        fn a_message_of_a_thread_that_is_not_loaded_makes_up_no_timeline(cx: &mut TestAppContext) {
+            let rig = Rig::new(cx);
+            rig.apply(cx, thread_message(1, reply(1, 3, "c")));
+            assert!(rig.take_events().is_empty());
+            assert!(rig.store.read_with(cx, |s, _| s.timeline(&thread_chat(1)).is_none()));
+        }
+
+        fn chat_row(tag: &str, unread: u32, muted: bool) -> ChatSummary {
+            ChatSummary {
+                id: ChatId(tag.into()),
+                kind: ChatKind::Group,
+                title: format!("chat {tag}"),
+                avatar: None,
+                last_message: None,
+                unread,
+                muted,
+                pinned_rank: None,
+                partner: None,
+                pinned_message: None,
+                pin_action_ts: None,
+            }
+        }
+
+        #[gpui::test]
+        fn nothing_of_the_thread_list_reaches_the_chat_list_or_the_badge(cx: &mut TestAppContext) {
+            let rig = Rig::new(cx);
+            let chat = ChatId("a".into());
+            rig.apply(
+                cx,
+                ClientEvent::ChatsReplaced(vec![chat_row("a", 3, false), chat_row("m", 50, true)]),
+            );
+            rig.apply(
+                cx,
+                ClientEvent::History(HistoryChunk {
+                    chat: chat.clone(),
+                    messages: vec![msg(1, "x")],
+                    reached_start: true,
+                    replaces: None,
+                    payloads: vec![],
+                }),
+            );
+            let snapshot = |cx: &mut TestAppContext| {
+                rig.store.read_with(cx, |s, _| {
+                    (
+                        s.visible_chats("", ChatFilter::All)
+                            .iter()
+                            .map(|c| (c.id.clone(), c.unread, c.last_message.clone()))
+                            .collect::<Vec<_>>(),
+                        s.chat_count(),
+                        s.badge_count(),
+                        s.timeline(&ChatId("a".into()))
+                            .map(|t| t.messages.clone())
+                            .unwrap_or_default(),
+                    )
+                })
+            };
+            let before = snapshot(cx);
+            assert_eq!((before.1, before.2), (2, 3));
+
+            rig.open_thread_page(cx, 1);
+            rig.apply(cx, ClientEvent::Threads(vec![row(1, 10, 4, false), row(2, 5, 9, false)]));
+            rig.apply(cx, ClientEvent::ThreadUpdated(row(1, 20, 5, false)));
+            rig.apply(cx, thread_message(1, reply(1, 3, "new")));
+            rig.apply(cx, ClientEvent::ThreadsFailed);
+            assert_eq!(snapshot(cx), before);
+        }
+
+        #[gpui::test]
+        fn a_failed_load_sets_the_error_and_a_request_or_a_list_clears_it(cx: &mut TestAppContext) {
+            let rig = Rig::new(cx);
+            rig.apply(cx, ClientEvent::ThreadsFailed);
+            let (loaded, error) = rig
+                .store
+                .read_with(cx, |s, _| (s.threads().loaded, s.threads().error));
+            assert_eq!((loaded, error), (false, true));
+
+            rig.store.update(cx, |s, cx| s.load_threads(cx));
+            assert_eq!(rig.commands(), [Command::LoadThreads]);
+            assert!(rig.store.read_with(cx, |s, _| !s.threads().error));
+
+            rig.apply(cx, ClientEvent::ThreadsFailed);
+            rig.apply(cx, ClientEvent::Threads(vec![row(1, 10, 0, false)]));
+            assert!(rig.store.read_with(cx, |s, _| !s.threads().error));
+
+            // A list already shown stays when a later load fails.
+            rig.apply(cx, ClientEvent::ThreadsFailed);
+            assert_eq!(rig.order(cx), [1]);
+            assert!(rig.store.read_with(cx, |s, _| s.threads().error));
+        }
+
+        #[gpui::test]
+        fn opening_a_thread_asks_the_core_once_and_closing_it_opens_the_selected_chat_again(
+            cx: &mut TestAppContext,
+        ) {
+            let rig = Rig::new(cx);
+            let chat = ChatId("a".into());
+            rig.apply(cx, ClientEvent::ChatsReplaced(vec![chat_row("a", 0, false)]));
+            rig.store.update(cx, |s, cx| s.select(chat.clone(), cx));
+            assert_eq!(rig.commands(), [Command::OpenChat(chat.clone())]);
+
+            rig.store.update(cx, |s, cx| s.select_thread(tid(1), cx));
+            assert_eq!(rig.commands(), [Command::OpenThread(tid(1))]);
+            rig.store.update(cx, |s, cx| s.select_thread(tid(1), cx));
+            assert!(rig.commands().is_empty(), "the same thread is not asked twice");
+            let (thread, selected) = rig.store.read_with(cx, |s, _| {
+                (s.selected_thread().cloned(), s.selected().cloned())
+            });
+            assert_eq!((thread, selected), (Some(tid(1)), Some(chat.clone())));
+
+            rig.store.update(cx, |s, cx| s.close_thread(cx));
+            assert_eq!(rig.commands(), [Command::OpenChat(chat)]);
+            assert!(rig.store.read_with(cx, |s, _| s.selected_thread().is_none()));
+            rig.store.update(cx, |s, cx| s.close_thread(cx));
+            assert!(rig.commands().is_empty());
+
+            // With no chat selected there is nothing to go back to.
+            let rig = Rig::new(cx);
+            rig.store.update(cx, |s, cx| s.select_thread(tid(2), cx));
+            rig.store.update(cx, |s, cx| s.close_thread(cx));
+            assert_eq!(rig.commands(), [Command::OpenThread(tid(2))]);
+        }
+
+        #[gpui::test]
+        fn selecting_the_selected_chat_while_a_thread_is_open_opens_it_in_the_core_again(
+            cx: &mut TestAppContext,
+        ) {
+            let rig = Rig::new(cx);
+            let chat = ChatId("a".into());
+            rig.apply(cx, ClientEvent::ChatsReplaced(vec![chat_row("a", 0, false)]));
+            rig.store.update(cx, |s, cx| s.select(chat.clone(), cx));
+            rig.store.update(cx, |s, cx| s.select_thread(tid(1), cx));
+            rig.commands();
+
+            rig.store.update(cx, |s, cx| s.select(chat.clone(), cx));
+            assert_eq!(rig.commands(), [Command::OpenChat(chat)]);
+            assert!(rig.store.read_with(cx, |s, _| s.selected_thread().is_none()));
+        }
+
+        #[gpui::test]
+        fn sign_out_and_account_switch_forget_the_threads(cx: &mut TestAppContext) {
+            let rig = Rig::new(cx);
+            for event in [ClientEvent::SignedOut, ClientEvent::AccountSwitched] {
+                rig.apply(cx, ClientEvent::Threads(vec![row(1, 10, 2, false)]));
+                rig.open_thread_page(cx, 1);
+                rig.store.update(cx, |s, cx| s.select_thread(tid(1), cx));
+                rig.apply(cx, event);
+                assert!(rig.rows(cx).is_empty());
+                let (loaded, error, open, timeline) = rig.store.read_with(cx, |s, _| {
+                    (
+                        s.threads().loaded,
+                        s.threads().error,
+                        s.selected_thread().cloned(),
+                        s.timeline(&thread_chat(1)).is_some(),
+                    )
+                });
+                assert_eq!((loaded, error, open, timeline), (false, false, None, false));
+            }
+        }
+    }
 }

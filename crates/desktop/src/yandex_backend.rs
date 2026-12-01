@@ -5174,4 +5174,343 @@ mod tests {
             ["Unknown"]
         );
     }
+
+    // ---- the thread list (THREADS 3.3) ----
+
+    const THREAD_PARENT_CHAT: &str = "0/0/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+
+    /// The id of the thread of the message `tag` of `THREAD_PARENT_CHAT`.
+    fn thread_chat(tag: i64) -> String {
+        format!(
+            "100/0/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa_{}",
+            1_784_000_000_001_000 + tag
+        )
+    }
+
+    /// A list entry with only the counters.
+    fn thread_entry(id: &str, last_seq: i64) -> serde_json::Value {
+        serde_json::json!({
+            "ChatId": id,
+            "LastSeqNo": last_seq,
+            "LastTsMcs": 1_784_000_000_002_000i64 + last_seq,
+        })
+    }
+
+    /// The entry with the parent message inline, from `ann`, and its `ThreadState` when given.
+    fn with_parent(
+        mut entry: serde_json::Value,
+        chat: &str,
+        text: &str,
+        state_seq: Option<i64>,
+    ) -> serde_json::Value {
+        let mut info = serde_json::json!({
+            "From": { "Guid": "ann", "DisplayName": "Ann" },
+            "Timestamp": 1_784_000_000_001_001i64,
+            "SeqNo": 7,
+        });
+        if let Some(seq) = state_seq {
+            info["ThreadState"] = serde_json::json!({ "LastSeqNo": seq, "LastTsMcs": 1 });
+        }
+        entry["ThreadParentMessage"] = serde_json::json!({
+            "ClientMessage": { "Plain": { "ChatId": chat, "Text": { "MessageText": text } } },
+            "ServerMessageInfo": info,
+        });
+        entry
+    }
+
+    fn threads_reply(entries: Vec<serde_json::Value>) -> serde_json::Value {
+        serde_json::json!({ "Chats": entries })
+    }
+
+    /// A backend that knows the parent chat's title and answers with `replies`; `ann`, the
+    /// author of every parent, is cached so that no name lookup leaves the process.
+    async fn threads_backend(
+        replies: Vec<serde_json::Value>,
+    ) -> (YandexBackend, Arc<Mutex<Vec<(String, serde_json::Value)>>>) {
+        let (backend, sent) =
+            backend_with_replies(None, replies, HashMap::from([user("ann", "Ann")])).await;
+        backend.known.lock().unwrap().titles =
+            HashMap::from([(THREAD_PARENT_CHAT.into(), "Chat P".into())]);
+        (backend, sent)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_thread_entry_maps_to_a_row_with_the_parent_chat_title_author_and_replies() {
+        let mut entry = with_parent(
+            thread_entry(&thread_chat(1), 2),
+            THREAD_PARENT_CHAT,
+            "the parent",
+            Some(4),
+        );
+        entry["LastSeenByMeSeqNo"] = 1.into();
+        entry["Muted"] = true.into();
+        let (backend, sent) = threads_backend(vec![threads_reply(vec![entry])]).await;
+
+        let list = backend.threads().await.unwrap();
+        assert!(list.complete);
+        assert_eq!(list.rows.len(), 1);
+        let row = &list.rows[0];
+        assert_eq!(row.id, ThreadId(thread_chat(1)));
+        assert_eq!(row.parent_chat, ChatId(THREAD_PARENT_CHAT.into()));
+        assert_eq!(row.parent_chat_title, "Chat P");
+        let parent = row.parent.as_ref().expect("the inline parent is mapped");
+        assert_eq!(parent.author_name.as_deref(), Some("Ann"));
+        assert_eq!(parent.body, MessageBody::Text("the parent".into()));
+        assert_eq!(parent.chat, ChatId(THREAD_PARENT_CHAT.into()));
+        assert_eq!(
+            (row.replies, row.unread, row.last_seen_seq, row.muted),
+            (4, 3, 1, true)
+        );
+        assert_eq!(row.last_ts, 1_784_000_000_002_002);
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 1, "one read, no parent lookup");
+        assert_eq!(sent[0].0, "history");
+        assert_eq!(sent[0].1["Threads"], true);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unknown_parent_chat_is_named_without_a_title_and_the_row_stays() {
+        let entry = with_parent(
+            thread_entry(&thread_chat(1), 2),
+            THREAD_PARENT_CHAT,
+            "p",
+            None,
+        );
+        let (backend, _) = threads_backend(vec![threads_reply(vec![entry])]).await;
+        backend.known.lock().unwrap().titles.clear();
+
+        let list = backend.threads().await.unwrap();
+        assert_eq!(list.rows.len(), 1);
+        assert_eq!(list.rows[0].parent_chat_title, "Без названия");
+        assert_eq!(list.rows[0].parent_chat, ChatId(THREAD_PARENT_CHAT.into()));
+        assert!(list.complete, "an unknown parent chat is no failure");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_numbers_follow_the_entry_and_the_inline_parents_state() {
+        let id = |tag| thread_chat(tag);
+        let mut entries = vec![
+            // The parent's number is the larger one.
+            with_parent(thread_entry(&id(1), 3), THREAD_PARENT_CHAT, "p", Some(9)),
+            // The entry's own number is the larger one.
+            with_parent(thread_entry(&id(2), 5), THREAD_PARENT_CHAT, "p", Some(2)),
+            // A parent without a state: the entry's number.
+            with_parent(thread_entry(&id(3), 3), THREAD_PARENT_CHAT, "p", None),
+            // A seen position above the number: nothing unread.
+            with_parent(thread_entry(&id(4), 3), THREAD_PARENT_CHAT, "p", Some(3)),
+            // Nothing seen, nothing about muting: every reply is unread, the thread is not muted.
+            with_parent(thread_entry(&id(5), 2), THREAD_PARENT_CHAT, "p", None),
+        ];
+        for (entry, seen) in entries.iter_mut().zip([Some(4), Some(1), Some(0), Some(8), None]) {
+            if let Some(seen) = seen {
+                entry["LastSeenByMeSeqNo"] = seen.into();
+            }
+        }
+        entries[2]["Muted"] = true.into();
+        entries[3]["Muted"] = false.into();
+        let (backend, _) = threads_backend(vec![threads_reply(entries)]).await;
+
+        let list = backend.threads().await.unwrap();
+        let numbers: Vec<_> = list
+            .rows
+            .iter()
+            .map(|r| (r.replies, r.last_seen_seq, r.unread, r.muted))
+            .collect();
+        assert_eq!(
+            numbers,
+            [
+                (9, 4, 5, false),
+                (5, 1, 4, false),
+                (3, 0, 3, true),
+                (3, 8, 0, false),
+                (2, 0, 2, false),
+            ]
+        );
+    }
+
+    /// `count` entries with their parent inline, the tags from 1.
+    fn inline_entries(count: i64) -> Vec<serde_json::Value> {
+        (1..=count)
+            .map(|tag| {
+                with_parent(
+                    thread_entry(&thread_chat(tag), 2),
+                    THREAD_PARENT_CHAT,
+                    "p",
+                    None,
+                )
+            })
+            .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_malformed_entry_leaves_the_other_rows_and_an_incomplete_list() {
+        let mut entries = inline_entries(2);
+        entries.push(serde_json::json!({ "LastSeqNo": 1, "LastTsMcs": 5 }));
+        let (backend, _) = threads_backend(vec![threads_reply(entries)]).await;
+
+        let list = backend.threads().await.unwrap();
+        assert_eq!(list.rows.len(), 2);
+        assert!(!list.complete);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exactly_three_hundred_entries_are_not_known_to_be_the_whole_list() {
+        let (backend, _) = threads_backend(vec![
+            threads_reply(inline_entries(299)),
+            threads_reply(inline_entries(300)),
+        ])
+        .await;
+
+        let short = backend.threads().await.unwrap();
+        assert_eq!((short.rows.len(), short.complete), (299, true));
+        let full = backend.threads().await.unwrap();
+        assert_eq!((full.rows.len(), full.complete), (300, false));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_skipped_entry_counts_toward_the_three_hundred() {
+        let mut entries = inline_entries(299);
+        entries.push(serde_json::json!({ "LastSeqNo": 1 }));
+        let (backend, _) = threads_backend(vec![threads_reply(entries)]).await;
+
+        let list = backend.threads().await.unwrap();
+        assert_eq!((list.rows.len(), list.complete), (299, false));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_id_that_is_no_thread_id_drops_the_row_and_the_list_is_incomplete() {
+        let mut entries = inline_entries(1);
+        // A chat id, not a thread id, with every counter a row needs.
+        entries.push(thread_entry(THREAD_PARENT_CHAT, 2));
+        let (backend, sent) = threads_backend(vec![threads_reply(entries)]).await;
+
+        let list = backend.threads().await.unwrap();
+        assert_eq!(list.rows.len(), 1);
+        assert_eq!(list.rows[0].id, ThreadId(thread_chat(1)));
+        assert!(!list.complete);
+        assert_eq!(
+            sent.lock().unwrap().len(),
+            1,
+            "a dropped row is not looked up"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_parent_lookup_keeps_the_rows_without_parents_and_the_list_is_incomplete() {
+        // No second reply is scripted: the lookup fails.
+        let entries = vec![thread_entry(&thread_chat(1), 2)];
+        let (backend, sent) = threads_backend(vec![threads_reply(entries)]).await;
+
+        let list = backend.threads().await.unwrap();
+        assert_eq!(list.rows.len(), 1);
+        assert_eq!(list.rows[0].parent, None);
+        assert_eq!(list.rows[0].replies, 2);
+        assert!(!list.complete);
+        assert_eq!(sent.lock().unwrap().len(), 1, "the lookup got no reply");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hidden_parent_an_unknown_chat_and_a_missing_parent_are_no_incompleteness() {
+        let hidden = "105/0/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa_1784000000001009";
+        let other_chat = "0/0/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+        let entries = vec![
+            with_parent(
+                thread_entry(&thread_chat(1), 2),
+                THREAD_PARENT_CHAT,
+                "p",
+                None,
+            ),
+            with_parent(
+                thread_entry(hidden, 2),
+                "5/0/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                "p",
+                None,
+            ),
+            // The parent chat is not in the chat list.
+            with_parent(
+                thread_entry(
+                    "100/0/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb_1784000000001002",
+                    2,
+                ),
+                other_chat,
+                "p",
+                None,
+            ),
+            // No parent on the entry, and the lookup returns none either.
+            thread_entry(&thread_chat(3), 2),
+        ];
+        let (backend, _) =
+            threads_backend(vec![threads_reply(entries), threads_reply(vec![])]).await;
+
+        let list = backend.threads().await.unwrap();
+        let ids: Vec<_> = list.rows.iter().map(|r| r.id.0.clone()).collect();
+        assert_eq!(
+            ids,
+            [
+                thread_chat(1),
+                "100/0/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb_1784000000001002".to_owned(),
+                thread_chat(3),
+            ],
+            "the hidden-namespace thread is skipped"
+        );
+        assert_eq!(list.rows[1].parent_chat_title, "Без названия");
+        assert_eq!(list.rows[2].parent, None);
+        assert!(list.complete);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rows_without_a_parent_are_looked_up_in_one_call_naming_exactly_those_ids() {
+        let hidden = "105/0/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa_1784000000001009";
+        let entries = vec![
+            with_parent(
+                thread_entry(&thread_chat(1), 2),
+                THREAD_PARENT_CHAT,
+                "inline",
+                None,
+            ),
+            thread_entry(&thread_chat(2), 4),
+            thread_entry(&thread_chat(3), 6),
+            // Neither a hidden-namespace row nor one with a refused id is asked for.
+            thread_entry(hidden, 2),
+            thread_entry(THREAD_PARENT_CHAT, 2),
+        ];
+        // The lookup answers for thread 2 only, with a thread state that the row does not take.
+        let looked_up = with_parent(
+            thread_entry(&thread_chat(2), 4),
+            THREAD_PARENT_CHAT,
+            "looked up",
+            Some(99),
+        );
+        let (backend, sent) = threads_backend(vec![
+            threads_reply(entries),
+            threads_reply(vec![looked_up]),
+        ])
+        .await;
+
+        let list = backend.threads().await.unwrap();
+        {
+            let sent = sent.lock().unwrap();
+            assert_eq!(sent.len(), 2, "the list and one lookup");
+            let (method, body) = &sent[1];
+            assert_eq!(method, "history");
+            assert_eq!(
+                body["ChatIds"],
+                serde_json::json!([thread_chat(2), thread_chat(3)])
+            );
+            assert_eq!(body["Threads"], true);
+        }
+        let parents: Vec<_> = list
+            .rows
+            .iter()
+            .map(|r| r.parent.as_ref().map(|p| p.body.preview_text()))
+            .collect();
+        assert_eq!(
+            parents,
+            [Some("inline".to_owned()), Some("looked up".to_owned()), None]
+        );
+        assert_eq!(
+            list.rows[1].replies, 4,
+            "the number counts the parent's state only when the entry carried the parent"
+        );
+    }
 }
