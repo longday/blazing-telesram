@@ -6,19 +6,33 @@ Rules every task follows (DEPENDENCIES.md): one owner per file at task granulari
 
 ## Contracts (fixed here)
 
-- `WireBody::Call(WireCall)` with `WireCall::{Personal { reason, duration_secs, video }, Legacy { status, duration_secs }, GroupStarted, GroupEnded}`; `MessageBody::Call(CallEntry)` with `CallEntry::{Personal { video, outcome, duration_secs }, Group(GroupCall)}`, `CallOutcome`, `CallEntry::text()`; desktop `call_row_text(entry, author)`; selector `msg-{ts}-call` (design D1, D2, D3). Final names after 0.3.
+- `WireBody::Call(WireCall)` with `WireCall::{Personal { reason: Option<i64>, duration_secs: Option<u64>, video: bool }, GroupStarted, GroupEnded}` (no `Legacy`: `CallInfo` is not decoded); `MessageBody::Call(CallEntry)` with `CallEntry::{Personal { video, outcome, duration_secs }, Group(GroupCall::{Started, Ended})}`, `CallOutcome::{Completed, Missed, Declined, Canceled, Unknown}` (no `Failed`), `CallEntry::text()`; desktop `call_row_text(entry, author)`; selector `msg-{ts}-call` (design D1, D2, D3). **Final after 0.3.**
 
 ## Precondition: files held by other work
 
-At the time of writing (2026-12-01) `tests.rs`, `desktop.rs` and `info_panel.rs` are held by `restructure-chat-info-panel` (claim `CIP-1.1` and later) and the chat-core and desktop store files are edited by `add-chat-content-lists`, `add-own-status`, `add-threads-read` and `add-user-card-actions`. **Unit P starts when no active claim holds `bin/bt-probe.rs` and `client.rs` (if it needs a raw history reply). Unit C starts when no active claim holds `wire.rs`, `tests/wire_fixtures.rs`, chat-core `model.rs`, `fixtures.rs`, desktop `yandex_backend.rs`, `timeline.rs`, `selection.rs`, `composer.rs`, `format.rs`, `tests.rs`.** The Integrator checks `.runtime/claims/*.md` at each start (rule 7). Task 0.1 and the research note start at once.
+Rule 1 and rule 7. **Unit P is merged** (`e4c6fdb`). **Unit C starts when no active claim and no unmerged unit holds the files in "Unit C: files and holders".** The Integrator checks `.runtime/claims/*.md` and the open integration branches at each start (rule 7). Research 0.1, 0.2 and 0.3 hold no code file.
 
-**Whole-file artifacts.** `design.md`, `tasks.md`, `proposal.md`, `specs/call-events/spec.md` are whole-file writers owned by one closing task at a time: **0.3**.
+### Unit C: files and holders
+
+State at `main` `adefdcb` (2026-12-01); the holders are read from `.runtime/claims/` and from `openspec/changes/DEPENDENCIES.md`, and are rechecked at the start of each task.
+
+| Task | Files it owns | Held now by | Free when |
+|---|---|---|---|
+| 2.1 | `crates/yandex-proto/src/wire.rs`, `crates/yandex-proto/tests/wire_fixtures.rs`, `crates/yandex-proto/src/bin/bt-probe.rs` (the `body_kind()` arm, see 2.1); reads `tests/fixtures/synthetic-history-calls.json` | `OS-1.2b` (`wire.rs`, `tests/wire_fixtures.rs`, and `bin/bt-probe.rs` for two test literals) | OS 1.2b merged |
+| 2.2 | `crates/chat-core/src/model.rs`, `crates/chat-core/src/fixtures.rs`, `crates/chat-core/src/cache.rs` (only if a match needs an arm) | no active claim; recheck against the open integration branches (`integ/add-threads-read`) | at the start |
+| 2.3 | `crates/desktop/src/yandex_backend.rs` | no active claim | at the start |
+| 2.4 | `crates/desktop/src/timeline.rs`, `crates/desktop/src/format.rs`, `crates/desktop/src/selection.rs`, `crates/desktop/src/desktop/composer.rs`; `crates/desktop/src/desktop.rs` only if a filter there must exclude a call (then named in the claim) | **`ELL-1`** (`timeline.rs`, `desktop/composer.rs`, `desktop.rs`) and **THREADS 3.4** on `integ/add-threads-read` (`timeline.rs`, `desktop/composer.rs`, `desktop.rs`, `tests.rs`) | ELL unit E and the THREADS unit merged into `main` |
+| 2.5 | `crates/desktop/src/tests.rs` (one section) | **`ELL-1`** (one section), THREADS 3.4 | the same |
+
+**Unit C waits for the desktop files held by `ELL-1` (rule 1)**: 2.4 and 2.5 do not start while `ELL-1` is active; after it is merged the new row uses the one-line helper `fix-text-ellipsis` left on `main` (no raw `.truncate()`, the gate's clippy deny). Inside the unit (rule 1: a task stops holding its files once merged into `integ/add-call-events`) 2.1-2.3 may start earlier on the integration branch when their own files are free; nothing reaches `main` before 2.1-2.5 are all in and the gate has passed. No task of unit C edits `alerts.rs`, `store.rs` or `client.rs` (O2, O1: no direction and no kind in the notification path); `bin/bt-probe.rs` is edited **only** by 2.1, for the one new arm of its exhaustive `body_kind()` match (no wildcard: without the arm `cargo build --workspace --all-targets` does not compile).
+
+**Whole-file artifacts.** `design.md`, `tasks.md`, `proposal.md`, `specs/call-events/spec.md` were whole-file writers owned by the closing task **0.3** (done); after it the owners of 2.1-3.2 only tick their own task and add its Done note.
 
 **Gate of the unit.** The last task of a unit, run in the VM `bt-vm` (own `~/bt/src-<name>`, `--locked --offline`): `cargo fmt --all --check`; `cargo build --workspace --all-targets` with 0 warnings; `cargo test --workspace` with 0 failures; `cargo clippy --workspace --all-targets` with no warning over the baseline; `openspec validate --all --strict`; a reviewer agent reviews the unit's whole diff against the spec and this file, findings are fixed and the approval recorded; then the Integrator merges (merge commit) and records the hash.
 
 ## Merge units
 
-- **Unit P** = 1.1 (the probe command, merges alone: it is its own consumer).
+- **Unit P** = 1.1 (the probe command, merges alone: it is its own consumer), **merged** `e4c6fdb`.
 - **Unit C** = 2.1-2.5, **one merge** (the wire variant, the model variant, the adapter arm, the row and the exhaustive matches compile only together; design D7), then 3.1 live app check and the gate 3.2.
 - Order: P, 0.2 (live), 0.3, C, 3.1, 3.2. `add-join-meeting-link` starts after C is merged or split off (shared files).
 
@@ -35,11 +49,12 @@ At the time of writing (2026-12-01) `tests.rs`, `desktop.rs` and `info_panel.rs`
   - **Done when:** recorded, or "no call entry in the account's history" (then 0.3 decides how unit C is checked, see there); the live slot is released; the sanitised fixture (sentinel ids) is added for 2.1.
   - **Done (2026-12-01, branch `call/live02`, reads only, `BT_WRITE_ONLY_CHAT` set to an id that matches no chat, the live slot released):** `bt-probe call-entries` over the newest history page of all 119 chats (0 unreadable, 3572 messages): `CallInfo` 0 entries; `PersonalMeetingEndedMessage` 31 entries in 16 chats (author the account 19, another person 12); `MeetingStartedMessage` 75 in 19 chats (6 / 69), `unmatched=0 of 75`; `MeetingEndedMessage` 96 in 37 chats (15 / 81). Enums are numbers only; personal `Reason` absent 2, `1` 1, `2` 28, `CallType` `1` 31 of 31, `DurationSeconds` a number in 28 of 31; `Status` never present; one personal entry carries a sibling `IncrementUnreadCounter` bool. Results, the nine amendments for 0.3 (direction O1 not decided, the absent reason, `Legacy` droppable, the first-key `system_body` pitfall) and the fixture `tests/fixtures/synthetic-history-calls.json` (built from the key paths, not a capture) are in `research.md` R2 and "Amendments".
 
-- [ ] 0.3 Close the research: fix the artifacts for unit C
+- [x] 0.3 Close the research: fix the artifacts for unit C
   - **Owns:** `design.md` (D1, D2), `tasks.md` (2.x, the Contracts), `specs/call-events/spec.md`, `proposal.md` (decisions, open questions). **A whole-file writer: no other task of this change edits these files while it runs.**
   - **Depends:** 0.2.
-  - **Do:** apply the "Amendments" of 0.2: the enum form (number or name), the fields that really arrive, direction (O1: add «Входящий» / «Исходящий» to the texts and the spec only if the author is the caller in the observed entries), the legacy kind (drop `Legacy` from D1 and the spec if no account entry and no reason to expect one exists). **If the account's history holds no call entry at all**, unit C proceeds from the bundle's shapes and a synthetic fixture marked as such, the spec's scenarios stay, and 3.1 records "not observed" instead of a pass; say so to the main session before 2.1 starts, it may stop the change.
+  - **Do:** apply the "Amendments" of 0.2: the enum form (number or name), the fields that really arrive, direction (O1: add «Входящий» / «Исходящий» to the texts and the spec only if the author is the caller in the observed entries), the legacy kind (drop `Legacy` from D1 and the spec if no account entry and no reason to expect one exists). The account's history holds call entries (202), so the «no call entry at all» branch does not apply.
   - **Done when:** `openspec validate add-call-events --strict` is valid and 2.1 can be written from the text alone.
+  - **Done (2026-12-01, branch `call/03`, docs only):** the nine Amendments applied. (1) Enums are read as **numbers only**; a name is an unknown value. (2) **`Legacy`, `CallInfo`, `CallInfoStatus` and the status table are dropped** from D1, D2, the spec and these tasks (0 of 3572 messages); with them the outcome `Failed` and the «Ошибка соединения.» text, which had no other producer (rule 3); the spec scopes the supported entries to the three bodies and keeps the unsupported placeholder for `CallInfo` (a scenario), and adds one for a sibling field beside the body. (3) An absent personal `Reason` **stays `Unknown`** («Звонок»), recorded as O4 (user may override); `DECLINED 0`, `TIMEOUT 3`, `EMPTY 4`, `ABANDONED 5` keep their rows from the bundle and are marked not observed. (4) `video` is true for an absent `CallType` or the number `0`, false for the number `1` and for any other present value (another number, a string); the personal «absent is video» case is bundle-only. (5) `DurationSeconds` is `Some` for a non-negative integer, otherwise `None`; zero or `None` shows no duration. (6) **Direction is not decided** and not added to the texts or the spec (O1; a controlled call would be needed and is not part of this change). (7) Group entries stay unit variants. (8) The decoder picks the call branch by the presence of one of the three body keys, not by the first key (the `IncrementUnreadCounter` sibling); a scenario and a fixture test cover it. (9) 3.1 checks audio personal calls (completed, canceled, an absent reason) and the group start and end; declined, missed, a video personal call and `EMPTY` / `ABANDONED` are fixture-only and recorded as not observed. New open questions O4 (absent reason) and O5 (`CallInfo`). **Unit C's files and the work that holds them are listed above**; 2.4 and 2.5 wait for `ELL-1` and THREADS 3.4.
 
 ## 1. The probe [unit P]
 
@@ -54,33 +69,33 @@ At the time of writing (2026-12-01) `tests.rs`, `desktop.rs` and `info_panel.rs`
 ## 2. Showing the entries [unit C: one merge]
 
 - [ ] 2.1 Decode the call bodies
-  - **Owns:** `crates/yandex-proto/src/wire.rs` (`WireBody::Call`, `WireCall`, the branch before `system_body`), `tests/wire_fixtures.rs`, the fixture of 0.2.
-  - **Depends:** 0.3; the Precondition.
-  - **Tests (red first):** each of the four bodies decodes to its `WireCall` from the fixture (they decode as `System` today); `CallType` absent is video, `AUDIO` is not; a missing `DurationSeconds` is `None`; an unknown reason or status is carried as `None` (design D1); a body with a call key and nothing else still decodes; a `System` body with another key (`ParticipantsChangedDiffV2`) decodes as before; **no id is read** (the type has no id field).
+  - **Owns:** `crates/yandex-proto/src/wire.rs` (`WireBody::Call`, `WireCall`, the branch before `system_body`), `crates/yandex-proto/tests/wire_fixtures.rs`, `crates/yandex-proto/src/bin/bt-probe.rs` (**one arm `WireBody::Call(_) => "call"` in `body_kind()`**, the exhaustive match over `WireBody` at its lines 349-363 on `main` `adefdcb`; nothing else of the probe changes), and any other exhaustive `match` over `WireBody` in `yandex-proto` that the compiler names; reads the fixture of 0.2 (`tests/fixtures/synthetic-history-calls.json`, synthetic: built from key paths, not captured).
+  - **Depends:** 0.3; OS 1.2b merged (it holds `wire.rs`, `tests/wire_fixtures.rs` and, for two test literals, `bin/bt-probe.rs`).
+  - **Tests (red first):** each of the three bodies decodes to its `WireCall` from the fixture (they decode as `System` today); the personal entry that carries the sibling `IncrementUnreadCounter` decodes as a call, not as `System { kind: "IncrementUnreadCounter" }` (design D1: branch by the presence of the key); `CallType` absent is video, the number `0` is video, the number `1` is not, and a present non-number or another number is not; `Reason` is `Some(n)` for a number, `None` when absent, a name or another form; `DurationSeconds` is `Some` for a non-negative integer, `None` when absent or not one; a body with a call key and nothing else still decodes; a `System` body with another key (`ParticipantsChangedDiffV2`, and `CallInfo`, which stays the unsupported placeholder: spec «An entry of the older call engine») decodes as before; **no id is read** (the type has no id field).
   - **Done when:** green with the rest of the unit.
 
 - [ ] 2.2 The model and the one text function
   - **Owns:** `crates/chat-core/src/model.rs` (`MessageBody::Call`, `CallEntry`, `CallOutcome`, `text()`, `preview_text`), `crates/chat-core/src/fixtures.rs` and `cache.rs` only if an exhaustive match needs an arm.
   - **Depends:** 0.3; 2.1 on the same branch.
-  - **Tests (red first):** `text()` for every outcome and the voice / video forms against the table of design D2; the group lines; `preview_text` equals `text()`; a `MessageBody::Call` round-trips through the cache's serialisation; a row cached as `Unsupported("PersonalMeetingEndedMessage")` loads as it is, with no error (D5).
+  - **Tests (red first):** `text()` for every outcome and the voice / video forms against the table of design D2; the group lines; `preview_text` equals `text()`; a `MessageBody::Call` round-trips through the cache's serialisation; a row cached as `Unsupported("PersonalMeetingEndedMessage")` or `Unsupported("IncrementUnreadCounter")` loads as it is, with no error (D5).
   - **Done when:** green with the rest of the unit.
 
 - [ ] 2.3 The adapter
-  - **Owns:** `crates/desktop/src/yandex_backend.rs` (`body()` arm, the reason / status mapping, its `#[cfg(test)]` tests).
+  - **Owns:** `crates/desktop/src/yandex_backend.rs` (`body()` arm, the reason mapping, its `#[cfg(test)]` tests).
   - **Depends:** 2.1, 2.2 on the same branch.
-  - **Tests (red first):** every reason and status maps as design D2 says, an unknown or missing one to `Unknown`; the chat summary's last-message preview of a call entry equals `text()` (the path at `preview_text` in `yandex_backend.rs`); a group-call entry maps to `Group(Started)` / `Group(Ended)`; nothing is logged about the body at `debug`.
+  - **Tests (red first):** the mapping table of design D2: `2` → Completed, `1` → Canceled, `0` → Declined, `3` → Missed, `4` and `5` → Completed, absent or any other number → Unknown; the chat summary's last-message preview of a call entry equals `text()` (the path at `preview_text` in `yandex_backend.rs`); a group-call entry maps to `Group(Started)` / `Group(Ended)`; nothing is logged about the body at `debug`.
   - **Done when:** green with the rest of the unit.
 
 - [ ] 2.4 The row and the exhaustive matches
-  - **Owns:** `crates/desktop/src/timeline.rs` (the call row, selector `msg-{ts}-call`, the branch before the bubble), `crates/desktop/src/format.rs` (`call_row_text`, the duration helper), `crates/desktop/src/selection.rs` and `composer.rs` (the arms: a call is treated like `Unsupported`), and the context-menu code that decides which actions a message has (wherever `timeline.rs` or `desktop.rs` builds it: the task reads it first and names the file in the claim; `desktop.rs` only if the menu lives there).
-  - **Depends:** 2.2 on the same branch.
+  - **Owns:** `crates/desktop/src/timeline.rs` (the call row, selector `msg-{ts}-call`, the branch before the bubble, and the right-click handler: the message menu is built there, `on_mouse_down(MouseButton::Right, ..)`), `crates/desktop/src/format.rs` (`call_row_text`, the duration helper), `crates/desktop/src/selection.rs` (`body_text` arm) and `crates/desktop/src/desktop/composer.rs` (the arms and the `content` filter: a call is treated like `Unsupported`). `desktop.rs` only if a `matches!(.., Deleted)` filter there (a read of it first) must exclude a call; then it is named in the claim.
+  - **Depends:** 2.2 on the same branch; `ELL-1` and THREADS 3.4 merged (they hold `timeline.rs`, `desktop/composer.rs`, `desktop.rs`).
   - **Tests (red first), in `tests.rs` (2.5) and unit tests next to the code:** `call_row_text` (duration form `5 мин 12 с`, hours, seconds only, zero and `None` give no duration; the group-started line with and without a name); the row renders the text in the muted, centred form with the time and has none of author line, avatar, reactions, read marker; the row between two bubbles keeps their positions and the measured height is one line plus the gap (D3); the context menu on a call row opens nothing; reply, forward, copy, react, pin and importance start nothing for a call row (a test per match, D4).
   - **Done when:** green with the rest of the unit.
 
 - [ ] 2.5 The tests that need the window
   - **Owns:** `crates/desktop/src/tests.rs` (a section `// ---- call events (CALL 2.5) ----`).
-  - **Depends:** 2.3, 2.4 on the same branch.
-  - **Tests (red first):** the timeline of a chat with a completed call, a missed video call, a declined call, a group start and a group end shows five lines, none a placeholder and none a bubble; the chat list's last line of a chat whose last entry is a call reads the text, never `[…]`; a notification for a new call entry reads the same text (O2: unchanged path); selecting across a call line copies nothing for it; opening such a chat sends no request other than the usual history requests and **no write** (the fake backend's write log is empty); a ringing push is not turned into any command.
+  - **Depends:** 2.3, 2.4 on the same branch; `ELL-1` and THREADS 3.4 merged (they hold `tests.rs`).
+  - **Tests (red first):** the timeline of a chat with a completed call, a missed video call, a declined call, a group start and a group end shows five lines, none a placeholder and none a bubble; a personal call entry with no reason reads «Звонок»; a start and an end of one meeting are two lines, not merged; the chat list's last line of a chat whose last entry is a call reads the text, never `[…]`; a notification for a new call entry reads the same text (O2: unchanged path); selecting across a call line copies nothing for it; opening such a chat sends no request other than the usual history requests and **no write** (the fake backend's write log is empty); a ringing push is not turned into any command.
   - **Done when:** green; the unit's gate is 3.2.
 
 ## 3. Live app check and gate
@@ -88,7 +103,7 @@ At the time of writing (2026-12-01) `tests.rs`, `desktop.rs` and `info_panel.rs`
 - [ ] 3.1 [live, reads only] App check
   - **Owns:** `research.md` (section "App check"), nothing else.
   - **Depends:** unit C on the integration branch; the live slot; `BT_WRITE_ONLY_CHAT` set to an id that matches no chat.
-  - **Do:** in the release app in the VM, open the chats that 0.2 found to hold call entries: the lines read as the spec says for each kind seen, no placeholder remains for a call, no write was sent (count of write methods in the log), the chat list's last line of such a chat is the text. Booleans and counts only. If 0.2 found no call entry, record "not observed" and run only the check that the app starts and nothing else changed.
+  - **Do:** in the release app in the VM, open the chats that 0.2 found to hold call entries: the lines read as the spec says for each kind seen (audio personal calls completed, canceled and with no reason; group start and end), no placeholder remains for a call, no write was sent (count of write methods in the log), the chat list's last line of such a chat is the text. A declined, a missed, a video personal call and an `EMPTY` or `ABANDONED` reason were not in the newest pages (0.2): record each as **not observed**, unless the page shows it now. Booleans and counts only.
   - **Done when:** recorded; the live slot is released.
 
 - [ ] 3.2 Gate
@@ -105,4 +120,4 @@ At the time of writing (2026-12-01) `tests.rs`, `desktop.rs` and `info_panel.rs`
 
 ## Order
 
-0.1 (done), 1.1 (probe, when `bt-probe.rs` is free), 0.2 (live slot), 0.3, unit C (2.1-2.5, one merge), 3.1 (live), 3.2, 4.1.
+0.1 (done), 1.1 (done), 0.2 (done), 0.3 (done), unit C (2.1-2.5, one merge: 2.1-2.3 on the integration branch when `OS-1.2b` has merged and their files are free; 2.4 and 2.5 after `ELL-1` and THREADS 3.4 are merged), 3.1 (live), 3.2, 4.1.
