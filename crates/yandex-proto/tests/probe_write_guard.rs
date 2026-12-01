@@ -94,6 +94,8 @@ fn dummy_session(dir: &RuntimeDir) {
 struct Run {
     output: Output,
     connections: usize,
+    /// The `BT_WRITE_ONLY_CHAT` the run had, when it was set.
+    limit: Option<String>,
 }
 
 impl Run {
@@ -101,6 +103,9 @@ impl Run {
         String::from_utf8_lossy(&self.output.stderr).into_owned()
     }
 
+    /// The run was refused by the guard: exit code 2, `needle` on stderr, nothing on stdout, no
+    /// connection, and no chat id on stderr: neither the limit nor a chat the command was given
+    /// (an id is an account's data, and stderr is logged).
     fn assert_refused(&self, args: &[&str], needle: &str) {
         let stderr = self.stderr();
         assert_eq!(self.output.status.code(), Some(2), "{args:?}: {stderr}");
@@ -108,6 +113,17 @@ impl Run {
             stderr.contains("BT_WRITE_ONLY_CHAT") && stderr.contains(needle),
             "{args:?}: {stderr}"
         );
+        let ids = args
+            .iter()
+            .copied()
+            .chain(self.limit.as_deref())
+            .filter(|value| value.contains('/') || (value.len() >= 16 && value.contains('_')));
+        for id in ids {
+            assert!(
+                !stderr.contains(id),
+                "{args:?}: stderr names {id}: {stderr}"
+            );
+        }
         assert!(
             self.output.stdout.is_empty(),
             "{args:?}: {}",
@@ -159,6 +175,7 @@ fn probe_with_limit(args: &[&str], limit: Option<&str>, with_session: bool) -> R
     Run {
         output,
         connections,
+        limit: limit.map(str::to_owned),
     }
 }
 
@@ -181,7 +198,34 @@ fn self_writes_to_a_chat_the_limit_does_not_name_are_refused_before_any_connecti
         &["typing-self"],
     ];
     for args in commands {
-        probe(args, OTHER_CHAT, true).assert_refused(args, OTHER_CHAT);
+        probe(args, OTHER_CHAT, true).assert_refused(args, "nothing was sent");
+    }
+}
+
+/// `--chat` naming another chat is an error of its own, whatever the limit: before any connection,
+/// and without naming the chat asked for (stderr is logged).
+#[test]
+fn a_self_command_told_another_chat_is_refused_without_naming_it() {
+    if !sandbox_ready() {
+        return;
+    }
+    let commands: [&[&str]; 5] = [
+        &["send-self", "hello", "--chat", OTHER_CHAT],
+        &["edit-self", "5", "hello", "--chat", OTHER_CHAT],
+        &["delete-self", "5", "--chat", OTHER_CHAT],
+        &["react-self", "5", "100101", "--chat", OTHER_CHAT],
+        &["typing-self", "--chat", OTHER_CHAT],
+    ];
+    for args in commands {
+        for limit in [None, Some(OTHER_CHAT)] {
+            let run = probe_with_limit(args, limit, true);
+            let stderr = run.stderr();
+            assert_eq!(run.output.status.code(), Some(2), "{args:?}: {stderr}");
+            assert!(stderr.contains("self chat only"), "{args:?}: {stderr}");
+            assert!(!stderr.contains(OTHER_CHAT), "{args:?}: {stderr}");
+            assert!(run.output.stdout.is_empty(), "{args:?}");
+            assert_eq!(run.connections, 0, "{args:?}");
+        }
     }
 }
 
@@ -229,7 +273,7 @@ fn an_empty_limit_refuses_every_write_command() {
         return;
     }
     let own = own_chat();
-    let commands: [Vec<&str>; 8] = [
+    let commands: [Vec<&str>; 9] = [
         vec!["react-self", "5", "100101"],
         vec!["send-self", "hello"],
         vec!["seen", &own, "5", "--seq", "3"],
@@ -238,6 +282,7 @@ fn an_empty_limit_refuses_every_write_command() {
         vec!["create-chat", "Team", GUID, "--confirm-create"],
         vec!["create-channel", "News", "--confirm-create"],
         vec!["status-set", "away", "--confirm-status"],
+        vec!["mute", &own, "off", "--confirm-write"],
     ];
     for args in &commands {
         probe(args, "  ", true).assert_refused(args, "set but empty");
@@ -369,6 +414,95 @@ fn status_set_usage_errors_exit_with_code_2_before_the_guard_or_a_connection() {
     }
 }
 
+/// A mute writes into one chat's entry, so the limit must name that chat: another chat is refused
+/// before the session is read and before any connection, whatever the word.
+#[test]
+fn mute_is_refused_when_the_limit_names_another_chat() {
+    if !sandbox_ready() {
+        return;
+    }
+    let chat = own_chat();
+    for word in ["off", "on"] {
+        let args = ["mute", chat.as_str(), word, "--confirm-write"];
+        for with_session in [false, true] {
+            probe(&args, OTHER_CHAT, with_session).assert_refused(&args, "nothing was sent");
+            probe(&args, "  ", with_session).assert_refused(&args, "set but empty");
+        }
+    }
+}
+
+#[test]
+fn mute_passes_the_guard_when_the_limit_is_unset_or_names_its_chat() {
+    if !sandbox_ready() {
+        return;
+    }
+    let chat = own_chat();
+    for word in ["off", "on"] {
+        let args = ["mute", chat.as_str(), word, "--confirm-write"];
+        for limit in [None, Some(chat.as_str())] {
+            // No stored session: a command that passed the guard stops at loading it (exit 1, not
+            // the guard's 2), before any connection is made.
+            let run = probe_with_limit(&args, limit, false);
+            let stderr = run.stderr();
+            assert_eq!(run.output.status.code(), Some(1), "{args:?}: {stderr}");
+            assert!(
+                stderr.contains("no stored session") && !stderr.contains("refusing"),
+                "{args:?}: {stderr}"
+            );
+            assert!(run.output.stdout.is_empty(), "{args:?}");
+            assert_eq!(run.connections, 0, "{args:?}");
+        }
+    }
+}
+
+#[test]
+fn mute_without_the_flag_prints_the_plan_and_sends_nothing() {
+    if !sandbox_ready() {
+        return;
+    }
+    // No limit, no stored session: nothing is read, nothing is connected, the plan goes to
+    // stderr and names no chat.
+    let chat = own_chat();
+    for (word, ends) in [("off", "muted"), ("on", "unmuted")] {
+        let args = ["mute", chat.as_str(), word];
+        let run = probe_with_limit(&args, None, false);
+        let stderr = run.stderr();
+        assert_eq!(run.output.status.code(), Some(2), "{stderr}");
+        for needle in ["nothing was sent", "chat_mutings", "--confirm-write", ends] {
+            assert!(stderr.contains(needle), "{needle}: {stderr}");
+        }
+        assert!(!stderr.contains(&chat), "{stderr}");
+        assert!(!stderr.contains("usage: bt-probe"), "{stderr}");
+        assert!(run.output.stdout.is_empty());
+        assert_eq!(run.connections, 0);
+    }
+}
+
+#[test]
+fn mute_usage_errors_exit_with_code_2_before_the_guard_or_a_connection() {
+    if !sandbox_ready() {
+        return;
+    }
+    let chat = own_chat();
+    let commands: [Vec<&str>; 7] = [
+        vec!["mute"],
+        vec!["mute", &chat],
+        vec!["mute", &chat, "--confirm-write"],
+        vec!["mute", &chat, "maybe", "--confirm-write"],
+        vec!["mute", " ", "off", "--confirm-write"],
+        vec!["mute", &chat, "off", "--confirm-create"],
+        vec!["mute", &chat, "off", "--confirm-write", "--confirm-write"],
+    ];
+    for args in &commands {
+        let run = probe(args, &chat, true);
+        let stderr = run.stderr();
+        assert_eq!(run.output.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(stderr.contains("usage: bt-probe"), "{args:?}: {stderr}");
+        assert!(run.output.stdout.is_empty(), "{args:?}");
+        assert_eq!(run.connections, 0, "{args:?}");
+    }
+}
+
 #[test]
 fn send_reply_is_refused_unless_the_limit_names_its_chat() {
     if !sandbox_ready() {
@@ -391,7 +525,7 @@ fn send_reply_is_refused_unless_the_limit_names_its_chat() {
         // Unset: unlike the other writes, no limit does not mean "allowed".
         for with_session in [false, true] {
             probe_with_limit(args, None, with_session).assert_refused(args, "not set");
-            probe(args, OTHER_CHAT, with_session).assert_refused(args, OTHER_CHAT);
+            probe(args, OTHER_CHAT, with_session).assert_refused(args, "nothing was sent");
             probe(args, "  ", with_session).assert_refused(args, "set but empty");
         }
     }

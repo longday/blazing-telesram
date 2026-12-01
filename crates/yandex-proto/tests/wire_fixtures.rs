@@ -1,4 +1,5 @@
 use serde_json::Value;
+use yandex_proto::bucket::{BucketWrite, ChatMuting, parse_chat_mutings};
 use yandex_proto::manage::{created_chat_id, parse_created_chat};
 use yandex_proto::request::SearchEntity;
 use yandex_proto::search::parse_search;
@@ -52,6 +53,7 @@ fn fixtures_hold_no_credentials() {
         "own-status-whoami",
         "status-subscribe-reply",
         "push-user-status",
+        "buckets-chat-mutings",
     ]
     .map(|n| format!("synthetic-{n}"));
     for name in research
@@ -1144,4 +1146,44 @@ fn live_own_status_fixture() {
     let after = parse_status_subscription(&capture["subscribe_reset"]).unwrap();
     assert_eq!(after.len(), 1);
     assert_eq!(after[0].status, reset);
+}
+
+/// A synthetic `get_buckets` reply (the live record of `chat_mutings` was never read: the probe
+/// names the bucket and nothing more): the reader returns that record only, and a write built
+/// from it keeps the chat's own `mute_mentions` and carries no other bucket.
+#[test]
+fn synthetic_buckets_fixture_yields_the_muting_record_and_nothing_else() {
+    let data = fixture("synthetic-buckets-chat-mutings.json");
+    let mutings = parse_chat_mutings(&data).unwrap();
+    assert_eq!(mutings.version(), 305);
+    assert_eq!(mutings.entry_count(), 3);
+    let chat = |n: u8| format!("0/0/00000000-0000-4000-8000-0000000000a{n}");
+    let entry = |mute, mute_mentions| ChatMuting {
+        mute,
+        mute_mentions,
+    };
+    assert_eq!(mutings.get(&chat(1)), Some(entry(true, false)));
+    assert_eq!(mutings.get(&chat(2)), Some(entry(false, true)));
+    assert_eq!(mutings.get(&chat(3)), Some(entry(true, true)));
+    assert_eq!(mutings.get(&chat(4)), None);
+
+    // The mention-only mute of the second chat survives a toggle; a new chat starts with `false`.
+    let write = |chat: String, muted, mute_mentions| BucketWrite::ChatMuting {
+        chat,
+        muted,
+        mute_mentions,
+        version: 305,
+    };
+    assert_eq!(mutings.set(&chat(2), true), write(chat(2), true, true));
+    assert_eq!(mutings.set(&chat(1), false), write(chat(1), false, false));
+    assert_eq!(mutings.set(&chat(4), true), write(chat(4), true, false));
+
+    let shown = format!("{mutings:?}");
+    for sentinel in ["SENTINEL", "0000000000a"] {
+        assert!(!shown.contains(sentinel), "{shown}");
+    }
+    // The same reader on the reply without the record is an error, not an empty bucket.
+    let mut without = data.clone();
+    without["buckets"].as_array_mut().unwrap().remove(1);
+    assert!(parse_chat_mutings(&without).is_err());
 }

@@ -16,6 +16,10 @@
 //! `status-set` changes the account's own status, which its colleagues see: it sends nothing
 //! without `--confirm-status`, and `BT_WRITE_ONLY_CHAT` set to any value refuses it (a status has
 //! no chat that could match the variable).
+//! `mute` turns the sound of one chat off or on in the account's `chat_mutings` bucket (a read of
+//! `get_buckets`, then one `set_bucket` with that chat's key only): it sends nothing without
+//! `--confirm-write`, obeys `BT_WRITE_ONLY_CHAT` for the chat it names, and prints counts and
+//! booleans only, never an id, a key or a value.
 //! `call-entries` is a read too (socket `history` of the account's chats, so no write guard
 //! applies): it counts the call and meeting entries of the newest history pages and prints
 //! counts, key paths, value kinds and enum words only, never an id, name, time or text.
@@ -24,7 +28,7 @@
 //! of the meeting id (a class and a length) only, never an id, name, link, time or text.
 //! Every command that sends a write (`send-self`, `send-reply`, `edit-self`, `delete-self`,
 //! `react-self`, `typing-self`, `seen`, `delete`, `typing`, `create-private`, `create-chat`,
-//! `create-channel`, `status-set`) obeys
+//! `create-channel`, `status-set`, `mute`) obeys
 //! `BT_WRITE_ONLY_CHAT` like the desktop app: set, it limits writes to the chat it names, and it
 //! refuses every creation. `send-reply` is stricter: it refuses unless the variable is set and
 //! names its `<chat>`; without `--quote` its reply carries no quote (a whole-message reply), and
@@ -62,7 +66,10 @@ use yandex_proto::write::{
     Availability, Committed, Notifications, ReactionChange, ReplyRef, StatusChange, WriteRequest,
 };
 use yandex_proto::xiva::{XivaEvent, XivaEvents, without_overload_details};
-use yandex_proto::{Client, ClientConfig, MAX_CHAT_TITLE, ManageError, ProtoError};
+use yandex_proto::{
+    ChatMutings, Client, ClientConfig, MAX_CHAT_TITLE, ManageError, MuteWritten, ProtoError,
+    parse_chat_mutings,
+};
 
 const USAGE: &str = "usage: bt-probe me | chats [--keys] | history <chat> [--before <micros>] | listen [--watch <chat>]
        bt-probe send-self <text> [--payload <id>] [--reply <micros>] [--chat <self chat>]
@@ -85,6 +92,7 @@ const USAGE: &str = "usage: bt-probe me | chats [--keys] | history <chat> [--bef
        bt-probe create-private <guid> --confirm-create
        bt-probe create-chat <title> <guid>... --confirm-create
        bt-probe create-channel <title> --confirm-create
+       bt-probe mute <chat> on|off --confirm-write
        bt-probe status-set <availability> [--minutes <n> | --until-midnight] --confirm-status
        bt-probe status-watch [--seconds <n>]
        bt-probe call-entries [--chats <n>]
@@ -117,7 +125,8 @@ buckets is read-only (one registry get_buckets for every bucket, so BT_WRITE_ONL
 status-watch is read-only (a socket subscribe to the statuses of the account's own guid, so BT_WRITE_ONLY_CHAT does not apply): it keeps the connection for --seconds <n> (1 to 3600, default 30), subscribing again every 50 s because a subscription lives 60 s, and prints per subscription `subscribe <k> entries=<n>` and one `status own=<bool> availability=<default|away|busy|dnd> notifications=<on|off> duration=<bool> custom=<bool> set-at=<bool>` line per entry: kinds and booleans only, never a guid, text, emoji or time, and no push (a status push is dropped by the transport; it is visible only in the log)
 call-entries is read-only (socket history reads of the account's chats, so BT_WRITE_ONLY_CHAT does not apply) and prints shapes and counts, never a value: it reads the newest history page of the first <n> chats of the list (--chats <n>, at least 1; default every chat) and counts the call and meeting entries in them, the system bodies CallInfo, MeetingStartedMessage, MeetingEndedMessage and PersonalMeetingEndedMessage. The first line is `call-entries chats=<n> unreadable=<n> messages=<n>` (the pages asked for, the pages that could not be read, the history rows seen). Per body kind it prints `<kind> entries=<n> chats=<n>`; for a kind that occurs `<kind> author own=<n> other=<n> none=<n>` (whether the row's sender is the signed-in account, another person or absent: what decides a call's direction), one `<kind><TAB><path><TAB><k>/<n><TAB><kinds>` line per key path of the system message (present in k of the n entries; kinds: string, number, bool, object, array[n], null; a map key that is not a plain field name prints as <key>) and per enum field a line `<kind> Reason|Status|CallType: <word>=<n> ...`, a word being absent, number:<0 to 99> or string:<ENUM_NAME> (anything else <other>: whether the server writes the enums as numbers or as names). For MeetingStartedMessage the last line is `<kind> unmatched=<n> of <m> no-id=<k>`: the started entries whose MeetingId has no MeetingEndedMessage with the same MeetingId and a later time in the same page (the times are compared inside the command and never printed), and those without a MeetingId. No id, name, time or text is printed
 meeting-info is read-only (the chat list over the raw layer, so BT_WRITE_ONLY_CHAT does not apply, nothing is written) and prints shapes and counts, never an id, name, link, time or text: `meeting-info entries=<n> with-meeting=<m> infos=<k>` (the chat entries, those that carry a MeetingInfo key anywhere in them, and the MeetingInfo values found), `found at: <path>=<n> ...` (where the key sits in the entry), `kind with-meeting: Private=<n> Group=<n> Channel=<n>`, one `<path><TAB><k>/<infos><TAB><kinds>` line per key path of the MeetingInfo values (kinds: string, number, bool, object, array[n], null; a map key that is not a plain field name prints as <key>), `Status: <word>=<n> ...` (a word is absent, number:<0 to 99> or string:<ENUM_NAME>, anything else <other>), `Status/ParticipantsCount: <word>/<class>=<n> ...` (the class absent, zero, positive or <other>), `MeetingId shape: <class>/<length>=<n> ...` (the class absent, not-string:<kind>, empty, digits, word for letters, digits, _ and -, url-j-digits:<common|legal|other> for exactly https://<host>/j/<digits> with the host telemost.yandex.ru, telemost.360.yandex.ru or another, url-other or other; the length in characters, 999+ above 999) and `ChatId equals the entry's id: <n> of <infos>`; a histogram with nothing to count prints -
-create-channel creates a channel named <title> on the real account, once and never retried; the payload is the group's with channel true and no participants (description empty, is_public true: a public channel), the web client's own, not yet confirmed against the server. Without --confirm-create it prints the title and the payload values it would send and exits with code 2 without any request; the title must be non-blank and at most 250 characters, and nothing else may follow it except --confirm-create. With --confirm-create the BT_WRITE_ONLY_CHAT guard runs first: set to any value (even an id that matches no chat) it refuses the creation with exit code 2 and no request. Same exit codes as create-private; the channel stays on the account: the user removes or leaves it in the web client";
+create-channel creates a channel named <title> on the real account, once and never retried; the payload is the group's with channel true and no participants (description empty, is_public true: a public channel), the web client's own, not yet confirmed against the server. Without --confirm-create it prints the title and the payload values it would send and exits with code 2 without any request; the title must be non-blank and at most 250 characters, and nothing else may follow it except --confirm-create. With --confirm-create the BT_WRITE_ONLY_CHAT guard runs first: set to any value (even an id that matches no chat) it refuses the creation with exit code 2 and no request. Same exit codes as create-private; the channel stays on the account: the user removes or leaves it in the web client
+mute turns the sound of <chat> off (`off`: the chat is muted) or on (`on`: unmuted) on the real account: it reads the account's chat_mutings bucket, then sends one set_bucket for that bucket with only that chat's key, the version just read and the chat's own mute_mentions (false for a chat with no entry), once and never retried, even after a version conflict. Without --confirm-write it prints what it would do and exits with code 2 without any connection; nothing else may follow the chat and the word except --confirm-write. With --confirm-write the BT_WRITE_ONLY_CHAT guard runs first (unset lifts it; set, it must name <chat>, else exit code 2 and no connection; the refusal names no chat id). It reads the bucket again afterwards and prints counts and booleans only (keys, entry, mute, mute_mentions, whether the reply carries the record, whether the version advanced, whether keys were dropped) and the reply's key paths, never an id, a key or a value. Exit code 1: not sent or rejected, nothing was changed; exit code 3: the outcome of the write is unknown, check the web client before repeating; exit code 4: the server accepted the write but reading the bucket again failed, so the new state is not confirmed (check the web client; the write is not repeated)";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
 type Failure = (u8, String);
@@ -284,6 +293,14 @@ fn main() -> ExitCode {
             }
             None => return usage(),
         },
+        ["mute", chat, rest @ ..] => match mute_args(chat, rest) {
+            Some(plan) if plan.confirmed => block_on(mute(plan)),
+            Some(plan) => {
+                eprintln!("{}", mute_refusal(&plan));
+                return ExitCode::from(2);
+            }
+            None => return usage(),
+        },
         ["status-set", rest @ ..] => match status_set_args(rest) {
             Some(plan) if plan.confirmed => block_on(status_set(plan)),
             Some(plan) => {
@@ -441,13 +458,15 @@ fn self_chat(guid: &str) -> String {
 }
 
 /// The chat a `*-self` command acts on. `--chat` exists only so that naming another chat is an
-/// error instead of a silent redirect.
+/// error instead of a silent redirect. The refusal does not name the chat asked for: a chat id is
+/// the account's data and stderr is logged.
 fn resolve_self_chat(requested: Option<&str>, guid: &str) -> Result<String, String> {
     let own = self_chat(guid);
     match requested {
-        Some(chat) if chat != own => Err(format!(
-            "refusing {chat}: the *-self commands act on the self chat only"
-        )),
+        Some(chat) if chat != own => Err(
+            "refusing a chat other than the self chat: the *-self commands act on the self chat only"
+                .to_owned(),
+        ),
         _ => Ok(own),
     }
 }
@@ -761,11 +780,14 @@ fn write_only() -> Result<Option<String>, Failure> {
     parse_write_only(value).map_err(|e| (2, e))
 }
 
-/// A write into `chat` is allowed when no limit is set or the limit names that chat.
+/// A write into `chat` is allowed when no limit is set or the limit names that chat. A refusal
+/// names neither chat: a chat id is the account's data and stderr is logged. Every guarded write
+/// goes through here (`send-self`, `edit-self`, `delete-self`, `typing-self`, `react-self`,
+/// `seen`, `delete`, `typing`, `send-reply` by way of [`reply_guard`], and `mute`).
 fn chat_write_guard(allowed: Option<&str>, chat: &str) -> Result<(), String> {
     match allowed {
         Some(allowed) if allowed != chat => Err(format!(
-            "refusing a write to {chat}: {WRITE_ONLY_VAR} limits writes to {allowed}; nothing was sent"
+            "refusing a write to a chat the limit does not name: {WRITE_ONLY_VAR} limits writes to one other chat; nothing was sent"
         )),
         _ => Ok(()),
     }
@@ -776,20 +798,20 @@ fn chat_write_guard(allowed: Option<&str>, chat: &str) -> Result<(), String> {
 fn reply_guard(allowed: Option<&str>, chat: &str) -> Result<(), String> {
     match allowed {
         None => Err(format!(
-            "refusing a write to {chat}: send-reply needs {WRITE_ONLY_VAR} set to that chat, and it is not set; nothing was sent"
+            "refusing a write: send-reply needs {WRITE_ONLY_VAR} set to its chat, and it is not set; nothing was sent"
         )),
         allowed => chat_write_guard(allowed, chat),
     }
 }
 
 /// Creating a chat writes outside any one chat and a new chat cannot be the named one, so any
-/// limit refuses it, whatever the target.
+/// limit refuses it, whatever the target. The refusal does not name the limit.
 fn creation_guard(allowed: Option<&str>) -> Result<(), Failure> {
     match allowed {
-        Some(chat) => Err((
+        Some(_) => Err((
             2,
             format!(
-                "refusing to create a chat: {WRITE_ONLY_VAR} limits writes to {chat}, and a new chat can never be that chat; nothing was sent"
+                "refusing to create a chat: {WRITE_ONLY_VAR} limits writes to one chat, and a new chat can never be that chat; nothing was sent"
             ),
         )),
         None => Ok(()),
@@ -2826,6 +2848,170 @@ fn status_guard(allowed: Option<&str>) -> Result<(), Failure> {
     }
 }
 
+/// What `mute <chat> on|off [--confirm-write]` asks for.
+#[derive(Debug, PartialEq, Eq)]
+struct MutePlan<'a> {
+    chat: &'a str,
+    /// `off` (the sound is off): the chat is muted. `on` unmutes it.
+    muted: bool,
+    /// `--confirm-write` was given: send the request.
+    confirmed: bool,
+}
+
+/// A blank chat, a word other than `on` or `off`, or anything after the word but one
+/// `--confirm-write` is `None`.
+fn mute_args<'a>(chat: &'a str, rest: &[&str]) -> Option<MutePlan<'a>> {
+    if chat.trim().is_empty() {
+        return None;
+    }
+    let (word, confirmed) = match rest {
+        [word] => (*word, false),
+        [word, "--confirm-write"] => (*word, true),
+        _ => return None,
+    };
+    let muted = match word {
+        "off" => true,
+        "on" => false,
+        _ => return None,
+    };
+    Some(MutePlan {
+        chat,
+        muted,
+        confirmed,
+    })
+}
+
+/// What `mute` would do, without the chat's id.
+fn mute_refusal(plan: &MutePlan<'_>) -> String {
+    let (sound, muted) = if plan.muted {
+        ("off", "muted")
+    } else {
+        ("on", "unmuted")
+    };
+    format!(
+        "mute would turn the sound of one chat {sound} on the real account (a set_bucket on chat_mutings with that chat's key only, after one read of the bucket); nothing was sent.\n  the chat ends {muted}\nRepeat with --confirm-write to send it"
+    )
+}
+
+/// A write that did not succeed, with the exit code that tells a safe repeat (1) from a change
+/// that may have happened (3).
+fn mute_failure(error: ManageError) -> Failure {
+    match error {
+        ManageError::NotSent(e) => (1, format!("not sent, nothing was changed: {e}")),
+        ManageError::Rejected(e) => (
+            1,
+            format!("rejected by the server, nothing was changed: {e}"),
+        ),
+        ManageError::Unknown(e) => (
+            3,
+            format!(
+                "outcome unknown, the mute may have changed: check the web client before repeating: {e}"
+            ),
+        ),
+    }
+}
+
+/// `<label> keys=<n> entry=<bool> mute=<bool> mute_mentions=<bool>` for `chat` in `mutings`:
+/// counts and booleans, no id and no value other than those two flags.
+fn muting_line(label: &str, mutings: &ChatMutings, chat: &str) -> String {
+    let entry = mutings.get(chat);
+    let flags = entry.unwrap_or_default();
+    format!(
+        "{label} keys={} entry={} mute={} mute_mentions={}",
+        mutings.entry_count(),
+        entry.is_some(),
+        flags.mute,
+        flags.mute_mentions
+    )
+}
+
+/// The report of the bucket as read and of the write sent: the bucket before, what was sent
+/// (the booleans only), the key paths of the reply's top level, and whether the reply carries the
+/// record with a higher version. The reply's shape is not known yet (task 2.2 records it), so any
+/// reply is reported, none is an error.
+fn mute_sent_report(
+    plan: &MutePlan<'_>,
+    before: &ChatMutings,
+    reply: &serde_json::Value,
+) -> Vec<String> {
+    let kept = before
+        .get(plan.chat)
+        .is_some_and(|entry| entry.mute_mentions);
+    let mut envelope = Shape::scrubbed();
+    match reply {
+        serde_json::Value::Object(map) => {
+            for (key, value) in map {
+                let key = envelope.key(key);
+                envelope.note(&key, value);
+            }
+        }
+        other => envelope.note("(root)", other),
+    }
+    let record = parse_chat_mutings(reply).ok();
+    let mut lines = vec![
+        muting_line("chat_mutings before:", before, plan.chat),
+        format!("set_bucket sent muted={} mute_mentions={kept}", plan.muted),
+        format!(
+            "set_bucket reply record={} version-advanced={}",
+            record.is_some(),
+            record
+                .as_ref()
+                .is_some_and(|record| record.version() > before.version())
+        ),
+        "set_bucket reply envelope".to_owned(),
+    ];
+    lines.extend(envelope.lines());
+    lines
+}
+
+/// The bucket read again after the write: its counts and booleans, whether the version advanced
+/// and whether it lost keys.
+fn mute_after_report(plan: &MutePlan<'_>, before: &ChatMutings, after: &ChatMutings) -> String {
+    format!(
+        "{} version-advanced={} keys-dropped={}",
+        muting_line("chat_mutings after:", after, plan.chat),
+        after.version() > before.version(),
+        after.entry_count() < before.entry_count()
+    )
+}
+
+/// The exit code of a `mute` whose write the server accepted and whose read-back then failed:
+/// the mute is applied (probably as asked), its state is not confirmed. Not 1 (nothing was
+/// changed) and not 3 (the write's own outcome is unknown).
+const MUTE_READBACK_EXIT: u8 = 4;
+
+/// The read after an accepted write failed. The write is not repeated; the user checks the web
+/// client.
+fn mute_readback_failure(error: ProtoError) -> Failure {
+    let (_, text) = fail(error);
+    (
+        MUTE_READBACK_EXIT,
+        format!(
+            "the write was accepted by the server, but reading the bucket again failed, so the new state is not confirmed: check the web client before repeating: {text}"
+        ),
+    )
+}
+
+/// One read, one `set_bucket` built from that read (registry mutation with CSRF, sent once,
+/// never retried, not even after a version conflict), one read: the report compares the bucket
+/// the write was built from with the bucket afterwards. Reached only with `--confirm-write`,
+/// after the guard.
+async fn mute(plan: MutePlan<'_>) -> Result<(), Failure> {
+    chat_write_guard(write_only()?.as_deref(), plan.chat).map_err(|e| (2, e))?;
+    let (client, _events) =
+        Client::start(&load_session()?, ClientConfig::production()).map_err(fail)?;
+    let MuteWritten { before, reply } = client
+        .set_chat_muted(plan.chat, plan.muted)
+        .await
+        .map_err(mute_failure)?;
+    for line in mute_sent_report(&plan, &before, &reply) {
+        println!("{line}");
+    }
+    let after = client.chat_mutings().await.map_err(mute_readback_failure)?;
+    println!("{}", mute_after_report(&plan, &before, &after));
+    Ok(())
+}
+
 /// The local offset from UTC as `date +%z` prints it (`+0300`, `-0530`), in seconds.
 fn parse_utc_offset(text: &str) -> Option<i32> {
     let text = text.trim();
@@ -4259,6 +4445,11 @@ mod tests {
         ] {
             let error = resolve_self_chat(Some(other), GUID).unwrap_err();
             assert!(error.contains("self chat only"), "{other}: {error}");
+            // The chat asked for is not named: stderr is logged.
+            assert!(
+                other.is_empty() || !error.contains(other),
+                "{other}: {error}"
+            );
         }
     }
 
@@ -4399,6 +4590,7 @@ mod tests {
         assert_eq!(chat_flag(&["--chat", "c"]), Some(Some("c")));
         let error = resolve_self_chat(Some("0/0/some-group"), GUID).unwrap_err();
         assert!(error.contains("self chat only"), "{error}");
+        assert!(!error.contains("some-group"), "{error}");
         assert_eq!(
             resolve_self_chat(None, GUID).unwrap(),
             format!("{GUID}_{GUID}")
@@ -4701,9 +4893,12 @@ mod tests {
         assert_eq!(chat_write_guard(Some(&own), &own), Ok(()));
         let error = chat_write_guard(Some(&own), "0/0/some-group").unwrap_err();
         assert!(
-            error.contains("BT_WRITE_ONLY_CHAT")
-                && error.contains("0/0/some-group")
-                && error.contains("nothing was sent"),
+            error.contains("BT_WRITE_ONLY_CHAT") && error.contains("nothing was sent"),
+            "{error}"
+        );
+        // Neither the requested chat nor the allowed one is named: stderr is logged.
+        assert!(
+            !error.contains("some-group") && !error.contains(GUID),
             "{error}"
         );
     }
@@ -4715,9 +4910,13 @@ mod tests {
         for allowed in [Some("0/0/some-group"), Some(GUID), None] {
             let error = reply_guard(allowed, chat).unwrap_err();
             assert!(
-                error.contains("BT_WRITE_ONLY_CHAT")
-                    && error.contains(chat)
-                    && error.contains("nothing was sent"),
+                error.contains("BT_WRITE_ONLY_CHAT") && error.contains("nothing was sent"),
+                "{allowed:?}: {error}"
+            );
+            assert!(
+                !error.contains("private-chat")
+                    && !error.contains("some-group")
+                    && !error.contains(GUID),
                 "{allowed:?}: {error}"
             );
         }
@@ -4757,6 +4956,7 @@ mod tests {
         let (code, message) =
             guarded_self_chat(Some("0/0/some-group"), GUID, Some("0/0/some-group")).unwrap_err();
         assert_eq!((code, message.contains("self chat only")), (2, true));
+        assert!(!message.contains("some-group"), "{message}");
     }
 
     #[test]
@@ -4767,6 +4967,10 @@ mod tests {
             assert_eq!(code, 2, "{allowed}");
             assert!(
                 message.contains("BT_WRITE_ONLY_CHAT") && message.contains("nothing was sent"),
+                "{message}"
+            );
+            assert!(
+                !message.contains("some-group") && !message.contains(GUID),
                 "{message}"
             );
         }
@@ -4965,6 +5169,153 @@ mod tests {
         assert!(plain.contains("away"), "{plain}");
         assert!(plain.contains("notifications on"), "{plain}");
         assert!(plain.contains("no end"), "{plain}");
+    }
+
+    #[test]
+    fn mute_takes_a_chat_a_word_and_only_the_confirm_flag() {
+        let plan = |muted, confirmed| MutePlan {
+            chat: "c",
+            muted,
+            confirmed,
+        };
+        // `off` is the sound off: the chat is muted.
+        assert_eq!(mute_args("c", &["off"]), Some(plan(true, false)));
+        assert_eq!(mute_args("c", &["on"]), Some(plan(false, false)));
+        assert_eq!(
+            mute_args("c", &["off", "--confirm-write"]),
+            Some(plan(true, true))
+        );
+        assert_eq!(
+            mute_args("c", &["on", "--confirm-write"]),
+            Some(plan(false, true))
+        );
+        let refused: [&[&str]; 8] = [
+            &[],
+            &["--confirm-write"],
+            &["maybe"],
+            &["ON"],
+            &["off", "--confirm-create"],
+            &["off", "--confirm-write", "--confirm-write"],
+            &["--confirm-write", "off"],
+            &["off", "on"],
+        ];
+        for rest in refused {
+            assert_eq!(mute_args("c", rest), None, "{rest:?}");
+        }
+        assert_eq!(mute_args("", &["off"]), None);
+        assert_eq!(mute_args("  ", &["off"]), None);
+    }
+
+    #[test]
+    fn mute_without_the_flag_prints_the_plan_and_no_id() {
+        for (muted, word) in [(true, "muted"), (false, "unmuted")] {
+            let message = mute_refusal(&MutePlan {
+                chat: "SENTINEL-CHAT",
+                muted,
+                confirmed: false,
+            });
+            for needle in ["nothing was sent", "--confirm-write", "chat_mutings", word] {
+                assert!(message.contains(needle), "{needle}: {message}");
+            }
+            assert!(!message.contains("SENTINEL"), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_failed_mute_is_one_for_not_changed_and_three_for_unknown() {
+        let protocol =
+            || ProtoError::Protocol("set_bucket failed: object_version_is_mismatch".into());
+        let (code, text) = mute_failure(ManageError::NotSent(protocol()));
+        assert_eq!(code, 1);
+        assert!(text.contains("nothing was changed"), "{text}");
+        let (code, text) = mute_failure(ManageError::Rejected(protocol()));
+        assert_eq!(code, 1);
+        assert!(text.contains("object_version_is_mismatch"), "{text}");
+        let (code, text) = mute_failure(ManageError::Unknown(protocol()));
+        assert_eq!(code, 3);
+        assert!(text.contains("check the web client"), "{text}");
+    }
+
+    /// The write was accepted and only the read-back failed: neither 1 (nothing changed) nor 3
+    /// (the write's outcome is unknown) is true, so it has its own code.
+    #[test]
+    fn a_failed_read_back_after_an_accepted_write_has_its_own_exit_code() {
+        for error in [
+            ProtoError::SessionExpired,
+            ProtoError::Protocol("get_buckets failed: bad_request".into()),
+            ProtoError::Network("connection closed".into()),
+        ] {
+            let (code, text) = mute_readback_failure(error);
+            assert_eq!(code, MUTE_READBACK_EXIT);
+            assert!(![1, 2, 3].contains(&code), "{code}");
+            for needle in ["accepted", "not confirmed", "check the web client"] {
+                assert!(text.contains(needle), "{needle}: {text}");
+            }
+            assert!(!text.contains("nothing was changed"), "{text}");
+        }
+        assert!(USAGE.contains(&format!("exit code {MUTE_READBACK_EXIT}")));
+    }
+
+    /// The report of a mute is counts, booleans and key paths: an id, a key or a value of the
+    /// bucket, of the reply or of another bucket never reaches it.
+    #[test]
+    fn the_mute_report_prints_counts_and_booleans_and_nothing_else() {
+        use serde_json::json;
+        let bucket = |version: u64, entries: serde_json::Value| {
+            parse_chat_mutings(&json!({"buckets": [
+                {"bucket_name": "folders", "version": 1, "bucket_value": {"SENTINEL-FOLDER": "SENTINEL-VALUE"}},
+                {"bucket_name": "chat_mutings", "version": version, "bucket_value": entries},
+            ]}))
+            .unwrap()
+        };
+        let plan = MutePlan {
+            chat: "SENTINEL-CHAT",
+            muted: true,
+            confirmed: true,
+        };
+        let before = bucket(
+            7,
+            json!({"SENTINEL-CHAT": {"mute": false, "mute_mentions": true},
+                   "SENTINEL-OTHER": {"mute": true, "mute_mentions": false}}),
+        );
+        let after = bucket(
+            8,
+            json!({"SENTINEL-CHAT": {"mute": true, "mute_mentions": true},
+                   "SENTINEL-OTHER": {"mute": true, "mute_mentions": false}}),
+        );
+        let reply = json!({
+            "buckets": [{"bucket_name": "SENTINEL-NAME", "version": 8, "bucket_value": "SENTINEL-VALUE"}],
+            "SENTINEL-EXTRA": "SENTINEL-VALUE",
+            "note": 1,
+        });
+        let mut lines = mute_sent_report(&plan, &before, &reply);
+        // The reply names no chat_mutings record here: reported, not an error.
+        assert!(lines.contains(&"set_bucket reply record=false version-advanced=false".to_owned()));
+        assert!(lines.contains(
+            &"chat_mutings before: keys=2 entry=true mute=false mute_mentions=true".to_owned()
+        ));
+        assert!(lines.contains(&"set_bucket sent muted=true mute_mentions=true".to_owned()));
+        assert!(lines.iter().any(|line| line.starts_with("buckets\t")));
+        assert!(lines.contains(&"note\tnumber".to_owned()));
+        assert!(lines.contains(&"<key>\tstring".to_owned()));
+        lines.push(mute_after_report(&plan, &before, &after));
+        assert_eq!(
+            lines.last().unwrap(),
+            "chat_mutings after: keys=2 entry=true mute=true mute_mentions=true version-advanced=true keys-dropped=false"
+        );
+        // A reply that carries the record reports a higher version.
+        let record =
+            json!({"buckets": [{"bucket_name": "chat_mutings", "version": 8, "bucket_value": {}}]});
+        let with_record = mute_sent_report(&plan, &before, &record);
+        assert!(
+            with_record.contains(&"set_bucket reply record=true version-advanced=true".to_owned())
+        );
+        // A dropped key is reported.
+        let dropped = mute_after_report(&plan, &before, &bucket(8, json!({})));
+        assert!(dropped.ends_with("keys-dropped=true"), "{dropped}");
+        for line in lines.iter().chain(&with_record) {
+            assert!(!line.contains("SENTINEL"), "{line}");
+        }
     }
 
     #[test]

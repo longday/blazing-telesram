@@ -1,5 +1,5 @@
 //! Registry HTTP calls: reads (`request_user`, `get_users_data`, `search`), reusing the bootstrap's
-//! wire format, and the closed mutation set of [`crate::manage`].
+//! wire format, and the closed mutation sets of [`crate::manage`] and [`crate::bucket`].
 
 use std::time::Instant;
 
@@ -9,6 +9,7 @@ use serde_json::Value as Json;
 use tracing::{debug, trace};
 
 use crate::bootstrap::RegistryEndpoints;
+use crate::bucket::BucketWrite;
 use crate::error::ProtoError;
 use crate::manage::{ManageError, ManageRequest};
 use crate::net::{HttpSettings, cookie_value, failed, host_of, http_client, millis, redact_url};
@@ -152,12 +153,24 @@ impl RegistryClient {
     /// client knows about the outcome (see [`ManageError`]). Never retries. A reply with
     /// `status: "ok"` is success whatever its `data` holds (`Json::Null` when it has none).
     pub async fn manage(&self, request: &ManageRequest) -> Result<Json, ManageError> {
-        let call = request.method();
+        self.mutate(request.method(), request.registry_body()).await
+    }
+
+    /// Sends one bucket write (`set_bucket`) the way [`RegistryClient::manage`] sends a
+    /// mutation: once, with a CSRF token, never retried, a failure classed by [`ManageError`].
+    /// A rejection such as `object_version_is_mismatch` is returned as `Rejected` and never
+    /// answered by a second read or write: the caller decides.
+    pub async fn write_bucket(&self, write: &BucketWrite) -> Result<Json, ManageError> {
+        self.mutate(write.method(), write.registry_body()).await
+    }
+
+    /// The one path every mutation takes: CSRF token, multipart `request`, one send.
+    async fn mutate(&self, call: &'static str, body: String) -> Result<Json, ManageError> {
         let token = self.csrf_token().await.map_err(ManageError::NotSent)?;
         let pending = self
             .common(self.mutation_http.post(&self.api_url))
             .header("X-CSRF-TOKEN", token)
-            .multipart(Form::new().text("request", request.registry_body()));
+            .multipart(Form::new().text("request", body));
         let started = Instant::now();
         let response = match pending.send().await {
             Ok(response) => response,
@@ -933,5 +946,90 @@ mod tests {
             "g-p1",
             "g-p2",
         ]);
+    }
+
+    fn muting() -> BucketWrite {
+        BucketWrite::ChatMuting {
+            chat: "0/0/chat-SENTINEL".into(),
+            muted: true,
+            mute_mentions: false,
+            version: 4_242_424,
+        }
+    }
+
+    #[tokio::test]
+    async fn write_bucket_sends_one_csrf_guarded_set_bucket_and_returns_the_reply_data() {
+        let reply = r#"{"status":"ok","data":{"buckets":[{"bucket_name":"chat_mutings","version":4242425,"bucket_value":{}}]}}"#;
+        let (base, seen) = serve(vec![csrf_ok(), json_response("200 OK", reply)]);
+        let data = client(&base, Duration::from_secs(5))
+            .write_bucket(&muting())
+            .await
+            .unwrap();
+        assert_eq!(data["buckets"][0]["version"], 4_242_425);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "one token and one write");
+        assert!(seen[0].starts_with("POST /csrf/"));
+        let request = seen[1].to_lowercase();
+        assert!(
+            request.starts_with("post /api/") && request.contains("x-csrf-token: t0k"),
+            "{request}"
+        );
+        for part in [
+            "set_bucket",
+            "chat_mutings",
+            "chat-sentinel",
+            "4242424",
+            "mute_mentions",
+        ] {
+            assert!(request.contains(part), "{part}: {request}");
+        }
+    }
+
+    /// A version conflict is the server's refusal: `Rejected`, and not one request more (the web
+    /// client reads the bucket again and repeats once; this client leaves that to its caller).
+    #[tokio::test]
+    async fn write_bucket_failures_keep_their_class_and_are_never_repeated() {
+        let (base, seen) = serve(vec![
+            csrf_ok(),
+            json_response(
+                "200 OK",
+                r#"{"status":"error","data":{"code":"object_version_is_mismatch"}}"#,
+            ),
+            csrf_ok(),
+            json_response("502 Bad Gateway", "{}"),
+        ]);
+        let c = client(&base, Duration::from_secs(5));
+        assert!(
+            matches!(c.write_bucket(&muting()).await, Err(ManageError::Rejected(ProtoError::Protocol(m))) if m == "set_bucket failed: object_version_is_mismatch")
+        );
+        assert_eq!(seen.lock().unwrap().len(), 2, "no second write, no read");
+        assert!(matches!(
+            c.write_bucket(&muting()).await,
+            Err(ManageError::Unknown(_))
+        ));
+        assert_eq!(seen.lock().unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn write_bucket_log_names_the_call_and_has_neither_the_chat_nor_the_version() {
+        use crate::test_log::Capture;
+
+        let capture = Capture::default();
+        let _guard = capture.install();
+        // See `manage_log_shows_the_exchange_but_no_secrets` for the second dispatcher.
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let (base, _) = serve(vec![
+            json_response("200 OK", r#"{"token":"t0k-CSRF-VALUE"}"#),
+            json_response("200 OK", r#"{"status":"ok","data":{"buckets":[]}}"#),
+        ]);
+        client(&base, Duration::from_secs(5))
+            .write_bucket(&muting())
+            .await
+            .unwrap();
+        let text = capture.text();
+        for needle in ["registry exchange", "status=200", "set_bucket"] {
+            assert!(text.contains(needle), "{needle}: {text}");
+        }
+        capture.assert_absent(&["t0k-CSRF-VALUE", "chat-SENTINEL", "4242424"]);
     }
 }
