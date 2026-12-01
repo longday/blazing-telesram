@@ -67,7 +67,8 @@ use yandex_proto::write::{
 };
 use yandex_proto::xiva::{XivaEvent, XivaEvents, without_overload_details};
 use yandex_proto::{
-    ChatMutings, Client, ClientConfig, MAX_CHAT_TITLE, ManageError, ProtoError, parse_chat_mutings,
+    ChatMutings, Client, ClientConfig, MAX_CHAT_TITLE, ManageError, MuteWritten, ProtoError,
+    parse_chat_mutings,
 };
 
 const USAGE: &str = "usage: bt-probe me | chats [--keys] | history <chat> [--before <micros>] | listen [--watch <chat>]
@@ -2969,14 +2970,15 @@ fn mute_after_report(plan: &MutePlan<'_>, before: &ChatMutings, after: &ChatMuti
     )
 }
 
-/// One read, one `set_bucket` (registry mutation with CSRF, sent once, never retried, not even
-/// after a version conflict), one read. Reached only with `--confirm-write`, after the guard.
+/// One read, one `set_bucket` built from that read (registry mutation with CSRF, sent once,
+/// never retried, not even after a version conflict), one read: the report compares the bucket
+/// the write was built from with the bucket afterwards. Reached only with `--confirm-write`,
+/// after the guard.
 async fn mute(plan: MutePlan<'_>) -> Result<(), Failure> {
     chat_write_guard(write_only()?.as_deref(), plan.chat).map_err(|e| (2, e))?;
     let (client, _events) =
         Client::start(&load_session()?, ClientConfig::production()).map_err(fail)?;
-    let before = client.chat_mutings().await.map_err(fail)?;
-    let reply = client
+    let MuteWritten { before, reply } = client
         .set_chat_muted(plan.chat, plan.muted)
         .await
         .map_err(mute_failure)?;

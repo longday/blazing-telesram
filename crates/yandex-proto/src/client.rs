@@ -47,6 +47,23 @@ impl ClientConfig {
     }
 }
 
+/// What [`Client::set_chat_muted`] sent a write on top of, and what the server answered.
+pub struct MuteWritten {
+    /// The bucket as the one read before the write returned it.
+    pub before: ChatMutings,
+    /// The reply's `data`.
+    pub reply: Json,
+}
+
+impl std::fmt::Debug for MuteWritten {
+    /// The reply holds the account's settings: it is not shown.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MuteWritten")
+            .field("before", &self.before)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone)]
 pub struct Client {
     xiva: XivaHandle,
@@ -240,13 +257,19 @@ impl Client {
     /// Sets the mute of `chat` in the account's `chat_mutings` bucket (`set_bucket`): one read
     /// of the bucket, then one CSRF-guarded write that carries only that chat's key, the version
     /// just read and the chat's own `mute_mentions`. Never repeated and never re-read after a
-    /// refusal, not even for `object_version_is_mismatch`: the caller decides. `Ok` is the
+    /// refusal, not even for `object_version_is_mismatch`: the caller decides. `Ok` holds the
+    /// bucket as that one read returned it (the snapshot the write was built from) and the
     /// reply's `data` (the bucket with its new version, as the web client reads it). A failed or
     /// unusable read is `ManageError::NotSent` (nothing was changed); a refused or lost write is
     /// `Rejected` or `Unknown`, see [`ManageError`]. Nothing here logs an id or a value.
-    pub async fn set_chat_muted(&self, chat: &str, muted: bool) -> Result<Json, ManageError> {
-        let mutings = self.chat_mutings().await.map_err(ManageError::NotSent)?;
-        self.registry.write_bucket(&mutings.set(chat, muted)).await
+    pub async fn set_chat_muted(
+        &self,
+        chat: &str,
+        muted: bool,
+    ) -> Result<MuteWritten, ManageError> {
+        let before = self.chat_mutings().await.map_err(ManageError::NotSent)?;
+        let reply = self.registry.write_bucket(&before.set(chat, muted)).await?;
+        Ok(MuteWritten { before, reply })
     }
 
     /// The unparsed reply to the thread-list read (`ReadRequest::ThreadList`, socket `history`
@@ -557,10 +580,17 @@ mod tests {
         ]);
         let client = client_with_registry(&base).await;
 
-        let data = client.set_chat_muted("0/0/c", true).await.unwrap();
+        let written = client.set_chat_muted("0/0/c", true).await.unwrap();
         assert_eq!(
-            crate::bucket::parse_chat_mutings(&data).unwrap().version(),
+            crate::bucket::parse_chat_mutings(&written.reply)
+                .unwrap()
+                .version(),
             8
+        );
+        // The snapshot is the one read the write was built from.
+        assert_eq!(
+            (written.before.version(), written.before.entry_count()),
+            (7, 2)
         );
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 3, "a read, a token, a write: nothing else");
@@ -605,6 +635,50 @@ mod tests {
             3,
             "no second write, no second read"
         );
+    }
+
+    /// The probe's whole sequence, one read, one write and one read, is four requests (the
+    /// write's CSRF token included), and the report's baseline is the read the write was built
+    /// from, not a second one: a bucket that changed between two reads cannot split them.
+    #[tokio::test]
+    async fn the_mute_sequence_is_one_read_one_write_one_read_on_one_snapshot() {
+        use crate::registry::stub::{json_response, serve};
+        let (base, seen) = serve(vec![
+            json_response(
+                "200 OK",
+                &mutings_reply(7, r#"{"0/0/c":{"mute":false,"mute_mentions":true}}"#),
+            ),
+            csrf_ok(),
+            json_response(
+                "200 OK",
+                &mutings_reply(8, r#"{"0/0/c":{"mute":true,"mute_mentions":true}}"#),
+            ),
+            json_response(
+                "200 OK",
+                &mutings_reply(8, r#"{"0/0/c":{"mute":true,"mute_mentions":true}}"#),
+            ),
+        ]);
+        let client = client_with_registry(&base).await;
+
+        let written = client.set_chat_muted("0/0/c", true).await.unwrap();
+        let after = client.chat_mutings().await.unwrap();
+        assert_eq!(written.before.version(), 7);
+        assert_eq!(after.version(), 8);
+        let seen = seen.lock().unwrap();
+        let kinds: Vec<&str> = seen
+            .iter()
+            .map(|request| {
+                if request.starts_with("POST /csrf/") {
+                    "csrf"
+                } else if request.contains("set_bucket") {
+                    "set_bucket"
+                } else {
+                    assert!(request.contains("get_buckets"), "{request}");
+                    "get_buckets"
+                }
+            })
+            .collect();
+        assert_eq!(kinds, ["get_buckets", "csrf", "set_bucket", "get_buckets"]);
     }
 
     /// A bucket reply without the record is an error before anything is written, and a failed

@@ -22,7 +22,7 @@ pub mod ws;
 pub mod xiva;
 
 pub use bucket::{BucketWrite, ChatMuting, ChatMutings, SET_BUCKET_METHODS, parse_chat_mutings};
-pub use client::{Client, ClientConfig};
+pub use client::{Client, ClientConfig, MuteWritten};
 pub use error::ProtoError;
 pub use manage::{
     CreatedChat, MANAGE_METHODS, MAX_CHAT_TITLE, ManageError, ManageRequest, created_chat_id,
