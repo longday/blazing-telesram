@@ -1,0 +1,92 @@
+{
+  "_note": "Live capture of the own status, 2026-12-01 (add-own-status task 0.4, R8): one `UserStatus` push of Availability 1 for 1800 s, then the reset to Availability 0. Sanitised: every key and value kind is as observed; the guid, the timestamps, the sender addresses and the timings are placeholders chosen so that the relations that were observed hold (the same Timestamp in the reply, the push, `whoami` and the subscribe reply of one write). `NotificationMode` is absent everywhere: the server drops a 0 on the way back. `whoami_*` keep `CurrentTime` and `UserStatusInfo` only (the rest of the reply is `live-whoami.json`).",
+  "set_reply": {
+    "DebugInfo": {
+      "Attempts": 1,
+      "BalancerAddress": "<address>",
+      "ProcessingTimeMcs": 1000,
+      "SuccessfulAttemptTimeMcs": 900,
+      "WorkerAddress": "<address>"
+    },
+    "MessageInfo": { "TimestampMcs": 1795000100123456 },
+    "Status": 1
+  },
+  "set_push": {
+    "ClientMessage": { "UserStatus": { "Availability": 1, "Duration": 1800 } },
+    "ServerMessageInfo": {
+      "From": { "Guid": "00000000-0000-4000-8000-000000000001" },
+      "Timestamp": 1795000100123456
+    }
+  },
+  "whoami_away": {
+    "CurrentTime": 1795000144052697,
+    "UserStatusInfo": {
+      "Timestamp": 1795000100123456,
+      "UserStatus": { "Availability": 1, "Duration": 1800 }
+    }
+  },
+  "subscribe_before": {
+    "CurrentTime": 1795000090000000,
+    "LastMessages": [
+      {
+        "ClientMessage": { "UserStatus": {} },
+        "ServerMessageInfo": {
+          "From": { "Guid": "00000000-0000-4000-8000-000000000001" },
+          "Timestamp": 1794000000000000
+        }
+      }
+    ],
+    "RequestId": "<request id>"
+  },
+  "subscribe_away": {
+    "CurrentTime": 1795000150000000,
+    "LastMessages": [
+      {
+        "ClientMessage": { "UserStatus": { "Availability": 1, "Duration": 1800 } },
+        "ServerMessageInfo": {
+          "From": { "Guid": "00000000-0000-4000-8000-000000000001" },
+          "Timestamp": 1795000100123456
+        }
+      }
+    ],
+    "RequestId": "<request id>"
+  },
+  "reset_reply": {
+    "DebugInfo": {
+      "Attempts": 1,
+      "BalancerAddress": "<address>",
+      "ProcessingTimeMcs": 1000,
+      "SuccessfulAttemptTimeMcs": 900,
+      "WorkerAddress": "<address>"
+    },
+    "MessageInfo": { "TimestampMcs": 1795000400654321 },
+    "Status": 1
+  },
+  "reset_push": {
+    "ClientMessage": { "UserStatus": {} },
+    "ServerMessageInfo": {
+      "From": { "Guid": "00000000-0000-4000-8000-000000000001" },
+      "Timestamp": 1795000400654321
+    }
+  },
+  "whoami_reset": {
+    "CurrentTime": 1795000403000000,
+    "UserStatusInfo": {
+      "Timestamp": 1795000400654321,
+      "UserStatus": {}
+    }
+  },
+  "subscribe_reset": {
+    "CurrentTime": 1795000450000000,
+    "LastMessages": [
+      {
+        "ClientMessage": { "UserStatus": {} },
+        "ServerMessageInfo": {
+          "From": { "Guid": "00000000-0000-4000-8000-000000000001" },
+          "Timestamp": 1795000400654321
+        }
+      }
+    ],
+    "RequestId": "<request id>"
+  }
+}
