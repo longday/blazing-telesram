@@ -5,7 +5,7 @@
 
 use crate::model::{
     ChatId, ChatMembers, ChatSummary, HistoryChunk, MediaRef, Message, MessagePreview, MessageTs,
-    PayloadId, Profile, ReactorsPage, ReplyTarget, SearchHits, UserCard, UserId,
+    PayloadId, Profile, ReactorsPage, ReplyTarget, SearchHits, ThreadList, UserCard, UserId,
 };
 use crate::reactions::{ReactionCode, ReactionsUpdate};
 use std::io::Write;
@@ -100,6 +100,11 @@ pub trait Backend: Send + Sync + 'static {
 
     /// Every visible chat, hidden namespaces already excluded.
     fn chat_list(&self) -> impl Future<Output = Result<Vec<ChatSummary>, BackendError>> + Send;
+
+    /// The account's thread list, one read request (never a push), newest reply first. Rows the
+    /// server sent but the adapter could not map are left out and make the answer incomplete
+    /// (`ThreadList::complete`); nothing is persisted here.
+    fn threads(&self) -> impl Future<Output = Result<ThreadList, BackendError>> + Send;
 
     /// Up to `limit` messages strictly older than `before` (the newest when `None`), oldest
     /// first. `reached_start` is true when no older message exists.

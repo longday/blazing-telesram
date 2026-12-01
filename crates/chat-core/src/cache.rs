@@ -5,10 +5,11 @@
 
 use crate::model::{
     ChatId, ChatSummary, Draft, HistoryChunk, MediaKind, MediaRef, Message, MessageBody, MessageTs,
-    PayloadId, ReplyTarget, UserId,
+    PayloadId, ReplyTarget, ThreadId, ThreadSummary, UserId, is_thread_id,
 };
 use crate::paths::cache_path;
 use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -60,6 +61,15 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE TABLE drafts (
         chat TEXT PRIMARY KEY,
+        json TEXT NOT NULL
+    );
+",
+    // The thread list. A thread's replies live in `messages` and `chat_state` under the
+    // thread's own id, like a chat's; a later field of the row joins its JSON.
+    "
+    CREATE TABLE threads (
+        id TEXT PRIMARY KEY,
+        last_ts INTEGER NOT NULL,
         json TEXT NOT NULL
     );
 ",
@@ -158,20 +168,27 @@ impl Cache {
     }
 
     /// Makes the cached chat list exactly `chats`; chats that vanished lose their history too.
+    /// What belongs to a thread (its replies and loaded range, keyed by the thread id) is not a
+    /// chat's and stays: only `replace_threads` removes it.
     pub fn replace_chats(&mut self, chats: &[ChatSummary]) -> Result<(), CacheError> {
         let tx = self.conn.transaction()?;
         tx.execute("DELETE FROM chats", [])?;
         for chat in chats {
             put_chat(&tx, chat)?;
         }
-        tx.execute(
-            "DELETE FROM messages WHERE chat NOT IN (SELECT id FROM chats)",
-            [],
-        )?;
-        tx.execute(
-            "DELETE FROM chat_state WHERE chat NOT IN (SELECT id FROM chats)",
-            [],
-        )?;
+        let vanished: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT chat FROM messages WHERE chat NOT IN (SELECT id FROM chats)
+                 UNION
+                 SELECT chat FROM chat_state WHERE chat NOT IN (SELECT id FROM chats)",
+            )?;
+            stmt.query_map([], |row| row.get::<_, String>(0))?
+                .collect::<Result<_, _>>()?
+        };
+        for chat in vanished.iter().filter(|chat| !is_thread_id(chat)) {
+            tx.execute("DELETE FROM messages WHERE chat = ?1", [chat])?;
+            tx.execute("DELETE FROM chat_state WHERE chat = ?1", [chat])?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -422,6 +439,74 @@ impl Cache {
             .execute("DELETE FROM drafts WHERE chat = ?1", [&chat.0])?;
         Ok(())
     }
+
+    /// Every cached thread, the newest reply first; a row that no longer deserializes is skipped.
+    pub fn threads(&self) -> Result<Vec<ThreadSummary>, CacheError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT json FROM threads ORDER BY last_ts DESC, id")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        Ok(rows
+            .filter_map(|json| serde_json::from_str(&json.ok()?).ok())
+            .collect())
+    }
+
+    pub fn thread(&self, id: &ThreadId) -> Result<Option<ThreadSummary>, CacheError> {
+        get_thread(&self.conn, id)
+    }
+
+    /// Stores `row` in place of the cached one with its id. The merge rule: a row without a
+    /// `parent` keeps the cached row's parent, so a later answer that lacks the parent message
+    /// does not erase one that was known.
+    pub fn upsert_thread(&self, row: &ThreadSummary) -> Result<(), CacheError> {
+        put_thread(&self.conn, row)
+    }
+
+    /// An incomplete thread list: merges `rows` in (as `upsert_thread`, in one transaction) and
+    /// deletes nothing, so a cached thread the list does not hold keeps its row and its replies.
+    pub fn merge_threads(&mut self, rows: &[ThreadSummary]) -> Result<(), CacheError> {
+        let tx = self.conn.transaction()?;
+        for row in rows {
+            put_thread(&tx, row)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// A complete thread list: merges `rows` in (as `upsert_thread`) and deletes the row, the
+    /// replies and the loaded range of every cached thread the list does not hold, except
+    /// `open`, the thread the user is looking at. Call it only for a complete list: a thread
+    /// missing from an incomplete one may only have been skipped.
+    pub fn replace_threads(
+        &mut self,
+        rows: &[ThreadSummary],
+        open: Option<&ThreadId>,
+    ) -> Result<(), CacheError> {
+        let tx = self.conn.transaction()?;
+        for row in rows {
+            put_thread(&tx, row)?;
+        }
+        let listed: HashSet<&str> = rows.iter().map(|row| row.id.0.as_str()).collect();
+        let cached: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT id FROM threads")?;
+            stmt.query_map([], |row| row.get::<_, String>(0))?
+                .collect::<Result<_, _>>()?
+        };
+        for id in cached
+            .iter()
+            .filter(|id| !listed.contains(id.as_str()) && open.is_none_or(|open| open.0 != **id))
+        {
+            remove_thread(&tx, id)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Deletes the thread's row, its replies and its loaded range; nothing of another thread or
+    /// of a chat.
+    pub fn delete_thread(&self, id: &ThreadId) -> Result<(), CacheError> {
+        remove_thread(&self.conn, &id.0)
+    }
 }
 
 fn put_chat(conn: &Connection, chat: &ChatSummary) -> Result<(), CacheError> {
@@ -442,6 +527,44 @@ fn put_message(conn: &Connection, chat: &ChatId, message: &Message) -> Result<()
         "INSERT OR REPLACE INTO messages (chat, ts, json) VALUES (?1, ?2, ?3)",
         params![chat.0, message.timestamp, encode(message)],
     )?;
+    Ok(())
+}
+
+fn get_thread(conn: &Connection, id: &ThreadId) -> Result<Option<ThreadSummary>, CacheError> {
+    let json: Option<String> = conn
+        .query_row("SELECT json FROM threads WHERE id = ?1", [&id.0], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    Ok(json.and_then(|json| serde_json::from_str(&json).ok()))
+}
+
+fn put_thread(conn: &Connection, row: &ThreadSummary) -> Result<(), CacheError> {
+    let kept;
+    let row = match &row.parent {
+        Some(_) => row,
+        None => match get_thread(conn, &row.id)?.and_then(|cached| cached.parent) {
+            Some(parent) => {
+                kept = ThreadSummary {
+                    parent: Some(parent),
+                    ..row.clone()
+                };
+                &kept
+            }
+            None => row,
+        },
+    };
+    conn.execute(
+        "INSERT OR REPLACE INTO threads (id, last_ts, json) VALUES (?1, ?2, ?3)",
+        params![row.id.0, row.last_ts, encode(row)],
+    )?;
+    Ok(())
+}
+
+fn remove_thread(conn: &Connection, id: &str) -> Result<(), CacheError> {
+    conn.execute("DELETE FROM threads WHERE id = ?1", [id])?;
+    conn.execute("DELETE FROM messages WHERE chat = ?1", [id])?;
+    conn.execute("DELETE FROM chat_state WHERE chat = ?1", [id])?;
     Ok(())
 }
 
@@ -520,7 +643,7 @@ pub fn move_aside(runtime_dir: &Path, account: &UserId, unix_secs: u64) -> io::R
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixtures::{chat, id, msg};
+    use crate::fixtures::{THREAD_PARENT, chat, id, msg, thread, thread_id};
     use crate::model::{Delivery, MessagePreview, PinnedMessage, ReplyQuote};
 
     fn texts(chunk: &HistoryChunk) -> Vec<(MessageTs, String)> {
@@ -989,7 +1112,7 @@ mod tests {
             .conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, MIGRATIONS.len() as i64);
         assert_eq!(cache.chats().unwrap().len(), 1);
         let chunk = cache.history(&id("a"), None, 50).unwrap();
         assert_eq!(texts(&chunk), [(1, "old".into()), (2, "kept".into())]);
@@ -1207,6 +1330,251 @@ mod tests {
         assert!(
             kept.iter().all(|path| path.exists()),
             "another account's files were deleted"
+        );
+    }
+
+    fn open_threads() -> Cache {
+        Cache::open_in_memory().unwrap()
+    }
+
+    fn put_replies(cache: &mut Cache, chat_id: &str, stamps: &[MessageTs]) {
+        let messages: Vec<Message> = stamps.iter().map(|&ts| msg(chat_id, ts, "reply")).collect();
+        cache
+            .replace_range(&id(chat_id), None, None, &messages, Some(true))
+            .unwrap();
+    }
+
+    fn listed(cache: &Cache) -> Vec<String> {
+        cache
+            .threads()
+            .unwrap()
+            .into_iter()
+            .map(|t| t.id.0)
+            .collect()
+    }
+
+    #[test]
+    fn a_cache_written_by_the_old_migrations_opens_with_an_empty_thread_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let account = UserId("11".into());
+        let path = cache_path(dir.path(), &account);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(MIGRATIONS[0]).unwrap();
+            conn.execute_batch(MIGRATIONS[1]).unwrap();
+            conn.pragma_update(None, "user_version", 2).unwrap();
+            put_chat(&conn, &chat("a", Some(2), None)).unwrap();
+            put_message(&conn, &id("a"), &msg("a", 2, "kept")).unwrap();
+        }
+
+        let cache = Cache::open(dir.path(), &account).unwrap();
+
+        let version: i64 = cache
+            .conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 3);
+        assert!(cache.threads().unwrap().is_empty());
+        assert_eq!(cache.chats().unwrap().len(), 1);
+        assert_eq!(
+            texts(&cache.history(&id("a"), None, 50).unwrap()),
+            [(2, "kept".into())]
+        );
+        cache.upsert_thread(&thread(1, 5, 1, 0)).unwrap();
+        assert_eq!(listed(&cache), [thread_id(1)]);
+    }
+
+    #[test]
+    fn a_threads_replies_never_show_in_its_chat_and_two_threads_do_not_overwrite_each_other() {
+        let mut cache = open_threads();
+        let (first, second) = (thread_id(1), thread_id(2));
+        cache
+            .replace_chats(&[chat("0/0/p", Some(9), None)])
+            .unwrap();
+        cache
+            .replace_range(
+                &id("0/0/p"),
+                None,
+                None,
+                &[msg("0/0/p", 9, "chat")],
+                Some(false),
+            )
+            .unwrap();
+        for (thread_key, text) in [(&first, "first"), (&second, "second")] {
+            cache
+                .replace_range(
+                    &id(thread_key),
+                    None,
+                    None,
+                    &[msg(thread_key, 9, text)],
+                    Some(true),
+                )
+                .unwrap();
+        }
+
+        let chat_page = cache.history(&id("0/0/p"), None, 50).unwrap();
+        assert_eq!(texts(&chat_page), [(9, "chat".into())]);
+        assert!(
+            !chat_page.reached_start,
+            "a thread wrote the chat's loaded range"
+        );
+        for (thread_key, text) in [(&first, "first"), (&second, "second")] {
+            let page = cache.history(&id(thread_key), None, 50).unwrap();
+            assert_eq!(texts(&page), [(9, text.into())]);
+            assert!(page.reached_start);
+        }
+    }
+
+    #[test]
+    fn threads_come_newest_reply_first_and_a_row_is_replaced_in_place() {
+        let cache = open_threads();
+        cache.upsert_thread(&thread(1, 10, 1, 0)).unwrap();
+        cache.upsert_thread(&thread(2, 30, 1, 0)).unwrap();
+        cache.upsert_thread(&thread(3, 20, 1, 0)).unwrap();
+        assert_eq!(listed(&cache), [thread_id(2), thread_id(3), thread_id(1)]);
+
+        cache.upsert_thread(&thread(1, 40, 7, 2)).unwrap();
+        assert_eq!(listed(&cache), [thread_id(1), thread_id(2), thread_id(3)]);
+        let row = cache.thread(&ThreadId(thread_id(1))).unwrap().unwrap();
+        assert_eq!((row.replies, row.unread, row.last_ts), (7, 2, 40));
+        assert_eq!(cache.thread(&ThreadId(thread_id(9))).unwrap(), None);
+    }
+
+    #[test]
+    fn a_chat_list_replacement_keeps_thread_history_and_rows_and_still_prunes_vanished_chats() {
+        let mut cache = open_threads();
+        let thread_key = thread_id(1);
+        cache
+            .replace_chats(&[chat("a", Some(2), None), chat("gone", Some(2), None)])
+            .unwrap();
+        for chat_id in ["a", "gone", &thread_key] {
+            put_replies(&mut cache, chat_id, &[2]);
+        }
+        cache.upsert_thread(&thread(1, 2, 1, 0)).unwrap();
+
+        cache.replace_chats(&[chat("a", Some(2), None)]).unwrap();
+
+        let page = cache.history(&id(&thread_key), None, 50).unwrap();
+        assert_eq!(texts(&page), [(2, "reply".into())]);
+        assert!(page.reached_start, "the loaded range of the thread is gone");
+        assert_eq!(listed(&cache), [thread_key]);
+        assert_eq!(cache.history(&id("a"), None, 50).unwrap().messages.len(), 1);
+        let gone = cache.history(&id("gone"), None, 50).unwrap();
+        assert!(gone.messages.is_empty() && !gone.reached_start);
+    }
+
+    #[test]
+    fn a_complete_list_deletes_the_threads_it_no_longer_holds_except_the_open_one() {
+        let mut cache = open_threads();
+        for n in 1..=4 {
+            cache.upsert_thread(&thread(n, n * 10, 1, 0)).unwrap();
+            put_replies(&mut cache, &thread_id(n), &[5]);
+        }
+        // A thread that was opened from a message and never listed has no row.
+        put_replies(&mut cache, &thread_id(9), &[5]);
+        put_replies(&mut cache, "chat", &[5]);
+
+        let open = ThreadId(thread_id(3));
+        cache
+            .replace_threads(&[thread(1, 15, 3, 1)], Some(&open))
+            .unwrap();
+
+        assert_eq!(listed(&cache), [thread_id(3), thread_id(1)]);
+        assert_eq!(
+            cache
+                .thread(&ThreadId(thread_id(1)))
+                .unwrap()
+                .unwrap()
+                .replies,
+            3
+        );
+        for (n, kept) in [(1, true), (2, false), (3, true), (4, false), (9, true)] {
+            let page = cache.history(&id(&thread_id(n)), None, 50).unwrap();
+            assert_eq!(
+                (!page.messages.is_empty(), page.reached_start),
+                (kept, kept),
+                "thread {n}"
+            );
+        }
+        assert_eq!(
+            cache.history(&id("chat"), None, 50).unwrap().messages.len(),
+            1
+        );
+    }
+
+    #[test]
+    fn deleting_a_thread_leaves_the_other_threads_and_the_chats() {
+        let mut cache = open_threads();
+        for n in 1..=2 {
+            cache.upsert_thread(&thread(n, n, 1, 0)).unwrap();
+            put_replies(&mut cache, &thread_id(n), &[5]);
+        }
+        put_replies(&mut cache, "chat", &[5]);
+
+        cache.delete_thread(&ThreadId(thread_id(1))).unwrap();
+
+        assert_eq!(listed(&cache), [thread_id(2)]);
+        assert!(
+            cache
+                .history(&id(&thread_id(1)), None, 50)
+                .unwrap()
+                .messages
+                .is_empty()
+        );
+        assert_eq!(
+            cache
+                .history(&id(&thread_id(2)), None, 50)
+                .unwrap()
+                .messages
+                .len(),
+            1
+        );
+        assert_eq!(
+            cache.history(&id("chat"), None, 50).unwrap().messages.len(),
+            1
+        );
+    }
+
+    fn text_of(message: &Message) -> String {
+        match &message.body {
+            MessageBody::Text(text) => text.clone(),
+            other => format!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_row_without_a_parent_keeps_the_cached_parent_and_a_row_with_one_replaces_it() {
+        let mut cache = open_threads();
+        let mut first = thread(1, 10, 1, 0);
+        first.parent = Some(msg(THREAD_PARENT, 1_700_000_000_000_001, "old parent"));
+        let mut edited = thread(1, 20, 2, 0);
+        edited.parent = Some(msg(THREAD_PARENT, 1_700_000_000_000_001, "new parent"));
+        let key = ThreadId(thread_id(1));
+        let parent_text = |cache: &Cache| match cache.thread(&key).unwrap().unwrap().parent {
+            Some(parent) => text_of(&parent),
+            None => "none".into(),
+        };
+        cache.upsert_thread(&first).unwrap();
+
+        cache.upsert_thread(&thread(1, 15, 5, 0)).unwrap();
+        assert_eq!(parent_text(&cache), "old parent");
+        assert_eq!(cache.thread(&key).unwrap().unwrap().replies, 5);
+        cache.replace_threads(&[thread(1, 16, 6, 0)], None).unwrap();
+        assert_eq!(parent_text(&cache), "old parent");
+        assert_eq!(cache.thread(&key).unwrap().unwrap().replies, 6);
+
+        cache.upsert_thread(&edited).unwrap();
+        assert_eq!(parent_text(&cache), "new parent");
+        // A row with no cached parent to keep stays without one.
+        cache.upsert_thread(&thread(2, 1, 1, 0)).unwrap();
+        assert_eq!(
+            cache
+                .thread(&ThreadId(thread_id(2)))
+                .unwrap()
+                .unwrap()
+                .parent,
+            None
         );
     }
 }
