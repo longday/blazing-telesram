@@ -44,6 +44,7 @@ At the time of writing (2026-11-30): `move-create-actions-to-menu` unit C (claim
   - **Depends:** 0.2; the live slot; `BT_WRITE_ONLY_CHAT` set to an id that matches no chat; a **temporary, local, uncommitted** probe variant is **not** allowed: this task waits for 1.1's probe command `search-chat`, so it runs as 1.1's live check and the task order is **1.1, then 0.3's live part**. (Until then 0.3 is "not run".)
   - **Do:** with `bt-probe search-chat <chat> <query> [--important]` on (a) a small group of the account, (b) a private chat, (c) a channel, (d) the self chat: record, as booleans and counts only, whether the server answers, that every hit's chat id equals the one asked, the number of hits against the limit, and whether an empty query with `--important` answers. The fixture is made with ids, names and texts replaced by placeholders by the same sanitiser that the other fixtures use. Nothing printed contains a name, text or id.
   - **Done when:** `research-search.md` says per chat kind "answers / refuses / not tried", and the empty-query result, with an "Amendments" section naming what 0.5 must change in design D1 (channels) and D2 (empty query). This task edits no artifact other than the note and the fixture.
+  - **Open issue (Integrator, 2026-12-02):** 1.1's second commit caps the log of `search-chat` at `debug` whatever `BT_LOG` says, so the plan to capture the raw in-chat reply with `BT_LOG=yandex_proto::registry=trace` no longer works. **A capture route has to be decided before 0.3 runs** (the main session decides; a temporary uncommitted probe variant stays forbidden, see Depends).
 
 - [ ] 0.4 [live, reads only] Does `get_media_messages` answer, and in which shape?
   - **Owns:** `research-media.md` (section "R-media-live"), a sanitised fixture, nothing else.
@@ -65,11 +66,12 @@ At the time of writing (2026-11-30): `move-create-actions-to-menu` unit C (claim
 
 ## 1. «Поиск в чате» [unit S]
 
-- [ ] 1.1 The request and its probe (no app code)
+- [x] 1.1 The request and its probe (no app code)
   - **Owns:** `crates/yandex-proto/src/request.rs` (the variant and its body; `search` is already allowed, so the exact-list test of the method names does not change), `search.rs` (`parse_in_chat` reusing the message-hit parser), `client.rs`, `bin/bt-probe.rs` (`search-chat <chat> <query> [--important]`, a read), `tests/wire_fixtures.rs`, `README.md` (the probe line).
   - **Depends:** the Precondition; research 0.2.
   - **Tests (red first):** the body for a plain query has the chat id and the `messages` entity and no filter; with `important_only` it has the importance filter; the global `Search` body is unchanged and never carries a chat id (pinned today: stays green); the parser yields `(chat, timestamp, sender, text)` from the fixture and drops a hit whose chat is another one.
   - **Done when:** green; merged alone; then 0.3's live part runs.
+  - **Done (2026-12-02):** merged into `main` as `2157110` (`--no-ff` from `ccl/p11` `5e1527f`, agent Ccl11, ReviewCcl11 correct on `54bbe12..5e1527f`, no findings; 6 files, +697/-16: `request.rs`, `search.rs`, `client.rs`, `bin/bt-probe.rs`, `tests/wire_fixtures.rs`, `README.md`). `ReadRequest::SearchInChat`, `search::parse_in_chat` (hits of another chat dropped and counted), `Client::search_in_chat`, probe `search-chat <chat> <query> [--important]` (counts and booleans only). **Probe log ceiling:** `search-chat` runs under a debug ceiling that `BT_LOG` cannot lift (the registry logs a whole reply body at `trace`), so the raw reply cannot be captured through the log (see the open issue under 0.3).
 
 - [ ] 1.2 The app side: engine, state, store, row, view
   - **Owns:** `crates/chat-core/src/backend.rs`, `client.rs` (+ `client/tests/`), `model.rs`, `fixtures.rs`, `crates/desktop/src/store.rs`, `yandex_backend.rs`, `info_panel.rs` (the row and the view), `desktop.rs` (the view state, reset rules, the field), `search_results.rs` (the row builder reused), `tests.rs`.
