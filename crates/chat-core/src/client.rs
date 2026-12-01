@@ -2024,8 +2024,10 @@ impl<B: Backend> Engine<B> {
     /// server's limit was reached) leaves the threads it does not hold where they are. When the
     /// cache cannot store the merge, the list emitted is the cache as it was with the answer laid
     /// over it in memory; with the cache unreadable too, a complete answer (the whole list) is
-    /// emitted as it is and an incomplete one is not emitted at all: a shortened list would
-    /// make the store drop threads the cache still holds.
+    /// emitted as it is and an incomplete one is not shown, as a shortened list would make the
+    /// store drop threads the cache still holds: the caller is told `ThreadsFailed` instead, the
+    /// same as for a failed read over a cache that is empty or unreadable (a list it already
+    /// shows stays).
     fn apply_threads(&mut self, list: ThreadList, covers: &HashSet<ThreadId>) {
         let ThreadList { rows, complete } = list;
         let listed: HashSet<&ThreadId> = rows.iter().map(|row| &row.id).collect();
@@ -2051,9 +2053,10 @@ impl<B: Backend> Engine<B> {
             (Some(cached), false) => Some(overlay_threads(cached, rows, complete, open.as_ref())),
             (None, _) => complete.then_some(rows),
         };
-        if let Some(shown) = shown {
-            self.emit(ClientEvent::Threads(shown));
-        }
+        self.emit(match shown {
+            Some(shown) => ClientEvent::Threads(shown),
+            None => ClientEvent::ThreadsFailed,
+        });
     }
 
     /// A reply of a thread the cached list does not hold: the list is read once for it, unless a

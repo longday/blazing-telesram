@@ -1004,16 +1004,19 @@ fn when_the_merge_cannot_be_stored_the_emitted_list_is_the_cache_with_the_answer
 }
 
 #[test]
-fn when_the_merge_and_the_cache_read_both_fail_an_incomplete_answer_emits_no_list() {
+fn when_the_merge_and_the_cache_read_both_fail_an_incomplete_answer_is_no_list_but_threads_failed()
+{
     let h = started_with_a_broken_thread_table(vec![thread(1, 30, 1, 0)], false);
     answer(&h, vec![thread(2, 50, 9, 1)], false);
 
     load(&h);
 
+    // The caller leaves its loading state, and is shown no shortened list.
+    h.next("the failure", |e| *e == ClientEvent::ThreadsFailed);
     h.wait_for("the read", |s| s.threads_calls == 1);
     h.quiet();
     let seen = h.drain();
-    assert!(tags(&seen).is_empty(), "{seen:?}");
+    assert!(!tags(&seen).contains(&"list"), "{seen:?}");
 
     // A complete answer is the whole list, whatever the cache does.
     answer(&h, vec![thread(2, 50, 9, 1)], true);
