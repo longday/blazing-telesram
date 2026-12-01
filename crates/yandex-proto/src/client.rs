@@ -706,10 +706,12 @@ mod tests {
         ]);
         let client = client_with_registry(&base).await;
 
+        let asked_at = now_micros();
         let page = client
             .media_messages("0/0/c", MediaKind::File, None, 40)
             .await
             .unwrap();
+        let answered_at = now_micros();
         assert_eq!(page.items.len(), 1);
         assert_eq!(
             (page.foreign, page.has_prev, page.next_pivot()),
@@ -735,12 +737,17 @@ mod tests {
             );
             assert!(!request.to_lowercase().contains("x-csrf-token"));
         }
+        let pivot = |request: &str| -> i64 {
+            let rest = request.split(r#""pivot_id":"#).nth(1).expect("a pivot");
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            digits.parse().expect("a number")
+        };
+        let (first, second) = (pivot(&seen[0]), pivot(&seen[1]));
         assert!(
-            seen[0].contains(r#""pivot_id":17"#),
-            "a pivot of now: {}",
-            seen[0]
+            (asked_at - 1..=answered_at - 1).contains(&first),
+            "the first page's pivot is the clock minus one: {first} not in {asked_at}..{answered_at}"
         );
-        assert!(seen[1].contains(r#""pivot_id":3"#), "{}", seen[1]);
+        assert_eq!(second, 3, "{}", seen[1]);
     }
 
     fn mutings_reply(version: u64, entries: &str) -> String {
