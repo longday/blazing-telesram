@@ -622,8 +622,9 @@ mod tests {
     enum Event {
         /// A frame's layout began (the stand-in is built again, like a text element per frame).
         Frame,
-        /// The text leaf was measured at this width (`None`: min- or max-content).
-        Measure(Option<f32>),
+        /// The text leaf with this index (document order) was measured at this width (`None`: min- or
+        /// max-content).
+        Measure(usize, Option<f32>),
     }
 
     type Log = Rc<RefCell<Vec<Event>>>;
@@ -632,6 +633,7 @@ mod tests {
     /// records every width taffy measures it at: the sequence gpui's text measure sees.
     struct Leaf {
         log: Log,
+        index: usize,
     }
 
     impl IntoElement for Leaf {
@@ -663,13 +665,15 @@ mod tests {
         ) -> (LayoutId, ()) {
             self.log.borrow_mut().push(Event::Frame);
             let log = self.log.clone();
+            let index = self.index;
             let id =
                 window.request_measured_layout(Style::default(), move |known, available, _, _| {
                     let width = known.width.or(match available.width {
                         AvailableSpace::Definite(x) => Some(x),
                         _ => None,
                     });
-                    log.borrow_mut().push(Event::Measure(width.map(f32::from)));
+                    log.borrow_mut()
+                        .push(Event::Measure(index, width.map(f32::from)));
                     size(width.map_or(px(2000.), |w| w.min(px(2000.))), px(16.))
                 });
             (id, ())
@@ -707,36 +711,53 @@ mod tests {
     impl Render for Sequence {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             let log = self.log.clone();
+            let mut next = 0;
             div()
                 .size_full()
                 .text_size(px(13.))
                 .child(shape_of(self.shape, &mut || {
-                    Leaf { log: log.clone() }.into_any_element()
+                    next += 1;
+                    Leaf {
+                        log: log.clone(),
+                        index: next,
+                    }
+                    .into_any_element()
                 }))
         }
     }
 
-    /// Within one frame, the widths a truncating text is measured at (a repeat of the width just before
-    /// is a cache hit) that are wider than an earlier one.
-    fn widened(events: &[Event]) -> Vec<Vec<f32>> {
+    /// Within one frame, for each text leaf, the widths it is measured at (a repeat of the width just
+    /// before is a cache hit) when one is wider than an earlier one. Each leaf has its own sequence: the
+    /// frame's events of several leaves are interleaved in the log.
+    fn widened(events: &[Event]) -> Vec<(usize, Vec<f32>)> {
         let mut bad = Vec::new();
         for frame in events.split(|e| matches!(e, Event::Frame)) {
-            let mut seen: Vec<f32> = Vec::new();
+            let mut seen: Vec<(usize, Vec<f32>)> = Vec::new();
             for event in frame {
-                if let Event::Measure(Some(w)) = event
-                    && seen.last() != Some(w)
-                {
-                    seen.push(*w);
+                let Event::Measure(index, Some(w)) = event else {
+                    continue;
+                };
+                let at = match seen.iter().position(|(i, _)| i == index) {
+                    Some(at) => at,
+                    None => {
+                        seen.push((*index, Vec::new()));
+                        seen.len() - 1
+                    }
+                };
+                if seen[at].1.last() != Some(w) {
+                    seen[at].1.push(*w);
                 }
             }
-            let mut narrowest = f32::MAX;
-            let mut widened = false;
-            for w in &seen {
-                widened |= *w > narrowest;
-                narrowest = narrowest.min(*w);
-            }
-            if widened {
-                bad.push(seen);
+            for (index, widths) in seen {
+                let mut narrowest = f32::MAX;
+                let mut widened = false;
+                for w in &widths {
+                    widened |= *w > narrowest;
+                    narrowest = narrowest.min(*w);
+                }
+                if widened {
+                    bad.push((index, widths));
+                }
             }
         }
         bad
@@ -749,7 +770,9 @@ mod tests {
     /// «Ответить» opened the reply bar), the others lose the tail. The test platform ignores the runs, so
     /// the precondition is tested: no frame measures an ellipsized text at a width wider than an earlier
     /// one. The model of the search row reproduces it; that of the reply bar does not (its real tree is
-    /// deeper), so the live crash there is not yet covered by a test.
+    /// deeper), so the live crash there is not yet covered by a test. This pins gpui 0.2.2's behaviour:
+    /// once the fix cuts on fresh runs each measure, a wider re-measure is valid and the test is replaced
+    /// by a check of the cut text itself.
     #[gpui::test]
     fn an_ellipsized_text_is_never_measured_wider_after_a_narrower_width_in_one_frame(
         cx: &mut TestAppContext,
@@ -772,8 +795,10 @@ mod tests {
             for width in WIDTHS {
                 log.borrow_mut().clear();
                 vcx.simulate_resize(size(px(width), px(800.)));
-                for widths in widened(&log.borrow()) {
-                    found.push(format!("{shape:?} at {width}: measured at {widths:?}"));
+                for (index, widths) in widened(&log.borrow()) {
+                    found.push(format!(
+                        "{shape:?} at {width}: text {index} measured at {widths:?}"
+                    ));
                 }
             }
         }
