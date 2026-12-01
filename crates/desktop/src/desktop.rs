@@ -24,7 +24,7 @@ use crate::theme::*;
 use crate::timeline::{self, RowBounds, RowContext, TextLayouts};
 use crate::user_card;
 use crate::viewer::{self, Viewer};
-use crate::widgets::{Ellipsized, avatar, button};
+use crate::widgets::{Ellipsis, avatar, button};
 use bt_chat_core::model::{
     ChatId, ChatKind, ChatSummary, ConnectionState, Delivery, GalleryItem, MessageBody,
     MessagePreview, MessageTs, UserId,
@@ -1649,10 +1649,9 @@ impl Desktop {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .ellipsized()
                                     .text_size(px(15.))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .child(chat.title.clone()),
+                                    .ellipsis(chat.title.clone()),
                             )
                             .when(muted, |d| marker(d, format!("{tag}-muted"), "🔇"))
                             .when_some(time, |d, time| {
@@ -2177,9 +2176,8 @@ fn preview_view(preview: Preview, tag: &str) -> Div {
         Preview::Typing(text) => {
             let selector = format!("{tag}-typing");
             line.debug_selector(move || selector)
-                .ellipsized()
                 .text_color(rgb(ACCENT))
-                .child(text)
+                .ellipsis(text)
         }
         Preview::Draft(text) => {
             let selector = format!("{tag}-draft");
@@ -2187,9 +2185,9 @@ fn preview_view(preview: Preview, tag: &str) -> Div {
                 .flex()
                 .gap(px(4.))
                 .child(div().flex_none().text_color(rgb(DANGER)).child("Черновик:"))
-                .child(div().flex_1().min_w_0().ellipsized().child(text))
+                .child(div().flex_1().min_w_0().ellipsis(text))
         }
-        Preview::Message(text) => line.ellipsized().child(text),
+        Preview::Message(text) => line.ellipsis(text),
     }
 }
 
@@ -2398,9 +2396,8 @@ impl Desktop {
                                                     _ => MUTED,
                                                 };
                                                 div()
-                                                    .ellipsized()
                                                     .text_color(rgb(color))
-                                                    .child(log_line(line, this.clock))
+                                                    .ellipsis(log_line(line, this.clock))
                                             })
                                             .collect()
                                     }),

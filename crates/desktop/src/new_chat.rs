@@ -17,7 +17,7 @@ use crate::desktop::Desktop;
 use crate::input::TextInput;
 use crate::store::{ChatFilter, ChatStore, CreationState, MembersState, ProfileState};
 use crate::theme::*;
-use crate::widgets::{Ellipsized, avatar, button};
+use crate::widgets::{Ellipsis, avatar, button};
 use bt_chat_core::model::{ChatId, ChatKind, ChatSummary, MediaRef, UserId};
 use gpui::{prelude::*, *};
 use std::collections::HashSet;
@@ -322,8 +322,7 @@ fn candidate_row(
             div()
                 .flex_1()
                 .min_w_0()
-                .ellipsized()
-                .child(candidate.name.clone()),
+                .ellipsis(candidate.name.clone()),
         )
         .when(multi && chosen, |row| {
             row.child(
@@ -447,8 +446,7 @@ pub fn render(
                     .child(
                         div()
                             .font_weight(FontWeight::MEDIUM)
-                            .ellipsized()
-                            .child(chosen.name.clone()),
+                            .ellipsis(chosen.name.clone()),
                     ),
             )
     });
@@ -481,8 +479,7 @@ pub fn render(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .ellipsized()
-                        .child(member.name.clone()),
+                        .ellipsis(member.name.clone()),
                 )
                 .child(
                     div()

@@ -6,7 +6,7 @@
 use crate::format::{Clock, chat_time, one_line};
 use crate::store::{ChatStore, SearchState, SearchStatus};
 use crate::theme::*;
-use crate::widgets::{Ellipsized, avatar};
+use crate::widgets::{Ellipsis, avatar};
 use bt_chat_core::model::{ChatId, ChatKind, MediaRef, MessageTs, SearchFailure, UserId};
 use gpui::{prelude::*, *};
 
@@ -297,10 +297,9 @@ fn row_view(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .ellipsized()
                                 .text_size(px(15.))
                                 .font_weight(FontWeight::MEDIUM)
-                                .child(title),
+                                .ellipsis(title),
                         )
                         .when_some(time, |d, time| {
                             d.child(
@@ -354,12 +353,11 @@ impl Line {
             .text_size(px(14.))
             .text_color(rgb(self.color));
         // A one-row line ends with `…`; the message text keeps its two rows (`line_clamp` alone paints no `…`).
-        let line = if self.clamp == 1 {
-            line.ellipsized()
+        if self.clamp == 1 {
+            line.ellipsis(self.text)
         } else {
-            line.line_clamp(self.clamp)
-        };
-        line.child(self.text)
+            line.line_clamp(self.clamp).child(self.text)
+        }
     }
 }
 
@@ -603,6 +601,8 @@ mod tests {
     mod rendering {
         use super::super::{SearchView, render, view};
         use crate::format::Clock;
+        use crate::widgets::painted::{self, Entry, frames, is_cut_of};
+        use std::collections::HashMap;
         use crate::store::{ChatStore, SearchStatus};
         use bt_chat_core::model::{
             ChatHit, ChatId, ChatKind, ChatSummary, ClientEvent, Command, MessageHit, PersonHit,
@@ -680,6 +680,17 @@ mod tests {
             async_channel::Receiver<Command>,
             &mut VisualTestContext,
         ) {
+            show_with(cx, hits())
+        }
+
+        fn show_with(
+            cx: &mut TestAppContext,
+            hits: SearchHits,
+        ) -> (
+            Entity<ChatStore>,
+            async_channel::Receiver<Command>,
+            &mut VisualTestContext,
+        ) {
             let (events, event_rx) = async_channel::unbounded::<ClientEvent>();
             let (command_tx, commands) = async_channel::unbounded();
             let store = cx.new(|cx| ChatStore::new(event_rx, command_tx, cx));
@@ -689,7 +700,7 @@ mod tests {
                 s.apply(
                     ClientEvent::SearchResults {
                         id: SearchId(1),
-                        hits: hits(),
+                        hits,
                     },
                     cx,
                 );
@@ -773,6 +784,125 @@ mod tests {
             click(vcx, "search-person-u2-row");
             assert!(commands.try_recv().is_err());
             assert_eq!(store.read_with(vcx, |s, _| s.selected().cloned()), None);
+        }
+
+        #[gpui::test]
+        fn the_title_and_the_author_of_a_message_row_are_cut_on_fresh_runs_at_every_measure(
+            cx: &mut TestAppContext,
+        ) {
+            let title = "Очень длинное название чата, которое не помещается в строку. "
+                .repeat(4)
+                .trim_end()
+                .to_string();
+            let author = "Очень длинное имя автора, которое тоже не помещается. "
+                .repeat(4)
+                .trim_end()
+                .to_string();
+            let mut hits = hits();
+            hits.messages.push(MessageHit {
+                chat: ChatId("long".into()),
+                chat_title: title.clone(),
+                timestamp: 9,
+                author_name: Some(author.clone()),
+                text: "пайпы падают".into(),
+            });
+            let (_store, _commands, vcx) = show_with(cx, hits);
+            // The kept length of the long title and author at each window width.
+            let mut kept_at: Vec<(f32, usize, usize)> = Vec::new();
+            let mut widened_in_a_frame = false;
+            for window in [1200., 560., 400., 1200.] {
+                painted::clear();
+                vcx.simulate_resize(size(px(window), px(900.)));
+                let entries = painted::take();
+                assert!(
+                    !entries.is_empty(),
+                    "the rows are painted through the ellipsis element (window {window})"
+                );
+                let row = vcx
+                    .debug_bounds("search-message-long-9-row")
+                    .expect("the long message row is on screen");
+                let mut last = (0, 0);
+                for frame in frames(entries) {
+                    let mut seen: HashMap<String, Vec<f32>> = HashMap::new();
+                    for entry in &frame {
+                        assert_eq!(
+                            entry.runs_len(),
+                            entry.kept().len(),
+                            "the runs belong to the kept text: {entry:?}"
+                        );
+                        assert!(is_cut_of(entry.kept(), entry.of()), "a cut: {entry:?}");
+                        match entry {
+                            Entry::Measured {
+                                of, width: Some(w), ..
+                            } => {
+                                let earlier = seen.entry(of.clone()).or_default();
+                                widened_in_a_frame |= earlier.iter().any(|e| *e < f32::from(*w));
+                                earlier.push(f32::from(*w));
+                            }
+                            Entry::Measured { .. } => {}
+                            Entry::Painted {
+                                of,
+                                bounds,
+                                kept,
+                                width,
+                                ..
+                            } => {
+                                if of == "Релизы" || of == "Кристина" {
+                                    assert_eq!(kept, of, "a short text is whole: {entry:?}");
+                                }
+                                if bounds.size.width >= px(8.) && kept != of {
+                                    assert!(kept.ends_with('…'), "a cut text ends with `…`: {entry:?}");
+                                    assert!(*width <= bounds.size.width, "painted inside its box: {entry:?}");
+                                }
+                            }
+                        }
+                    }
+                    let in_row: Vec<&Entry> = frame
+                        .iter()
+                        .filter(|entry| match entry {
+                            Entry::Painted { bounds, .. } => row.contains(&bounds.origin),
+                            Entry::Measured { .. } => false,
+                        })
+                        .collect();
+                    assert!(
+                        in_row.len() == 2,
+                        "the title and the author are the two ellipsis texts of the row: {in_row:?}"
+                    );
+                    for entry in in_row {
+                        let count = entry.kept().chars().count();
+                        assert!(
+                            entry.of() == title || entry.of() == author,
+                            "only the title and the author: {entry:?}"
+                        );
+                        assert!(
+                            entry.kept().ends_with('…'),
+                            "a text longer than any window ends with `…`: {entry:?}"
+                        );
+                        if entry.of() == title {
+                            last.0 = count;
+                        } else {
+                            last.1 = count;
+                        }
+                    }
+                }
+                kept_at.push((window, last.0, last.1));
+            }
+            assert!(
+                widened_in_a_frame,
+                "a text was measured at two definite widths, the first narrower, in one frame"
+            );
+            let picks: [fn(&(f32, usize, usize)) -> usize; 2] = [|k| k.1, |k| k.2];
+            for pick in picks {
+                assert!(
+                    pick(&kept_at[0]) > pick(&kept_at[1]) && pick(&kept_at[1]) > pick(&kept_at[2]),
+                    "the cut follows the window: {kept_at:?}"
+                );
+                assert_eq!(
+                    pick(&kept_at[0]),
+                    pick(&kept_at[3]),
+                    "back at 1200 the first cut: {kept_at:?}"
+                );
+            }
         }
     }
 }
