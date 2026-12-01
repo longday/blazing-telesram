@@ -43,6 +43,7 @@ fn fixtures_hold_no_credentials() {
         "whoami",
         "create-private",
         "user-record",
+        "own-status",
         "create-chat",
         "create-channel",
     ]
@@ -1095,4 +1096,52 @@ fn synthetic_own_status_fixtures() {
             kind: "UserStatus".into()
         })
     );
+}
+
+/// The live capture of the own status (task 0.4, R8): one write of «Нет на месте» for 30
+/// minutes and the reset. The server echoes neither `NotificationMode` 0 nor a custom text that
+/// was not sent, and one `Timestamp` (the reply's `TimestampMcs`) is the `set_at` of every
+/// later read of that write (`whoami`, the `subscribe` reply). A reset is an empty `UserStatus`
+/// with the reset's own `Timestamp`, not an absent one.
+#[test]
+fn live_own_status_fixture() {
+    let capture = fixture("live-own-status.json");
+    let acknowledged = |reply: &str| capture[reply]["MessageInfo"]["TimestampMcs"].as_i64();
+    let guid = "00000000-0000-4000-8000-000000000001";
+
+    let away = parse_own_status(&capture["whoami_away"]).unwrap();
+    assert_eq!(away.availability, Availability::Away);
+    assert_eq!(away.notifications, Notifications::Enabled);
+    assert_eq!(
+        away.duration_secs.map(std::num::NonZeroU32::get),
+        Some(1800)
+    );
+    assert_eq!(away.custom, None);
+    assert_eq!(away.set_at_micros, acknowledged("set_reply"));
+    assert!(away.set_at_micros.is_some());
+
+    let before = parse_status_subscription(&capture["subscribe_before"]).unwrap();
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].guid, guid);
+    assert_eq!(before[0].status.availability, Availability::Default);
+    assert_eq!(before[0].status.duration_secs, None);
+    assert!(
+        before[0].status.set_at_micros.is_some(),
+        "an unset status still carries a Timestamp"
+    );
+
+    let subscribed = parse_status_subscription(&capture["subscribe_away"]).unwrap();
+    assert_eq!(subscribed.len(), 1);
+    assert_eq!(subscribed[0].guid, guid);
+    assert_eq!(subscribed[0].status, away);
+
+    let reset = parse_own_status(&capture["whoami_reset"]).unwrap();
+    assert_eq!(reset.availability, Availability::Default);
+    assert_eq!(reset.duration_secs, None);
+    assert_eq!(reset.custom, None);
+    assert_eq!(reset.set_at_micros, acknowledged("reset_reply"));
+    assert!(reset.set_at_micros > away.set_at_micros);
+    let after = parse_status_subscription(&capture["subscribe_reset"]).unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].status, reset);
 }
