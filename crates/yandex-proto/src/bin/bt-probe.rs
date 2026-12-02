@@ -16,6 +16,9 @@
 //! `search-chat` is a read too (registry `search` of the messages of one chat, no write guard) and
 //! prints counts and booleans only, never an id, name, time, text or the query. Its log stops at
 //! `debug` whatever `BT_LOG` says: the registry logs a whole reply body at `trace`.
+//! `media` is a read too (registry `get_media_messages`, no write guard) and prints counts, key
+//! paths, value kinds and yes/no words only, never an id, name, address, time or text; its log
+//! stops at `debug` like that of `search-chat`.
 //! `status-set` changes the account's own status, which its colleagues see: it sends nothing
 //! without `--confirm-status`, and `BT_WRITE_ONLY_CHAT` set to any value refuses it (a status has
 //! no chat that could match the variable).
@@ -58,8 +61,10 @@ use tracing_subscriber::util::SubscriberInitExt;
 
 use yandex_proto::bootstrap::{RegistryEndpoints, bootstrap};
 use yandex_proto::media::{Exchange, MediaClient, MediaConfig, MediaTarget};
+use yandex_proto::media_list::{MediaItem, MediaPage, parse_media_list};
 use yandex_proto::request::{
-    HISTORY_CHUNK, IN_CHAT_SEARCH_LIMIT, MEMBERS_PAGE, REACTORS_PAGE, SEARCH_LIMIT, SearchEntity,
+    HISTORY_CHUNK, IN_CHAT_SEARCH_LIMIT, MEDIA_PAGE, MEMBERS_PAGE, MediaKind, REACTORS_PAGE,
+    SEARCH_LIMIT, SearchEntity,
 };
 use yandex_proto::runtime::RuntimeDir;
 use yandex_proto::search::{InChatReply, SearchSet};
@@ -88,6 +93,7 @@ const USAGE: &str = "usage: bt-probe me | chats [--keys] | history <chat> [--bef
        bt-probe download <chat> <micros> [--item N] [--to <dir>] [--url original|plain]
        bt-probe search <query> [--entities messages,users,chats] [--limit <n>]
        bt-probe search-chat <chat> <query> [--important]
+       bt-probe media <chat> files|links|media|important [--limit <n>] [--next-page]
        bt-probe whoami | members <chat>
        bt-probe reactors <chat> <micros> [--before <micros>] [--limit <n>]
        bt-probe threads [--keys] [--min-ts <micros> | --since-newest | --after-newest] [--drop-parent] [--only-timestamps] [--drop-payload] [--limit <n>]
@@ -116,6 +122,7 @@ download --url is the playback research request: it asks for one URL variant (or
 log filter: BT_LOG (default info), e.g. BT_LOG=yandex_proto=debug or BT_LOG=yandex_proto::xiva=trace
 search is read-only: per entity it prints total/limit/page/pages and the raw items, one JSON per line (the query is not echoed or logged above trace; items carry names and message text)
 search-chat is read-only (one registry search of the messages of <chat>, first page of 100, so BT_WRITE_ONLY_CHAT does not apply, nothing is written) and prints counts and booleans only, never an id, name, time, text or the query: `items` (what the reply holds), `hits` (of <chat>), `foreign` (of another chat, dropped), `skipped` (no address), the asked limit and `full` (items equal the limit), the envelope's total/limit/page/pages, whether the hits run newest first (true, false or unknown) and how many are plain text. <query> may be empty; --important adds the importance filter (`messages_filter.is_important`). Its log stops at debug whatever BT_LOG says (the registry logs a whole reply body at trace, and BT_LOG cannot lift this ceiling)
+media is read-only (one registry get_media_messages of <chat>, so BT_WRITE_ONLY_CHAT does not apply, nothing is written) and prints counts, key paths and words only, never an id, name, address, time or text: files, links, media (pictures) or important is the list asked for, the first page is the newest (pivot now minus one) of --limit <n> items (at least 1, default 40). `media <kind> rows=<n> items=<n> foreign=<n> skipped=<n> limit=<n> full=<bool>` counts the reply's rows, the items made of them (a link gives one per address), the rows of another chat (dropped) and the rows without a usable message or without what the list shows; `info has-prev= has-next= more=` gives the reply's own flags (true, false or absent) and whether the app would offer a next page; `wire order oldest-first= metadata=` says whether the rows run oldest first (true, false or unknown) and whether `metadata` is absent, parallel to `messages`, shorter or longer; one line counts what the items hold (names, sizes, senders, forwarded files; addresses and titles; body kinds), then `envelope` and one `path<TAB>kinds` line per key path of the reply (kinds: string, number, bool, object, array[n], null; a map key that is not a plain field name prints as <key>). --next-page reads a second page with the pivot of the first page's oldest row minus one and adds `next-page rows= items= foreign= skipped= has-prev= older-only=` (older-only: every row of the second page is older than the first page's oldest; unknown for an empty page). Its log stops at debug whatever BT_LOG says (BT_LOG cannot lift this ceiling)
 react-self puts the reaction <code> (a positive integer, the web client's reaction type) on the self-chat message with that timestamp, or takes the account's reaction away with `remove`; it sends one write push and prints the same status line as the other *-self commands. history lists a row's reactions after its text: code x count, the version, the recent reactors (user:code)
 whoami, members and reactors are read-only and print the parsed reply (`{:#?}`) on stdout (guids and display names; the header line goes to stderr). members asks get_chat_members for the first page of 50 users and answers group chats only
 reactors is read-only (a socket list_reactions, so BT_WRITE_ONLY_CHAT does not apply): it prints one page of the users who reacted to the message with that timestamp in <chat>, in server order; --before <micros> asks for the page older than that cursor, --limit <n> (at least 1, default 30) sets the page size. It always sends Mode 0; there is no --mode
@@ -143,7 +150,7 @@ type Failure = (u8, String);
 /// data. The registry logs a complete reply body (ids, times, texts) at `trace`, so these
 /// commands run under a log ceiling that `BT_LOG` cannot lift.
 fn counts_only(args: &[&str]) -> bool {
-    matches!(args, ["search-chat", ..])
+    matches!(args, ["search-chat", ..] | ["media", ..])
 }
 
 /// The subscriber of the probe: the `BT_LOG` filter, the dependency ceiling and, for a
@@ -276,6 +283,10 @@ fn main() -> ExitCode {
         },
         ["search-chat", rest @ ..] => match search_chat_args(rest) {
             Some(args) => block_on(search_chat(args)),
+            None => return usage(),
+        },
+        ["media", rest @ ..] => match media_args(rest) {
+            Some(args) => block_on(media(args)),
             None => return usage(),
         },
         ["whoami"] => block_on(whoami()),
@@ -1252,6 +1263,275 @@ async fn search_chat(args: SearchChatArgs) -> Result<(), Failure> {
         .map_err(fail)?;
     for line in in_chat_report(&reply, IN_CHAT_SEARCH_LIMIT) {
         println!("{line}");
+    }
+    Ok(())
+}
+
+/// What `media` is asked for: the list, a page size and whether a second page follows.
+#[derive(Debug, PartialEq, Eq)]
+struct MediaArgs {
+    chat: String,
+    kind: MediaKind,
+    limit: u32,
+    next_page: bool,
+}
+
+fn media_kind(word: &str) -> Option<MediaKind> {
+    match word {
+        "files" => Some(MediaKind::File),
+        "links" => Some(MediaKind::Link),
+        "media" => Some(MediaKind::Media),
+        "important" => Some(MediaKind::Important),
+        _ => None,
+    }
+}
+
+fn media_word(kind: MediaKind) -> &'static str {
+    match kind {
+        MediaKind::File => "files",
+        MediaKind::Link => "links",
+        MediaKind::Media => "media",
+        MediaKind::Important => "important",
+    }
+}
+
+/// `<chat> files|links|media|important [--limit <n>] [--next-page]`: the chat is not empty, the
+/// limit is at least 1, each flag appears at most once, in any order.
+fn media_args(rest: &[&str]) -> Option<MediaArgs> {
+    let [chat, kind, flags @ ..] = rest else {
+        return None;
+    };
+    let kind = media_kind(kind)?;
+    let (mut limit, mut next_page) = (None, false);
+    let mut flags = flags.iter().copied();
+    while let Some(flag) = flags.next() {
+        match flag {
+            "--limit" if limit.is_none() => {
+                limit = Some(flags.next()?.parse::<u32>().ok().filter(|n| *n >= 1)?);
+            }
+            "--next-page" if !next_page => next_page = true,
+            _ => return None,
+        }
+    }
+    (!chat.is_empty()).then(|| MediaArgs {
+        chat: (*chat).to_owned(),
+        kind,
+        limit: limit.unwrap_or(MEDIA_PAGE),
+        next_page,
+    })
+}
+
+/// A reply flag as a word: `true`, `false`, or `absent` when the reply does not carry it.
+fn flag_word(flag: Option<bool>) -> &'static str {
+    match flag {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "absent",
+    }
+}
+
+/// The timestamps of the rows of a reply's `messages`, in wire order (a row without one is left
+/// out). Used for counts and comparisons only; never printed.
+fn media_row_times(data: &serde_json::Value) -> Vec<i64> {
+    data.get("messages")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            row.get("ServerMessage")?
+                .get("ServerMessageInfo")?
+                .get("Timestamp")?
+                .as_i64()
+        })
+        .collect()
+}
+
+/// Whether the rows run oldest first: `true` when every step goes up (or stays), `false` when
+/// every step goes down, `unknown` for fewer than two different times or a mixed order.
+fn oldest_first(times: &[i64]) -> &'static str {
+    let up = times.windows(2).all(|w| w[0] <= w[1]);
+    let down = times.windows(2).all(|w| w[0] >= w[1]);
+    match (up, down) {
+        (true, false) => "true",
+        (false, true) => "false",
+        _ => "unknown",
+    }
+}
+
+/// How `metadata` stands against `messages`: absent, parallel (the same length), shorter, longer.
+fn metadata_word(data: &serde_json::Value) -> &'static str {
+    let len = |key: &str| {
+        data.get(key)
+            .and_then(serde_json::Value::as_array)
+            .map(Vec::len)
+    };
+    let messages = len("messages").unwrap_or(0);
+    match len("metadata") {
+        None => "absent",
+        Some(n) if n == messages => "parallel",
+        Some(n) if n < messages => "shorter",
+        Some(_) => "longer",
+    }
+}
+
+/// One line that counts what the items of a page hold, by the list asked for.
+fn media_items_line(kind: MediaKind, page: &MediaPage) -> String {
+    let word = media_word(kind);
+    match kind {
+        MediaKind::File => {
+            let files: Vec<_> = page
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    MediaItem::File(file) => Some(file),
+                    _ => None,
+                })
+                .collect();
+            format!(
+                "media {word} files={} named={} sized={} senders={} forwarded={}",
+                files.len(),
+                files.iter().filter(|f| f.file.name.is_some()).count(),
+                files.iter().filter(|f| f.file.size.is_some()).count(),
+                files.iter().filter(|f| f.from.is_some()).count(),
+                files.iter().filter(|f| f.forwarded).count(),
+            )
+        }
+        MediaKind::Link => {
+            let links: Vec<_> = page
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    MediaItem::Link(link) => Some(link),
+                    _ => None,
+                })
+                .collect();
+            let mut stamps: Vec<i64> = links.iter().map(|l| l.timestamp).collect();
+            stamps.dedup();
+            format!(
+                "media {word} addresses={} titled={} messages={}",
+                links.len(),
+                links.iter().filter(|l| l.title.is_some()).count(),
+                stamps.len(),
+            )
+        }
+        MediaKind::Media | MediaKind::Important => {
+            let messages: Vec<_> = page
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    MediaItem::Message(message) => Some(message),
+                    _ => None,
+                })
+                .collect();
+            let count =
+                |wanted: fn(&WireBody) -> bool| messages.iter().filter(|m| wanted(&m.body)).count();
+            let text = count(|b| matches!(b, WireBody::Text(_)));
+            let image = count(|b| matches!(b, WireBody::Image(_)));
+            let gallery = count(|b| matches!(b, WireBody::Gallery { .. }));
+            let file = count(|b| {
+                matches!(
+                    b,
+                    WireBody::File(_) | WireBody::Video(_) | WireBody::Voice { .. }
+                )
+            });
+            format!(
+                "media {word} messages={} text={text} image={image} gallery={gallery} file={file} other={} important={}",
+                messages.len(),
+                messages.len() - text - image - gallery - file,
+                messages.iter().filter(|m| m.important).count(),
+            )
+        }
+    }
+}
+
+/// The report of one `media` page: counts, words and key paths, nothing the reply carries as a
+/// value.
+fn media_report(
+    kind: MediaKind,
+    limit: u32,
+    page: &MediaPage,
+    data: &serde_json::Value,
+) -> Vec<String> {
+    let word = media_word(kind);
+    let mut lines = vec![
+        format!(
+            "media {word} rows={} items={} foreign={} skipped={} limit={limit} full={}",
+            page.rows,
+            page.items.len(),
+            page.foreign,
+            page.skipped,
+            page.rows == limit as usize,
+        ),
+        format!(
+            "media {word} info has-prev={} has-next={} more={}",
+            flag_word(page.has_prev),
+            flag_word(page.has_next),
+            page.more(limit),
+        ),
+        format!(
+            "media {word} wire order oldest-first={} metadata={}",
+            oldest_first(&media_row_times(data)),
+            metadata_word(data),
+        ),
+        media_items_line(kind, page),
+        format!("media {word} envelope"),
+    ];
+    let mut shape = Shape::scrubbed();
+    shape.add_root(data);
+    lines.extend(shape.lines());
+    lines
+}
+
+/// The line of the second page of `--next-page`: its counts and whether it holds older rows only.
+fn media_next_report(
+    kind: MediaKind,
+    first: &MediaPage,
+    page: &MediaPage,
+    data: &serde_json::Value,
+) -> String {
+    let times = media_row_times(data);
+    let older_only = match (first.oldest, times.is_empty()) {
+        (Some(oldest), false) => (times.iter().all(|t| *t < oldest)).to_string(),
+        _ => "unknown".to_owned(),
+    };
+    format!(
+        "media {} next-page rows={} items={} foreign={} skipped={} has-prev={} older-only={older_only}",
+        media_word(kind),
+        page.rows,
+        page.items.len(),
+        page.foreign,
+        page.skipped,
+        flag_word(page.has_prev),
+    )
+}
+
+/// One registry `get_media_messages` (HTTP, bare cookie): the newest page, reported as counts,
+/// and with `--next-page` the page before it.
+async fn media(args: MediaArgs) -> Result<(), Failure> {
+    let (client, _events) =
+        Client::start(&load_session()?, ClientConfig::production()).map_err(fail)?;
+    let data = client
+        .media_raw(&args.chat, args.kind, None, args.limit)
+        .await
+        .map_err(fail)?;
+    let page = parse_media_list(&data, &args.chat, args.kind).map_err(fail)?;
+    for line in media_report(args.kind, args.limit, &page, &data) {
+        println!("{line}");
+    }
+    if args.next_page {
+        let Some(pivot) = page.next_pivot() else {
+            println!(
+                "media {} next-page none: the first page has no rows",
+                media_word(args.kind)
+            );
+            return Ok(());
+        };
+        let next = client
+            .media_raw(&args.chat, args.kind, Some(pivot), args.limit)
+            .await
+            .map_err(fail)?;
+        let second = parse_media_list(&next, &args.chat, args.kind).map_err(fail)?;
+        println!("{}", media_next_report(args.kind, &page, &second, &next));
     }
     Ok(())
 }
@@ -6544,18 +6824,13 @@ mod search_chat_log_tests {
         base
     }
 
-    /// What the probe's logger writes during one real `search_in_chat` against the stub when
-    /// `BT_LOG` asks for everything (`trace`).
-    async fn log_of_one_search(counts_only: bool) -> String {
+    /// A client over a stub that answers its one request with `reply`, and the capture of what the
+    /// probe's logger writes, with `BT_LOG` asking for everything (`trace`), while the guard lives.
+    fn logged_client(
+        reply: String,
+        counts_only: bool,
+    ) -> (tracing::subscriber::DefaultGuard, Client, Capture) {
         LazyLock::force(&ANCHOR);
-        let reply = json!({ "status": "ok", "data": { "messages": {
-            "items": [{ "data": {
-                "ClientMessage": { "Plain": { "ChatId": SENTINEL, "Text": { "MessageText": SENTINEL } } },
-                "ServerMessageInfo": { "Timestamp": 1_234_567_890_i64 },
-            }}],
-            "total": 1, "limit": 100, "page": 1, "pages": 1,
-        }}})
-        .to_string();
         let base = serve(reply);
         let mut config = ClientConfig::production();
         config.xiva.base_url = "ws://127.0.0.1:1/v2".into();
@@ -6571,9 +6846,24 @@ mod search_chat_log_tests {
         };
         let capture = Capture::default();
         let filter = yandex_proto::log::parse_filter(Some("trace")).unwrap();
-        let _guard =
+        let guard =
             tracing::subscriber::set_default(logger(filter, counts_only, capture.clone(), false));
         let (client, _events) = Client::start(&session, config).unwrap();
+        (guard, client, capture)
+    }
+
+    /// What the probe's logger writes during one real `search_in_chat` against the stub when
+    /// `BT_LOG` asks for everything (`trace`).
+    async fn log_of_one_search(counts_only: bool) -> String {
+        let reply = json!({ "status": "ok", "data": { "messages": {
+            "items": [{ "data": {
+                "ClientMessage": { "Plain": { "ChatId": SENTINEL, "Text": { "MessageText": SENTINEL } } },
+                "ServerMessageInfo": { "Timestamp": 1_234_567_890_i64 },
+            }}],
+            "total": 1, "limit": 100, "page": 1, "pages": 1,
+        }}})
+        .to_string();
+        let (_guard, client, capture) = logged_client(reply, counts_only);
         let found = client
             .search_in_chat(SENTINEL, SENTINEL, IN_CHAT_SEARCH_LIMIT, true)
             .await
@@ -6582,10 +6872,33 @@ mod search_chat_log_tests {
         capture.text()
     }
 
+    /// The same for one real `media_raw` read of the links list, whose reply carries a name, an
+    /// address, a title and a time.
+    async fn log_of_one_media_read(counts_only: bool) -> String {
+        let reply = json!({ "status": "ok", "data": {
+            "info": { "has_prev": false },
+            "messages": [{ "ServerMessage": {
+                "ClientMessage": { "Plain": { "ChatId": SENTINEL, "Text": { "MessageText": SENTINEL } } },
+                "ServerMessageInfo": { "Timestamp": 1_234_567_890_i64, "From": { "Guid": SENTINEL, "DisplayName": SENTINEL } },
+            }}],
+            "metadata": [{ "links": [format!("https://{SENTINEL}.example")], "preview": { "title": SENTINEL } }],
+        }})
+        .to_string();
+        let (_guard, client, capture) = logged_client(reply, counts_only);
+        let data = client
+            .media_raw(SENTINEL, MediaKind::Link, None, MEDIA_PAGE)
+            .await
+            .unwrap();
+        assert_eq!(data["messages"].as_array().unwrap().len(), 1);
+        capture.text()
+    }
+
     #[test]
-    fn only_search_chat_is_a_counts_only_command() {
+    fn only_the_commands_that_print_counts_are_counts_only() {
         assert!(counts_only(&["search-chat", "0/0/c", "q"]));
         assert!(counts_only(&["search-chat"]));
+        assert!(counts_only(&["media", "0/0/c", "files"]));
+        assert!(counts_only(&["media"]));
         for other in [&[][..], &["search", "q"], &["history", "0/0/c"], &["me"]] {
             assert!(!counts_only(other), "{other:?}");
         }
@@ -6608,6 +6921,213 @@ mod search_chat_log_tests {
         assert!(!log.contains("registry reply body"), "{log}");
         // The ceiling is `debug`, not silence: the exchange record still shows.
         assert!(log.contains("registry exchange"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn without_the_ceiling_trace_logs_the_whole_media_reply_body() {
+        let log = log_of_one_media_read(false).await;
+        assert!(log.contains(SENTINEL), "{log}");
+        assert!(log.contains("1234567890"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn media_logs_no_id_name_address_title_or_time_even_at_trace() {
+        let log = log_of_one_media_read(true).await;
+        assert!(!log.to_lowercase().contains("sentinel"), "{log}");
+        assert!(!log.contains("1234567890"), "{log}");
+        assert!(!log.contains("registry reply body"), "{log}");
+        assert!(log.contains("registry exchange"), "{log}");
+    }
+}
+
+#[cfg(test)]
+mod media_tests {
+    use super::*;
+    use serde_json::{Value as Json, json};
+
+    const SENTINEL: &str = "SENTINEL-media-value";
+    const CHAT: &str = "0/0/SENTINEL-chat";
+
+    fn row(chat: &str, ts: i64, body: Json) -> Json {
+        let mut plain = json!({ "ChatId": chat });
+        plain
+            .as_object_mut()
+            .unwrap()
+            .extend(body.as_object().unwrap().clone());
+        json!({ "ServerMessage": {
+            "ClientMessage": { "Plain": plain },
+            "ServerMessageInfo": { "Timestamp": ts, "From": { "Guid": SENTINEL, "DisplayName": SENTINEL } },
+        }})
+    }
+
+    fn file_row(chat: &str, ts: i64) -> Json {
+        row(
+            chat,
+            ts,
+            json!({ "MiscFile": { "FileInfo": { "Id2": SENTINEL, "Name": SENTINEL, "Size": 777_777 } } }),
+        )
+    }
+
+    fn text_row(chat: &str, ts: i64) -> Json {
+        row(chat, ts, json!({ "Text": { "MessageText": SENTINEL } }))
+    }
+
+    fn report(kind: MediaKind, data: &Json) -> (MediaPage, String) {
+        let page = parse_media_list(data, CHAT, kind).unwrap();
+        let text = media_report(kind, MEDIA_PAGE, &page, data).join("\n");
+        (page, text)
+    }
+
+    fn assert_counts_only(text: &str) {
+        assert!(!text.to_lowercase().contains("sentinel"), "{text}");
+        for digits in ["1111111111", "2222222222", "3333333333", "777777"] {
+            assert!(!text.contains(digits), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_arguments_are_a_chat_a_list_and_each_flag_once_in_any_order() {
+        let ok = |rest: &[&str]| media_args(rest);
+        assert_eq!(
+            ok(&["0/0/c", "files"]),
+            Some(MediaArgs {
+                chat: "0/0/c".into(),
+                kind: MediaKind::File,
+                limit: MEDIA_PAGE,
+                next_page: false,
+            })
+        );
+        assert_eq!(
+            ok(&["0/0/c", "links", "--next-page", "--limit", "7"]),
+            Some(MediaArgs {
+                chat: "0/0/c".into(),
+                kind: MediaKind::Link,
+                limit: 7,
+                next_page: true,
+            })
+        );
+        assert_eq!(ok(&["c", "media"]).unwrap().kind, MediaKind::Media);
+        assert_eq!(ok(&["c", "important"]).unwrap().kind, MediaKind::Important);
+        for bad in [
+            &[][..],
+            &["c"],
+            &["c", "pictures"],
+            &["", "files"],
+            &["c", "files", "--limit"],
+            &["c", "files", "--limit", "0"],
+            &["c", "files", "--limit", "-1"],
+            &["c", "files", "--limit", "x"],
+            &["c", "files", "--limit", "5", "--limit", "6"],
+            &["c", "files", "--next-page", "--next-page"],
+            &["c", "files", "--all"],
+            &["c", "files", "extra"],
+        ] {
+            assert_eq!(media_args(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_files_report_counts_items_and_keeps_every_value_out() {
+        let data = json!({
+            "info": { "has_prev": true },
+            "messages": [
+                text_row(CHAT, 1_111_111_111),
+                file_row(CHAT, 2_222_222_222),
+                file_row("0/0/SENTINEL-other", 3_333_333_333),
+                file_row(CHAT, 3_333_333_334),
+            ],
+        });
+        let (_, text) = report(MediaKind::File, &data);
+        assert_counts_only(&text);
+        for line in [
+            "media files rows=4 items=2 foreign=1 skipped=1 limit=40 full=false",
+            "media files info has-prev=true has-next=absent more=true",
+            "media files wire order oldest-first=true metadata=absent",
+            "media files files=2 named=2 sized=2 senders=2 forwarded=0",
+            "media files envelope",
+        ] {
+            assert!(text.lines().any(|l| l == line), "{line}\n{text}");
+        }
+        assert!(text.contains("messages[].ServerMessage"), "{text}");
+    }
+
+    #[test]
+    fn a_links_report_counts_addresses_titles_and_the_metadata_alignment() {
+        let data = json!({
+            "info": { "has_prev": false, "has_next": false },
+            "messages": [text_row(CHAT, 1_111_111_111), text_row(CHAT, 2_222_222_222)],
+            "metadata": [
+                { "links": [format!("https://{SENTINEL}.example"), "https://b.example"], "preview": [{ "title": SENTINEL }, {}] },
+                { "links": [] },
+            ],
+        });
+        let (_, text) = report(MediaKind::Link, &data);
+        assert_counts_only(&text);
+        for line in [
+            "media links rows=2 items=2 foreign=0 skipped=1 limit=40 full=false",
+            "media links info has-prev=false has-next=false more=false",
+            "media links wire order oldest-first=true metadata=parallel",
+            "media links addresses=2 titled=1 messages=1",
+        ] {
+            assert!(text.lines().any(|l| l == line), "{line}\n{text}");
+        }
+    }
+
+    #[test]
+    fn a_pictures_report_counts_the_body_kinds_of_the_messages() {
+        let data = json!({
+            "info": {},
+            "messages": [text_row(CHAT, 1_111_111_111), file_row(CHAT, 2_222_222_222)],
+            "metadata": [{}],
+        });
+        let (_, text) = report(MediaKind::Media, &data);
+        assert_counts_only(&text);
+        for line in [
+            "media media info has-prev=absent has-next=absent more=false",
+            "media media wire order oldest-first=true metadata=shorter",
+            "media media messages=2 text=1 image=0 gallery=0 file=1 other=0 important=0",
+        ] {
+            assert!(text.lines().any(|l| l == line), "{line}\n{text}");
+        }
+    }
+
+    #[test]
+    fn the_wire_order_and_the_metadata_are_named_for_every_case() {
+        assert_eq!(oldest_first(&[1, 2, 3]), "true");
+        assert_eq!(oldest_first(&[3, 2, 1]), "false");
+        assert_eq!(oldest_first(&[1, 3, 2]), "unknown");
+        assert_eq!(oldest_first(&[1]), "unknown");
+        assert_eq!(oldest_first(&[]), "unknown");
+        let with = |metadata: Json| json!({ "messages": [1, 2], "metadata": metadata });
+        assert_eq!(metadata_word(&json!({ "messages": [1, 2] })), "absent");
+        assert_eq!(metadata_word(&with(json!([1, 2]))), "parallel");
+        assert_eq!(metadata_word(&with(json!([1]))), "shorter");
+        assert_eq!(metadata_word(&with(json!([1, 2, 3]))), "longer");
+    }
+
+    #[test]
+    fn the_next_page_line_says_whether_every_row_is_older_than_the_first_pages_oldest() {
+        let first =
+            json!({ "messages": [file_row(CHAT, 2_222_222_222), file_row(CHAT, 3_333_333_333)] });
+        let first_page = parse_media_list(&first, CHAT, MediaKind::File).unwrap();
+        assert_eq!(first_page.next_pivot(), Some(2_222_222_221));
+        let line = |data: &Json| {
+            let page = parse_media_list(data, CHAT, MediaKind::File).unwrap();
+            media_next_report(MediaKind::File, &first_page, &page, data)
+        };
+        let older =
+            json!({ "info": { "has_prev": false }, "messages": [file_row(CHAT, 1_111_111_111)] });
+        let text = line(&older);
+        assert_eq!(
+            text,
+            "media files next-page rows=1 items=1 foreign=0 skipped=0 has-prev=false older-only=true"
+        );
+        assert_counts_only(&text);
+        // A page that repeats the pivot row or newer ones is not older-only.
+        let overlap = json!({ "messages": [file_row(CHAT, 2_222_222_222)] });
+        assert!(line(&overlap).ends_with("older-only=false"));
+        let empty = json!({ "messages": [] });
+        assert!(line(&empty).ends_with("older-only=unknown"));
     }
 }
 
