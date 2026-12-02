@@ -633,34 +633,6 @@ fn with_pictures(mut row: ThreadSummary, ids: &[&str]) -> ThreadSummary {
 }
 
 #[gpui::test]
-fn the_thread_list_is_asked_for_once_at_start_up_so_the_badge_needs_no_visit(
-    cx: &mut TestAppContext,
-) {
-    let (h, cx) = threads_harness(cx, vec![thread_row(1, 20, 2, false)]);
-    let asked = |h: &Harness| {
-        (h.commands_raw().into_iter())
-            .filter(|command| *command == Command::LoadThreads)
-            .count()
-    };
-    assert_eq!(asked(&h), 1, "the first chat list asks for the threads");
-    assert!(
-        shown(cx, "sidebar-threads-badge"),
-        "and the badge counts them"
-    );
-
-    h.feed(
-        cx,
-        [ClientEvent::ChatsReplaced(vec![chat(
-            "g",
-            ChatKind::Group,
-            "Команда",
-            Some(1),
-        )])],
-    );
-    assert_eq!(asked(&h), 0, "a later chat list does not ask again");
-}
-
-#[gpui::test]
 fn a_message_in_the_chat_an_open_thread_hides_is_announced(cx: &mut TestAppContext) {
     let (h, cx) = notify_rig(cx);
     h.feed(

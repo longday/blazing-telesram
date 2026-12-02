@@ -310,6 +310,8 @@ fn open_chat_window(runtime: RuntimeDir, session: Session, cx: &mut App) {
         }
     });
     let store = cx.new(|cx| ChatStore::new(events, commands, cx));
+    // The sidebar badge counts unread threads from the first frame: nothing waits for a chat list.
+    store.update(cx, |store, _| store.ask_threads());
     let bounds = fitted_window_bounds(size(px(1180.), px(800.)), cx);
     let window_store = store.clone();
     let opened = cx.open_window(

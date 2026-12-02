@@ -66,9 +66,6 @@ pub struct ThreadsState {
     /// `LoadThreads` found nothing to show; cleared by the next list and by a new request. Rows
     /// already held stay.
     pub error: bool,
-    /// `LoadThreads` has been sent since the account was shown: the first chat list sends it, so the
-    /// sidebar badge counts the cached unread threads before the list is ever opened.
-    requested: bool,
 }
 
 impl ThreadsState {
@@ -536,7 +533,6 @@ impl ChatStore {
                 }
                 self.chats = chats.into_iter().map(|c| (c.id.clone(), c)).collect();
                 self.chats_loaded = true;
-                self.ask_threads();
                 if self
                     .selected
                     .as_ref()
@@ -953,18 +949,16 @@ impl ChatStore {
     /// retry after a failure.
     pub fn load_threads(&mut self, cx: &mut Context<Self>) {
         self.threads.error = false;
-        self.threads.requested = true;
         self.send(Command::LoadThreads);
         cx.notify();
     }
 
-    /// The one request of the thread list that no screen asks for: made by the first chat list of an
-    /// account, answered from the cache at once and then from the server.
-    fn ask_threads(&mut self) {
-        if !self.threads.requested {
-            self.threads.requested = true;
-            self.send(Command::LoadThreads);
-        }
+    /// The request of the thread list that no screen asks for, made once when the window opens (the
+    /// chat list does not matter: with no chat cached it may never come): the cache answers at once,
+    /// then the server, so the sidebar badge counts the unread threads before the list is opened. The
+    /// core reads the list again on every connection after this.
+    pub fn ask_threads(&mut self) {
+        self.send(Command::LoadThreads);
     }
 
     pub fn selected_thread(&self) -> Option<&ThreadId> {
@@ -6255,6 +6249,29 @@ mod tests {
         }
 
         #[gpui::test]
+        fn the_start_up_request_is_one_load_threads_that_no_chat_list_adds_to(
+            cx: &mut TestAppContext,
+        ) {
+            // With no chat cached the first list may never come: the request does not wait for it.
+            let rig = Rig::new(cx);
+            assert!(rig.commands().is_empty());
+            rig.store.update(cx, |s, _| s.ask_threads());
+            assert_eq!(rig.commands(), [Command::LoadThreads]);
+            assert!(rig.store.read_with(cx, |s, _| !s.threads().loaded));
+
+            rig.apply(
+                cx,
+                ClientEvent::ChatsReplaced(vec![chat_row("a", 0, false)]),
+            );
+            rig.apply(cx, ClientEvent::Threads(vec![row(1, 10, 2, false)]));
+            assert!(rig.commands().is_empty(), "a chat list asks nothing");
+            assert_eq!(
+                rig.store.read_with(cx, |s, _| s.threads().unread_total()),
+                1
+            );
+        }
+
+        #[gpui::test]
         fn opening_a_thread_asks_the_core_once_and_closing_it_opens_the_selected_chat_again(
             cx: &mut TestAppContext,
         ) {
@@ -6264,16 +6281,6 @@ mod tests {
                 cx,
                 ClientEvent::ChatsReplaced(vec![chat_row("a", 0, false)]),
             );
-            assert_eq!(
-                rig.commands(),
-                [Command::LoadThreads],
-                "the first chat list asks for the threads, once"
-            );
-            rig.apply(
-                cx,
-                ClientEvent::ChatsReplaced(vec![chat_row("a", 0, false)]),
-            );
-            assert!(rig.commands().is_empty());
             rig.store.update(cx, |s, cx| s.select(chat.clone(), cx));
             assert_eq!(rig.commands(), [Command::OpenChat(chat.clone())]);
 

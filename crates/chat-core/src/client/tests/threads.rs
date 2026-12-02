@@ -1024,3 +1024,120 @@ fn when_the_merge_and_the_cache_read_both_fail_an_incomplete_answer_is_no_list_b
     load(&h);
     assert_eq!(ids(&list(&h)), thread_ids(&[2]));
 }
+
+// -- the reactors of a thread's parent -----------------------------------------------------------
+
+/// The parent message of thread `n`: a message of the parent chat that only the thread's row holds.
+fn parent_of(n: i64) -> Message {
+    msg(THREAD_PARENT, 1_700_000_000_000_000 + n, "parent")
+}
+
+fn with_parent(n: i64) -> ThreadSummary {
+    let mut row = thread(n, 30, 1, 0);
+    row.parent = Some(parent_of(n));
+    row
+}
+
+fn ask_reactors(h: &Harness, timestamp: MessageTs, request: u64) {
+    h.client.send(Command::LoadReactors {
+        chat: id(THREAD_PARENT),
+        timestamp,
+        before: None,
+        request,
+    });
+}
+
+#[test]
+fn the_reactors_of_a_thread_parent_are_read_though_the_parent_is_in_no_history() {
+    let h = started(vec![with_parent(1)], vec![]);
+    let ts = parent_of(1).timestamp;
+    assert!(h.cache().message(&id(THREAD_PARENT), ts).unwrap().is_none());
+
+    ask_reactors(&h, ts, 4);
+    match h.next("the page", |e| matches!(e, ClientEvent::Reactors(_))) {
+        ClientEvent::Reactors(page) => assert_eq!(page.request, 4),
+        _ => unreachable!(),
+    }
+    assert_eq!(
+        h.fake.state().reactors_calls,
+        [(id(THREAD_PARENT), ts, None, REACTORS_PAGE)],
+        "one read of the parent's own chat"
+    );
+    assert!(
+        h.cache().message(&id(THREAD_PARENT), ts).unwrap().is_none(),
+        "the parent was not put into the chat's history"
+    );
+
+    // A message that is no thread's parent and not cached is still refused, with nothing sent.
+    ask_reactors(&h, ts + 1, 5);
+    let failed = h.next("the refusal", |e| {
+        matches!(e, ClientEvent::ReactorsFailed { .. })
+    });
+    assert_eq!(
+        failed,
+        ClientEvent::ReactorsFailed {
+            chat: id(THREAD_PARENT),
+            timestamp: ts + 1,
+            request: 5,
+            reason: REACTORS_REFUSED_REASON.into(),
+            offline: false,
+        }
+    );
+    assert_eq!(h.fake.state().reactors_calls.len(), 1);
+}
+
+#[test]
+fn a_deleted_thread_parent_has_no_reactors_list() {
+    let mut row = with_parent(1);
+    row.parent.as_mut().unwrap().body = MessageBody::Deleted;
+    let ts = parent_of(1).timestamp;
+    let h = started(vec![row], vec![]);
+
+    ask_reactors(&h, ts, 6);
+    let failed = h.next("the refusal", |e| {
+        matches!(e, ClientEvent::ReactorsFailed { .. })
+    });
+    assert!(matches!(
+        failed,
+        ClientEvent::ReactorsFailed { ref reason, offline: false, .. } if reason == REACTORS_REFUSED_REASON
+    ));
+    assert!(h.fake.state().reactors_calls.is_empty());
+}
+
+#[test]
+fn offline_the_parent_of_a_cached_thread_is_listable_and_answers_that_it_is_offline() {
+    let h = started_offline(vec![with_parent(1)]);
+    ask_reactors(&h, parent_of(1).timestamp, 7);
+    let failed = h.next("the failure", |e| {
+        matches!(e, ClientEvent::ReactorsFailed { .. })
+    });
+    assert!(matches!(
+        failed,
+        ClientEvent::ReactorsFailed { ref reason, offline: true, request: 7, .. } if reason == OFFLINE_REASON
+    ));
+}
+
+#[test]
+fn the_start_up_request_is_answered_from_the_cache_with_no_cached_chat_and_no_connection() {
+    let h = start(
+        |s, dir| {
+            let cache = Cache::open(dir, &account()).unwrap();
+            cache.upsert_thread(&thread(1, 30, 2, 2)).unwrap();
+            s.bootstrap_errors =
+                std::iter::repeat_n(BackendError::Network("down".into()), 1000).collect();
+        },
+        50,
+    );
+    let seen = h.until("offline", |e| {
+        *e == ClientEvent::Connection(ConnectionState::Offline)
+    });
+    assert!(
+        !seen
+            .iter()
+            .any(|e| matches!(e, ClientEvent::ChatsReplaced(_))),
+        "no chat list comes at start: {seen:?}"
+    );
+
+    h.client.send(Command::LoadThreads);
+    assert_eq!(ids(&list(&h)), thread_ids(&[1]));
+}
