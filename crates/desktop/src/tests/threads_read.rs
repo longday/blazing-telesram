@@ -617,3 +617,182 @@ fn a_draft_typed_in_a_chat_is_not_sent_into_a_thread_opened_after_it(cx: &mut Te
 
     assert!(h.commands().is_empty(), "nothing is sent from a thread");
 }
+
+// ---- review findings ----
+
+/// A thread row of the chat "g" whose parent is a gallery of the pictures `ids`.
+fn with_pictures(mut row: ThreadSummary, ids: &[&str]) -> ThreadSummary {
+    let items = ids.iter().copied().map(picture).collect();
+    if let Some(parent) = row.parent.as_mut() {
+        parent.body = MessageBody::Gallery {
+            items,
+            caption: None,
+        };
+    }
+    row
+}
+
+#[gpui::test]
+fn the_thread_list_is_asked_for_once_at_start_up_so_the_badge_needs_no_visit(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = threads_harness(cx, vec![thread_row(1, 20, 2, false)]);
+    let asked = |h: &Harness| {
+        (h.commands_raw().into_iter())
+            .filter(|command| *command == Command::LoadThreads)
+            .count()
+    };
+    assert_eq!(asked(&h), 1, "the first chat list asks for the threads");
+    assert!(
+        shown(cx, "sidebar-threads-badge"),
+        "and the badge counts them"
+    );
+
+    h.feed(
+        cx,
+        [ClientEvent::ChatsReplaced(vec![chat(
+            "g",
+            ChatKind::Group,
+            "Команда",
+            Some(1),
+        )])],
+    );
+    assert_eq!(asked(&h), 0, "a later chat list does not ask again");
+}
+
+#[gpui::test]
+fn a_message_in_the_chat_an_open_thread_hides_is_announced(cx: &mut TestAppContext) {
+    let (h, cx) = notify_rig(cx);
+    h.feed(
+        cx,
+        [ClientEvent::Threads(vec![thread_row(1, 20, 0, false)])],
+    );
+    click(cx, "sidebar-threads");
+    click(cx, "thread-row-0");
+    h.feed(cx, [history(&tid(1).0, vec![reply_in(1, 1)], true)]);
+    activate(cx);
+    h.commands();
+    h.alerts.take_notifier_calls();
+
+    arrive(&h, cx, group_g(1), None, "один", 1);
+    assert_eq!(
+        notes(&h).len(),
+        1,
+        "the chat is selected in the store but the thread is what is on screen"
+    );
+
+    click(cx, "thread-close");
+    arrive(&h, cx, group_g(2), None, "два", 2);
+    assert_eq!(notes(&h), [], "back in the chat it is on screen again");
+}
+
+#[gpui::test]
+fn the_parent_of_a_thread_has_a_menu_with_its_reactors_and_copy(cx: &mut TestAppContext) {
+    let mut row = thread_row(1, 20, 0, false);
+    row.parent.as_mut().unwrap().reactions = reactions_of(&[(LIKE, 2)], None);
+    let (h, cx) = threads_harness(cx, vec![row]);
+    open_thread_view(&h, cx, 1, vec![reply_in(1, 1)], true);
+
+    right_click(cx, msg!(901));
+    assert!(shown(cx, "message-menu"));
+    assert_eq!(shown_menu_entries(cx), ["menu-reactors", "menu-copy"]);
+
+    click(cx, "menu-reactors");
+    let commands = h.commands();
+    let [
+        Command::LoadReactors {
+            chat, timestamp, ..
+        },
+    ] = commands.as_slice()
+    else {
+        panic!("one reactors request expected: {commands:?}")
+    };
+    assert_eq!(
+        (chat, *timestamp),
+        (&chat_g(), ts(901)),
+        "the parent's reactors are asked of the chat it was written in"
+    );
+}
+
+#[gpui::test]
+fn the_pictures_of_a_threads_parent_open_in_the_viewer(cx: &mut TestAppContext) {
+    let row = with_pictures(thread_row(1, 20, 0, false), &["v/1", "v/2"]);
+    let (h, cx) = threads_harness(cx, vec![row]);
+    open_thread_view(&h, cx, 1, vec![reply_in(1, 1)], true);
+
+    h.desktop
+        .update(cx, |d, cx| d.open_viewer(thread_chat(1), ts(901), 1, cx));
+    cx.run_until_parked();
+    assert_eq!(viewer_at(&h, cx), Some((ts(901), 1)));
+    assert!(shown(cx, "viewer-pos-2-2"));
+}
+
+#[gpui::test]
+fn opening_a_thread_requests_the_thumbnails_of_its_parent(cx: &mut TestAppContext) {
+    let row = with_pictures(thread_row(1, 20, 0, false), &["p/1", "p/2"]);
+    let (h, cx) = threads_harness(cx, vec![row]);
+    h.commands();
+
+    h.store.update(cx, |s, cx| s.select_thread(tid(1), cx));
+    assert_eq!(
+        h.commands(),
+        [
+            Command::OpenThread(tid(1)),
+            Command::FetchMedia(media("p/1", MediaKind::Thumbnail)),
+            Command::FetchMedia(media("p/2", MediaKind::Thumbnail)),
+        ],
+        "the parent is no part of the replies' history, so it is asked for here"
+    );
+}
+
+#[gpui::test]
+fn a_parent_that_arrives_in_the_list_after_its_thread_was_opened_is_requested_too(
+    cx: &mut TestAppContext,
+) {
+    let row = with_pictures(thread_row(1, 20, 0, false), &["p/1"]);
+    let (h, cx) = threads_harness(cx, vec![parentless(row.clone())]);
+    h.commands();
+    h.store.update(cx, |s, cx| s.select_thread(tid(1), cx));
+    assert_eq!(h.commands(), [Command::OpenThread(tid(1))]);
+
+    h.feed(cx, [ClientEvent::ThreadUpdated(row.clone())]);
+    assert_eq!(
+        h.commands(),
+        [Command::FetchMedia(media("p/1", MediaKind::Thumbnail))]
+    );
+
+    h.feed(cx, [ClientEvent::Threads(vec![row])]);
+    assert!(h.commands().is_empty(), "each picture is asked for once");
+}
+
+#[gpui::test]
+fn no_server_search_is_sent_while_the_thread_list_is_shown(cx: &mut TestAppContext) {
+    let (h, cx) = online_with_chats(cx);
+    h.feed(
+        cx,
+        [ClientEvent::Threads(vec![thread_row(1, 20, 0, false)])],
+    );
+    click(cx, "sidebar-threads");
+    h.commands();
+
+    type_search(cx, "ab");
+    pass(cx, SEARCH_DEBOUNCE * 3);
+    assert!(h.commands().is_empty(), "the pause ends and sends nothing");
+
+    h.feed(
+        cx,
+        [
+            ClientEvent::Connection(ConnectionState::Offline),
+            ClientEvent::Connection(ConnectionState::Online),
+        ],
+    );
+    pass(cx, SEARCH_DEBOUNCE * 3);
+    assert!(h.commands().is_empty(), "a reconnect retries nothing");
+
+    click(cx, "threads-back");
+    assert_eq!(
+        h.commands(),
+        [search_command(1, "ab")],
+        "the chat list is back and its search goes out"
+    );
+}

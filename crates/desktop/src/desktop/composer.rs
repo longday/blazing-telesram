@@ -464,11 +464,18 @@ impl Desktop {
 
     fn find_message(&self, timestamp: MessageTs, cx: &App) -> Option<Message> {
         let chat = &self.open.as_ref()?.chat;
-        let messages = &self.store.read(cx).timeline(chat)?.messages;
-        let ix = messages
-            .binary_search_by_key(&timestamp, |m| m.timestamp)
-            .ok()?;
-        Some(messages[ix].clone())
+        let held = self.store.read(cx).timeline(chat).and_then(|timeline| {
+            let ix = timeline
+                .messages
+                .binary_search_by_key(&timestamp, |m| m.timestamp)
+                .ok()?;
+            Some(timeline.messages[ix].clone())
+        });
+        // The parent of an open thread is held by the thread's row, not by its timeline.
+        held.or_else(|| {
+            let (_, parent) = self.thread_parent(cx)?;
+            (parent.timestamp == timestamp).then_some(parent)
+        })
     }
 
     /// Whether the text selection is live and reaches message `ts` (D6): what the menu's Copy label and
@@ -795,7 +802,9 @@ impl Desktop {
         }
         match action {
             MenuAction::Reactors => {
-                self.open_reactors(menu.chat, menu.timestamp, menu.position, cx)
+                // The parent of a thread is a message of its own chat, which is where its reactors are.
+                let chat = (self.find_message(menu.timestamp, cx)).map_or(menu.chat, |m| m.chat);
+                self.open_reactors(chat, menu.timestamp, menu.position, cx)
             }
             MenuAction::Quote => {
                 if let Some(selected) = self.with_selected_in(menu.timestamp, cx, str::to_owned) {

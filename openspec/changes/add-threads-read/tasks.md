@@ -194,6 +194,12 @@ One signed-in live slot at a time (rule 5). In order: 2.1, 2.2, the live part of
        - `ThreadFilter` is `thread_filter` on `Desktop`; `ChatFilter` is untouched while the list is shown, so back restores the pills as they were. Server search results are not shown in the thread list (the local search filters the rows).
        - Texts chosen here: «Загрузка тредов…», «Не удалось загрузить треды», «Повторить», «Ответов пока нет», «Исходное сообщение недоступно», «Ответы в тредах пока недоступны».
        - The badge number is not asserted, only its presence and absence; `format::replies_label` is pinned for the 1, 2, 4, 5, 11, 12, 14, 21, 22, 25 table of (k).
+    4. **Review round (five findings, each red first on the previous tip with its test file only: 7 tests failed, 28 passed; then green).** `cargo test --workspace`: `blazing-telesram` 1222 passed (35 in `tests::threads_read`); fmt, build (0 warnings), clippy (the same 9) as above.
+       - **Badge before the list is opened:** the first chat list of an account sends one `LoadThreads` (`ThreadsState.requested`, cleared with the account), so the cached unread threads count in the sidebar badge at start-up; the core then re-reads the list on every connection, as it already does after any `LoadThreads`. The test harness's `commands()` leaves that start-up request out (`commands_raw()` shows it), so no other test looks at it.
+       - **Notifications:** `Desktop` tells `Alerts` the open conversation, and while a thread is open no chat is open (the store keeps the previous chat selected).
+       - **Parent of a thread:** it is held by the thread's row, so `find_message`, `gallery_of` and the reactors popover ask `Desktop::thread_parent` too: right click gives Copy and, with reactions, «Кто отреагировал» (asked of the parent's own chat, not of the thread id), and its pictures open in the viewer. It is still no row of the replies' history.
+       - **Parent pictures:** `select_thread`, `Threads` and `ThreadUpdated` request the open thread's parent thumbnails (once each).
+       - **Search:** no server search is sent while the thread list is shown (the pause's request and the reconnect retry both stop in `run_search`); leaving the list sends the field's query.
 
 - [ ] 3.5 Merge each of 3.1-3.4 into `integ/add-threads-read`
   - **Owns:** no file (git, Integrator).

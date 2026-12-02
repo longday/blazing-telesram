@@ -66,6 +66,9 @@ pub struct ThreadsState {
     /// `LoadThreads` found nothing to show; cleared by the next list and by a new request. Rows
     /// already held stay.
     pub error: bool,
+    /// `LoadThreads` has been sent since the account was shown: the first chat list sends it, so the
+    /// sidebar badge counts the cached unread threads before the list is ever opened.
+    requested: bool,
 }
 
 impl ThreadsState {
@@ -533,6 +536,7 @@ impl ChatStore {
                 }
                 self.chats = chats.into_iter().map(|c| (c.id.clone(), c)).collect();
                 self.chats_loaded = true;
+                self.ask_threads();
                 if self
                     .selected
                     .as_ref()
@@ -696,8 +700,14 @@ impl ChatStore {
             ClientEvent::CreationUnverified { reason } => {
                 self.creation_failed(CreationState::Unverified { reason }, cx)
             }
-            ClientEvent::Threads(rows) => self.threads.replace(rows),
-            ClientEvent::ThreadUpdated(row) => self.threads.update(row),
+            ClientEvent::Threads(rows) => {
+                self.threads.replace(rows);
+                self.want_thread_media();
+            }
+            ClientEvent::ThreadUpdated(row) => {
+                self.threads.update(row);
+                self.want_thread_media();
+            }
             // The message carries the thread's id as its chat, so the thread's timeline is
             // kept by the code that keeps a chat's.
             ClientEvent::ThreadMessage { message, .. } => self.upsert(message, cx),
@@ -943,8 +953,18 @@ impl ChatStore {
     /// retry after a failure.
     pub fn load_threads(&mut self, cx: &mut Context<Self>) {
         self.threads.error = false;
+        self.threads.requested = true;
         self.send(Command::LoadThreads);
         cx.notify();
+    }
+
+    /// The one request of the thread list that no screen asks for: made by the first chat list of an
+    /// account, answered from the cache at once and then from the server.
+    fn ask_threads(&mut self) {
+        if !self.threads.requested {
+            self.threads.requested = true;
+            self.send(Command::LoadThreads);
+        }
     }
 
     pub fn selected_thread(&self) -> Option<&ThreadId> {
@@ -961,6 +981,7 @@ impl ChatStore {
         }
         self.selected_thread = Some(thread.clone());
         self.send(Command::OpenThread(thread));
+        self.want_thread_media();
         cx.notify();
     }
 
@@ -1753,6 +1774,17 @@ impl ChatStore {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Thumbnails of the open thread's parent message, which is held by the thread's row and so is
+    /// never part of a history chunk. Each is requested once, like every other.
+    fn want_thread_media(&mut self) {
+        let parent = (self.selected_thread.as_ref())
+            .and_then(|id| self.threads.rows.iter().find(|row| &row.id == id))
+            .and_then(|row| row.parent.clone());
+        if let Some(parent) = parent {
+            self.want_message_media(&parent);
         }
     }
 
@@ -6232,6 +6264,16 @@ mod tests {
                 cx,
                 ClientEvent::ChatsReplaced(vec![chat_row("a", 0, false)]),
             );
+            assert_eq!(
+                rig.commands(),
+                [Command::LoadThreads],
+                "the first chat list asks for the threads, once"
+            );
+            rig.apply(
+                cx,
+                ClientEvent::ChatsReplaced(vec![chat_row("a", 0, false)]),
+            );
+            assert!(rig.commands().is_empty());
             rig.store.update(cx, |s, cx| s.select(chat.clone(), cx));
             assert_eq!(rig.commands(), [Command::OpenChat(chat.clone())]);
 

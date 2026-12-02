@@ -155,6 +155,10 @@ struct Harness {
     fake: Fake,
     /// The script of the registered Dock badge.
     alerts: alerts_fake::Fake,
+    /// Whether the one `LoadThreads` that the first chat list of an account sends (it feeds the sidebar
+    /// badge) has not been taken yet. `commands` leaves it out: only the tests of that request look at it,
+    /// through `commands_raw`.
+    startup_threads: std::cell::Cell<bool>,
 }
 
 fn harness(cx: &mut TestAppContext) -> (Harness, &mut VisualTestContext) {
@@ -238,6 +242,7 @@ fn build_harness(
             desktop,
             fake,
             alerts,
+            startup_threads: std::cell::Cell::new(true),
         },
         vcx,
     )
@@ -252,6 +257,18 @@ impl Harness {
     }
 
     fn commands(&self) -> Vec<Command> {
+        let mut commands = self.commands_raw();
+        if self.startup_threads.get()
+            && let Some(ix) = commands.iter().position(|c| *c == Command::LoadThreads)
+        {
+            commands.remove(ix);
+            self.startup_threads.set(false);
+        }
+        commands
+    }
+
+    /// Every command sent since the last take, the start-up `LoadThreads` included.
+    fn commands_raw(&self) -> Vec<Command> {
         std::iter::from_fn(|| self.commands.try_recv().ok()).collect()
     }
 
@@ -13360,7 +13377,11 @@ fn no_badge_change_sends_a_command(cx: &mut TestAppContext) {
         ],
         "the script moved the badge"
     );
-    assert_eq!(h.commands(), [], "and asked the core for nothing");
+    assert_eq!(
+        h.commands(),
+        [Command::LoadThreads],
+        "asked the core for nothing, but for the threads of the account whose list arrived after the sign-out (the first account's request is the harness's start-up one)"
+    );
 }
 
 #[gpui::test]

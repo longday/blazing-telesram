@@ -27,7 +27,7 @@ use crate::user_card;
 use crate::viewer::{self, Viewer};
 use crate::widgets::{Ellipsis, avatar, button};
 use bt_chat_core::model::{
-    ChatId, ChatKind, ChatSummary, ConnectionState, Delivery, GalleryItem, MessageBody,
+    ChatId, ChatKind, ChatSummary, ConnectionState, Delivery, GalleryItem, Message, MessageBody,
     MessagePreview, MessageTs, ThreadFilter, ThreadId, UserId, is_thread_id,
 };
 use composer::{Compose, MessageMenu, Toast};
@@ -234,7 +234,12 @@ impl Desktop {
                     }
                     StoreEvent::Incoming { chat, preview } => {
                         // `Alerts` holds no window: the state it needs comes with the call.
-                        let open = this.store.read(cx).selected().cloned();
+                        // The conversation on screen: a thread hides the chat the store still holds as selected.
+                        let store = this.store.read(cx);
+                        let open = match store.selected_thread() {
+                            Some(_) => None,
+                            None => store.selected().cloned(),
+                        };
                         let key = window.is_window_active();
                         this.alerts.update(cx, |alerts, cx| {
                             alerts.incoming(chat.clone(), preview.clone(), key, open, cx)
@@ -363,6 +368,23 @@ impl Desktop {
         self.open.as_ref().is_some_and(|o| is_thread_id(&o.chat.0))
     }
 
+    /// The open thread's parent chat and parent message, when the thread's row holds the message. The
+    /// parent is no row of the thread's timeline, so everything that looks a message up asks here too.
+    pub(crate) fn thread_parent(&self, cx: &App) -> Option<(ChatId, Message)> {
+        let store = self.store.read(cx);
+        let id = store.selected_thread()?;
+        let row = store.threads().rows.iter().find(|row| &row.id == id)?;
+        Some((row.parent_chat.clone(), row.parent.clone()?))
+    }
+
+    /// Whether `chat` is the open conversation or, in a thread, the chat of its parent message.
+    fn shows(&self, chat: &ChatId, cx: &App) -> bool {
+        self.open.as_ref().map(|o| &o.chat) == Some(chat)
+            || self
+                .thread_parent(cx)
+                .is_some_and(|(parent_chat, _)| parent_chat == *chat)
+    }
+
     /// The «Треды» entry: the sidebar shows the thread list and the core is asked for it (from its cache
     /// first, then from the server when it can).
     pub(crate) fn open_threads(&mut self, cx: &mut Context<Self>) {
@@ -376,6 +398,8 @@ impl Desktop {
     pub(crate) fn close_threads(&mut self, cx: &mut Context<Self>) {
         if self.threads_mode {
             self.threads_mode = false;
+            // The server search that was held back while the list was shown goes out now.
+            self.run_search(cx);
             cx.notify();
         }
     }
@@ -471,7 +495,7 @@ impl Desktop {
         position: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        if self.open.as_ref().map(|o| &o.chat) != Some(&chat) || self.blocked(cx) {
+        if !self.shows(&chat, cx) || self.blocked(cx) {
             return;
         }
         self.message_menu = None;
@@ -504,7 +528,7 @@ impl Desktop {
             .read(cx)
             .reactors()
             .is_some_and(|v| v.chat == popover.chat && v.timestamp == popover.timestamp)
-            && self.open.as_ref().map(|o| &o.chat) == Some(&popover.chat)
+            && self.shows(&popover.chat, cx)
             && !self.blocked(cx);
         if !live {
             self.close_reactors(cx);
@@ -991,6 +1015,11 @@ impl Desktop {
     /// Sends the current field text to the server unless it is too short, the connection is down or that
     /// query is already answered or in flight. While offline nothing is sent; any search state is dropped.
     fn run_search(&mut self, cx: &mut Context<Self>) {
+        // Server search is not shown in the thread list, so nothing is sent while it is: neither the
+        // pause's request nor a retry after a reconnect.
+        if self.threads_mode {
+            return;
+        }
         let content = self.search_input.seen.clone();
         let Some(query) = search_query(&content) else {
             return;
@@ -1140,12 +1169,23 @@ impl Desktop {
 
     /// The pictures of the loaded message `ts`; empty when the message is gone or holds none.
     fn gallery_of(&self, chat: &ChatId, ts: MessageTs, cx: &App) -> Vec<GalleryItem> {
-        let Some(timeline) = self.store.read(cx).timeline(chat) else {
-            return Vec::new();
-        };
-        match timeline.messages.binary_search_by_key(&ts, |m| m.timestamp) {
-            Ok(ix) => timeline.messages[ix].body.gallery_items(),
-            Err(_) => Vec::new(),
+        let held = self.store.read(cx).timeline(chat).and_then(|timeline| {
+            let ix = timeline
+                .messages
+                .binary_search_by_key(&ts, |m| m.timestamp)
+                .ok()?;
+            Some(timeline.messages[ix].body.gallery_items())
+        });
+        if let Some(items) = held {
+            return items;
+        }
+        // The parent of the open thread is held by the thread's row.
+        let in_open_chat = self.open.as_ref().is_some_and(|o| o.chat == *chat);
+        match self.thread_parent(cx) {
+            Some((_, parent)) if in_open_chat && parent.timestamp == ts => {
+                parent.body.gallery_items()
+            }
+            _ => Vec::new(),
         }
     }
 
