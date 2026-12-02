@@ -1,0 +1,54 @@
+{
+  "_synthetic": "Built from the documented get_media_messages reply (info, messages oldest first, metadata); no live reply was read. Placeholders only.",
+  "info": { "has_prev": true, "has_next": false },
+  "messages": [
+    {
+      "ServerMessage": {
+        "ClientMessage": {
+          "Plain": {
+            "ChatId": "0/0/00000000-0000-4000-8000-0000000000c1",
+            "MiscFile": {
+              "FileInfo": { "Id2": "synthetic-bucket/00000000-0000-4000-8000-00000000f001", "Name": "file-a.pdf", "Size": 1024 }
+            }
+          }
+        },
+        "ServerMessageInfo": {
+          "Timestamp": 1000000100,
+          "From": { "Guid": "00000000-0000-4000-8000-0000000000a1", "DisplayName": "Synthetic Sender" }
+        }
+      }
+    },
+    {
+      "ServerMessage": {
+        "ClientMessage": {
+          "Plain": {
+            "ChatId": "0/0/00000000-0000-4000-8000-0000000000c2",
+            "MiscFile": {
+              "FileInfo": { "Id2": "synthetic-bucket/00000000-0000-4000-8000-00000000f002", "Name": "elsewhere.bin", "Size": 5 }
+            }
+          }
+        },
+        "ServerMessageInfo": {
+          "Timestamp": 1000000200,
+          "From": { "Guid": "00000000-0000-4000-8000-0000000000a2", "DisplayName": "Synthetic Stranger" }
+        }
+      }
+    },
+    {
+      "ServerMessage": {
+        "ClientMessage": {
+          "Plain": {
+            "ChatId": "0/0/00000000-0000-4000-8000-0000000000c1",
+            "MiscFile": {
+              "FileInfo": { "Id2": "synthetic-bucket/00000000-0000-4000-8000-00000000f003", "Name": "file-b.zip" }
+            }
+          }
+        },
+        "ServerMessageInfo": {
+          "Timestamp": 1000000300,
+          "From": { "Guid": "00000000-0000-4000-8000-0000000000a2", "DisplayName": "Synthetic Other" }
+        }
+      }
+    }
+  ]
+}

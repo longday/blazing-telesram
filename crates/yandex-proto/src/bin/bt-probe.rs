@@ -13,15 +13,28 @@
 //! message time of a page) is chained inside the command.
 //! `buckets` is a read too (registry `get_buckets`, no write guard) and prints counts, bucket
 //! names, key paths and value kinds only, never a value.
+//! `search-chat` is a read too (registry `search` of the messages of one chat, no write guard) and
+//! prints counts and booleans only, never an id, name, time, text or the query. Its log stops at
+//! `debug` whatever `BT_LOG` says: the registry logs a whole reply body at `trace`.
+//! `media` is a read too (registry `get_media_messages`, no write guard) and prints counts, key
+//! paths, value kinds and yes/no words only, never an id, name, address, time or text; its log
+//! stops at `debug` like that of `search-chat`.
 //! `status-set` changes the account's own status, which its colleagues see: it sends nothing
 //! without `--confirm-status`, and `BT_WRITE_ONLY_CHAT` set to any value refuses it (a status has
 //! no chat that could match the variable).
+//! `mute` turns the sound of one chat off or on in the account's `chat_mutings` bucket (a read of
+//! `get_buckets`, then one `set_bucket` with that chat's key only): it sends nothing without
+//! `--confirm-write`, obeys `BT_WRITE_ONLY_CHAT` for the chat it names, and prints counts and
+//! booleans only, never an id, a key or a value.
 //! `call-entries` is a read too (socket `history` of the account's chats, so no write guard
 //! applies): it counts the call and meeting entries of the newest history pages and prints
 //! counts, key paths, value kinds and enum words only, never an id, name, time or text.
+//! `meeting-info` is a read too (the chat list, so no write guard applies): it counts the chat
+//! entries that carry a `MeetingInfo` and prints key paths, value kinds, enum words and the shape
+//! of the meeting id (a class and a length) only, never an id, name, link, time or text.
 //! Every command that sends a write (`send-self`, `send-reply`, `edit-self`, `delete-self`,
 //! `react-self`, `typing-self`, `seen`, `delete`, `typing`, `create-private`, `create-chat`,
-//! `create-channel`, `status-set`) obeys
+//! `create-channel`, `status-set`, `mute`) obeys
 //! `BT_WRITE_ONLY_CHAT` like the desktop app: set, it limits writes to the chat it names, and it
 //! refuses every creation. `send-reply` is stricter: it refuses unless the variable is set and
 //! names its `<chat>`; without `--quote` its reply carries no quote (a whole-message reply), and
@@ -39,27 +52,35 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
-use tracing::error;
+use tracing::{Level, Metadata, Subscriber, error};
+use tracing_subscriber::EnvFilter;
+use tracing_subscriber::filter::filter_fn;
+use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
 use yandex_proto::bootstrap::{RegistryEndpoints, bootstrap};
 use yandex_proto::media::{Exchange, MediaClient, MediaConfig, MediaTarget};
+use yandex_proto::media_list::{MediaItem, MediaPage, parse_media_list};
 use yandex_proto::request::{
-    HISTORY_CHUNK, MEMBERS_PAGE, REACTORS_PAGE, SEARCH_LIMIT, SearchEntity,
+    HISTORY_CHUNK, IN_CHAT_SEARCH_LIMIT, MEDIA_PAGE, MEMBERS_PAGE, MediaKind, REACTORS_PAGE,
+    SEARCH_LIMIT, SearchEntity,
 };
 use yandex_proto::runtime::RuntimeDir;
-use yandex_proto::search::SearchSet;
+use yandex_proto::search::{InChatReply, SearchSet};
 use yandex_proto::session::Session;
 use yandex_proto::wire::{
-    DEFAULT_EXCLUDED_NAMESPACES, Relation, WireBody, WireChat, WireFile, WireMessage,
+    DEFAULT_EXCLUDED_NAMESPACES, Relation, WireBody, WireChat, WireChatKind, WireFile, WireMessage,
     WireUserStatus, check_status, without_refusal_reason,
 };
 use yandex_proto::write::{
     Availability, Committed, Notifications, ReactionChange, ReplyRef, StatusChange, WriteRequest,
 };
 use yandex_proto::xiva::{XivaEvent, XivaEvents, without_overload_details};
-use yandex_proto::{Client, ClientConfig, MAX_CHAT_TITLE, ManageError, ProtoError};
+use yandex_proto::{
+    ChatMutings, Client, ClientConfig, MAX_CHAT_TITLE, ManageError, MuteWritten, ProtoError,
+    parse_chat_mutings,
+};
 
 const USAGE: &str = "usage: bt-probe me | chats [--keys] | history <chat> [--before <micros>] | listen [--watch <chat>]
        bt-probe send-self <text> [--payload <id>] [--reply <micros>] [--chat <self chat>]
@@ -71,6 +92,8 @@ const USAGE: &str = "usage: bt-probe me | chats [--keys] | history <chat> [--bef
        bt-probe delete <chat> <micros> | chat-counters <chat>
        bt-probe download <chat> <micros> [--item N] [--to <dir>] [--url original|plain]
        bt-probe search <query> [--entities messages,users,chats] [--limit <n>]
+       bt-probe search-chat <chat> <query> [--important]
+       bt-probe media <chat> files|links|media|important [--limit <n>] [--next-page]
        bt-probe whoami | members <chat>
        bt-probe reactors <chat> <micros> [--before <micros>] [--limit <n>]
        bt-probe threads [--keys] [--min-ts <micros> | --since-newest | --after-newest] [--drop-parent] [--only-timestamps] [--drop-payload] [--limit <n>]
@@ -82,9 +105,11 @@ const USAGE: &str = "usage: bt-probe me | chats [--keys] | history <chat> [--bef
        bt-probe create-private <guid> --confirm-create
        bt-probe create-chat <title> <guid>... --confirm-create
        bt-probe create-channel <title> --confirm-create
+       bt-probe mute <chat> on|off --confirm-write
        bt-probe status-set <availability> [--minutes <n> | --until-midnight] --confirm-status
        bt-probe status-watch [--seconds <n>]
        bt-probe call-entries [--chats <n>]
+       bt-probe meeting-info
 the *-self commands refuse any chat but the account's own self chat
 seen reports the message with timestamp <micros> and its own sequence number <n> (both from one history row) as read: the server moves the chat's read position to it. A report without --seq is not accepted: a timestamp-only marker is answered DUPLICATE and moves nothing
 delete removes the message <micros> of <chat> (a write, guarded by BT_WRITE_ONLY_CHAT like seen; it exists to clean up disposable test messages). chat-counters is a read (BT_WRITE_ONLY_CHAT does not apply): it prints `unread` and the numeric and boolean top-level keys of the chat's list entry and of its ChatInfo / PrivateChatInfo object as `path<TAB>value`, then the 14 newest history rows as `msg<TAB>timestamp<TAB>seq<TAB>kind` (seq `-` when absent, kind the body's variant name); never a title, an id or a text
@@ -96,6 +121,8 @@ into <dir> (default: the current directory) and refuses to overwrite an existing
 download --url is the playback research request: it asks for one URL variant (original: file_shortterm/{id}?attach=true, plain: file_shortterm/{id}), needs --to <dir> that already exists and is owner only (the sample directory: the bytes are message content, nothing else is saved under a name that shows them) and prints only status, landed host, content-type, content-length, accept-ranges, whether content-disposition is present, bytes received and sha256; a non-2xx answer reads no body, prints the same lines and exits 1
 log filter: BT_LOG (default info), e.g. BT_LOG=yandex_proto=debug or BT_LOG=yandex_proto::xiva=trace
 search is read-only: per entity it prints total/limit/page/pages and the raw items, one JSON per line (the query is not echoed or logged above trace; items carry names and message text)
+search-chat is read-only (one registry search of the messages of <chat>, first page of 100, so BT_WRITE_ONLY_CHAT does not apply, nothing is written) and prints counts and booleans only, never an id, name, time, text or the query: `items` (what the reply holds), `hits` (of <chat>), `foreign` (of another chat, dropped), `skipped` (no address), the asked limit and `full` (items equal the limit), the envelope's total/limit/page/pages, whether the hits run newest first (true, false or unknown) and how many are plain text. <query> may be empty; --important adds the importance filter (`messages_filter.is_important`). Its log stops at debug whatever BT_LOG says (the registry logs a whole reply body at trace, and BT_LOG cannot lift this ceiling)
+media is read-only (one registry get_media_messages of <chat>, so BT_WRITE_ONLY_CHAT does not apply, nothing is written) and prints counts, key paths and words only, never an id, name, address, time or text: files, links, media (pictures) or important is the list asked for, the first page is the newest (pivot now minus one) of --limit <n> items (at least 1, default 40). `media <kind> rows=<n> items=<n> foreign=<n> skipped=<n> limit=<n> full=<bool>` counts the reply's rows, the items made of them (a link gives one per address), the rows of another chat (dropped) and the rows without a usable message or without what the list shows; `info has-prev= has-next= more=` gives the reply's own flags (true, false or absent) and whether the app would offer a next page; `wire order oldest-first= metadata=` says whether the rows run oldest first (true, false or unknown) and whether `metadata` is absent, parallel to `messages`, shorter or longer; one line counts what the items hold (names, sizes, senders, forwarded files; addresses and titles; body kinds), then `envelope` and one `path<TAB>kinds` line per key path of the reply (kinds: string, number, bool, object, array[n], null; a map key that is not a plain field name prints as <key>). --next-page reads a second page with the pivot of the first page's oldest row minus one and adds `next-page rows= items= foreign= skipped= has-prev= older-only=` (older-only: every row of the second page is older than the first page's oldest; unknown for an empty page). Its log stops at debug whatever BT_LOG says (BT_LOG cannot lift this ceiling)
 react-self puts the reaction <code> (a positive integer, the web client's reaction type) on the self-chat message with that timestamp, or takes the account's reaction away with `remove`; it sends one write push and prints the same status line as the other *-self commands. history lists a row's reactions after its text: code x count, the version, the recent reactors (user:code)
 whoami, members and reactors are read-only and print the parsed reply (`{:#?}`) on stdout (guids and display names; the header line goes to stderr). members asks get_chat_members for the first page of 50 users and answers group chats only
 reactors is read-only (a socket list_reactions, so BT_WRITE_ONLY_CHAT does not apply): it prints one page of the users who reacted to the message with that timestamp in <chat>, in server order; --before <micros> asks for the page older than that cursor, --limit <n> (at least 1, default 30) sets the page size. It always sends Mode 0; there is no --mode
@@ -112,32 +139,64 @@ thread-derived is read-only (a history read, BT_WRITE_ONLY_CHAT does not apply) 
 buckets is read-only (one registry get_buckets for every bucket, so BT_WRITE_ONLY_CHAT does not apply) and prints shapes, never values: `get_buckets buckets=<n>` (the number of buckets), `buckets: <names>` (the bucket names, sorted, each a plain word or <other>), for custom_user_statuses and preferences whether the bucket is present (and, for the saved statuses, how many entries it holds), then the key paths and value kinds of the reply's envelope and, for each of those two buckets, one `path<TAB>kinds` line per key path (kinds: string, number, bool, object, array[n], null; array elements merged under `path[]`; a map key that is not a plain field name prints as <key>). Any other bucket is named and nothing more: its keys may be ids. No text, emoji, name or id is printed; --keys is accepted and changes nothing
 status-watch is read-only (a socket subscribe to the statuses of the account's own guid, so BT_WRITE_ONLY_CHAT does not apply): it keeps the connection for --seconds <n> (1 to 3600, default 30), subscribing again every 50 s because a subscription lives 60 s, and prints per subscription `subscribe <k> entries=<n>` and one `status own=<bool> availability=<default|away|busy|dnd> notifications=<on|off> duration=<bool> custom=<bool> set-at=<bool>` line per entry: kinds and booleans only, never a guid, text, emoji or time, and no push (a status push is dropped by the transport; it is visible only in the log)
 call-entries is read-only (socket history reads of the account's chats, so BT_WRITE_ONLY_CHAT does not apply) and prints shapes and counts, never a value: it reads the newest history page of the first <n> chats of the list (--chats <n>, at least 1; default every chat) and counts the call and meeting entries in them, the system bodies CallInfo, MeetingStartedMessage, MeetingEndedMessage and PersonalMeetingEndedMessage. The first line is `call-entries chats=<n> unreadable=<n> messages=<n>` (the pages asked for, the pages that could not be read, the history rows seen). Per body kind it prints `<kind> entries=<n> chats=<n>`; for a kind that occurs `<kind> author own=<n> other=<n> none=<n>` (whether the row's sender is the signed-in account, another person or absent: what decides a call's direction), one `<kind><TAB><path><TAB><k>/<n><TAB><kinds>` line per key path of the system message (present in k of the n entries; kinds: string, number, bool, object, array[n], null; a map key that is not a plain field name prints as <key>) and per enum field a line `<kind> Reason|Status|CallType: <word>=<n> ...`, a word being absent, number:<0 to 99> or string:<ENUM_NAME> (anything else <other>: whether the server writes the enums as numbers or as names). For MeetingStartedMessage the last line is `<kind> unmatched=<n> of <m> no-id=<k>`: the started entries whose MeetingId has no MeetingEndedMessage with the same MeetingId and a later time in the same page (the times are compared inside the command and never printed), and those without a MeetingId. No id, name, time or text is printed
-create-channel creates a channel named <title> on the real account, once and never retried; the payload is the group's with channel true and no participants (description empty, is_public true: a public channel), the web client's own, not yet confirmed against the server. Without --confirm-create it prints the title and the payload values it would send and exits with code 2 without any request; the title must be non-blank and at most 250 characters, and nothing else may follow it except --confirm-create. With --confirm-create the BT_WRITE_ONLY_CHAT guard runs first: set to any value (even an id that matches no chat) it refuses the creation with exit code 2 and no request. Same exit codes as create-private; the channel stays on the account: the user removes or leaves it in the web client";
+meeting-info is read-only (the chat list over the raw layer, so BT_WRITE_ONLY_CHAT does not apply, nothing is written) and prints shapes and counts, never an id, name, link, time or text: `meeting-info entries=<n> with-meeting=<m> infos=<k>` (the chat entries, those that carry a MeetingInfo key anywhere in them, and the MeetingInfo values found), `found at: <path>=<n> ...` (where the key sits in the entry), `kind with-meeting: Private=<n> Group=<n> Channel=<n>`, one `<path><TAB><k>/<infos><TAB><kinds>` line per key path of the MeetingInfo values (kinds: string, number, bool, object, array[n], null; a map key that is not a plain field name prints as <key>), `Status: <word>=<n> ...` (a word is absent, number:<0 to 99> or string:<ENUM_NAME>, anything else <other>), `Status/ParticipantsCount: <word>/<class>=<n> ...` (the class absent, zero, positive or <other>), `MeetingId shape: <class>/<length>=<n> ...` (the class absent, not-string:<kind>, empty, digits, word for letters, digits, _ and -, url-j-digits:<common|legal|other> for exactly https://<host>/j/<digits> with the host telemost.yandex.ru, telemost.360.yandex.ru or another, url-other or other; the length in characters, 999+ above 999) and `ChatId equals the entry's id: <n> of <infos>`; a histogram with nothing to count prints -
+create-channel creates a channel named <title> on the real account, once and never retried; the payload is the group's with channel true and no participants (description empty, is_public true: a public channel), the web client's own, not yet confirmed against the server. Without --confirm-create it prints the title and the payload values it would send and exits with code 2 without any request; the title must be non-blank and at most 250 characters, and nothing else may follow it except --confirm-create. With --confirm-create the BT_WRITE_ONLY_CHAT guard runs first: set to any value (even an id that matches no chat) it refuses the creation with exit code 2 and no request. Same exit codes as create-private; the channel stays on the account: the user removes or leaves it in the web client
+mute turns the sound of <chat> off (`off`: the chat is muted) or on (`on`: unmuted) on the real account: it reads the account's chat_mutings bucket, then sends one set_bucket for that bucket with only that chat's key, the version just read and the chat's own mute_mentions (false for a chat with no entry), once and never retried, even after a version conflict. Without --confirm-write it prints what it would do and exits with code 2 without any connection; nothing else may follow the chat and the word except --confirm-write. With --confirm-write the BT_WRITE_ONLY_CHAT guard runs first (unset lifts it; set, it must name <chat>, else exit code 2 and no connection; the refusal names no chat id). It reads the bucket again afterwards and prints counts and booleans only (keys, entry, mute, mute_mentions, whether the reply carries the record, whether the version advanced, whether keys were dropped) and the reply's key paths, never an id, a key or a value. Exit code 1: not sent or rejected, nothing was changed; exit code 3: the outcome of the write is unknown, check the web client before repeating; exit code 4: the server accepted the write but reading the bucket again failed, so the new state is not confirmed (check the web client; the write is not repeated)";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
 type Failure = (u8, String);
 
-/// Installs the stderr logger; the error names `BT_LOG` when its value is not a filter.
-fn init_logging() -> Result<(), String> {
+/// Whether a command's whole output, stderr log included, must hold nothing of the account's
+/// data. The registry logs a complete reply body (ids, times, texts) at `trace`, so these
+/// commands run under a log ceiling that `BT_LOG` cannot lift.
+fn counts_only(args: &[&str]) -> bool {
+    matches!(args, ["search-chat", ..] | ["media", ..])
+}
+
+/// The subscriber of the probe: the `BT_LOG` filter, the dependency ceiling and, for a
+/// `counts_only` command, a ceiling of `debug` for every crate (`debug` records carry methods,
+/// hosts, statuses and durations, no value of a reply).
+fn logger<W>(
+    filter: EnvFilter,
+    counts_only: bool,
+    writer: W,
+    ansi: bool,
+) -> impl Subscriber + Send + Sync
+where
+    W: for<'a> MakeWriter<'a> + Send + Sync + 'static,
+{
     tracing_subscriber::registry()
-        .with(yandex_proto::log::filter_from_env()?)
+        .with(filter)
         .with(yandex_proto::log::dependency_cap())
+        .with(filter_fn(move |meta: &Metadata<'_>| {
+            !counts_only || *meta.level() != Level::TRACE
+        }))
         .with(
             tracing_subscriber::fmt::layer()
-                .with_writer(std::io::stderr)
-                .with_ansi(std::io::stderr().is_terminal()),
+                .with_writer(writer)
+                .with_ansi(ansi),
         )
-        .try_init()
-        .map_err(|e| format!("cannot install the logger: {e}"))
+}
+
+/// Installs the stderr logger; the error names `BT_LOG` when its value is not a filter.
+fn init_logging(args: &[&str]) -> Result<(), String> {
+    logger(
+        yandex_proto::log::filter_from_env()?,
+        counts_only(args),
+        std::io::stderr,
+        std::io::stderr().is_terminal(),
+    )
+    .try_init()
+    .map_err(|e| format!("cannot install the logger: {e}"))
 }
 
 fn main() -> ExitCode {
-    if let Err(message) = init_logging() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    if let Err(message) = init_logging(&args) {
         eprintln!("bt-probe: {message}");
         return ExitCode::from(2);
     }
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args.as_slice() {
         ["me"] => block_on(me()),
         ["chats", flags @ ..] => match chats_mode(flags) {
@@ -222,6 +281,14 @@ fn main() -> ExitCode {
             Some(flags) => block_on(search(query, flags)),
             None => return usage(),
         },
+        ["search-chat", rest @ ..] => match search_chat_args(rest) {
+            Some(args) => block_on(search_chat(args)),
+            None => return usage(),
+        },
+        ["media", rest @ ..] => match media_args(rest) {
+            Some(args) => block_on(media(args)),
+            None => return usage(),
+        },
         ["whoami"] => block_on(whoami()),
         ["user-keys", rest @ ..] => match user_keys_args(rest) {
             Some(args) => block_on(user_keys(args)),
@@ -279,6 +346,14 @@ fn main() -> ExitCode {
             }
             None => return usage(),
         },
+        ["mute", chat, rest @ ..] => match mute_args(chat, rest) {
+            Some(plan) if plan.confirmed => block_on(mute(plan)),
+            Some(plan) => {
+                eprintln!("{}", mute_refusal(&plan));
+                return ExitCode::from(2);
+            }
+            None => return usage(),
+        },
         ["status-set", rest @ ..] => match status_set_args(rest) {
             Some(plan) if plan.confirmed => block_on(status_set(plan)),
             Some(plan) => {
@@ -295,6 +370,7 @@ fn main() -> ExitCode {
             Some(args) => block_on(call_entries(args)),
             None => return usage(),
         },
+        ["meeting-info"] => block_on(meeting_info()),
         _ => return usage(),
     };
     match result {
@@ -435,13 +511,15 @@ fn self_chat(guid: &str) -> String {
 }
 
 /// The chat a `*-self` command acts on. `--chat` exists only so that naming another chat is an
-/// error instead of a silent redirect.
+/// error instead of a silent redirect. The refusal does not name the chat asked for: a chat id is
+/// the account's data and stderr is logged.
 fn resolve_self_chat(requested: Option<&str>, guid: &str) -> Result<String, String> {
     let own = self_chat(guid);
     match requested {
-        Some(chat) if chat != own => Err(format!(
-            "refusing {chat}: the *-self commands act on the self chat only"
-        )),
+        Some(chat) if chat != own => Err(
+            "refusing a chat other than the self chat: the *-self commands act on the self chat only"
+                .to_owned(),
+        ),
         _ => Ok(own),
     }
 }
@@ -755,11 +833,14 @@ fn write_only() -> Result<Option<String>, Failure> {
     parse_write_only(value).map_err(|e| (2, e))
 }
 
-/// A write into `chat` is allowed when no limit is set or the limit names that chat.
+/// A write into `chat` is allowed when no limit is set or the limit names that chat. A refusal
+/// names neither chat: a chat id is the account's data and stderr is logged. Every guarded write
+/// goes through here (`send-self`, `edit-self`, `delete-self`, `typing-self`, `react-self`,
+/// `seen`, `delete`, `typing`, `send-reply` by way of [`reply_guard`], and `mute`).
 fn chat_write_guard(allowed: Option<&str>, chat: &str) -> Result<(), String> {
     match allowed {
         Some(allowed) if allowed != chat => Err(format!(
-            "refusing a write to {chat}: {WRITE_ONLY_VAR} limits writes to {allowed}; nothing was sent"
+            "refusing a write to a chat the limit does not name: {WRITE_ONLY_VAR} limits writes to one other chat; nothing was sent"
         )),
         _ => Ok(()),
     }
@@ -770,20 +851,20 @@ fn chat_write_guard(allowed: Option<&str>, chat: &str) -> Result<(), String> {
 fn reply_guard(allowed: Option<&str>, chat: &str) -> Result<(), String> {
     match allowed {
         None => Err(format!(
-            "refusing a write to {chat}: send-reply needs {WRITE_ONLY_VAR} set to that chat, and it is not set; nothing was sent"
+            "refusing a write: send-reply needs {WRITE_ONLY_VAR} set to its chat, and it is not set; nothing was sent"
         )),
         allowed => chat_write_guard(allowed, chat),
     }
 }
 
 /// Creating a chat writes outside any one chat and a new chat cannot be the named one, so any
-/// limit refuses it, whatever the target.
+/// limit refuses it, whatever the target. The refusal does not name the limit.
 fn creation_guard(allowed: Option<&str>) -> Result<(), Failure> {
     match allowed {
-        Some(chat) => Err((
+        Some(_) => Err((
             2,
             format!(
-                "refusing to create a chat: {WRITE_ONLY_VAR} limits writes to {chat}, and a new chat can never be that chat; nothing was sent"
+                "refusing to create a chat: {WRITE_ONLY_VAR} limits writes to one chat, and a new chat can never be that chat; nothing was sent"
             ),
         )),
         None => Ok(()),
@@ -1095,6 +1176,362 @@ async fn search(query: &str, flags: SearchFlags) -> Result<(), Failure> {
             SearchEntity::Chats => &reply.chats,
         };
         print_search_set(entity, set);
+    }
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct SearchChatArgs {
+    chat: String,
+    query: String,
+    important_only: bool,
+}
+
+/// `<chat> <query> [--important]`: the chat is not empty, the query may be (the importance filter
+/// is asked with none), and the flag appears at most once.
+fn search_chat_args(rest: &[&str]) -> Option<SearchChatArgs> {
+    let [chat, query, flags @ ..] = rest else {
+        return None;
+    };
+    let important_only = match flags {
+        [] => false,
+        ["--important"] => true,
+        _ => return None,
+    };
+    (!chat.is_empty()).then(|| SearchChatArgs {
+        chat: (*chat).to_owned(),
+        query: (*query).to_owned(),
+        important_only,
+    })
+}
+
+/// Whether the hits run newest first: `true` when every step goes down (or stays), `false` when
+/// every step goes up, `unknown` for fewer than two different times or a mixed order.
+fn newest_first(hits: &[yandex_proto::search::WireSearchMessage]) -> &'static str {
+    let down = hits.windows(2).all(|w| w[0].timestamp >= w[1].timestamp);
+    let up = hits.windows(2).all(|w| w[0].timestamp <= w[1].timestamp);
+    match (down, up) {
+        (true, false) => "true",
+        (false, true) => "false",
+        _ => "unknown",
+    }
+}
+
+/// The report of one `search-chat`: counts and booleans, nothing the reply carries as a value.
+fn in_chat_report(reply: &InChatReply, limit: u32) -> Vec<String> {
+    let items = reply.set.items.len();
+    let texts = reply
+        .hits
+        .iter()
+        .filter(|hit| matches!(hit.body, WireBody::Text(_)))
+        .count();
+    vec![
+        format!(
+            "search-chat items={items} hits={} foreign={} skipped={} limit={limit} full={}",
+            reply.hits.len(),
+            reply.foreign,
+            reply.skipped,
+            items == limit as usize,
+        ),
+        format!(
+            "search-chat envelope total={} limit={} page={} pages={}",
+            reply.set.total, reply.set.limit, reply.set.page, reply.set.pages
+        ),
+        format!(
+            "search-chat order newest-first={}",
+            newest_first(&reply.hits)
+        ),
+        format!(
+            "search-chat bodies text={texts} other={}",
+            reply.hits.len() - texts
+        ),
+    ]
+}
+
+/// One registry `search` of one chat (HTTP, bare cookie): the first page, reported as counts.
+async fn search_chat(args: SearchChatArgs) -> Result<(), Failure> {
+    let (client, _events) =
+        Client::start(&load_session()?, ClientConfig::production()).map_err(fail)?;
+    let reply = client
+        .search_in_chat(
+            &args.chat,
+            &args.query,
+            IN_CHAT_SEARCH_LIMIT,
+            args.important_only,
+        )
+        .await
+        .map_err(fail)?;
+    for line in in_chat_report(&reply, IN_CHAT_SEARCH_LIMIT) {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+/// What `media` is asked for: the list, a page size and whether a second page follows.
+#[derive(Debug, PartialEq, Eq)]
+struct MediaArgs {
+    chat: String,
+    kind: MediaKind,
+    limit: u32,
+    next_page: bool,
+}
+
+fn media_kind(word: &str) -> Option<MediaKind> {
+    match word {
+        "files" => Some(MediaKind::File),
+        "links" => Some(MediaKind::Link),
+        "media" => Some(MediaKind::Media),
+        "important" => Some(MediaKind::Important),
+        _ => None,
+    }
+}
+
+fn media_word(kind: MediaKind) -> &'static str {
+    match kind {
+        MediaKind::File => "files",
+        MediaKind::Link => "links",
+        MediaKind::Media => "media",
+        MediaKind::Important => "important",
+    }
+}
+
+/// `<chat> files|links|media|important [--limit <n>] [--next-page]`: the chat is not empty, the
+/// limit is at least 1, each flag appears at most once, in any order.
+fn media_args(rest: &[&str]) -> Option<MediaArgs> {
+    let [chat, kind, flags @ ..] = rest else {
+        return None;
+    };
+    let kind = media_kind(kind)?;
+    let (mut limit, mut next_page) = (None, false);
+    let mut flags = flags.iter().copied();
+    while let Some(flag) = flags.next() {
+        match flag {
+            "--limit" if limit.is_none() => {
+                limit = Some(flags.next()?.parse::<u32>().ok().filter(|n| *n >= 1)?);
+            }
+            "--next-page" if !next_page => next_page = true,
+            _ => return None,
+        }
+    }
+    (!chat.is_empty()).then(|| MediaArgs {
+        chat: (*chat).to_owned(),
+        kind,
+        limit: limit.unwrap_or(MEDIA_PAGE),
+        next_page,
+    })
+}
+
+/// A reply flag as a word: `true`, `false`, or `absent` when the reply does not carry it.
+fn flag_word(flag: Option<bool>) -> &'static str {
+    match flag {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "absent",
+    }
+}
+
+/// The timestamps of the rows of a reply's `messages`, in wire order (a row without one is left
+/// out). Used for counts and comparisons only; never printed.
+fn media_row_times(data: &serde_json::Value) -> Vec<i64> {
+    data.get("messages")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            row.get("ServerMessage")?
+                .get("ServerMessageInfo")?
+                .get("Timestamp")?
+                .as_i64()
+        })
+        .collect()
+}
+
+/// Whether the rows run oldest first: `true` when every step goes up (or stays), `false` when
+/// every step goes down, `unknown` for fewer than two different times or a mixed order.
+fn oldest_first(times: &[i64]) -> &'static str {
+    let up = times.windows(2).all(|w| w[0] <= w[1]);
+    let down = times.windows(2).all(|w| w[0] >= w[1]);
+    match (up, down) {
+        (true, false) => "true",
+        (false, true) => "false",
+        _ => "unknown",
+    }
+}
+
+/// How `metadata` stands against `messages`: absent, parallel (the same length), shorter, longer.
+fn metadata_word(data: &serde_json::Value) -> &'static str {
+    let len = |key: &str| {
+        data.get(key)
+            .and_then(serde_json::Value::as_array)
+            .map(Vec::len)
+    };
+    let messages = len("messages").unwrap_or(0);
+    match len("metadata") {
+        None => "absent",
+        Some(n) if n == messages => "parallel",
+        Some(n) if n < messages => "shorter",
+        Some(_) => "longer",
+    }
+}
+
+/// One line that counts what the items of a page hold, by the list asked for.
+fn media_items_line(kind: MediaKind, page: &MediaPage) -> String {
+    let word = media_word(kind);
+    match kind {
+        MediaKind::File => {
+            let files: Vec<_> = page
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    MediaItem::File(file) => Some(file),
+                    _ => None,
+                })
+                .collect();
+            format!(
+                "media {word} files={} named={} sized={} senders={} forwarded={}",
+                files.len(),
+                files.iter().filter(|f| f.file.name.is_some()).count(),
+                files.iter().filter(|f| f.file.size.is_some()).count(),
+                files.iter().filter(|f| f.from.is_some()).count(),
+                files.iter().filter(|f| f.forwarded).count(),
+            )
+        }
+        MediaKind::Link => {
+            let links: Vec<_> = page
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    MediaItem::Link(link) => Some(link),
+                    _ => None,
+                })
+                .collect();
+            let mut stamps: Vec<i64> = links.iter().map(|l| l.timestamp).collect();
+            stamps.dedup();
+            format!(
+                "media {word} addresses={} titled={} messages={}",
+                links.len(),
+                links.iter().filter(|l| l.title.is_some()).count(),
+                stamps.len(),
+            )
+        }
+        MediaKind::Media | MediaKind::Important => {
+            let messages: Vec<_> = page
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    MediaItem::Message(message) => Some(message),
+                    _ => None,
+                })
+                .collect();
+            let count =
+                |wanted: fn(&WireBody) -> bool| messages.iter().filter(|m| wanted(&m.body)).count();
+            let text = count(|b| matches!(b, WireBody::Text(_)));
+            let image = count(|b| matches!(b, WireBody::Image(_)));
+            let gallery = count(|b| matches!(b, WireBody::Gallery { .. }));
+            let file = count(|b| {
+                matches!(
+                    b,
+                    WireBody::File(_) | WireBody::Video(_) | WireBody::Voice { .. }
+                )
+            });
+            format!(
+                "media {word} messages={} text={text} image={image} gallery={gallery} file={file} other={} important={}",
+                messages.len(),
+                messages.len() - text - image - gallery - file,
+                messages.iter().filter(|m| m.important).count(),
+            )
+        }
+    }
+}
+
+/// The report of one `media` page: counts, words and key paths, nothing the reply carries as a
+/// value.
+fn media_report(
+    kind: MediaKind,
+    limit: u32,
+    page: &MediaPage,
+    data: &serde_json::Value,
+) -> Vec<String> {
+    let word = media_word(kind);
+    let mut lines = vec![
+        format!(
+            "media {word} rows={} items={} foreign={} skipped={} limit={limit} full={}",
+            page.rows,
+            page.items.len(),
+            page.foreign,
+            page.skipped,
+            page.rows == limit as usize,
+        ),
+        format!(
+            "media {word} info has-prev={} has-next={} more={}",
+            flag_word(page.has_prev),
+            flag_word(page.has_next),
+            page.more(limit),
+        ),
+        format!(
+            "media {word} wire order oldest-first={} metadata={}",
+            oldest_first(&media_row_times(data)),
+            metadata_word(data),
+        ),
+        media_items_line(kind, page),
+        format!("media {word} envelope"),
+    ];
+    let mut shape = Shape::scrubbed();
+    shape.add_root(data);
+    lines.extend(shape.lines());
+    lines
+}
+
+/// The line of the second page of `--next-page`: its counts and whether it holds older rows only.
+fn media_next_report(
+    kind: MediaKind,
+    first: &MediaPage,
+    page: &MediaPage,
+    data: &serde_json::Value,
+) -> String {
+    let times = media_row_times(data);
+    let older_only = match (first.oldest, times.is_empty()) {
+        (Some(oldest), false) => (times.iter().all(|t| *t < oldest)).to_string(),
+        _ => "unknown".to_owned(),
+    };
+    format!(
+        "media {} next-page rows={} items={} foreign={} skipped={} has-prev={} older-only={older_only}",
+        media_word(kind),
+        page.rows,
+        page.items.len(),
+        page.foreign,
+        page.skipped,
+        flag_word(page.has_prev),
+    )
+}
+
+/// One registry `get_media_messages` (HTTP, bare cookie): the newest page, reported as counts,
+/// and with `--next-page` the page before it.
+async fn media(args: MediaArgs) -> Result<(), Failure> {
+    let (client, _events) =
+        Client::start(&load_session()?, ClientConfig::production()).map_err(fail)?;
+    let data = client
+        .media_raw(&args.chat, args.kind, None, args.limit)
+        .await
+        .map_err(fail)?;
+    let page = parse_media_list(&data, &args.chat, args.kind).map_err(fail)?;
+    for line in media_report(args.kind, args.limit, &page, &data) {
+        println!("{line}");
+    }
+    if args.next_page {
+        let Some(pivot) = page.next_pivot() else {
+            println!(
+                "media {} next-page none: the first page has no rows",
+                media_word(args.kind)
+            );
+            return Ok(());
+        };
+        let next = client
+            .media_raw(&args.chat, args.kind, Some(pivot), args.limit)
+            .await
+            .map_err(fail)?;
+        let second = parse_media_list(&next, &args.chat, args.kind).map_err(fail)?;
+        println!("{}", media_next_report(args.kind, &page, &second, &next));
     }
     Ok(())
 }
@@ -2820,6 +3257,170 @@ fn status_guard(allowed: Option<&str>) -> Result<(), Failure> {
     }
 }
 
+/// What `mute <chat> on|off [--confirm-write]` asks for.
+#[derive(Debug, PartialEq, Eq)]
+struct MutePlan<'a> {
+    chat: &'a str,
+    /// `off` (the sound is off): the chat is muted. `on` unmutes it.
+    muted: bool,
+    /// `--confirm-write` was given: send the request.
+    confirmed: bool,
+}
+
+/// A blank chat, a word other than `on` or `off`, or anything after the word but one
+/// `--confirm-write` is `None`.
+fn mute_args<'a>(chat: &'a str, rest: &[&str]) -> Option<MutePlan<'a>> {
+    if chat.trim().is_empty() {
+        return None;
+    }
+    let (word, confirmed) = match rest {
+        [word] => (*word, false),
+        [word, "--confirm-write"] => (*word, true),
+        _ => return None,
+    };
+    let muted = match word {
+        "off" => true,
+        "on" => false,
+        _ => return None,
+    };
+    Some(MutePlan {
+        chat,
+        muted,
+        confirmed,
+    })
+}
+
+/// What `mute` would do, without the chat's id.
+fn mute_refusal(plan: &MutePlan<'_>) -> String {
+    let (sound, muted) = if plan.muted {
+        ("off", "muted")
+    } else {
+        ("on", "unmuted")
+    };
+    format!(
+        "mute would turn the sound of one chat {sound} on the real account (a set_bucket on chat_mutings with that chat's key only, after one read of the bucket); nothing was sent.\n  the chat ends {muted}\nRepeat with --confirm-write to send it"
+    )
+}
+
+/// A write that did not succeed, with the exit code that tells a safe repeat (1) from a change
+/// that may have happened (3).
+fn mute_failure(error: ManageError) -> Failure {
+    match error {
+        ManageError::NotSent(e) => (1, format!("not sent, nothing was changed: {e}")),
+        ManageError::Rejected(e) => (
+            1,
+            format!("rejected by the server, nothing was changed: {e}"),
+        ),
+        ManageError::Unknown(e) => (
+            3,
+            format!(
+                "outcome unknown, the mute may have changed: check the web client before repeating: {e}"
+            ),
+        ),
+    }
+}
+
+/// `<label> keys=<n> entry=<bool> mute=<bool> mute_mentions=<bool>` for `chat` in `mutings`:
+/// counts and booleans, no id and no value other than those two flags.
+fn muting_line(label: &str, mutings: &ChatMutings, chat: &str) -> String {
+    let entry = mutings.get(chat);
+    let flags = entry.unwrap_or_default();
+    format!(
+        "{label} keys={} entry={} mute={} mute_mentions={}",
+        mutings.entry_count(),
+        entry.is_some(),
+        flags.mute,
+        flags.mute_mentions
+    )
+}
+
+/// The report of the bucket as read and of the write sent: the bucket before, what was sent
+/// (the booleans only), the key paths of the reply's top level, and whether the reply carries the
+/// record with a higher version. The reply's shape is not known yet (task 2.2 records it), so any
+/// reply is reported, none is an error.
+fn mute_sent_report(
+    plan: &MutePlan<'_>,
+    before: &ChatMutings,
+    reply: &serde_json::Value,
+) -> Vec<String> {
+    let kept = before
+        .get(plan.chat)
+        .is_some_and(|entry| entry.mute_mentions);
+    let mut envelope = Shape::scrubbed();
+    match reply {
+        serde_json::Value::Object(map) => {
+            for (key, value) in map {
+                let key = envelope.key(key);
+                envelope.note(&key, value);
+            }
+        }
+        other => envelope.note("(root)", other),
+    }
+    let record = parse_chat_mutings(reply).ok();
+    let mut lines = vec![
+        muting_line("chat_mutings before:", before, plan.chat),
+        format!("set_bucket sent muted={} mute_mentions={kept}", plan.muted),
+        format!(
+            "set_bucket reply record={} version-advanced={}",
+            record.is_some(),
+            record
+                .as_ref()
+                .is_some_and(|record| record.version() > before.version())
+        ),
+        "set_bucket reply envelope".to_owned(),
+    ];
+    lines.extend(envelope.lines());
+    lines
+}
+
+/// The bucket read again after the write: its counts and booleans, whether the version advanced
+/// and whether it lost keys.
+fn mute_after_report(plan: &MutePlan<'_>, before: &ChatMutings, after: &ChatMutings) -> String {
+    format!(
+        "{} version-advanced={} keys-dropped={}",
+        muting_line("chat_mutings after:", after, plan.chat),
+        after.version() > before.version(),
+        after.entry_count() < before.entry_count()
+    )
+}
+
+/// The exit code of a `mute` whose write the server accepted and whose read-back then failed:
+/// the mute is applied (probably as asked), its state is not confirmed. Not 1 (nothing was
+/// changed) and not 3 (the write's own outcome is unknown).
+const MUTE_READBACK_EXIT: u8 = 4;
+
+/// The read after an accepted write failed. The write is not repeated; the user checks the web
+/// client.
+fn mute_readback_failure(error: ProtoError) -> Failure {
+    let (_, text) = fail(error);
+    (
+        MUTE_READBACK_EXIT,
+        format!(
+            "the write was accepted by the server, but reading the bucket again failed, so the new state is not confirmed: check the web client before repeating: {text}"
+        ),
+    )
+}
+
+/// One read, one `set_bucket` built from that read (registry mutation with CSRF, sent once,
+/// never retried, not even after a version conflict), one read: the report compares the bucket
+/// the write was built from with the bucket afterwards. Reached only with `--confirm-write`,
+/// after the guard.
+async fn mute(plan: MutePlan<'_>) -> Result<(), Failure> {
+    chat_write_guard(write_only()?.as_deref(), plan.chat).map_err(|e| (2, e))?;
+    let (client, _events) =
+        Client::start(&load_session()?, ClientConfig::production()).map_err(fail)?;
+    let MuteWritten { before, reply } = client
+        .set_chat_muted(plan.chat, plan.muted)
+        .await
+        .map_err(mute_failure)?;
+    for line in mute_sent_report(&plan, &before, &reply) {
+        println!("{line}");
+    }
+    let after = client.chat_mutings().await.map_err(mute_readback_failure)?;
+    println!("{}", mute_after_report(&plan, &before, &after));
+    Ok(())
+}
+
 /// The local offset from UTC as `date +%z` prints it (`+0300`, `-0530`), in seconds.
 fn parse_utc_offset(text: &str) -> Option<i32> {
     let text = text.trim();
@@ -3347,6 +3948,247 @@ async fn call_entries(args: CallEntriesArgs) -> Result<(), Failure> {
     if report.pages > 0 && report.unreadable == report.pages {
         return Err((1, "no chat's history could be read".to_owned()));
     }
+    Ok(())
+}
+
+/// How many levels below a chat entry's top level a `MeetingInfo` key is looked for.
+const MEETING_SEARCH_DEPTH: usize = 6;
+
+/// Every `MeetingInfo` value under `value` with the key path it sits at, in map order: a map key
+/// that is not a plain field name prints as `<key>` and an array's elements as `[]`. A found
+/// value is not searched further, and nothing deeper than `depth` levels is looked at.
+fn find_meeting_infos<'a>(
+    value: &'a serde_json::Value,
+    path: &str,
+    depth: usize,
+    found: &mut Vec<(String, &'a serde_json::Value)>,
+) {
+    use serde_json::Value;
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map {
+                let shown = if is_field_name(key) {
+                    key.as_str()
+                } else {
+                    "<key>"
+                };
+                let here = if path.is_empty() {
+                    shown.to_owned()
+                } else {
+                    format!("{path}.{shown}")
+                };
+                if key == "MeetingInfo" {
+                    found.push((here, child));
+                } else if depth > 0 {
+                    find_meeting_infos(child, &here, depth - 1, found);
+                }
+            }
+        }
+        Value::Array(items) if depth > 0 => {
+            let here = format!("{path}[]");
+            for item in items {
+                find_meeting_infos(item, &here, depth - 1, found);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A participant count as printed: `absent`, `zero`, `positive` or `<other>` (not a number, or
+/// negative), so that no count reaches the output.
+fn participants_class(value: Option<&serde_json::Value>) -> &'static str {
+    match value {
+        None => "absent",
+        Some(value) => match value.as_i64() {
+            Some(0) => "zero",
+            Some(n) if n > 0 => "positive",
+            _ => "<other>",
+        },
+    }
+}
+
+/// The class of a meeting id's text, from a closed vocabulary: `digits`; `url-j-digits:<host>`
+/// for exactly `https://<host>/j/<digits>` with the host `common` (`telemost.yandex.ru`),
+/// `legal` (`telemost.360.yandex.ru`) or `other`; `url-other` for any other `http(s)://` text;
+/// `word` for letters, digits, `_` and `-`; else `other`.
+fn meeting_id_class(text: &str) -> &'static str {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if digits(text) {
+        return "digits";
+    }
+    if let Some(rest) = text.strip_prefix("https://") {
+        let host = rest
+            .split_once("/j/")
+            .filter(|(host, number)| !host.contains('/') && digits(number))
+            .map(|(host, _)| host);
+        return match host {
+            Some("telemost.yandex.ru") => "url-j-digits:common",
+            Some("telemost.360.yandex.ru") => "url-j-digits:legal",
+            Some(_) => "url-j-digits:other",
+            None => "url-other",
+        };
+    }
+    if text.starts_with("http://") {
+        return "url-other";
+    }
+    if text
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        "word"
+    } else {
+        "other"
+    }
+}
+
+/// A `MeetingId` as printed: `<class>/<length>` (the length in characters, `999+` above 999),
+/// or `absent`, `not-string:<kind>` and `empty`. Never the value.
+fn meeting_id_shape(id: Option<&serde_json::Value>) -> String {
+    let Some(id) = id else {
+        return "absent".to_owned();
+    };
+    let Some(text) = id.as_str() else {
+        return format!("not-string:{}", json_type(id));
+    };
+    if text.is_empty() {
+        return "empty".to_owned();
+    }
+    let length = text.chars().count();
+    let length = if length > 999 {
+        "999+".to_owned()
+    } else {
+        length.to_string()
+    };
+    format!("{}/{length}", meeting_id_class(text))
+}
+
+/// The chat kinds of the `kind with-meeting` line, in print order.
+const MEETING_KINDS: [&str; 3] = ["Private", "Group", "Channel"];
+
+/// The counts of a `meeting-info` run: no id, name, link, time or text is kept.
+#[derive(Debug, Default)]
+struct MeetingReport {
+    entries: usize,
+    /// Entries that carry at least one `MeetingInfo`.
+    with_meeting: usize,
+    /// Those entries per chat kind, indexed like [`MEETING_KINDS`].
+    kinds: [usize; 3],
+    /// The `MeetingInfo` values found (an entry may hold more than one).
+    infos: usize,
+    /// Where they were found: the key path of the `MeetingInfo` key in the entry.
+    at: BTreeMap<String, usize>,
+    /// Per key path of the values: how many carry it and the kinds seen there.
+    paths: BTreeMap<String, (usize, BTreeSet<String>)>,
+    status: BTreeMap<String, usize>,
+    status_participants: BTreeMap<String, usize>,
+    id_shapes: BTreeMap<String, usize>,
+    /// Values whose `ChatId` is the id of the entry they sit in.
+    chat_id_matches: usize,
+}
+
+/// `word=<n>` pairs of a histogram, or `-` when it is empty.
+fn counts_line(counts: &BTreeMap<String, usize>) -> String {
+    if counts.is_empty() {
+        return "-".to_owned();
+    }
+    let pairs: Vec<String> = counts.iter().map(|(w, n)| format!("{w}={n}")).collect();
+    pairs.join(" ")
+}
+
+impl MeetingReport {
+    /// Counts one chat entry (`WireChat.raw`, the entry without its `Messages`).
+    fn add(&mut self, chat: &WireChat) {
+        self.entries += 1;
+        let mut found = Vec::new();
+        find_meeting_infos(&chat.raw, "", MEETING_SEARCH_DEPTH, &mut found);
+        if found.is_empty() {
+            return;
+        }
+        self.with_meeting += 1;
+        self.kinds[match chat.kind {
+            WireChatKind::Private => 0,
+            WireChatKind::Group => 1,
+            WireChatKind::Channel => 2,
+        }] += 1;
+        for (at, info) in found {
+            self.infos += 1;
+            *self.at.entry(at).or_default() += 1;
+            let mut shape = Shape::scrubbed();
+            shape.add("MeetingInfo", info);
+            for (path, kinds) in shape.kinds {
+                let (count, seen) = self.paths.entry(path).or_default();
+                *count += 1;
+                seen.extend(kinds);
+            }
+            let status = enum_word(info.get("Status"));
+            let participants = participants_class(info.get("ParticipantsCount"));
+            *self
+                .status_participants
+                .entry(format!("{status}/{participants}"))
+                .or_default() += 1;
+            *self.status.entry(status).or_default() += 1;
+            *self
+                .id_shapes
+                .entry(meeting_id_shape(info.get("MeetingId")))
+                .or_default() += 1;
+            let own = info.get("ChatId").and_then(serde_json::Value::as_str);
+            self.chat_id_matches += usize::from(own == Some(chat.id.as_str()));
+        }
+    }
+
+    fn lines(&self) -> Vec<String> {
+        let mut lines = vec![
+            format!(
+                "meeting-info entries={} with-meeting={} infos={}",
+                self.entries, self.with_meeting, self.infos
+            ),
+            format!("found at: {}", counts_line(&self.at)),
+        ];
+        let kinds: Vec<String> = MEETING_KINDS
+            .iter()
+            .zip(self.kinds)
+            .map(|(name, count)| format!("{name}={count}"))
+            .collect();
+        lines.push(format!("kind with-meeting: {}", kinds.join(" ")));
+        for (path, (count, kinds)) in &self.paths {
+            let kinds: Vec<&str> = kinds.iter().map(String::as_str).collect();
+            lines.push(format!(
+                "{path}\t{count}/{}\t{}",
+                self.infos,
+                kinds.join("|")
+            ));
+        }
+        lines.push(format!("Status: {}", counts_line(&self.status)));
+        lines.push(format!(
+            "Status/ParticipantsCount: {}",
+            counts_line(&self.status_participants)
+        ));
+        lines.push(format!("MeetingId shape: {}", counts_line(&self.id_shapes)));
+        lines.push(format!(
+            "ChatId equals the entry's id: {} of {}",
+            self.chat_id_matches, self.infos
+        ));
+        lines
+    }
+}
+
+/// The report of a `meeting-info` run over the account's chat list.
+fn meeting_report(chats: &[WireChat]) -> Vec<String> {
+    let mut report = MeetingReport::default();
+    for chat in chats {
+        report.add(chat);
+    }
+    report.lines()
+}
+
+/// Reads the chat list and prints how its entries carry a `MeetingInfo` (`meeting-info`). A
+/// read: nothing is written, and no id, name, link, time or text reaches stdout (no connection
+/// banner either).
+async fn meeting_info() -> Result<(), Failure> {
+    let (client, _events, _subscription) =
+        connect_silent(&load_session()?, ClientConfig::production()).await?;
+    let list = client.chat_list().await.map_err(fail)?;
+    print_lines(&meeting_report(&list));
     Ok(())
 }
 
@@ -4012,6 +4854,11 @@ mod tests {
         ] {
             let error = resolve_self_chat(Some(other), GUID).unwrap_err();
             assert!(error.contains("self chat only"), "{other}: {error}");
+            // The chat asked for is not named: stderr is logged.
+            assert!(
+                other.is_empty() || !error.contains(other),
+                "{other}: {error}"
+            );
         }
     }
 
@@ -4152,6 +4999,7 @@ mod tests {
         assert_eq!(chat_flag(&["--chat", "c"]), Some(Some("c")));
         let error = resolve_self_chat(Some("0/0/some-group"), GUID).unwrap_err();
         assert!(error.contains("self chat only"), "{error}");
+        assert!(!error.contains("some-group"), "{error}");
         assert_eq!(
             resolve_self_chat(None, GUID).unwrap(),
             format!("{GUID}_{GUID}")
@@ -4454,9 +5302,12 @@ mod tests {
         assert_eq!(chat_write_guard(Some(&own), &own), Ok(()));
         let error = chat_write_guard(Some(&own), "0/0/some-group").unwrap_err();
         assert!(
-            error.contains("BT_WRITE_ONLY_CHAT")
-                && error.contains("0/0/some-group")
-                && error.contains("nothing was sent"),
+            error.contains("BT_WRITE_ONLY_CHAT") && error.contains("nothing was sent"),
+            "{error}"
+        );
+        // Neither the requested chat nor the allowed one is named: stderr is logged.
+        assert!(
+            !error.contains("some-group") && !error.contains(GUID),
             "{error}"
         );
     }
@@ -4468,9 +5319,13 @@ mod tests {
         for allowed in [Some("0/0/some-group"), Some(GUID), None] {
             let error = reply_guard(allowed, chat).unwrap_err();
             assert!(
-                error.contains("BT_WRITE_ONLY_CHAT")
-                    && error.contains(chat)
-                    && error.contains("nothing was sent"),
+                error.contains("BT_WRITE_ONLY_CHAT") && error.contains("nothing was sent"),
+                "{allowed:?}: {error}"
+            );
+            assert!(
+                !error.contains("private-chat")
+                    && !error.contains("some-group")
+                    && !error.contains(GUID),
                 "{allowed:?}: {error}"
             );
         }
@@ -4510,6 +5365,7 @@ mod tests {
         let (code, message) =
             guarded_self_chat(Some("0/0/some-group"), GUID, Some("0/0/some-group")).unwrap_err();
         assert_eq!((code, message.contains("self chat only")), (2, true));
+        assert!(!message.contains("some-group"), "{message}");
     }
 
     #[test]
@@ -4520,6 +5376,10 @@ mod tests {
             assert_eq!(code, 2, "{allowed}");
             assert!(
                 message.contains("BT_WRITE_ONLY_CHAT") && message.contains("nothing was sent"),
+                "{message}"
+            );
+            assert!(
+                !message.contains("some-group") && !message.contains(GUID),
                 "{message}"
             );
         }
@@ -4718,6 +5578,153 @@ mod tests {
         assert!(plain.contains("away"), "{plain}");
         assert!(plain.contains("notifications on"), "{plain}");
         assert!(plain.contains("no end"), "{plain}");
+    }
+
+    #[test]
+    fn mute_takes_a_chat_a_word_and_only_the_confirm_flag() {
+        let plan = |muted, confirmed| MutePlan {
+            chat: "c",
+            muted,
+            confirmed,
+        };
+        // `off` is the sound off: the chat is muted.
+        assert_eq!(mute_args("c", &["off"]), Some(plan(true, false)));
+        assert_eq!(mute_args("c", &["on"]), Some(plan(false, false)));
+        assert_eq!(
+            mute_args("c", &["off", "--confirm-write"]),
+            Some(plan(true, true))
+        );
+        assert_eq!(
+            mute_args("c", &["on", "--confirm-write"]),
+            Some(plan(false, true))
+        );
+        let refused: [&[&str]; 8] = [
+            &[],
+            &["--confirm-write"],
+            &["maybe"],
+            &["ON"],
+            &["off", "--confirm-create"],
+            &["off", "--confirm-write", "--confirm-write"],
+            &["--confirm-write", "off"],
+            &["off", "on"],
+        ];
+        for rest in refused {
+            assert_eq!(mute_args("c", rest), None, "{rest:?}");
+        }
+        assert_eq!(mute_args("", &["off"]), None);
+        assert_eq!(mute_args("  ", &["off"]), None);
+    }
+
+    #[test]
+    fn mute_without_the_flag_prints_the_plan_and_no_id() {
+        for (muted, word) in [(true, "muted"), (false, "unmuted")] {
+            let message = mute_refusal(&MutePlan {
+                chat: "SENTINEL-CHAT",
+                muted,
+                confirmed: false,
+            });
+            for needle in ["nothing was sent", "--confirm-write", "chat_mutings", word] {
+                assert!(message.contains(needle), "{needle}: {message}");
+            }
+            assert!(!message.contains("SENTINEL"), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_failed_mute_is_one_for_not_changed_and_three_for_unknown() {
+        let protocol =
+            || ProtoError::Protocol("set_bucket failed: object_version_is_mismatch".into());
+        let (code, text) = mute_failure(ManageError::NotSent(protocol()));
+        assert_eq!(code, 1);
+        assert!(text.contains("nothing was changed"), "{text}");
+        let (code, text) = mute_failure(ManageError::Rejected(protocol()));
+        assert_eq!(code, 1);
+        assert!(text.contains("object_version_is_mismatch"), "{text}");
+        let (code, text) = mute_failure(ManageError::Unknown(protocol()));
+        assert_eq!(code, 3);
+        assert!(text.contains("check the web client"), "{text}");
+    }
+
+    /// The write was accepted and only the read-back failed: neither 1 (nothing changed) nor 3
+    /// (the write's outcome is unknown) is true, so it has its own code.
+    #[test]
+    fn a_failed_read_back_after_an_accepted_write_has_its_own_exit_code() {
+        for error in [
+            ProtoError::SessionExpired,
+            ProtoError::Protocol("get_buckets failed: bad_request".into()),
+            ProtoError::Network("connection closed".into()),
+        ] {
+            let (code, text) = mute_readback_failure(error);
+            assert_eq!(code, MUTE_READBACK_EXIT);
+            assert!(![1, 2, 3].contains(&code), "{code}");
+            for needle in ["accepted", "not confirmed", "check the web client"] {
+                assert!(text.contains(needle), "{needle}: {text}");
+            }
+            assert!(!text.contains("nothing was changed"), "{text}");
+        }
+        assert!(USAGE.contains(&format!("exit code {MUTE_READBACK_EXIT}")));
+    }
+
+    /// The report of a mute is counts, booleans and key paths: an id, a key or a value of the
+    /// bucket, of the reply or of another bucket never reaches it.
+    #[test]
+    fn the_mute_report_prints_counts_and_booleans_and_nothing_else() {
+        use serde_json::json;
+        let bucket = |version: u64, entries: serde_json::Value| {
+            parse_chat_mutings(&json!({"buckets": [
+                {"bucket_name": "folders", "version": 1, "bucket_value": {"SENTINEL-FOLDER": "SENTINEL-VALUE"}},
+                {"bucket_name": "chat_mutings", "version": version, "bucket_value": entries},
+            ]}))
+            .unwrap()
+        };
+        let plan = MutePlan {
+            chat: "SENTINEL-CHAT",
+            muted: true,
+            confirmed: true,
+        };
+        let before = bucket(
+            7,
+            json!({"SENTINEL-CHAT": {"mute": false, "mute_mentions": true},
+                   "SENTINEL-OTHER": {"mute": true, "mute_mentions": false}}),
+        );
+        let after = bucket(
+            8,
+            json!({"SENTINEL-CHAT": {"mute": true, "mute_mentions": true},
+                   "SENTINEL-OTHER": {"mute": true, "mute_mentions": false}}),
+        );
+        let reply = json!({
+            "buckets": [{"bucket_name": "SENTINEL-NAME", "version": 8, "bucket_value": "SENTINEL-VALUE"}],
+            "SENTINEL-EXTRA": "SENTINEL-VALUE",
+            "note": 1,
+        });
+        let mut lines = mute_sent_report(&plan, &before, &reply);
+        // The reply names no chat_mutings record here: reported, not an error.
+        assert!(lines.contains(&"set_bucket reply record=false version-advanced=false".to_owned()));
+        assert!(lines.contains(
+            &"chat_mutings before: keys=2 entry=true mute=false mute_mentions=true".to_owned()
+        ));
+        assert!(lines.contains(&"set_bucket sent muted=true mute_mentions=true".to_owned()));
+        assert!(lines.iter().any(|line| line.starts_with("buckets\t")));
+        assert!(lines.contains(&"note\tnumber".to_owned()));
+        assert!(lines.contains(&"<key>\tstring".to_owned()));
+        lines.push(mute_after_report(&plan, &before, &after));
+        assert_eq!(
+            lines.last().unwrap(),
+            "chat_mutings after: keys=2 entry=true mute=true mute_mentions=true version-advanced=true keys-dropped=false"
+        );
+        // A reply that carries the record reports a higher version.
+        let record =
+            json!({"buckets": [{"bucket_name": "chat_mutings", "version": 8, "bucket_value": {}}]});
+        let with_record = mute_sent_report(&plan, &before, &record);
+        assert!(
+            with_record.contains(&"set_bucket reply record=true version-advanced=true".to_owned())
+        );
+        // A dropped key is reported.
+        let dropped = mute_after_report(&plan, &before, &bucket(8, json!({})));
+        assert!(dropped.ends_with("keys-dropped=true"), "{dropped}");
+        for line in lines.iter().chain(&with_record) {
+            assert!(!line.contains("SENTINEL"), "{line}");
+        }
     }
 
     #[test]
@@ -4922,6 +5929,7 @@ mod tests {
                         emoji: "sentinel-emoji".into(),
                     }),
                     set_at_micros: Some(1_795_444_073_973_086),
+                    server_time_micros: Some(1_795_444_074_000_000),
                 },
             },
             WireUserStatus {
@@ -4932,6 +5940,7 @@ mod tests {
                     duration_secs: None,
                     custom: None,
                     set_at_micros: None,
+                    server_time_micros: None,
                 },
             },
         ];
@@ -5609,6 +6618,516 @@ mod search_tests {
         ] {
             assert_eq!(search_flags(bad), None, "{bad:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod search_chat_tests {
+    use serde_json::json;
+    use yandex_proto::search::parse_in_chat;
+
+    use super::*;
+
+    const SENTINEL: &str = "SENTINEL-4f9c";
+
+    #[test]
+    fn the_arguments_are_a_chat_a_query_that_may_be_empty_and_at_most_one_important_flag() {
+        assert_eq!(
+            search_chat_args(&["0/0/c", "word"]),
+            Some(SearchChatArgs {
+                chat: "0/0/c".into(),
+                query: "word".into(),
+                important_only: false
+            })
+        );
+        assert_eq!(
+            search_chat_args(&["0/0/c", "", "--important"]),
+            Some(SearchChatArgs {
+                chat: "0/0/c".into(),
+                query: String::new(),
+                important_only: true
+            })
+        );
+        for bad in [
+            &[][..],
+            &["0/0/c"],
+            &["", "word"],
+            &["0/0/c", "word", "--important", "--important"],
+            &["0/0/c", "word", "--limit", "3"],
+            &["0/0/c", "word", "stray"],
+        ] {
+            assert_eq!(search_chat_args(bad), None, "{bad:?}");
+        }
+    }
+
+    fn item(chat: &str, ts: i64, body: serde_json::Value) -> serde_json::Value {
+        let mut plain = json!({ "ChatId": chat });
+        plain
+            .as_object_mut()
+            .unwrap()
+            .extend(body.as_object().unwrap().clone());
+        json!({ "data": {
+            "ClientMessage": { "Plain": plain },
+            "ServerMessageInfo": { "Timestamp": ts, "From": { "Guid": SENTINEL, "DisplayName": SENTINEL } },
+        }})
+    }
+
+    fn text(chat: &str, ts: i64) -> serde_json::Value {
+        item(chat, ts, json!({ "Text": { "MessageText": SENTINEL } }))
+    }
+
+    fn reply(items: Vec<serde_json::Value>, limit: u64) -> InChatReply {
+        let data = json!({ "messages": {
+            "items": items, "total": items.len(), "limit": limit, "page": 1, "pages": 1,
+        }});
+        parse_in_chat(&data, SENTINEL).unwrap()
+    }
+
+    #[test]
+    fn the_report_is_counts_and_booleans() {
+        let items = vec![
+            text(SENTINEL, 1_234_567_890),
+            item(
+                SENTINEL,
+                1_234_567_880,
+                json!({ "Sticker": { "Id": SENTINEL } }),
+            ),
+            text(SENTINEL, 1_234_567_870),
+            text("0/22/other", 1_234_567_860),
+            json!({ "entity": "message" }),
+        ];
+        assert_eq!(
+            in_chat_report(&reply(items, 5), 5),
+            [
+                "search-chat items=5 hits=3 foreign=1 skipped=1 limit=5 full=true",
+                "search-chat envelope total=5 limit=5 page=1 pages=1",
+                "search-chat order newest-first=true",
+                "search-chat bodies text=2 other=1",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_short_reply_is_not_full_and_the_order_is_named_only_when_it_is_seen() {
+        let line = |lines: Vec<String>, at: usize| lines[at].clone();
+        let up = reply(vec![text(SENTINEL, 1), text(SENTINEL, 2)], 10);
+        assert_eq!(
+            line(in_chat_report(&up, 10), 2),
+            "search-chat order newest-first=false"
+        );
+        assert!(line(in_chat_report(&up, 10), 0).ends_with("limit=10 full=false"));
+        let one = reply(vec![text(SENTINEL, 1)], 10);
+        assert_eq!(
+            line(in_chat_report(&one, 10), 2),
+            "search-chat order newest-first=unknown"
+        );
+        let mixed = reply(
+            vec![text(SENTINEL, 2), text(SENTINEL, 3), text(SENTINEL, 1)],
+            10,
+        );
+        assert_eq!(
+            line(in_chat_report(&mixed, 10), 2),
+            "search-chat order newest-first=unknown"
+        );
+        let none = reply(vec![], 10);
+        assert_eq!(
+            line(in_chat_report(&none, 10), 0),
+            "search-chat items=0 hits=0 foreign=0 skipped=0 limit=10 full=false"
+        );
+    }
+
+    #[test]
+    fn no_id_name_time_or_text_reaches_the_report() {
+        let items = vec![text(SENTINEL, 1_234_567_890), text(SENTINEL, 1_234_567_880)];
+        let report = in_chat_report(&reply(items, 2), 2).join("\n");
+        assert!(!report.to_lowercase().contains("sentinel"), "{report}");
+        assert!(!report.contains("1234567"), "{report}");
+    }
+
+    #[test]
+    fn the_usage_text_lists_search_chat_as_a_counts_only_read_the_write_limit_does_not_gate() {
+        for needle in [
+            "bt-probe search-chat <chat> <query> [--important]",
+            "search-chat is read-only",
+            "BT_WRITE_ONLY_CHAT does not apply",
+            "never an id, name, time, text or the query",
+            "BT_LOG cannot lift this ceiling",
+        ] {
+            assert!(USAGE.contains(needle), "{needle}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod search_chat_log_tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, LazyLock, Mutex};
+
+    use serde_json::json;
+    use tracing::Dispatch;
+    use tracing::subscriber::NoSubscriber;
+    use yandex_proto::session::{Identity, Session};
+
+    use super::*;
+
+    const SENTINEL: &str = "SENTINEL-4f9c";
+
+    /// A second dispatcher that lives as long as the process: with exactly one registered,
+    /// a callsite first hit by a thread without a default is cached as disabled for all threads,
+    /// and a capture installed by a test running at the same time would miss the record.
+    static ANCHOR: LazyLock<Dispatch> = LazyLock::new(|| Dispatch::new(NoSubscriber::default()));
+
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl Capture {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+    }
+
+    impl Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl MakeWriter<'_> for Capture {
+        type Writer = Capture;
+
+        fn make_writer(&self) -> Capture {
+            self.clone()
+        }
+    }
+
+    /// An HTTP stub that answers its one request with `body`; returns its base URL.
+    fn serve(body: String) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut vec![0u8; 16384]);
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            );
+        });
+        base
+    }
+
+    /// A client over a stub that answers its one request with `reply`, and the capture of what the
+    /// probe's logger writes, with `BT_LOG` asking for everything (`trace`), while the guard lives.
+    fn logged_client(
+        reply: String,
+        counts_only: bool,
+    ) -> (tracing::subscriber::DefaultGuard, Client, Capture) {
+        LazyLock::force(&ANCHOR);
+        let base = serve(reply);
+        let mut config = ClientConfig::production();
+        config.xiva.base_url = "ws://127.0.0.1:1/v2".into();
+        config.registry.api_url = format!("{base}/api/");
+        config.registry.csrf_url = format!("{base}/csrf/");
+        let session = Session {
+            cookies: vec![],
+            identity: Identity {
+                uid: None,
+                guid: "g".into(),
+                display_name: None,
+            },
+        };
+        let capture = Capture::default();
+        let filter = yandex_proto::log::parse_filter(Some("trace")).unwrap();
+        let guard =
+            tracing::subscriber::set_default(logger(filter, counts_only, capture.clone(), false));
+        let (client, _events) = Client::start(&session, config).unwrap();
+        (guard, client, capture)
+    }
+
+    /// What the probe's logger writes during one real `search_in_chat` against the stub when
+    /// `BT_LOG` asks for everything (`trace`).
+    async fn log_of_one_search(counts_only: bool) -> String {
+        let reply = json!({ "status": "ok", "data": { "messages": {
+            "items": [{ "data": {
+                "ClientMessage": { "Plain": { "ChatId": SENTINEL, "Text": { "MessageText": SENTINEL } } },
+                "ServerMessageInfo": { "Timestamp": 1_234_567_890_i64 },
+            }}],
+            "total": 1, "limit": 100, "page": 1, "pages": 1,
+        }}})
+        .to_string();
+        let (_guard, client, capture) = logged_client(reply, counts_only);
+        let found = client
+            .search_in_chat(SENTINEL, SENTINEL, IN_CHAT_SEARCH_LIMIT, true)
+            .await
+            .unwrap();
+        assert_eq!(found.hits.len(), 1);
+        capture.text()
+    }
+
+    /// The same for one real `media_raw` read of the links list, whose reply carries a name, an
+    /// address, a title and a time.
+    async fn log_of_one_media_read(counts_only: bool) -> String {
+        let reply = json!({ "status": "ok", "data": {
+            "info": { "has_prev": false },
+            "messages": [{ "ServerMessage": {
+                "ClientMessage": { "Plain": { "ChatId": SENTINEL, "Text": { "MessageText": SENTINEL } } },
+                "ServerMessageInfo": { "Timestamp": 1_234_567_890_i64, "From": { "Guid": SENTINEL, "DisplayName": SENTINEL } },
+            }}],
+            "metadata": [{ "links": [format!("https://{SENTINEL}.example")], "preview": { "title": SENTINEL } }],
+        }})
+        .to_string();
+        let (_guard, client, capture) = logged_client(reply, counts_only);
+        let data = client
+            .media_raw(SENTINEL, MediaKind::Link, None, MEDIA_PAGE)
+            .await
+            .unwrap();
+        assert_eq!(data["messages"].as_array().unwrap().len(), 1);
+        capture.text()
+    }
+
+    #[test]
+    fn only_the_commands_that_print_counts_are_counts_only() {
+        assert!(counts_only(&["search-chat", "0/0/c", "q"]));
+        assert!(counts_only(&["search-chat"]));
+        assert!(counts_only(&["media", "0/0/c", "files"]));
+        assert!(counts_only(&["media"]));
+        for other in [&[][..], &["search", "q"], &["history", "0/0/c"], &["me"]] {
+            assert!(!counts_only(other), "{other:?}");
+        }
+    }
+
+    /// The control: without the ceiling `BT_LOG=trace` does put the whole reply on the log, so
+    /// the test below proves the ceiling and not a quiet registry.
+    #[tokio::test]
+    async fn without_the_ceiling_trace_logs_the_whole_reply_body() {
+        let log = log_of_one_search(false).await;
+        assert!(log.contains(SENTINEL), "{log}");
+        assert!(log.contains("1234567890"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn search_chat_logs_no_id_time_or_text_even_at_trace() {
+        let log = log_of_one_search(true).await;
+        assert!(!log.to_lowercase().contains("sentinel"), "{log}");
+        assert!(!log.contains("1234567890"), "{log}");
+        assert!(!log.contains("registry reply body"), "{log}");
+        // The ceiling is `debug`, not silence: the exchange record still shows.
+        assert!(log.contains("registry exchange"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn without_the_ceiling_trace_logs_the_whole_media_reply_body() {
+        let log = log_of_one_media_read(false).await;
+        assert!(log.contains(SENTINEL), "{log}");
+        assert!(log.contains("1234567890"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn media_logs_no_id_name_address_title_or_time_even_at_trace() {
+        let log = log_of_one_media_read(true).await;
+        assert!(!log.to_lowercase().contains("sentinel"), "{log}");
+        assert!(!log.contains("1234567890"), "{log}");
+        assert!(!log.contains("registry reply body"), "{log}");
+        assert!(log.contains("registry exchange"), "{log}");
+    }
+}
+
+#[cfg(test)]
+mod media_tests {
+    use super::*;
+    use serde_json::{Value as Json, json};
+
+    const SENTINEL: &str = "SENTINEL-media-value";
+    const CHAT: &str = "0/0/SENTINEL-chat";
+
+    fn row(chat: &str, ts: i64, body: Json) -> Json {
+        let mut plain = json!({ "ChatId": chat });
+        plain
+            .as_object_mut()
+            .unwrap()
+            .extend(body.as_object().unwrap().clone());
+        json!({ "ServerMessage": {
+            "ClientMessage": { "Plain": plain },
+            "ServerMessageInfo": { "Timestamp": ts, "From": { "Guid": SENTINEL, "DisplayName": SENTINEL } },
+        }})
+    }
+
+    fn file_row(chat: &str, ts: i64) -> Json {
+        row(
+            chat,
+            ts,
+            json!({ "MiscFile": { "FileInfo": { "Id2": SENTINEL, "Name": SENTINEL, "Size": 777_777 } } }),
+        )
+    }
+
+    fn text_row(chat: &str, ts: i64) -> Json {
+        row(chat, ts, json!({ "Text": { "MessageText": SENTINEL } }))
+    }
+
+    fn report(kind: MediaKind, data: &Json) -> (MediaPage, String) {
+        let page = parse_media_list(data, CHAT, kind).unwrap();
+        let text = media_report(kind, MEDIA_PAGE, &page, data).join("\n");
+        (page, text)
+    }
+
+    fn assert_counts_only(text: &str) {
+        assert!(!text.to_lowercase().contains("sentinel"), "{text}");
+        for digits in ["1111111111", "2222222222", "3333333333", "777777"] {
+            assert!(!text.contains(digits), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_arguments_are_a_chat_a_list_and_each_flag_once_in_any_order() {
+        let ok = |rest: &[&str]| media_args(rest);
+        assert_eq!(
+            ok(&["0/0/c", "files"]),
+            Some(MediaArgs {
+                chat: "0/0/c".into(),
+                kind: MediaKind::File,
+                limit: MEDIA_PAGE,
+                next_page: false,
+            })
+        );
+        assert_eq!(
+            ok(&["0/0/c", "links", "--next-page", "--limit", "7"]),
+            Some(MediaArgs {
+                chat: "0/0/c".into(),
+                kind: MediaKind::Link,
+                limit: 7,
+                next_page: true,
+            })
+        );
+        assert_eq!(ok(&["c", "media"]).unwrap().kind, MediaKind::Media);
+        assert_eq!(ok(&["c", "important"]).unwrap().kind, MediaKind::Important);
+        for bad in [
+            &[][..],
+            &["c"],
+            &["c", "pictures"],
+            &["", "files"],
+            &["c", "files", "--limit"],
+            &["c", "files", "--limit", "0"],
+            &["c", "files", "--limit", "-1"],
+            &["c", "files", "--limit", "x"],
+            &["c", "files", "--limit", "5", "--limit", "6"],
+            &["c", "files", "--next-page", "--next-page"],
+            &["c", "files", "--all"],
+            &["c", "files", "extra"],
+        ] {
+            assert_eq!(media_args(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_files_report_counts_items_and_keeps_every_value_out() {
+        let data = json!({
+            "info": { "has_prev": true },
+            "messages": [
+                text_row(CHAT, 1_111_111_111),
+                file_row(CHAT, 2_222_222_222),
+                file_row("0/0/SENTINEL-other", 3_333_333_333),
+                file_row(CHAT, 3_333_333_334),
+            ],
+        });
+        let (_, text) = report(MediaKind::File, &data);
+        assert_counts_only(&text);
+        for line in [
+            "media files rows=4 items=2 foreign=1 skipped=1 limit=40 full=false",
+            "media files info has-prev=true has-next=absent more=true",
+            "media files wire order oldest-first=true metadata=absent",
+            "media files files=2 named=2 sized=2 senders=2 forwarded=0",
+            "media files envelope",
+        ] {
+            assert!(text.lines().any(|l| l == line), "{line}\n{text}");
+        }
+        assert!(text.contains("messages[].ServerMessage"), "{text}");
+    }
+
+    #[test]
+    fn a_links_report_counts_addresses_titles_and_the_metadata_alignment() {
+        let data = json!({
+            "info": { "has_prev": false, "has_next": false },
+            "messages": [text_row(CHAT, 1_111_111_111), text_row(CHAT, 2_222_222_222)],
+            "metadata": [
+                { "links": [format!("https://{SENTINEL}.example"), "https://b.example"], "preview": [{ "title": SENTINEL }, {}] },
+                { "links": [] },
+            ],
+        });
+        let (_, text) = report(MediaKind::Link, &data);
+        assert_counts_only(&text);
+        for line in [
+            "media links rows=2 items=2 foreign=0 skipped=1 limit=40 full=false",
+            "media links info has-prev=false has-next=false more=false",
+            "media links wire order oldest-first=true metadata=parallel",
+            "media links addresses=2 titled=1 messages=1",
+        ] {
+            assert!(text.lines().any(|l| l == line), "{line}\n{text}");
+        }
+    }
+
+    #[test]
+    fn a_pictures_report_counts_the_body_kinds_of_the_messages() {
+        let data = json!({
+            "info": {},
+            "messages": [text_row(CHAT, 1_111_111_111), file_row(CHAT, 2_222_222_222)],
+            "metadata": [{}],
+        });
+        let (_, text) = report(MediaKind::Media, &data);
+        assert_counts_only(&text);
+        for line in [
+            "media media info has-prev=absent has-next=absent more=false",
+            "media media wire order oldest-first=true metadata=shorter",
+            "media media messages=2 text=1 image=0 gallery=0 file=1 other=0 important=0",
+        ] {
+            assert!(text.lines().any(|l| l == line), "{line}\n{text}");
+        }
+    }
+
+    #[test]
+    fn the_wire_order_and_the_metadata_are_named_for_every_case() {
+        assert_eq!(oldest_first(&[1, 2, 3]), "true");
+        assert_eq!(oldest_first(&[3, 2, 1]), "false");
+        assert_eq!(oldest_first(&[1, 3, 2]), "unknown");
+        assert_eq!(oldest_first(&[1]), "unknown");
+        assert_eq!(oldest_first(&[]), "unknown");
+        let with = |metadata: Json| json!({ "messages": [1, 2], "metadata": metadata });
+        assert_eq!(metadata_word(&json!({ "messages": [1, 2] })), "absent");
+        assert_eq!(metadata_word(&with(json!([1, 2]))), "parallel");
+        assert_eq!(metadata_word(&with(json!([1]))), "shorter");
+        assert_eq!(metadata_word(&with(json!([1, 2, 3]))), "longer");
+    }
+
+    #[test]
+    fn the_next_page_line_says_whether_every_row_is_older_than_the_first_pages_oldest() {
+        let first =
+            json!({ "messages": [file_row(CHAT, 2_222_222_222), file_row(CHAT, 3_333_333_333)] });
+        let first_page = parse_media_list(&first, CHAT, MediaKind::File).unwrap();
+        assert_eq!(first_page.next_pivot(), Some(2_222_222_221));
+        let line = |data: &Json| {
+            let page = parse_media_list(data, CHAT, MediaKind::File).unwrap();
+            media_next_report(MediaKind::File, &first_page, &page, data)
+        };
+        let older =
+            json!({ "info": { "has_prev": false }, "messages": [file_row(CHAT, 1_111_111_111)] });
+        let text = line(&older);
+        assert_eq!(
+            text,
+            "media files next-page rows=1 items=1 foreign=0 skipped=0 has-prev=false older-only=true"
+        );
+        assert_counts_only(&text);
+        // A page that repeats the pivot row or newer ones is not older-only.
+        let overlap = json!({ "messages": [file_row(CHAT, 2_222_222_222)] });
+        assert!(line(&overlap).ends_with("older-only=false"));
+        let empty = json!({ "messages": [] });
+        assert!(line(&empty).ends_with("older-only=unknown"));
     }
 }
 
@@ -7594,6 +9113,287 @@ mod call_entries_tests {
             "call-entries is read-only",
             "BT_WRITE_ONLY_CHAT does not apply",
             "No id, name, time or text is printed",
+        ] {
+            assert!(USAGE.contains(needle), "{needle}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod meeting_info_tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    const SENTINEL: &str = "SENTINEL-VALUE";
+    /// An id as the report must never print it.
+    const ID: &str = "98765432101234";
+
+    fn entry(id: &str, kind: WireChatKind, raw: Value) -> WireChat {
+        WireChat {
+            id: id.to_owned(),
+            kind,
+            title: Some(SENTINEL.to_owned()),
+            avatar_id: None,
+            partner_guid: None,
+            last_activity: Some(500),
+            unread: 0,
+            muted: false,
+            pinned: None,
+            pin_action_ts: None,
+            last_message: None,
+            raw,
+        }
+    }
+
+    #[test]
+    fn a_small_list_reports_counts_key_paths_status_and_id_shapes() {
+        let url = "https://telemost.yandex.ru/j/12345678901234";
+        let list = [
+            entry(
+                "c1",
+                WireChatKind::Group,
+                json!({ "ChatId": "c1", "Title": SENTINEL, "MeetingInfo": {
+                    "MeetingId": ID, "ChatId": "c1", "Status": 1, "Version": 5,
+                    "CreateTimestamp": 1_234_567, "ParticipantsCount": 2,
+                    "MaxParticipantsCount": 100, "IsVideoCall": true } }),
+            ),
+            entry(
+                "c2",
+                WireChatKind::Private,
+                json!({ "MeetingInfo": {
+                    "MeetingId": url, "ChatId": SENTINEL, "Status": "ACTIVE",
+                    "ParticipantsCount": 0 } }),
+            ),
+            entry(
+                "c3",
+                WireChatKind::Group,
+                json!({ "ChatId": "c3", "Title": SENTINEL }),
+            ),
+        ];
+        let expected = [
+            "meeting-info entries=3 with-meeting=2 infos=2".to_owned(),
+            "found at: MeetingInfo=2".to_owned(),
+            "kind with-meeting: Private=1 Group=1 Channel=0".to_owned(),
+            "MeetingInfo\t2/2\tobject".to_owned(),
+            "MeetingInfo.ChatId\t2/2\tstring".to_owned(),
+            "MeetingInfo.CreateTimestamp\t1/2\tnumber".to_owned(),
+            "MeetingInfo.IsVideoCall\t1/2\tbool".to_owned(),
+            "MeetingInfo.MaxParticipantsCount\t1/2\tnumber".to_owned(),
+            "MeetingInfo.MeetingId\t2/2\tstring".to_owned(),
+            "MeetingInfo.ParticipantsCount\t2/2\tnumber".to_owned(),
+            "MeetingInfo.Status\t2/2\tnumber|string".to_owned(),
+            "MeetingInfo.Version\t1/2\tnumber".to_owned(),
+            "Status: number:1=1 string:ACTIVE=1".to_owned(),
+            "Status/ParticipantsCount: number:1/positive=1 string:ACTIVE/zero=1".to_owned(),
+            format!(
+                "MeetingId shape: digits/{}=1 url-j-digits:common/{}=1",
+                ID.len(),
+                url.len()
+            ),
+            "ChatId equals the entry's id: 1 of 2".to_owned(),
+        ];
+        assert_eq!(meeting_report(&list), expected);
+    }
+
+    #[test]
+    fn a_list_without_a_meeting_reports_zero_counts_and_dashes() {
+        let list = [
+            entry("c1", WireChatKind::Group, json!({ "ChatId": "c1" })),
+            entry("c2", WireChatKind::Channel, Value::Null),
+        ];
+        assert_eq!(
+            meeting_report(&list),
+            [
+                "meeting-info entries=2 with-meeting=0 infos=0",
+                "found at: -",
+                "kind with-meeting: Private=0 Group=0 Channel=0",
+                "Status: -",
+                "Status/ParticipantsCount: -",
+                "MeetingId shape: -",
+                "ChatId equals the entry's id: 0 of 0",
+            ]
+        );
+        assert_eq!(
+            meeting_report(&[])[0],
+            "meeting-info entries=0 with-meeting=0 infos=0"
+        );
+    }
+
+    #[test]
+    fn a_meeting_info_is_found_wherever_the_entry_nests_it_and_named_by_its_scrubbed_path() {
+        let info = json!({ "MeetingId": ID, "Status": 2 });
+        let list = [
+            entry(
+                "c1",
+                WireChatKind::Group,
+                json!({ "ChatInfo": { "MeetingInfo": info } }),
+            ),
+            entry(
+                "c2",
+                WireChatKind::Group,
+                json!({ "Extra": [{ "MeetingInfo": info }, { "MeetingInfo": info }] }),
+            ),
+            entry(
+                "c3",
+                WireChatKind::Group,
+                json!({ "0123456789abcdef0123456789abcdef": { "MeetingInfo": info },
+                        "SENTINEL-KEY": { "MeetingInfo": info } }),
+            ),
+            // The value of a found MeetingInfo is not searched again.
+            entry(
+                "c4",
+                WireChatKind::Group,
+                json!({ "MeetingInfo": { "MeetingInfo": info } }),
+            ),
+        ];
+        let lines = meeting_report(&list);
+        assert_eq!(lines[0], "meeting-info entries=4 with-meeting=4 infos=6");
+        assert_eq!(
+            lines[1],
+            "found at: <key>.MeetingInfo=2 ChatInfo.MeetingInfo=1 Extra[].MeetingInfo=2 MeetingInfo=1"
+        );
+    }
+
+    #[test]
+    fn a_meeting_info_that_is_not_an_object_is_still_a_counted_find_of_its_own_kind() {
+        let list = [
+            entry("c1", WireChatKind::Group, json!({ "MeetingInfo": null })),
+            entry(
+                "c2",
+                WireChatKind::Group,
+                json!({ "MeetingInfo": SENTINEL }),
+            ),
+        ];
+        let lines = meeting_report(&list);
+        assert_eq!(lines[0], "meeting-info entries=2 with-meeting=2 infos=2");
+        assert!(lines.contains(&"MeetingInfo\t2/2\tnull|string".to_owned()));
+        assert!(lines.contains(&"Status: absent=2".to_owned()), "{lines:#?}");
+        assert!(lines.contains(&"MeetingId shape: absent=2".to_owned()));
+    }
+
+    #[test]
+    fn the_id_shape_is_a_closed_class_and_a_length_never_the_value() {
+        let shape = |value: Value| meeting_id_shape(Some(&value));
+        assert_eq!(meeting_id_shape(None), "absent");
+        assert_eq!(shape(json!(5)), "not-string:number");
+        assert_eq!(shape(json!(null)), "not-string:null");
+        assert_eq!(shape(json!("")), "empty");
+        assert_eq!(shape(json!("123")), "digits/3");
+        assert_eq!(shape(json!("abc-DEF_9")), "word/9");
+        assert_eq!(
+            shape(json!("https://telemost.yandex.ru/j/777")),
+            "url-j-digits:common/32"
+        );
+        assert_eq!(
+            shape(json!("https://telemost.360.yandex.ru/j/777")),
+            "url-j-digits:legal/36"
+        );
+        assert_eq!(
+            shape(json!("https://elsewhere.example/j/777")),
+            "url-j-digits:other/31"
+        );
+        // A link of another form, whatever its host, is `url-other`.
+        for other in [
+            "https://telemost.yandex.ru/j/777?x=1",
+            "https://telemost.yandex.ru/j/",
+            "https://telemost.yandex.ru/j/7a",
+            "https://telemost.yandex.ru/x/777",
+            "https://a/b/j/777",
+            "https://",
+            "http://telemost.yandex.ru/j/777",
+        ] {
+            assert_eq!(
+                shape(json!(other)),
+                format!("url-other/{}", other.len()),
+                "{other}"
+            );
+        }
+        // Anything else is `other`; the length counts characters, and a long id prints `999+`.
+        assert_eq!(shape(json!("a b")), "other/3");
+        assert_eq!(shape(json!("яндекс")), "other/6");
+        assert_eq!(shape(json!("a/b")), "other/3");
+        assert_eq!(shape(json!("1".repeat(999))), "digits/999");
+        assert_eq!(shape(json!("1".repeat(1000))), "digits/999+");
+    }
+
+    #[test]
+    fn the_participant_count_prints_as_a_class() {
+        let class = |value: Value| participants_class(Some(&value));
+        assert_eq!(participants_class(None), "absent");
+        assert_eq!(class(json!(0)), "zero");
+        assert_eq!(class(json!(1)), "positive");
+        assert_eq!(class(json!(250)), "positive");
+        assert_eq!(class(json!(-1)), "<other>");
+        assert_eq!(class(json!(1.5)), "<other>");
+        assert_eq!(class(json!("2")), "<other>");
+        assert_eq!(class(json!(null)), "<other>");
+    }
+
+    #[test]
+    fn status_words_come_from_the_closed_vocabulary_of_the_call_report() {
+        let list = [entry(
+            "c1",
+            WireChatKind::Group,
+            json!({ "MeetingInfo": { "Status": SENTINEL, "ParticipantsCount": 3 } }),
+        )];
+        let lines = meeting_report(&list);
+        assert!(
+            lines.contains(&"Status: string:<other>=1".to_owned()),
+            "{lines:#?}"
+        );
+        assert!(lines.contains(&"Status/ParticipantsCount: string:<other>/positive=1".to_owned()));
+    }
+
+    #[test]
+    fn no_id_name_link_time_or_text_reaches_the_output() {
+        let hostile = |id: Value| {
+            json!({
+                "ChatId": SENTINEL,
+                "Title": SENTINEL,
+                "SENTINEL-KEY-0123456789abcdef": SENTINEL,
+                "MeetingInfo": {
+                    "MeetingId": id,
+                    "ChatId": SENTINEL,
+                    "Status": SENTINEL,
+                    "ParticipantsCount": SENTINEL,
+                    "CreateTimestamp": 123_456_789_i64,
+                    "SENTINEL-KEY-0123456789abcdef": SENTINEL,
+                    "Participants": [SENTINEL, { "DisplayName": SENTINEL }],
+                },
+            })
+        };
+        let list: Vec<WireChat> = [
+            json!(ID),
+            json!(SENTINEL),
+            json!("https://telemost.yandex.ru/j/98765432101234"),
+            json!("https://evil-SENTINEL.example/j/98765432101234"),
+            json!("https://telemost.yandex.ru/j/98765432101234?token=SENTINEL"),
+            json!({ "MeetingId": SENTINEL }),
+        ]
+        .into_iter()
+        .map(|id| entry(SENTINEL, WireChatKind::Group, hostile(id)))
+        .collect();
+        let text = meeting_report(&list).join("\n");
+        assert!(!text.to_lowercase().contains("sentinel"), "{text}");
+        assert!(
+            !text.contains(ID) && !text.contains("98765432101234"),
+            "{text}"
+        );
+        assert!(!text.contains("123456789"), "{text}");
+        assert!(!text.contains("telemost"), "{text}");
+        assert!(!text.contains("evil"), "{text}");
+        // The shapes still show.
+        assert!(text.contains("MeetingInfo.CreateTimestamp"), "{text}");
+        assert!(text.contains("MeetingInfo.<key>"), "{text}");
+    }
+
+    #[test]
+    fn the_usage_text_lists_meeting_info_as_a_counts_only_read_the_write_limit_does_not_gate() {
+        for needle in [
+            "bt-probe meeting-info",
+            "meeting-info is read-only",
+            "BT_WRITE_ONLY_CHAT does not apply",
+            "never an id, name, link, time or text",
         ] {
             assert!(USAGE.contains(needle), "{needle}");
         }

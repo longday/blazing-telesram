@@ -1,13 +1,15 @@
 use serde_json::Value;
+use yandex_proto::bucket::{BucketWrite, ChatMuting, parse_chat_mutings};
 use yandex_proto::manage::{created_chat_id, parse_created_chat};
-use yandex_proto::request::SearchEntity;
-use yandex_proto::search::parse_search;
+use yandex_proto::media_list::{MediaItem, parse_media_list};
+use yandex_proto::request::{MediaKind, SearchEntity};
+use yandex_proto::search::{parse_in_chat, parse_search};
 use yandex_proto::wire::{
     DEFAULT_EXCLUDED_NAMESPACES, PushEvent, ReactionAction, Relation, THREAD_LIST_LIMIT, WireBody,
-    WireChatKind, WireMemberRole, WireReactionCount, WireReactions, WireReactor, WireThreadState,
-    decode_push, namespace_of, parse_chat_list, parse_history, parse_members, parse_own_status,
-    parse_profile, parse_reactors, parse_status_subscription, parse_threads, parse_user_card,
-    parse_users,
+    WireChatKind, WireMemberRole, WireOwnStatus, WireReactionCount, WireReactions, WireReactor,
+    WireThreadState, decode_push, namespace_of, parse_chat_list, parse_history, parse_members,
+    parse_own_status, parse_profile, parse_reactors, parse_status_subscription, parse_threads,
+    parse_user_card, parse_users,
 };
 use yandex_proto::write::{Availability, Notifications};
 
@@ -44,6 +46,7 @@ fn fixtures_hold_no_credentials() {
         "whoami",
         "create-private",
         "user-record",
+        "own-status",
         "create-chat",
         "create-channel",
     ]
@@ -52,6 +55,9 @@ fn fixtures_hold_no_credentials() {
         "own-status-whoami",
         "status-subscribe-reply",
         "push-user-status",
+        "buckets-chat-mutings",
+        "media-files",
+        "media-links",
     ]
     .map(|n| format!("synthetic-{n}"));
     for name in research
@@ -771,6 +777,32 @@ fn live_search_fixture() {
     assert_eq!(without_avatar.members_count, Some(5));
 }
 
+/// The messages set of the global capture stands in for an in-chat reply until the live task 0.3
+/// records one: both carry the same item shape (`data` is a bare `ServerMessage`), so the in-chat
+/// parser keeps the five hits of the first chat and drops the two of other chats.
+#[test]
+fn the_in_chat_parser_reads_the_message_hits_of_the_asked_chat_from_the_live_shape() {
+    let raw = fixture("live-search.json");
+    let reply = parse_in_chat(&raw, "0/22/00000000-0000-4000-8000-000000000001").unwrap();
+    assert_eq!(reply.hits.len(), 5);
+    assert_eq!((reply.foreign, reply.skipped), (2, 0));
+    assert!(
+        reply
+            .hits
+            .iter()
+            .all(|h| h.chat == "0/22/00000000-0000-4000-8000-000000000001")
+    );
+    let first = &reply.hits[0];
+    assert_eq!(first.timestamp, 1_790_838_566_171_053);
+    assert!(matches!(&first.body, WireBody::Text(t) if t == "<message text>"));
+    assert_eq!(
+        first.from.as_ref().and_then(|f| f.guid.as_deref()),
+        Some("00000000-0000-4000-8000-000000000002")
+    );
+    let other = parse_in_chat(&raw, "0/22/not-in-the-capture").unwrap();
+    assert_eq!((other.hits.len(), other.foreign), (0, 7));
+}
+
 /// A `get_chat_members` page of a real group (2026-11-24; four users from different groups to
 /// cover every key seen, placeholders for names, e-mails, positions, organisations and ids).
 /// `groups` and `departments` were empty in all 70 groups probed, so they are not modelled.
@@ -1061,6 +1093,7 @@ fn synthetic_own_status_fixtures() {
         Some(1800)
     );
     assert_eq!(status.set_at_micros, Some(1_700_000_000_000_000));
+    assert_eq!(status.server_time_micros, Some(1_700_000_600_000_000));
     let custom = status.custom.expect("a custom status");
     assert_eq!(
         (custom.text.as_str(), custom.emoji.as_str()),
@@ -1072,6 +1105,7 @@ fn synthetic_own_status_fixtures() {
     assert_eq!(unset.availability, Availability::Default);
     assert_eq!(unset.custom, None);
     assert_eq!(unset.duration_secs, None);
+    assert_eq!(unset.server_time_micros, Some(1_700_000_000_000_000));
 
     let entries =
         parse_status_subscription(&fixture("synthetic-status-subscribe-reply.json")).unwrap();
@@ -1087,6 +1121,12 @@ fn synthetic_own_status_fixtures() {
         Some(3600)
     );
     assert_eq!(entries[0].status.set_at_micros, Some(1_700_000_100_000_000));
+    assert!(
+        entries
+            .iter()
+            .all(|e| e.status.server_time_micros == Some(1_700_000_600_000_000)),
+        "every entry carries the reply's CurrentTime"
+    );
     assert_eq!(entries[1].guid, "00000000-0000-4000-8000-000000000002");
     assert_eq!(entries[1].status.availability, Availability::Default);
 
@@ -1244,4 +1284,225 @@ fn a_push_for_a_thread_id_is_a_message_upsert_of_that_chat() {
     };
     assert_eq!(message.chat, THREAD);
     assert!(matches!(&message.body, WireBody::Text(t) if t == "live sample text"));
+}
+
+/// The live capture of the own status (task 0.4, R8): one write of «Нет на месте» for 30
+/// minutes and the reset. The server echoes neither `NotificationMode` 0 nor a custom text that
+/// was not sent, and one `Timestamp` (the reply's `TimestampMcs`) is the `set_at` of every
+/// later read of that write (`whoami`, the `subscribe` reply). A reset is an empty `UserStatus`
+/// with the reset's own `Timestamp`, not an absent one.
+#[test]
+fn live_own_status_fixture() {
+    let capture = fixture("live-own-status.json");
+    let acknowledged = |reply: &str| capture[reply]["MessageInfo"]["TimestampMcs"].as_i64();
+    let current_time = |reply: &str| capture[reply]["CurrentTime"].as_i64();
+    // A subscribe entry and a `whoami` of the same write differ only in the clock of their reply.
+    let same_but_the_clock = |entry: &WireOwnStatus, whoami: &WireOwnStatus| {
+        WireOwnStatus {
+            server_time_micros: whoami.server_time_micros,
+            ..entry.clone()
+        } == *whoami
+    };
+    let guid = "00000000-0000-4000-8000-000000000001";
+
+    let away = parse_own_status(&capture["whoami_away"]).unwrap();
+    assert_eq!(away.availability, Availability::Away);
+    assert_eq!(away.notifications, Notifications::Enabled);
+    assert_eq!(
+        away.duration_secs.map(std::num::NonZeroU32::get),
+        Some(1800)
+    );
+    assert_eq!(away.custom, None);
+    assert_eq!(away.set_at_micros, acknowledged("set_reply"));
+    assert!(away.set_at_micros.is_some());
+    assert_eq!(away.server_time_micros, current_time("whoami_away"));
+    assert!(away.server_time_micros > away.set_at_micros);
+
+    let before = parse_status_subscription(&capture["subscribe_before"]).unwrap();
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].guid, guid);
+    assert_eq!(before[0].status.availability, Availability::Default);
+    assert_eq!(before[0].status.duration_secs, None);
+    assert!(
+        before[0].status.set_at_micros.is_some(),
+        "an unset status still carries a Timestamp"
+    );
+    assert_eq!(
+        before[0].status.server_time_micros,
+        current_time("subscribe_before")
+    );
+    assert!(before[0].status.server_time_micros.is_some());
+
+    let subscribed = parse_status_subscription(&capture["subscribe_away"]).unwrap();
+    assert_eq!(subscribed.len(), 1);
+    assert_eq!(subscribed[0].guid, guid);
+    assert_eq!(
+        subscribed[0].status.server_time_micros,
+        current_time("subscribe_away")
+    );
+    assert!(same_but_the_clock(&subscribed[0].status, &away));
+
+    let reset = parse_own_status(&capture["whoami_reset"]).unwrap();
+    assert_eq!(reset.availability, Availability::Default);
+    assert_eq!(reset.duration_secs, None);
+    assert_eq!(reset.custom, None);
+    assert_eq!(reset.set_at_micros, acknowledged("reset_reply"));
+    assert!(reset.set_at_micros > away.set_at_micros);
+    assert_eq!(reset.server_time_micros, current_time("whoami_reset"));
+    let after = parse_status_subscription(&capture["subscribe_reset"]).unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(
+        after[0].status.server_time_micros,
+        current_time("subscribe_reset")
+    );
+    assert!(same_but_the_clock(&after[0].status, &reset));
+
+    // A reply that carries no (or an unusable) clock gives `None`, not an error.
+    for clock in [
+        None,
+        Some(serde_json::json!("x")),
+        Some(serde_json::json!("1795000144052697")),
+        Some(serde_json::json!(1795000144052697.0)),
+        Some(serde_json::json!(1.5)),
+    ] {
+        let strip = |reply: &str| {
+            let mut body = capture[reply].clone();
+            match &clock {
+                Some(value) => body["CurrentTime"] = value.clone(),
+                None => {
+                    body.as_object_mut().unwrap().remove("CurrentTime");
+                }
+            }
+            body
+        };
+        let own = parse_own_status(&strip("whoami_away")).unwrap();
+        assert_eq!(own.server_time_micros, None, "{clock:?}");
+        assert_eq!(own.set_at_micros, away.set_at_micros, "{clock:?}");
+        let entries = parse_status_subscription(&strip("subscribe_away")).unwrap();
+        assert_eq!(entries.len(), 1, "{clock:?}");
+        assert_eq!(entries[0].status.server_time_micros, None, "{clock:?}");
+        assert_eq!(
+            entries[0].status.set_at_micros, away.set_at_micros,
+            "{clock:?}"
+        );
+    }
+}
+
+/// A synthetic `get_buckets` reply (the live record of `chat_mutings` was never read: the probe
+/// names the bucket and nothing more): the reader returns that record only, and a write built
+/// from it keeps the chat's own `mute_mentions` and carries no other bucket.
+#[test]
+fn synthetic_buckets_fixture_yields_the_muting_record_and_nothing_else() {
+    let data = fixture("synthetic-buckets-chat-mutings.json");
+    let mutings = parse_chat_mutings(&data).unwrap();
+    assert_eq!(mutings.version(), 305);
+    assert_eq!(mutings.entry_count(), 3);
+    let chat = |n: u8| format!("0/0/00000000-0000-4000-8000-0000000000a{n}");
+    let entry = |mute, mute_mentions| ChatMuting {
+        mute,
+        mute_mentions,
+    };
+    assert_eq!(mutings.get(&chat(1)), Some(entry(true, false)));
+    assert_eq!(mutings.get(&chat(2)), Some(entry(false, true)));
+    assert_eq!(mutings.get(&chat(3)), Some(entry(true, true)));
+    assert_eq!(mutings.get(&chat(4)), None);
+
+    // The mention-only mute of the second chat survives a toggle; a new chat starts with `false`.
+    let write = |chat: String, muted, mute_mentions| BucketWrite::ChatMuting {
+        chat,
+        muted,
+        mute_mentions,
+        version: 305,
+    };
+    assert_eq!(mutings.set(&chat(2), true), write(chat(2), true, true));
+    assert_eq!(mutings.set(&chat(1), false), write(chat(1), false, false));
+    assert_eq!(mutings.set(&chat(4), true), write(chat(4), true, false));
+
+    let shown = format!("{mutings:?}");
+    for sentinel in ["SENTINEL", "0000000000a"] {
+        assert!(!shown.contains(sentinel), "{shown}");
+    }
+    // The same reader on the reply without the record is an error, not an empty bucket.
+    let mut without = data.clone();
+    without["buckets"].as_array_mut().unwrap().remove(1);
+    assert!(parse_chat_mutings(&without).is_err());
+}
+
+const MEDIA_CHAT: &str = "0/0/00000000-0000-4000-8000-0000000000c1";
+
+/// A synthetic `get_media_messages` reply of the files list (no live reply was read): the page
+/// is newest first, an item has the name, size, sender, time and handle, a file of another chat is
+/// dropped, and the next page starts one microsecond before the oldest row.
+#[test]
+fn synthetic_media_files_fixture_yields_file_items_of_the_asked_chat() {
+    let data = fixture("synthetic-media-files.json");
+    let page = parse_media_list(&data, MEDIA_CHAT, MediaKind::File).unwrap();
+    assert_eq!((page.rows, page.foreign, page.skipped), (3, 1, 0));
+    let files: Vec<_> = page
+        .items
+        .iter()
+        .map(|item| match item {
+            MediaItem::File(file) => file,
+            other => panic!("not a file item: {other:?}"),
+        })
+        .collect();
+    assert_eq!(files.len(), 2);
+    assert_eq!(files[0].timestamp, 1_000_000_300);
+    assert_eq!(files[0].file.name.as_deref(), Some("file-b.zip"));
+    assert_eq!(files[0].file.size, None);
+    assert_eq!(
+        files[0]
+            .from
+            .as_ref()
+            .and_then(|s| s.display_name.as_deref()),
+        Some("Synthetic Other")
+    );
+    assert_eq!(files[1].timestamp, 1_000_000_100);
+    assert_eq!(files[1].file.name.as_deref(), Some("file-a.pdf"));
+    assert_eq!(files[1].file.size, Some(1024));
+    assert_eq!(
+        files[1].file.id,
+        "synthetic-bucket/00000000-0000-4000-8000-00000000f001"
+    );
+    assert!(files.iter().all(|file| !file.forwarded));
+    // The next page asks for what is older than the oldest row of the reply.
+    assert_eq!(page.oldest, Some(1_000_000_100));
+    assert_eq!(page.next_pivot(), Some(1_000_000_099));
+    assert_eq!(page.has_prev, Some(true));
+    assert!(page.more(40));
+}
+
+/// The same for the links list: one item per address of a row's `metadata.links`, the title of the
+/// preview at the address's position, a row of another chat dropped with its addresses.
+#[test]
+fn synthetic_media_links_fixture_yields_one_item_per_address() {
+    let data = fixture("synthetic-media-links.json");
+    let page = parse_media_list(&data, MEDIA_CHAT, MediaKind::Link).unwrap();
+    assert_eq!((page.rows, page.foreign, page.skipped), (3, 1, 0));
+    let links: Vec<_> = page
+        .items
+        .iter()
+        .map(|item| match item {
+            MediaItem::Link(link) => (link.timestamp, link.address.as_str(), link.title.as_deref()),
+            other => panic!("not a link item: {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        links,
+        [
+            (
+                1_000_000_300,
+                "https://two.example/b",
+                Some("Synthetic page two")
+            ),
+            (1_000_000_300, "https://three.example/c", None),
+            (
+                1_000_000_100,
+                "https://one.example/a",
+                Some("Synthetic page one")
+            ),
+        ]
+    );
+    assert_eq!(page.next_pivot(), Some(1_000_000_099));
+    assert!(!page.more(40));
 }

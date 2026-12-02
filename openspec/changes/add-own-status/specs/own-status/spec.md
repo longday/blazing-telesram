@@ -229,3 +229,9 @@ A saved status SHALL offer «Изменить» and «Удалить». Changing
 - **GIVEN** the saved statuses were changed on another device after the client read them
 - **WHEN** the user saves a change
 - **THEN** the client does not overwrite the newer list and shows that the list has changed
+
+#### Scenario: Remove the saved copy of the current status
+- **GIVEN** the current status was applied from a saved status
+- **WHEN** the user removes that saved status and confirms
+- **THEN** the client sends exactly one write, the removal of the saved status, and no status-change write
+- **AND** the current status stays as it was and is still shown

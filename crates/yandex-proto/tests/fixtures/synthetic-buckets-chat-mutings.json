@@ -1,0 +1,42 @@
+{
+  "buckets": [
+    {
+      "bucket_name": "custom_user_statuses",
+      "version": 12,
+      "bucket_value": {
+        "statuses": [
+          {
+            "text": "SENTINEL-STATUS-TEXT",
+            "emoji": "SENTINEL-EMOJI",
+            "availability": 1,
+            "notification_mode": 0
+          }
+        ]
+      }
+    },
+    {
+      "bucket_name": "chat_mutings",
+      "version": 305,
+      "bucket_value": {
+        "0/0/00000000-0000-4000-8000-0000000000a1": {"mute": true, "mute_mentions": false},
+        "0/0/00000000-0000-4000-8000-0000000000a2": {"mute": false, "mute_mentions": true},
+        "0/0/00000000-0000-4000-8000-0000000000a3": {"mute": true, "mute_mentions": true}
+      }
+    },
+    {
+      "bucket_name": "preferences",
+      "version": 4,
+      "bucket_value": {
+        "telemost_auto_status": true,
+        "telemost_auto_status_notifications": false
+      }
+    },
+    {
+      "bucket_name": "pinned_chats",
+      "version": 9,
+      "bucket_value": {
+        "SENTINEL-PINNED-CHAT": ["SENTINEL-PINNED-ENTRY"]
+      }
+    }
+  ]
+}

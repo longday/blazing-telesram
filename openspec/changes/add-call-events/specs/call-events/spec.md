@@ -7,7 +7,7 @@ Shows the calls and meetings that happened in a chat as what they are, in the ti
 ## ADDED Requirements
 
 ### Requirement: A call entry is one line in the timeline
-A chat entry that records a call or a meeting SHALL be shown as one muted, centred line with its send time, not as a message bubble and not as an unsupported-type placeholder. The line SHALL name the call's outcome. It SHALL have no author line, no avatar, no reactions and no read marker.
+A chat entry that records a personal call or a group meeting (the bodies `PersonalMeetingEndedMessage`, `MeetingStartedMessage` and `MeetingEndedMessage`) SHALL be shown as one muted, centred line with its send time, not as a message bubble and not as an unsupported-type placeholder. The line SHALL name the call's outcome when the entry states it. It SHALL have no author line, no avatar, no reactions and no read marker.
 
 #### Scenario: A completed call
 - **GIVEN** a chat entry of a personal call that ended after talking, lasting 5 minutes 12 seconds
@@ -28,10 +28,10 @@ A chat entry that records a call or a meeting SHALL be shown as one muted, centr
 - **WHEN** the chat is shown
 - **THEN** the line reads «Пропущенный видеозвонок»
 
-#### Scenario: A failed call of the older kind
-- **GIVEN** a call entry of the older call engine with the status failed
+#### Scenario: A call entry with an extra field beside its body
+- **GIVEN** a personal call entry whose system message also carries a flag beside the call body, such as one that says the unread counter is incremented
 - **WHEN** the chat is shown
-- **THEN** the line reads «Ошибка соединения.»
+- **THEN** a call line is shown, not the unsupported-type placeholder
 
 #### Scenario: No bubble
 - **WHEN** a call line is shown between two messages
@@ -54,13 +54,36 @@ A group-call entry SHALL be shown as one line: when it records the start of a ca
 - **WHEN** the chat holds the end entry of a group call
 - **THEN** the line reads «Групповой звонок завершился»
 
+#### Scenario: Start and end are two lines
+- **GIVEN** a chat that holds the start entry and the end entry of one group call
+- **WHEN** the chat is shown
+- **THEN** each entry is its own line, in the order of their send times, and neither is merged into the other
+
+### Requirement: Entries of the older call engine stay unsupported
+An entry of the older call engine (the system body `CallInfo`) SHALL keep showing the unsupported-type placeholder, as every other type the client does not decode; only the three bodies of the first requirement are call lines.
+
+#### Scenario: An entry of the older call engine
+- **GIVEN** a chat entry whose system body is `CallInfo`, the older call engine's
+- **WHEN** the chat is shown
+- **THEN** the unsupported-type placeholder is shown for it, as before this change
+
 ### Requirement: An unknown call detail reads as a neutral line
-When a call entry's end reason, status or type is missing or is a value the client does not know, the line SHALL NOT state an outcome it cannot know: it SHALL read «Звонок» (or «Видеозвонок» when the entry is a video call) and SHALL NOT be replaced by the unsupported-type placeholder.
+When a personal call entry's end reason is missing or is a value the client does not know, the line SHALL NOT state an outcome it cannot know: it SHALL read «Звонок» (or «Видеозвонок» when the entry is a video call) and SHALL NOT be replaced by the unsupported-type placeholder. A personal call entry whose type is missing SHALL be a video call; one whose type is a value the client does not know SHALL NOT.
 
 #### Scenario: Unknown reason
 - **GIVEN** a personal call entry whose end reason is a value the client does not know
 - **WHEN** the chat is shown
 - **THEN** the line reads «Звонок» and does not say missed, declined or completed
+
+#### Scenario: No reason
+- **GIVEN** a personal audio call entry that states no end reason
+- **WHEN** the chat is shown
+- **THEN** the line reads «Звонок» and does not say missed, declined or completed
+
+#### Scenario: No reason on a video call
+- **GIVEN** a personal call entry that states no end reason and no type
+- **WHEN** the chat is shown
+- **THEN** the line reads «Видеозвонок»
 
 #### Scenario: Nothing readable
 - **GIVEN** an entry that has a call key but no readable field
@@ -92,9 +115,9 @@ Wherever the client shows a one-line preview of a message (the chat list, search
 - **THEN** the chat's last-message line reads «Пропущенный звонок»
 
 #### Scenario: Not the unsupported form
-- **GIVEN** the last entry of a chat is a call entry
+- **GIVEN** the last entry of a chat is a personal call or group-meeting entry
 - **WHEN** the chat list is shown
-- **THEN** the line does not read `[PersonalMeetingEndedMessage]` or any other server type name
+- **THEN** the line does not read `[PersonalMeetingEndedMessage]`, `[MeetingStartedMessage]` or `[MeetingEndedMessage]`
 
 #### Scenario: Notification
 - **GIVEN** a call entry arrives as a new message while the notification rules allow a notification

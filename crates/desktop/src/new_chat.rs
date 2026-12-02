@@ -17,7 +17,7 @@ use crate::desktop::Desktop;
 use crate::input::TextInput;
 use crate::store::{ChatFilter, ChatStore, CreationState, MembersState, ProfileState};
 use crate::theme::*;
-use crate::widgets::{avatar, button};
+use crate::widgets::{Ellipsis, avatar, button};
 use bt_chat_core::model::{ChatId, ChatKind, ChatSummary, MediaRef, UserId};
 use gpui::{prelude::*, *};
 use std::collections::HashSet;
@@ -318,13 +318,7 @@ fn candidate_row(
             36.,
             format!("{tag}-avatar"),
         ))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .child(candidate.name.clone()),
-        )
+        .child(div().flex_1().min_w_0().ellipsis(candidate.name.clone()))
         .when(multi && chosen, |row| {
             row.child(
                 div()
@@ -447,8 +441,7 @@ pub fn render(
                     .child(
                         div()
                             .font_weight(FontWeight::MEDIUM)
-                            .truncate()
-                            .child(chosen.name.clone()),
+                            .ellipsis(chosen.name.clone()),
                     ),
             )
     });
@@ -477,13 +470,7 @@ pub fn render(
                     28.,
                     format!("{tag}-avatar"),
                 ))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .child(member.name.clone()),
-                )
+                .child(div().flex_1().min_w_0().ellipsis(member.name.clone()))
                 .child(
                     div()
                         .id(SharedString::from(remove_tag.clone()))

@@ -1,0 +1,161 @@
+{
+  "Chats": [
+    {
+      "ChatId": "0/0/44444444-4444-4444-8444-444444444444",
+      "Messages": [
+        {
+          "ServerMessage": {
+            "ClientMessage": {
+              "SystemMessage": {
+                "ChatId": "0/0/44444444-4444-4444-8444-444444444444",
+                "PayloadId": "00000000-0000-4000-8000-000000000011",
+                "PersonalMeetingEndedMessage": {
+                  "CallType": 1,
+                  "DurationSeconds": 312,
+                  "MeetingId": "00000000-0000-4000-8000-0000000000a1",
+                  "Reason": 2
+                }
+              }
+            },
+            "ServerMessageInfo": {
+              "From": {
+                "DisplayName": "<name>",
+                "Guid": "00000000-0000-4000-8000-000000000001"
+              },
+              "PrevTimestamp": 1785853000000000,
+              "SeqNo": 1,
+              "Timestamp": 1785853100000000,
+              "Version": 1
+            }
+          }
+        },
+        {
+          "ServerMessage": {
+            "ClientMessage": {
+              "SystemMessage": {
+                "ChatId": "0/0/44444444-4444-4444-8444-444444444444",
+                "IncrementUnreadCounter": true,
+                "PayloadId": "00000000-0000-4000-8000-000000000012",
+                "PersonalMeetingEndedMessage": {
+                  "CallType": 1,
+                  "MeetingId": "00000000-0000-4000-8000-0000000000a2",
+                  "Reason": 1
+                }
+              }
+            },
+            "ServerMessageInfo": {
+              "From": {
+                "DisplayName": "<name>",
+                "Guid": "00000000-0000-4000-8000-000000000002"
+              },
+              "PrevTimestamp": 1785853100000000,
+              "SeqNo": 2,
+              "Timestamp": 1785853200000000,
+              "Version": 1
+            }
+          }
+        },
+        {
+          "ServerMessage": {
+            "ClientMessage": {
+              "SystemMessage": {
+                "ChatId": "0/0/44444444-4444-4444-8444-444444444444",
+                "PayloadId": "00000000-0000-4000-8000-000000000013",
+                "PersonalMeetingEndedMessage": {
+                  "CallType": 1,
+                  "MeetingId": "00000000-0000-4000-8000-0000000000a3"
+                }
+              }
+            },
+            "ServerMessageInfo": {
+              "From": {
+                "DisplayName": "<name>",
+                "Guid": "00000000-0000-4000-8000-000000000002"
+              },
+              "PrevTimestamp": 1785853200000000,
+              "SeqNo": 3,
+              "Timestamp": 1785853300000000,
+              "Version": 1
+            }
+          }
+        }
+      ]
+    },
+    {
+      "ChatId": "0/0/55555555-5555-4555-8555-555555555555",
+      "Messages": [
+        {
+          "ServerMessage": {
+            "ClientMessage": {
+              "SystemMessage": {
+                "ChatId": "0/0/55555555-5555-4555-8555-555555555555",
+                "MeetingStartedMessage": {
+                  "MeetingId": "00000000-0000-4000-8000-0000000000b1"
+                },
+                "PayloadId": "00000000-0000-4000-8000-000000000021"
+              }
+            },
+            "ServerMessageInfo": {
+              "From": {
+                "DisplayName": "<name>",
+                "Guid": "00000000-0000-4000-8000-000000000003"
+              },
+              "PrevTimestamp": 1785854000000000,
+              "SeqNo": 1,
+              "Timestamp": 1785854100000000,
+              "Version": 1
+            }
+          }
+        },
+        {
+          "ServerMessage": {
+            "ClientMessage": {
+              "SystemMessage": {
+                "ChatId": "0/0/55555555-5555-4555-8555-555555555555",
+                "MeetingEndedMessage": {
+                  "MeetingId": "00000000-0000-4000-8000-0000000000b1"
+                },
+                "PayloadId": "00000000-0000-4000-8000-000000000022"
+              }
+            },
+            "ServerMessageInfo": {
+              "From": {
+                "DisplayName": "<name>",
+                "Guid": "00000000-0000-4000-8000-000000000003"
+              },
+              "PrevTimestamp": 1785854100000000,
+              "SeqNo": 2,
+              "Timestamp": 1785854200000000,
+              "Version": 1
+            }
+          }
+        },
+        {
+          "ServerMessage": {
+            "ClientMessage": {
+              "SystemMessage": {
+                "ChatId": "0/0/55555555-5555-4555-8555-555555555555",
+                "MeetingEndedMessage": {
+                  "CallType": 1,
+                  "MeetingId": "00000000-0000-4000-8000-0000000000b2"
+                },
+                "PayloadId": "00000000-0000-4000-8000-000000000023"
+              }
+            },
+            "ServerMessageInfo": {
+              "From": {
+                "DisplayName": "<name>",
+                "Guid": "00000000-0000-4000-8000-000000000001"
+              },
+              "PrevTimestamp": 1785854200000000,
+              "SeqNo": 3,
+              "Timestamp": 1785854300000000,
+              "Version": 1
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "RequestId": "00000000-0000-4000-8000-000000000004"
+}

@@ -1275,6 +1275,10 @@ pub struct WireOwnStatus {
     /// When the status was set, microseconds: `UserStatusInfo.Timestamp` of `whoami`, the entry's
     /// `ServerMessageInfo.Timestamp` in a subscription reply.
     pub set_at_micros: Option<Micros>,
+    /// The server's clock when the reply was made, microseconds: the `CurrentTime` of the
+    /// `whoami` or subscription reply, the clock `set_at_micros` is on. `None` when the reply has
+    /// no integer `CurrentTime`. Every entry of one subscription reply carries the reply's.
+    pub server_time_micros: Option<Micros>,
 }
 
 /// A status subscription entry: whose status it is and what it is.
@@ -1287,7 +1291,11 @@ pub struct WireUserStatus {
 /// Reads one `UserStatus` object. Tolerant by field: an availability that is not a JSON integer
 /// from 0 to 3 is `Default`, a notification mode other than 1 is `Enabled`, an unusable duration
 /// is no end, and a blank or missing custom text is no custom status.
-fn read_user_status(user_status: &Json, set_at_micros: Option<Micros>) -> WireOwnStatus {
+fn read_user_status(
+    user_status: &Json,
+    set_at_micros: Option<Micros>,
+    server_time_micros: Option<Micros>,
+) -> WireOwnStatus {
     let availability = match present(user_status, "Availability").and_then(Json::as_i64) {
         Some(1) => Availability::Away,
         Some(2) => Availability::Busy,
@@ -1315,7 +1323,14 @@ fn read_user_status(user_status: &Json, set_at_micros: Option<Micros>) -> WireOw
         duration_secs,
         custom,
         set_at_micros,
+        server_time_micros,
     }
+}
+
+/// A reply's `CurrentTime`: a JSON integer only (a digit string or a whole float is no clock),
+/// unlike the time fields of a message, which the micros reader is lenient about.
+fn reply_clock(body: &Json) -> Option<Micros> {
+    present(body, "CurrentTime").and_then(Json::as_i64)
 }
 
 /// The account's own status from a `whoami` reply. `UserStatusInfo.UserStatus` is `{}` while no
@@ -1329,7 +1344,11 @@ pub fn parse_own_status(body: &Json) -> Result<WireOwnStatus, ProtoError> {
     let user_status = present(info, "UserStatus")
         .filter(|v| v.is_object())
         .ok_or_else(|| ProtoError::Protocol("UserStatusInfo has no UserStatus".into()))?;
-    Ok(read_user_status(user_status, int_field(info, "Timestamp")))
+    Ok(read_user_status(
+        user_status,
+        int_field(info, "Timestamp"),
+        reply_clock(body),
+    ))
 }
 
 /// The reply of a status subscription: `LastMessages[]`, each `{ClientMessage: {UserStatus},
@@ -1343,6 +1362,7 @@ pub fn parse_status_subscription(body: &Json) -> Result<Vec<WireUserStatus>, Pro
     let messages = messages.as_array().ok_or_else(|| {
         ProtoError::Protocol("status subscription reply: LastMessages is not an array".into())
     })?;
+    let server_time_micros = reply_clock(body);
     Ok(messages
         .iter()
         .filter_map(|message| {
@@ -1353,7 +1373,11 @@ pub fn parse_status_subscription(body: &Json) -> Result<Vec<WireUserStatus>, Pro
             let guid = sender(info)?.guid?;
             Some(WireUserStatus {
                 guid,
-                status: read_user_status(user_status, int_field(info, "Timestamp")),
+                status: read_user_status(
+                    user_status,
+                    int_field(info, "Timestamp"),
+                    server_time_micros,
+                ),
             })
         })
         .collect())
@@ -2740,6 +2764,7 @@ mod tests {
                 duration_secs: None,
                 custom: None,
                 set_at_micros: Some(5),
+                server_time_micros: Some(9),
             }
         );
     }
@@ -2766,6 +2791,7 @@ mod tests {
                     emoji: "x".into()
                 }),
                 set_at_micros: Some(1_795_000_000_000_000),
+                server_time_micros: Some(1_795_000_001_000_000),
             }
         );
         for (code, availability) in [
@@ -2949,9 +2975,10 @@ mod tests {
             entries.iter().map(|e| e.guid.as_str()).collect::<Vec<_>>(),
             ["g1", "g2"]
         );
-        // The same reader: a whoami with that status and timestamp gives the same value.
+        // The same reader: a whoami with that status, timestamp and clock gives the same value.
         let mut whoami = status_reply(user_status);
         whoami["UserStatusInfo"]["Timestamp"] = json!(10);
+        whoami["CurrentTime"] = json!(99);
         assert_eq!(entries[0].status, parse_own_status(&whoami).unwrap());
         assert_eq!(entries[0].status.availability, Availability::Busy);
         assert_eq!(entries[0].status.notifications, Notifications::Disabled);
@@ -2959,6 +2986,78 @@ mod tests {
         assert_eq!(entries[1].status.availability, Availability::Default);
         assert_eq!(entries[1].status.custom, None);
         assert_eq!(entries[1].status.set_at_micros, Some(20));
+        assert!(
+            entries
+                .iter()
+                .all(|e| e.status.server_time_micros == Some(99))
+        );
+    }
+
+    #[test]
+    fn the_reply_clock_is_kept_when_it_is_an_integer_and_is_none_otherwise() {
+        let own = |clock: Option<Json>| {
+            let mut body = status_reply(json!({ "Availability": 1 }));
+            match clock {
+                Some(value) => body["CurrentTime"] = value,
+                None => {
+                    body.as_object_mut().unwrap().remove("CurrentTime");
+                }
+            }
+            parse_own_status(&body).unwrap()
+        };
+        let subscription = |clock: Option<Json>| {
+            let mut body = json!({
+                "LastMessages": [
+                    status_entry(Some("g1"), 10, json!({ "UserStatus": { "Availability": 1 } })),
+                    status_entry(Some("g2"), 20, json!({ "UserStatus": {} })),
+                ],
+            });
+            if let Some(value) = clock {
+                body["CurrentTime"] = value;
+            }
+            parse_status_subscription(&body).unwrap()
+        };
+        assert_eq!(
+            own(Some(json!(1_795_000_001_000_000_i64))).server_time_micros,
+            Some(1_795_000_001_000_000)
+        );
+        assert!(
+            subscription(Some(json!(77)))
+                .iter()
+                .all(|e| e.status.server_time_micros == Some(77))
+        );
+        for unusable in [
+            json!("x"),
+            json!("77"),
+            json!(1.5),
+            json!(77.0),
+            json!(null),
+            json!([1]),
+            json!({}),
+        ] {
+            assert_eq!(
+                own(Some(unusable.clone())).server_time_micros,
+                None,
+                "{unusable}"
+            );
+            assert!(
+                subscription(Some(unusable.clone()))
+                    .iter()
+                    .all(|e| e.status.server_time_micros.is_none()),
+                "{unusable}"
+            );
+        }
+        assert_eq!(own(None).server_time_micros, None);
+        assert!(
+            subscription(None)
+                .iter()
+                .all(|e| e.status.server_time_micros.is_none())
+        );
+        // The clock is not the status's own time: both stay as the reply gave them.
+        assert_eq!(
+            own(Some(json!(5))).set_at_micros,
+            Some(1_795_000_000_000_000)
+        );
     }
 
     #[test]

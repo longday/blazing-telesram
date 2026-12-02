@@ -6,13 +6,15 @@ use std::io::Write;
 use serde_json::Value as Json;
 
 use crate::bootstrap::RegistryEndpoints;
+use crate::bucket::{ChatMutings, parse_chat_mutings};
 use crate::error::ProtoError;
 use crate::manage::{CreatedChat, ManageError, ManageRequest, created_chat_id, parse_created_chat};
 use crate::media::{MediaClient, MediaConfig, MediaTarget};
+use crate::media_list::{MediaPage, parse_media_list};
 use crate::net::HttpSettings;
 use crate::registry::RegistryClient;
-use crate::request::{HISTORY_CHUNK, ReadRequest, SEARCH_LIMIT, SearchEntity};
-use crate::search::SearchReply;
+use crate::request::{HISTORY_CHUNK, MediaKind, ReadRequest, SEARCH_LIMIT, SearchEntity};
+use crate::search::{InChatReply, SearchReply, parse_in_chat};
 use crate::session::Session;
 use crate::wire::{
     DEFAULT_EXCLUDED_NAMESPACES, WireChat, WireHistory, WireMembers, WireOwnStatus, WireProfile,
@@ -44,6 +46,23 @@ impl ClientConfig {
             excluded_namespaces: DEFAULT_EXCLUDED_NAMESPACES.to_vec(),
             history_limit: HISTORY_CHUNK,
         }
+    }
+}
+
+/// What [`Client::set_chat_muted`] sent a write on top of, and what the server answered.
+pub struct MuteWritten {
+    /// The bucket as the one read before the write returned it.
+    pub before: ChatMutings,
+    /// The reply's `data`.
+    pub reply: Json,
+}
+
+impl std::fmt::Debug for MuteWritten {
+    /// The reply holds the account's settings: it is not shown.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MuteWritten")
+            .field("before", &self.before)
+            .finish_non_exhaustive()
     }
 }
 
@@ -166,6 +185,65 @@ impl Client {
         self.registry.search(query, limit, entities).await
     }
 
+    /// The messages of one chat that match `query` (registry `search` with `chat_id`, first page
+    /// of up to `limit` hits, `bt-probe search-chat`): one cookie-only read, never a write.
+    /// `important_only` adds the importance filter, with which `query` may be empty. A hit of
+    /// another chat is dropped, see [`parse_in_chat`]. The query goes on the wire and into the
+    /// `trace` log only.
+    pub async fn search_in_chat(
+        &self,
+        chat: &str,
+        query: &str,
+        limit: u32,
+        important_only: bool,
+    ) -> Result<InChatReply, ProtoError> {
+        let request = ReadRequest::SearchInChat {
+            chat: chat.to_owned(),
+            query: query.to_owned(),
+            limit,
+            important_only,
+        };
+        parse_in_chat(&self.registry.execute(&request).await?, chat)
+    }
+
+    /// One page of the chat's files, links, pictures or important messages (registry
+    /// `get_media_messages`, one cookie-only read, never a write): up to `limit` items older than
+    /// the pivot `before`, a microsecond timestamp, which is the previous page's
+    /// [`MediaPage::next_pivot`]. `None` asks for the newest page the way the web client does,
+    /// with the pivot `now - 1`. A row of another chat is dropped, see [`parse_media_list`].
+    pub async fn media_messages(
+        &self,
+        chat: &str,
+        kind: MediaKind,
+        before: Option<i64>,
+        limit: u32,
+    ) -> Result<MediaPage, ProtoError> {
+        parse_media_list(
+            &self.media_raw(chat, kind, before, limit).await?,
+            chat,
+            kind,
+        )
+    }
+
+    /// The unparsed `data` object of [`Client::media_messages`], for the probe's shape research
+    /// (`bt-probe media`); it carries names and texts, so it is never logged above `trace`.
+    pub async fn media_raw(
+        &self,
+        chat: &str,
+        kind: MediaKind,
+        before: Option<i64>,
+        limit: u32,
+    ) -> Result<Json, ProtoError> {
+        self.registry
+            .execute(&ReadRequest::MediaMessages {
+                chat: chat.to_owned(),
+                kind,
+                before: Some(media_pivot(before, now_micros())),
+                limit,
+            })
+            .await
+    }
+
     /// The signed-in account's profile (socket `whoami`).
     pub async fn whoami(&self) -> Result<WireProfile, ProtoError> {
         parse_profile(&self.whoami_raw(&self.guid).await?)
@@ -222,13 +300,37 @@ impl Client {
 
     /// The unparsed `data` object of the registry's `get_buckets` for the highest bucket
     /// `version` the caller knows (0 for every bucket), for the probe's shape research
-    /// (`bt-probe buckets`). A read: nothing is written, and the bucket write is not
-    /// representable. The reply holds the account's settings, so it is never logged above
-    /// `trace`.
+    /// (`bt-probe buckets`). A read: nothing is written (the only bucket write is
+    /// [`Client::set_chat_muted`]'s). The reply holds the account's settings, so it is never
+    /// logged above `trace`.
     pub async fn buckets_raw(&self, version: u64) -> Result<Json, ProtoError> {
         self.registry
             .execute(&ReadRequest::GetBuckets { version })
             .await
+    }
+
+    /// The account's chat mutings: the `chat_mutings` record of one `get_buckets` read, the other
+    /// buckets dropped unread. A reply without the record is `ProtoError::Protocol`.
+    pub async fn chat_mutings(&self) -> Result<ChatMutings, ProtoError> {
+        parse_chat_mutings(&self.buckets_raw(0).await?)
+    }
+
+    /// Sets the mute of `chat` in the account's `chat_mutings` bucket (`set_bucket`): one read
+    /// of the bucket, then one CSRF-guarded write that carries only that chat's key, the version
+    /// just read and the chat's own `mute_mentions`. Never repeated and never re-read after a
+    /// refusal, not even for `object_version_is_mismatch`: the caller decides. `Ok` holds the
+    /// bucket as that one read returned it (the snapshot the write was built from) and the
+    /// reply's `data` (the bucket with its new version, as the web client reads it). A failed or
+    /// unusable read is `ManageError::NotSent` (nothing was changed); a refused or lost write is
+    /// `Rejected` or `Unknown`, see [`ManageError`]. Nothing here logs an id or a value.
+    pub async fn set_chat_muted(
+        &self,
+        chat: &str,
+        muted: bool,
+    ) -> Result<MuteWritten, ManageError> {
+        let before = self.chat_mutings().await.map_err(ManageError::NotSent)?;
+        let reply = self.registry.write_bucket(&before.set(chat, muted)).await?;
+        Ok(MuteWritten { before, reply })
     }
 
     /// The unparsed reply to the thread-list read (`ReadRequest::ThreadList`, socket `history`
@@ -428,6 +530,20 @@ fn thread_rows(body: &Json) -> Result<(Vec<WireThread>, usize), ProtoError> {
     }
 }
 
+/// The pivot of a `get_media_messages` read: the caller's cursor, or for the first page `now - 1`
+/// microseconds, the web client's own choice.
+fn media_pivot(before: Option<i64>, now_micros: i64) -> i64 {
+    before.unwrap_or(now_micros - 1)
+}
+
+fn now_micros() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            i64::try_from(since.as_micros()).unwrap_or(i64::MAX)
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -544,6 +660,305 @@ mod tests {
             client.buckets_raw(0).await.unwrap_err(),
             ProtoError::SessionExpired
         ));
+    }
+
+    /// One cookie-only `search` for one chat; a hit of another chat in the reply is dropped.
+    #[tokio::test]
+    async fn search_in_chat_sends_one_cookie_only_search_for_the_chat_and_keeps_its_hits() {
+        use crate::registry::stub::{json_response, serve};
+        let item = |chat: &str, ts: i64| {
+            json!({ "data": {
+                "ClientMessage": { "Plain": { "ChatId": chat, "Text": { "MessageText": "t" } } },
+                "ServerMessageInfo": { "Timestamp": ts },
+            }})
+        };
+        let reply = json!({ "status": "ok", "data": { "messages": {
+            "items": [item("0/0/c", 5), item("0/0/other", 4)],
+            "total": 2, "limit": 100, "page": 1, "pages": 1,
+        }}})
+        .to_string();
+        let (base, seen) = serve(vec![json_response("200 OK", &reply)]);
+        let client = client_with_registry(&base).await;
+
+        let found = client.search_in_chat("0/0/c", "", 100, true).await.unwrap();
+        assert_eq!(found.hits.len(), 1);
+        assert_eq!(
+            (found.hits[0].chat.as_str(), found.hits[0].timestamp),
+            ("0/0/c", 5)
+        );
+        assert_eq!(found.foreign, 1);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "one request in all");
+        let request = &seen[0];
+        assert!(request.contains(r#""method":"search""#), "{request}");
+        assert!(request.contains(r#""chat_id":"0/0/c""#), "{request}");
+        assert!(request.contains(r#""entities":["messages"]"#), "{request}");
+        assert!(
+            request.contains(r#""messages_filter":{"is_important":true}"#),
+            "{request}"
+        );
+        assert!(!request.to_lowercase().contains("x-csrf-token"));
+    }
+
+    #[test]
+    fn the_first_media_page_pivots_one_microsecond_before_now_and_a_later_one_at_its_cursor() {
+        assert_eq!(
+            media_pivot(None, 1_784_117_592_261_030),
+            1_784_117_592_261_029
+        );
+        assert_eq!(
+            media_pivot(Some(1_700_000_000_000_000), 1_784_117_592_261_030),
+            1_700_000_000_000_000
+        );
+        // The clock is read in microseconds, not milliseconds or seconds.
+        let now = now_micros();
+        assert!(
+            (1_700_000_000_000_000..10_000_000_000_000_000).contains(&now),
+            "{now}"
+        );
+    }
+
+    /// One cookie-only `get_media_messages` for one chat and kind; a row of another chat is
+    /// dropped, and the first page carries a pivot although the caller gave none.
+    #[tokio::test]
+    async fn media_messages_sends_one_cookie_only_read_for_the_chat_and_drops_foreign_rows() {
+        use crate::registry::stub::{json_response, serve};
+        let row = |chat: &str, ts: i64, id: &str| {
+            json!({ "ServerMessage": {
+                "ClientMessage": { "Plain": { "ChatId": chat, "MiscFile": { "FileInfo": { "Id2": id, "Name": "n", "Size": 1 } } } },
+                "ServerMessageInfo": { "Timestamp": ts },
+            }})
+        };
+        let reply = json!({ "status": "ok", "data": {
+            "info": { "has_prev": true, "has_next": false },
+            "messages": [row("0/0/other", 4, "b/x"), row("0/0/c", 5, "b/y")],
+            "metadata": [{}, {}],
+        }})
+        .to_string();
+        let (base, seen) = serve(vec![
+            json_response("200 OK", &reply),
+            json_response("200 OK", &reply),
+        ]);
+        let client = client_with_registry(&base).await;
+
+        let asked_at = now_micros();
+        let page = client
+            .media_messages("0/0/c", MediaKind::File, None, 40)
+            .await
+            .unwrap();
+        let answered_at = now_micros();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(
+            (page.foreign, page.has_prev, page.next_pivot()),
+            (1, Some(true), Some(3))
+        );
+        let again = client
+            .media_messages("0/0/c", MediaKind::File, Some(3), 40)
+            .await
+            .unwrap();
+        assert_eq!(again.items.len(), 1);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        for request in seen.iter() {
+            assert!(
+                request.contains(r#""method":"get_media_messages""#),
+                "{request}"
+            );
+            assert!(request.contains(r#""chat_id":"0/0/c""#), "{request}");
+            assert!(request.contains(r#""types":["file"]"#), "{request}");
+            assert!(
+                request.contains(r#""prev":40"#) && request.contains(r#""next":0"#),
+                "{request}"
+            );
+            assert!(!request.to_lowercase().contains("x-csrf-token"));
+        }
+        let pivot = |request: &str| -> i64 {
+            let rest = request.split(r#""pivot_id":"#).nth(1).expect("a pivot");
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            digits.parse().expect("a number")
+        };
+        let (first, second) = (pivot(&seen[0]), pivot(&seen[1]));
+        assert!(
+            (asked_at - 1..=answered_at - 1).contains(&first),
+            "the first page's pivot is the clock minus one: {first} not in {asked_at}..{answered_at}"
+        );
+        assert_eq!(second, 3, "{}", seen[1]);
+    }
+
+    fn mutings_reply(version: u64, entries: &str) -> String {
+        format!(
+            r#"{{"status":"ok","data":{{"buckets":[{{"bucket_name":"folders","version":2,"bucket_value":{{"SENTINEL-FOLDER":[]}}}},{{"bucket_name":"chat_mutings","version":{version},"bucket_value":{entries}}}]}}}}"#
+        )
+    }
+
+    fn csrf_ok() -> Option<String> {
+        crate::registry::stub::json_response("200 OK", r#"{"token":"t0k"}"#)
+    }
+
+    /// The mute is one read and then one write, in that order: the version and the chat's own
+    /// `mute_mentions` come from the read, and only that chat's key goes out.
+    #[tokio::test]
+    async fn set_chat_muted_reads_the_bucket_and_then_writes_it_once() {
+        use crate::registry::stub::{json_response, serve};
+        let entries = r#"{"0/0/c":{"mute":false,"mute_mentions":true},"0/0/other":{"mute":true,"mute_mentions":false}}"#;
+        let write_reply = mutings_reply(
+            8,
+            r#"{"0/0/c":{"mute":true,"mute_mentions":true},"0/0/other":{"mute":true,"mute_mentions":false}}"#,
+        );
+        let (base, seen) = serve(vec![
+            json_response("200 OK", &mutings_reply(7, entries)),
+            csrf_ok(),
+            json_response("200 OK", &write_reply),
+        ]);
+        let client = client_with_registry(&base).await;
+
+        let written = client.set_chat_muted("0/0/c", true).await.unwrap();
+        assert_eq!(
+            crate::bucket::parse_chat_mutings(&written.reply)
+                .unwrap()
+                .version(),
+            8
+        );
+        // The snapshot is the one read the write was built from.
+        assert_eq!(
+            (written.before.version(), written.before.entry_count()),
+            (7, 2)
+        );
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3, "a read, a token, a write: nothing else");
+        assert!(seen[0].contains("get_buckets") && !seen[0].contains("set_bucket"));
+        assert!(!seen[0].to_lowercase().contains("x-csrf-token"));
+        assert!(seen[1].starts_with("POST /csrf/"));
+        let write = seen[2].to_lowercase();
+        assert!(write.contains("x-csrf-token: t0k"), "{write}");
+        for part in [
+            r#""method":"set_bucket""#,
+            r#""bucket_name":"chat_mutings""#,
+            r#""version":7"#,
+            r#""bucket_value":{"0/0/c":{"mute":true,"mute_mentions":true}}"#,
+        ] {
+            assert!(write.contains(part), "{part}: {write}");
+        }
+        assert!(!write.contains("0/0/other") && !write.contains("sentinel"));
+    }
+
+    /// A refusal (a scripted version mismatch) is returned as it is: no second write and no
+    /// second read.
+    #[tokio::test]
+    async fn set_chat_muted_never_repeats_a_rejected_write() {
+        use crate::registry::stub::{json_response, serve};
+        let (base, seen) = serve(vec![
+            json_response("200 OK", &mutings_reply(7, "{}")),
+            csrf_ok(),
+            json_response(
+                "200 OK",
+                r#"{"status":"error","data":{"code":"object_version_is_mismatch"}}"#,
+            ),
+        ]);
+        let client = client_with_registry(&base).await;
+
+        let error = client.set_chat_muted("0/0/c", false).await.unwrap_err();
+        assert!(
+            matches!(&error, ManageError::Rejected(ProtoError::Protocol(text)) if text == "set_bucket failed: object_version_is_mismatch"),
+            "{error:?}"
+        );
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            3,
+            "no second write, no second read"
+        );
+    }
+
+    /// The probe's whole sequence, one read, one write and one read, is four requests (the
+    /// write's CSRF token included), and the report's baseline is the read the write was built
+    /// from, not a second one: a bucket that changed between two reads cannot split them.
+    #[tokio::test]
+    async fn the_mute_sequence_is_one_read_one_write_one_read_on_one_snapshot() {
+        use crate::registry::stub::{json_response, serve};
+        let (base, seen) = serve(vec![
+            json_response(
+                "200 OK",
+                &mutings_reply(7, r#"{"0/0/c":{"mute":false,"mute_mentions":true}}"#),
+            ),
+            csrf_ok(),
+            json_response(
+                "200 OK",
+                &mutings_reply(8, r#"{"0/0/c":{"mute":true,"mute_mentions":true}}"#),
+            ),
+            json_response(
+                "200 OK",
+                &mutings_reply(8, r#"{"0/0/c":{"mute":true,"mute_mentions":true}}"#),
+            ),
+        ]);
+        let client = client_with_registry(&base).await;
+
+        let written = client.set_chat_muted("0/0/c", true).await.unwrap();
+        let after = client.chat_mutings().await.unwrap();
+        assert_eq!(written.before.version(), 7);
+        assert_eq!(after.version(), 8);
+        let seen = seen.lock().unwrap();
+        let kinds: Vec<&str> = seen
+            .iter()
+            .map(|request| {
+                if request.starts_with("POST /csrf/") {
+                    "csrf"
+                } else if request.contains("set_bucket") {
+                    "set_bucket"
+                } else {
+                    assert!(request.contains("get_buckets"), "{request}");
+                    "get_buckets"
+                }
+            })
+            .collect();
+        assert_eq!(kinds, ["get_buckets", "csrf", "set_bucket", "get_buckets"]);
+    }
+
+    /// A bucket reply without the record is an error before anything is written, and a failed
+    /// read is `NotSent`: nothing was changed.
+    #[tokio::test]
+    async fn set_chat_muted_writes_nothing_when_the_read_fails_or_lacks_the_record() {
+        use crate::registry::stub::{json_response, serve};
+        let (base, seen) = serve(vec![
+            json_response(
+                "200 OK",
+                r#"{"status":"ok","data":{"buckets":[{"bucket_name":"folders","version":1,"bucket_value":{}}]}}"#,
+            ),
+            json_response(
+                "200 OK",
+                r#"{"status":"error","data":{"code":"bad_request"}}"#,
+            ),
+        ]);
+        let client = client_with_registry(&base).await;
+
+        for _ in 0..2 {
+            let error = client.set_chat_muted("0/0/c", true).await.unwrap_err();
+            assert!(
+                matches!(error, ManageError::NotSent(ProtoError::Protocol(_))),
+                "{error:?}"
+            );
+        }
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "two reads and no token, no write");
+        assert!(seen.iter().all(|request| !request.contains("set_bucket")));
+    }
+
+    /// The reader reads and sends no write; its value shows the version and a count only.
+    #[tokio::test]
+    async fn chat_mutings_is_one_read_and_shows_no_other_bucket() {
+        use crate::registry::stub::{json_response, serve};
+        let (base, seen) = serve(vec![json_response(
+            "200 OK",
+            &mutings_reply(9, r#"{"0/0/c":{"mute":true,"mute_mentions":false}}"#),
+        )]);
+        let client = client_with_registry(&base).await;
+
+        let mutings = client.chat_mutings().await.unwrap();
+        assert_eq!((mutings.version(), mutings.entry_count()), (9, 1));
+        assert!(mutings.get("0/0/c").is_some_and(|entry| entry.mute));
+        assert!(!format!("{mutings:?}").contains("SENTINEL"));
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].contains("get_buckets") && !seen[0].contains("set_bucket"));
     }
 
     /// `bt-probe user-keys` tells a server refusal from a broken reply by these texts

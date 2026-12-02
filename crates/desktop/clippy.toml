@@ -1,0 +1,4 @@
+disallowed-methods = [
+    { path = "gpui::Styled::truncate", reason = "use `.ellipsis(text)` (widgets.rs): `truncate()` keeps the first measure of a frame and clips with no ellipsis in a flex item" },
+    { path = "gpui::Styled::text_ellipsis", reason = "use `.ellipsis(text)` (widgets.rs): gpui's text cuts again with the runs its previous cut shrank, which aborts the app on multi-byte text" },
+]
