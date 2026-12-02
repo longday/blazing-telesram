@@ -43,6 +43,8 @@ Replacing every `.truncate()` at all 22 sites with `.overflow_hidden().text_elli
 
 Why it works: without nowrap, `wrap_width = Some(avail)` for a Definite measure, so the early-return check `wrap_width == cached.wrap_width` fails for a different Definite width and the line is cut again; a MinContent measure still returns `wrap_width = None`, which changes nothing. `line_clamp(1)` implies `overflow_hidden` and bounds `truncate_width` to `avail * 1` (`:359-362`).
 
+**Superseded by R7:** this form passes the survey's test windows and aborts the real app (the shrunk runs of R7); the own element replaces it.
+
 ## R4. Newlines (qualification)
 
 `TextSystem::shape_text` splits the text on `'\n'` and lays out each piece as its own `WrappedLine`; `line_clamp` counts wrap boundaries inside a piece only, never hard lines. `truncate_line` adds up the width of the whole string (the `'\n'` is one more character) and cuts at the first overflow. A text with a hard line break therefore paints as several stacked lines with `truncate()` and with the `line_clamp(1)` form alike. [INFERENCE: from source reading, not run; task 1.1 runs it.]
@@ -56,5 +58,13 @@ Why it works: without nowrap, `wrap_width = Some(avail)` for a Definite measure,
 ## R6. Caveats
 
 * The results come from GPUI test windows, not from a live account; task 1.5 confirms them on the real chat list.
-* The fix depends on gpui 0.2.2 internals (the cache condition at `elements/text.rs:373-378`). The helper's shape tests are the re-check when gpui is upgraded.
+* The own element (design D1, D11) depends on `LineWrapper::truncate_line`, `TextSystem::shape_line` and `TextStyle::to_run` of gpui 0.2.2 (R7); the shape tests are the re-check when gpui is upgraded.
 * The scratch sweep used a newline-free string (R4).
+
+## R7. Why the first form fails live, and what an own element can use (gpui 0.2.2, read from the source)
+
+* The text element builds `runs` once per frame in `TextLayout::layout` (`elements/text.rs:337-341`) and its measure closure passes them to `LineWrapper::truncate_line` at `:380-390`. `truncate_line` shrinks the runs in place to the cut length plus the suffix (`text_system/line_wrapper.rs:132-164`, `update_runs_after_truncation` `:227-238`). Only `whitespace_nowrap` makes a second measure a cache hit (`:373-378`); the first form has none, so each measure at another definite width cuts again with the already shrunk runs.
+* The real flex tree measures a `flex_1 min_w_0` text at width 0 first and then wider (observed live: the search results and the reply bar). The second cut shapes the text with runs shorter than it: on macOS a slice inside a multi-byte character panics in `platform/mac/text_system.rs` («end byte index is not a char boundary»), elsewhere the tail is lost with no «…». `truncate()` never reached it (cache hit); the first form's shape tests missed it because the test platform's text system ignores runs (`NoopTextSystem`, `platform/test/platform.rs:105`), so the abort cannot be reproduced there, only its cause (runs shorter than the text) can be read.
+* Public pieces an own element can use: `TextSystem::line_wrapper(font, size)` (`text_system.rs:292`), `LineWrapper::truncate_line` (cuts at a `char_indices` boundary; cuts when `width.floor() > truncate_width`), `TextSystem::shape_line(text, size, runs, force_width)` (`:365`; one line, a `debug_assert` against `'\n'`) and `ShapedLine::paint(origin, line_height, window, cx)` (`text_system/line.rs:63`), `TextStyle::to_run(len)`. `ClampedText` (`timeline.rs`) is the in-repo precedent for an `Element` that measures with `request_measured_layout` and paints with `window.text_style()`.
+* Zed's `main` already has `truncate_line` return the kept text and the runs without mutating the input; no release carries it (0.2.2 is the latest on crates.io). The user decided on an own element over a fork or an upgrade.
+* The red probe of the first attempt (a stand-in leaf that logs the widths taffy measures it at) found the second text of the search row measured at `[0, w]`; the other six shapes were not measured out of order, and the reply bar's tree, deeper than its model, was not reproduced. The second form's tests read the element's own record instead (design D7).

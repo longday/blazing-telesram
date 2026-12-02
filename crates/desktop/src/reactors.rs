@@ -10,7 +10,7 @@ use crate::format::{Clock, clock_time, day_label};
 use crate::popover::MARGIN;
 use crate::store::{ChatStore, MESSAGE_GONE, ReactorsState, ReactorsView};
 use crate::theme::*;
-use crate::widgets::{avatar, button};
+use crate::widgets::{Ellipsis, avatar, button};
 use bt_chat_core::model::{ConnectionState, Reactor};
 use bt_chat_core::reactions::{NEUTRAL_GLYPH, emoji};
 use gpui::{prelude::*, *};
@@ -217,8 +217,7 @@ fn row(store: &ChatStore, reactor: &Reactor, clock: Clock) -> Div {
                             div()
                                 .debug_selector(move || name_tag)
                                 .min_w_0()
-                                .truncate()
-                                .child(text.name),
+                                .ellipsis(text.name),
                         )
                         .when(text.own, |d| {
                             d.child(
