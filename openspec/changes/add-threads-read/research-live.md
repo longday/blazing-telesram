@@ -260,3 +260,33 @@ Answers:
 3. 3.7a's fixes were not exercised by this run (no thread was opened; the offline text and the 300 rule are covered by tests).
 
 Still pending: the web client's count of the app's own account (the signed-in web client in Orca's embedded browser is another account, the organisation's administrator, so it cannot be compared with this account's list; fact, not an omission); (d) and (e) with a thread the app's account takes part in (the main session decides how: a thread in which the account already wrote, or one it joins with an approved write).
+
+### App check A, third run (3.7, 2026-12-02 evening, ThreadsLive37b)
+
+Run: after the user, as the app's account, subscribed to the three test threads with «Подписаться на тред» (wrote nothing). Same build (`cb2b958`, release, VM clone `~/bt/src-ThreadsLive37b`, removed afterwards), `BT_LOG=debug`, `BT_WRITE_ONLY_CHAT` set to an id that matches no chat, plain binary (no Dock icon: **the Dock badge is not observable**). The web client of Orca's embedded browser is the administrator of the space, not the app's account. Screenshots stayed outside the repository. No ids, names, times or texts below; the two replies are named thread 1 and thread 2.
+
+| Item | Result |
+|------|--------|
+| (a) list size | `threads rows=303 skipped=0 complete=false` (the same on the refresh when the list was opened); `bt-probe threads --keys`: `entries=303`, again 303 after the replies. The list had 304 in the second run, so with the 3 new threads in it 4 older entries are gone from the response; not looked into. The cache holds 307 rows (the merge keeps what the response dropped; `complete=false`, no prune) |
+| (a) the 3 new threads listed | **yes, 3 of 3** |
+| (a) order, reply numbers | the three are the top 3 rows; newest first: thread 3, thread 2, thread 1; row reply numbers **3, 2, 1**, i.e. 1, 2 and 3 for threads 1, 2 and 3 as expected |
+| (a) entry number, filter | no number (0) on «Треды»; the «Непрочитанные» filter shows «Нет непрочитанных тредов». The subscription alone made no unread reply: the rows had no unread mark |
+| (a) group chat counter | none (0); the server agrees (`chat-counters`: `unread 0`, `LastSeenByMeSeqNo` = `LastSeqNo` = 3, before and after the replies) |
+| push lines at start | none in the first minute (before any open) |
+| (d) open thread 3 | parent above its 3 replies, read-only notice; entry number, row mark, group counter: no change (0 / none / 0) — **not discriminating**, the thread had nothing unread. The app began a subscribe round of 1 chat every 30 s from the open (`subscribe round chats=1 ok=1`) and read the thread with one `history` |
+| (d) open thread 2 | the same, 2 replies, left shown |
+| (e) `bt reply 2.3` into thread 2 (open) | sent once from the web client (verified in the web client). In the app, within the observation window of 30 s (the screenshot 30 s later; appears at once by the log): **appears live in the open thread** (3 replies shown; header says 3); the thread's row **moved to the top**, reply number **3**, unread mark **1**; the row stays marked while the thread is open (the app sends no seen, nothing was written). Log: exactly one `push` `MessageUpserted` at the send second, **no `history` request, no `threads` refresh**, so the update came from the push alone |
+| (e) `bt reply 1.2` into thread 1 (listed, not open; thread 2 stayed open) | sent once. **Thread 1's row moved to the top, reply number 2, unread mark 1**; rows of 2 (open, 3 replies, mark 1) and 3 unchanged; again exactly one `MessageUpserted` push, no `history`, no `threads` refresh. So a push for a thread the app has not opened reaches the app, **but** the app showed a subscribe round of 1 chat all the time, so «without a per-thread subscribe» is **not** established: the round names no chat and which chat it was is not logged **[INFERENCE: it is the open thread; the account is also subscribed to all three threads on the server]** |
+| after (e), back to the chat list | «Треды» shows **2** (threads 1 and 2 each with 1 unread reply, unmuted); group chat counter still none (0), the server's `unread 0` and `LastSeqNo` 3 unchanged: **thread replies do not touch the group chat counter**; Dock badge not observable |
+| other pushes in the session | 2 `Typing`, none besides the two `MessageUpserted`; no `StateSync` kind, no other kind |
+
+Answers:
+
+1. **The list holds the three threads only after the account subscribes** (second run: 0 of 3, third: 3 of 3, same build). This supports the second run's reading that the account's list holds the threads it follows or took part in **[INFERENCE: one before/after pair; the subscribe is the only known difference]**. The server's own «Подписаться на тред» is a write the app does not have; so, as the app is read-only, a thread the user has not followed is not listed and no number appears for it.
+2. **Live row and unread update: yes** for a listed thread, shown or not (two replies, two pushes). The update arrived with one `MessageUpserted` push each; the debug line holds only the kind, so a thread-shaped `ChatId` is not directly read from the log, but the push reached the thread row without any request from the app, which means the app decoded it as a message of the thread's chat.
+3. **R3.5: the push of a reply is a `MessageUpserted` (plain message shape); no `StateSync` (and no `you_added_to_thread`) was observed in the window** (about 9 minutes, two replies, the subscription already done before the app started). 3.7b's trigger (a thread state-sync shape) is **not met** by this run; the new subscription was done before the app started, so a state-sync at subscribe time was not in the window. Nothing was decided about 3.7b.
+4. The entry's number counts threads with unread replies (2 after the two replies); whether it equals the web client's number for **this** account is not comparable (another account), and the absent-`Muted` assumption stays unconfirmed by comparison (the three threads are unmuted by the app's rule).
+
+Sent in this run: exactly two replies from the administrator account in the web client, `bt reply 2.3` into thread 2 and `bt reply 1.2` into thread 1; nothing else by anyone (the app and the probe wrote nothing: socket requests of the app after start are `history` only; the probe ran `threads --keys` and `chat-counters`, reads).
+
+Still pending: the web client's count of the app's own account (**user**); the Dock badge (needs the bundle, `scripts/bundle.sh`) under thread activity; (d) discriminating part for the badge and the group counter (the group counter is now known unchanged by thread replies).
