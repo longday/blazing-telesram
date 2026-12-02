@@ -42,11 +42,12 @@ At the time of writing (2026-11-30) no active claim holds `user_card.rs`. `deskt
   - **Done when:** each is recorded as "bundle shows X (file, symbol)" or "not determined".
   - **Done (2026-12-01):** `research-presence.md` "R-bundle", build 3.7.5 (`https://yastatic.net/s3/chat-static/telemessenger/_/3.7.5/`): every item "bundle shows" or "not determined"; the socket can express the form with a new `ReadRequest` variant; no server wording, the web client formats the last-seen text.
 
-- [ ] 0.3 [live, reads only] What the server says about one person's presence
+- [x] 0.3 [live, reads only] What the server says about one person's presence
   - **Owns:** `research-presence.md` (section "R-live"), a sanitised fixture, nothing else.
   - **Depends:** 0.2; 2.1's probe command `presence` (the order is 2.1, then this live part); the live slot; `BT_WRITE_ONLY_CHAT` set to an id that matches no chat.
   - **Do:** `bt-probe presence <guid>` (it subscribes, prints the reply's key names and the key names of the pushes that the existing decoder classes `Ignored`) for (a) a colleague who is online in the web client at the time, (b) one who is not, (c) the account itself: booleans and shapes only (does it answer; which keys; does a later event arrive when the user toggles the state; is a time given). Nothing printed contains a name, id or time value.
   - **Done when:** recorded, with an "Amendments" section naming what 0.5 must change in design D3 and the requirement «Presence»; this task edits no artifact other than the note and the fixture; #43 gets a comment.
+  - **Done (2026-12-02, `uca/live03`, reads only, `BT_WRITE_ONLY_CHAT` set to an id that matches no chat; web-client ground truth and the toggle not observed):** `research-presence.md` "R-live" and "Amendments". 44 private partners probed twice (identical): `LastSeen` 39 (35 colleagues, 1 deleted, 1 removed, 1 external, the account itself), `Unknown` 5 (2 bots, 3 deleted: an empty reply, not an error), `Online` 0 (early morning); 14 sockets watched 480 s (140 replies, all `LastSeen`): **no push of any kind**. The reply is `CurrentTime` + `LastMessage.{ClientMessage.Heartbeat.Type, ServerMessageInfo.{From.Guid, Timestamp}}`, no `OnlineUntil`, no `LastMessages`, no text. No fixture: the probe prints key paths only, a raw capture needs a probe variant; the live shape equals the synthetic fixture's. The live slot is released.
 
 - [ ] 0.4 [live, reads only] Common chats: does `get_chats_info` with `common_with` answer?
   - **Owns:** `research-common.md` (new), a sanitised fixture, nothing else.

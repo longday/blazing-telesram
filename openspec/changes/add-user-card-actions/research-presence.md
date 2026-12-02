@@ -1,6 +1,6 @@
 # Presence on the card: research (task 0.2)
 
-Section **R-bundle** is static (public bundle, no account request). Section **R-live** (task 0.3) is added by its own task.
+Section **R-bundle** is static (public bundle, no account request). Section **R-live** (task 0.3) is the live read with `bt-probe presence`; "Amendments" collects what task 0.5 must change.
 
 ## R-bundle
 
@@ -56,6 +56,63 @@ Repository shows: `ReadRequest::SubscribeChat` (`request.rs`) sends the envelope
 - `add-own-status` plans `ReadRequest::SubscribeUserStatuses` in `request.rs`, `PushEvent::UserStatus` in `wire.rs`, and edits in `xiva.rs`, `client.rs`, `bin/bt-probe.rs`, `tests/wire_fixtures.rs`. These are the same files and the same family of variants as this change's units R (2.1, 2.2). Merge them in the order that rule 1 sets, and share one subscribe-envelope helper instead of two copies.
 - `add-own-status` takes `ALLOWED_METHODS` from 8 to 9 names; this change's 3.1 adds `get_chats_info`. Tests that assert the exact list will collide; whichever merges second updates the assertion.
 
-### Amendments for 0.5 (design D3, requirement «Presence»)
+## R-live
 
-None yet: the live part (0.3) decides whether the reply is answered for a hidden person. From the bundle alone: the card shows the online flag computed from `OnlineUntil` or the one-minute default, shows «был(а) {time}» from the heartbeat time, and must not show a status when no heartbeat time arrives.
+**Run.** Task 0.3, 2026-12-02, reads only, in `bt-vm` with the tree of `main` `c186bc1` (it contains `8794d2e`, the probe command `presence`), release `bt-probe`, the VM's session, `BT_WRITE_ONLY_CHAT` set to an id that matches no chat. `presence` sends one `subscribe` (body type `HEARTBEAT`) per person and sends no heartbeat itself, exactly like the app. It prints a word, the reply's key paths and value kinds, and (with `--seconds`) the transport's `push ignored` line with the key paths of an undecoded push; no id, name, time or text is printed. Persons were taken from the account's 44 private chats through `--partner <private chat id>`, so no guid was typed or printed; they were classed by `user-keys --partner` (key shapes only) into the same categories as `add-user-profile-card` `research-r1.md`.
+
+**What was not observed (read first).**
+
+- **The web client's ground truth was not observed.** The user's web client was not available, so nobody was known to be online or offline. The targets (a) "online in the web client" and (b) "not online" could not be chosen; all 35 colleagues were probed instead and the states are the server's own answers.
+- **No person was online.** Both passes ran in the early morning, before the working day; every answering person was `LastSeen`. The `Online` word, and so the shape of a heartbeat that is still inside its window, is **not observed**. The shape is the same object as the `LastSeen` one (only the time differs), by the bundle's reading (R-bundle 8 and 10); that is an inference, not a capture.
+- **"A later event when the person toggles" is not observed** (the user toggled nothing).
+- **No sanitised fixture was captured.** The probe prints key paths and value kinds only and has no raw output; a raw capture would need a throwaway probe variant, which this task forbids. The live shape equals the shape of the synthetic fixture `synthetic-presence-subscribe-reply.json` (`online_single`, `window_*` and `nothing_known`, the only difference being the reply's own `RequestId`), and `live-push-heartbeat.json` (an earlier live capture) is still the only captured heartbeat push. Nothing is added to the fixtures; a raw capture, if 2.x wants one, belongs to a task that may add a `--raw`-like probe output.
+
+**Counts.** The account has 44 private chats: 43 partners and the self chat. First pass: one subscription for each of the 44 persons (the self chat's person is the account itself); a second pass some fifteen minutes later gave the same word for every one (0 of 44 differ). Then an 8-minute watch (`--seconds 480`, one resubscription every 50 s, 10 replies each) on 14 sockets at once: 13 colleagues and the account itself.
+
+| Class (by `user-keys` key shapes) | Persons | Reply word | Notes |
+|---|---|---|---|
+| colleague (`employee_info`, no `deleted`, no `is_robot`) | 35 | `LastSeen` 35 | none `Online`, none `Unknown` |
+| deleted account (`account_deleted`) | 4 | `LastSeen` 1, `Unknown` 3 | a deleted account can still answer with a heartbeat |
+| employment removed (`employee_info.deleted`, no `account_deleted`) | 1 | `LastSeen` 1 | |
+| external (no `employee_info`) | 1 | `LastSeen` 1 | |
+| bot (`is_robot`) | 2 | `Unknown` 2 | |
+| the account itself | 1 | `LastSeen` 1 | the reply carries a heartbeat of the account's other clients; the app sends none |
+| **Total** | 44 | `Online` 0, `LastSeen` 39, `Unknown` 5 | |
+
+Watch totals: 14 sockets, 140 replies, all `LastSeen`, all with the same key set, 0 refusals, 0 pushes of any kind (0 `push ignored` lines), no `WARN` or `ERROR`. The server accepted 14 simultaneous sockets of the account with their subscriptions. Reply time (`elapsed_ms` of the `subscribe` call): 202 to 232 ms, median 221.
+
+**Reply shapes (key paths and value kinds, the whole reply).**
+
+- `LastSeen` (and, by inference, `Online`): `CurrentTime` number; `RequestId` string; `LastMessage` object; `LastMessage.ClientMessage` object; `LastMessage.ClientMessage.Heartbeat` object; `LastMessage.ClientMessage.Heartbeat.Type` number; `LastMessage.ServerMessageInfo` object; `LastMessage.ServerMessageInfo.From` object; `LastMessage.ServerMessageInfo.From.Guid` string; `LastMessage.ServerMessageInfo.Timestamp` number. 39 persons, identical key sets in all 39 and in all 140 watch replies.
+- `Unknown`: `CurrentTime` number and `RequestId` string only: no `LastMessage`, no `LastMessages`, no `Status`. 5 persons (2 bots, 3 deleted accounts). It is an ordinary successful reply, not an error.
+- Never seen in any reply: `LastMessages` (the list form), `Heartbeat.OnlineUntil`, a `Status`, a status text, any wording. `Heartbeat.Type` is present but its value was not printed.
+
+**Findings (each: observed, or not observed).**
+
+| # | Question | Result |
+|---|---|---|
+| L1 | Does the server answer a person-presence `subscribe` from the app's socket without the app sending heartbeats? | Observed: yes, for 39 of 44 persons the reply holds a heartbeat; a subscriber needs no heartbeat of its own to get the last-seen state. Whether it is needed for pushes: not determined (no push arrived). |
+| L2 | The reply's key | Observed: a single `LastMessage` object (R-bundle 8 confirmed). The list `LastMessages[]` was never seen. |
+| L3 | A time | Observed: `LastMessage.ServerMessageInfo.Timestamp` and the reply's own `CurrentTime`, both numbers (the server's clock; the unit was not printed, R-bundle says microseconds). |
+| L4 | `OnlineUntil` | Observed absent in all 39 + 140 heartbeat replies: the default one-minute window applies. Present-with-a-value: not observed. |
+| L5 | What a person with no presence answers | Observed: an empty reply (`CurrentTime`, `RequestId`), no error, for 2 bots and 3 deleted accounts. A refusal: not observed in 44 + 140 + 44 subscriptions. Whether a person whose privacy setting hides presence answers `Unknown` or a heartbeat: not determined (no person is known to hide it; all 35 colleagues answered with a heartbeat). |
+| L6 | A deleted or removed person | Observed: 1 of 4 deleted accounts and the 1 removed employee answer `LastSeen`; the server does not suppress them, so the card has to. |
+| L7 | The account itself | Observed: answers `LastSeen` (the account has a heartbeat from its other clients). |
+| L8 | Does a later event arrive for a subscribed person within a bounded wait? | Observed: **no push of any kind** in 480 s on 14 subscriptions (13 colleagues, the account), 10 resubscriptions each; the probe would have printed `push ignored` with its key paths for an undecoded push. The shape of a later heartbeat push is therefore the one captured earlier (`live-push-heartbeat.json`: `ClientMessage.Heartbeat.Type`, `ServerMessageInfo.From.Guid`, `ServerMessageInfo.Timestamp`, no `OnlineUntil`); it was not seen again. |
+| L9 | A later event when the person toggles | Not observed. |
+| L10 | `Online` | Not observed (nobody inside a window, early morning). |
+| L11 | A subscription's life | Observed: 10 resubscriptions at 50 s each for 14 persons all answered; no refusal; the bundle's 60 s TTL is consistent. Whether a subscription that is not renewed stops pushes: not observed. |
+
+## Amendments
+
+For task 0.5 (design D3, requirement «Presence», tasks 2.x). Each item says what the live read supports; "not observed" items stay as bundle-based or defensive text and are named as such in the artifacts.
+
+1. **Go for unit R, with the limits below.** The server answers from the app's socket, the reply has a time, and nothing needs a write or a heartbeat; no refusal was seen. `Online` and the push were not observed: say in D3 and in the 2.5 live check that **the `Online` dot is live-confirmed only by 2.5** (a person inside a window at the time) and the later push only by 2.5 too.
+2. **D3, the reply.** Fix the form as `LastMessage` (a single object) with `ServerMessageInfo.Timestamp`, plus the reply's `CurrentTime`; `LastMessages[]` was never seen, so `presence.rs` may drop reading it (or keep it as a tolerated form; 0.5 decides, the fixture `stale_list` follows). `OnlineUntil` is absent in every observed heartbeat, so the one-minute default is the working case.
+3. **D3, `Unknown`.** A reply with no `LastMessage` is an ordinary success and means no presence (bots, deleted accounts: 5 of 44). It draws nothing. The refusal path stays in D3 as a defensive sentence only, marked "not observed".
+4. **D3 and the requirement, no server text.** «the last-seen text the server gives» is wrong: the server sends no text. The card formats it itself from the heartbeat time: «В сети» while online, «был {time}» / «была {time}» / «был(а) {time}» otherwise (R-bundle, wording; the gender field is not determined, so the card uses «был(а) {time}» unless a gender source is fixed by 0.5), the time relative (seconds, minutes, hours, days) as the web client does. Reword «or the last-seen text the server gives» and the scenario «Person offline with a last-seen time» ("the last-seen text the card formats from the server's heartbeat time").
+5. **D3 and the requirement, going offline.** The server sends no «went offline» event (R-bundle 10: the flag is computed on the client). The scenario «Presence changes while the card is open» («the server reports that the person went offline») must read: the card flips from «В сети» to the last-seen text when the window (heartbeat time plus one minute) ends, by a local timer, with no event; and a later heartbeat push renews it. D3 needs that timer (and 2.2/2.3 the window end in `WirePresence::Online`, which the probe's doc comment already flags).
+6. **D3, who gets no subscription.** Do not subscribe for the current user (the reply exists, L7, but the requirement shows nothing for the account; saves a request). For a deleted account the server may answer a heartbeat (L6): the card must gate on `account_deleted` **before** drawing, not on the reply being empty; the requirement already says «deleted account … nothing». The removed employee (`employee_info.deleted` without `account_deleted`) also answers a heartbeat; the requirement does not name it. 0.5 decides: either name it («employment removed») with a scenario, or leave it showing the server's last-seen (evidence: the server gives it, the web client's `forceOffline` rule for a not-active account is not determined to include it). Do not leave it silent.
+7. **D3, renewal.** Renew the subscription every 50 s while the card is open (observed to work for 8 minutes, no refusal), no unsubscribe (R-bundle 6).
+8. **Open questions for the proposal:** whether a person who hides presence answers `Unknown` or a heartbeat (L5, not determined); whether pushes need the subscriber to send heartbeats (not determined; the app never sends, so the card works in the app's own conditions); gender for «был/была» (not determined).
+9. **#43 comment:** proposed text is in the report of this task (no GitHub write was made).
