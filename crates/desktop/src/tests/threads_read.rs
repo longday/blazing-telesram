@@ -768,3 +768,22 @@ fn no_server_search_is_sent_while_the_thread_list_is_shown(cx: &mut TestAppConte
         "the chat list is back and its search goes out"
     );
 }
+
+#[gpui::test]
+fn the_badge_shows_the_unread_threads_the_new_account_publishes_after_a_switch(
+    cx: &mut TestAppContext,
+) {
+    // Account A has no unread thread to show; the switch drops its rows, and B's cached list
+    // (published by the engine after the switch) is what the badge counts.
+    let (h, cx) = threads_harness(cx, vec![thread_row(1, 20, 0, false)]);
+    assert!(!shown(cx, "sidebar-threads-badge"));
+
+    h.feed(cx, [ClientEvent::AccountSwitched]);
+    assert_eq!(h.store.read_with(cx, |s, _| s.threads().rows.len()), 0);
+
+    h.feed(
+        cx,
+        [ClientEvent::Threads(vec![thread_row(2, 30, 1, false)])],
+    );
+    assert!(shown(cx, "sidebar-threads-badge"));
+}

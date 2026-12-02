@@ -1330,6 +1330,14 @@ impl<B: Backend> Engine<B> {
         self.void_transfers();
         self.emit(ClientEvent::AccountSwitched);
         self.emit_drafts();
+        // The new account's cached thread list is published now when the list was asked for: the read
+        // that follows on connecting may fail, and a failed read shows nothing while rows are cached.
+        if self.threads_requested {
+            let cached = self.db(self.cache.threads()).unwrap_or_default();
+            if !cached.is_empty() {
+                self.emit(ClientEvent::Threads(cached));
+            }
+        }
     }
 
     fn sign_out(&mut self) {

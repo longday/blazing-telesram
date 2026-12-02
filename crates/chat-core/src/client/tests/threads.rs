@@ -1141,3 +1141,54 @@ fn the_start_up_request_is_answered_from_the_cache_with_no_cached_chat_and_no_co
     h.client.send(Command::LoadThreads);
     assert_eq!(ids(&list(&h)), thread_ids(&[1]));
 }
+
+// -- an account switch -----------------------------------------------------------------------------
+
+fn cached_for_other_account(bare: &Bare) -> UserId {
+    let other = UserId("other".into());
+    let cache = Cache::open(bare.dir.path(), &other).unwrap();
+    cache.upsert_thread(&thread(1, 30, 2, 2)).unwrap();
+    other
+}
+
+#[test]
+fn a_switch_publishes_the_new_accounts_cached_threads_and_a_failing_refresh_adds_nothing() {
+    let mut bare = Bare::new();
+    let other = cached_for_other_account(&bare);
+    bare.engine.threads_requested = true;
+    bare.drain();
+
+    bare.engine.switch_account(other);
+    let seen = bare.drain();
+    let switched = seen
+        .iter()
+        .position(|e| *e == ClientEvent::AccountSwitched)
+        .expect("the switch is announced");
+    let rows = seen[switched..]
+        .iter()
+        .find_map(|e| match e {
+            ClientEvent::Threads(rows) => Some(rows.clone()),
+            _ => None,
+        })
+        .expect("the cached list follows the switch");
+    assert_eq!(ids(&rows), thread_ids(&[1]));
+
+    // The read that follows on connecting fails: the rows stay shown, nothing else is said.
+    bare.engine.threads_read = Some(ThreadsRead {
+        seq: 1,
+        covers: HashSet::new(),
+    });
+    bare.engine
+        .handle_threads(1, Err(BackendError::Network("down".into())));
+    assert_eq!(tags(&bare.drain()), Vec::<&str>::new());
+}
+
+#[test]
+fn a_switch_publishes_no_thread_list_when_none_was_asked_for() {
+    let mut bare = Bare::new();
+    let other = cached_for_other_account(&bare);
+    bare.drain();
+
+    bare.engine.switch_account(other);
+    assert_eq!(tags(&bare.drain()), Vec::<&str>::new());
+}
