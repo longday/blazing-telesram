@@ -394,10 +394,12 @@ impl Desktop {
     }
 
     /// The back control of the thread list: the filter pills and the chat list are shown again, as they
-    /// were. An open thread stays open.
+    /// were, and an open thread is closed with the list it was opened from (the chat that was open
+    /// comes back, as with the thread's own close control).
     pub(crate) fn close_threads(&mut self, cx: &mut Context<Self>) {
         if self.threads_mode {
             self.threads_mode = false;
+            self.close_thread(cx);
             // The server search that was held back while the list was shown goes out now.
             self.run_search(cx);
             cx.notify();
@@ -1891,6 +1893,10 @@ impl Desktop {
                 row.and_then(|row| row.parent.clone()),
             )
         });
+        // Whether the empty page is known to be the whole thread, and whether the connection can
+        // still deliver one.
+        let start_known = timeline.is_some_and(|t| t.reached_start);
+        let connection = store.connection();
 
         #[cfg(test)]
         timeline::painted::CLAMPED.with(|all| all.borrow_mut().clear());
@@ -1956,14 +1962,12 @@ impl Desktop {
         let content = if !loaded {
             centered("timeline-loading-initial", "Загрузка сообщений…")
         } else if empty {
-            centered(
-                "timeline-empty",
-                if in_thread {
-                    "Ответов пока нет"
-                } else {
-                    "Сообщений пока нет"
-                },
-            )
+            let (selector, text) = if in_thread {
+                threads::empty_notice(start_known, connection)
+            } else {
+                ("timeline-empty", "Сообщений пока нет")
+            };
+            centered(selector, text)
         } else {
             let probe_list = list.clone();
             let (probe_store, probe_chat, probe_desktop) =

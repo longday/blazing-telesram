@@ -828,8 +828,10 @@ struct ListedThreads {
 }
 
 /// Keeps the rows with a thread id the model accepts whose parent chat is not in a hidden
-/// namespace. Incomplete when the list may be cut (a full answer, or any entry the protocol
-/// layer skipped) or a row had to be dropped for its id; a hidden-namespace row is no loss.
+/// namespace. Incomplete when the answer has [`THREAD_LIST_LIMIT`] entries or more (300 was the
+/// size of every answer until one of 302, so it is no hard cap, but such a list is not known to
+/// be whole and prunes nothing: stale rows of a deleted thread may stay), any entry was skipped by
+/// the protocol layer, or a row had to be dropped for its id; a hidden-namespace row is no loss.
 fn listed_threads(wire: Vec<WireThread>, skipped: usize, excluded: &[u32]) -> ListedThreads {
     let mut complete = skipped == 0 && wire.len() + skipped < THREAD_LIST_LIMIT;
     let mut rows = Vec::with_capacity(wire.len());
@@ -5481,21 +5483,32 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn exactly_three_hundred_entries_are_not_known_to_be_the_whole_list() {
+    async fn three_hundred_entries_or_more_are_not_known_to_be_the_whole_list() {
+        // The live account answered 302 entries (THREADS 3.7): 300 is no hard cap, but a list of
+        // that size is not known to be whole either, and a wrong prune deletes cached replies.
         let (backend, _) = threads_backend(vec![
+            threads_reply(inline_entries(0)),
             threads_reply(inline_entries(299)),
             threads_reply(inline_entries(300)),
+            threads_reply(inline_entries(301)),
+            threads_reply(inline_entries(302)),
         ])
         .await;
 
-        let short = backend.threads().await.unwrap();
-        assert_eq!((short.rows.len(), short.complete), (299, true));
-        let full = backend.threads().await.unwrap();
-        assert_eq!((full.rows.len(), full.complete), (300, false));
+        for (rows, complete) in [
+            (0, true),
+            (299, true),
+            (300, false),
+            (301, false),
+            (302, false),
+        ] {
+            let list = backend.threads().await.unwrap();
+            assert_eq!((list.rows.len(), list.complete), (rows, complete));
+        }
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_skipped_entry_counts_toward_the_three_hundred() {
+    async fn a_skipped_entry_makes_the_list_incomplete() {
         let mut entries = inline_entries(299);
         entries.push(serde_json::json!({ "LastSeqNo": 1 }));
         let (backend, _) = threads_backend(vec![threads_reply(entries)]).await;

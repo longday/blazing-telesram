@@ -1227,7 +1227,8 @@ fn a_malformed_thread_entry_is_skipped_and_counted_not_a_failure() {
     assert_eq!(rows[0].id, THREAD);
 }
 
-/// The limit is the server's: 300 entries per answer (design D4).
+/// The size from which an answer is not known to be the whole list: 300, what every answer held until
+/// a live one of 302 (design D4).
 #[test]
 fn the_thread_list_limit_is_three_hundred() {
     assert_eq!(THREAD_LIST_LIMIT, 300);

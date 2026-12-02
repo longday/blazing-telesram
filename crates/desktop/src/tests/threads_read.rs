@@ -787,3 +787,106 @@ fn the_badge_shows_the_unread_threads_the_new_account_publishes_after_a_switch(
     );
     assert!(shown(cx, "sidebar-threads-badge"));
 }
+
+// ---- THREADS 3.7a: findings of the live check ----
+
+/// What the core sends for a thread that was never loaded when the connection is not up: an empty page
+/// that does not reach the start.
+fn nothing_cached(n: i64) -> ClientEvent {
+    history(&tid(n).0, Vec::new(), false)
+}
+
+#[gpui::test]
+fn a_thread_never_loaded_and_opened_offline_says_its_replies_are_unavailable(
+    cx: &mut TestAppContext,
+) {
+    let mut events = thread_events(vec![thread_row(1, 20, 1, false)]);
+    events.push(ClientEvent::Connection(ConnectionState::Offline));
+    let (h, cx) = harness_with(cx, events, |_, _| {});
+    open_thread_list(&h, cx);
+
+    click(cx, "thread-row-0");
+    h.feed(cx, [nothing_cached(1)]);
+    assert!(shown(cx, "thread-view"));
+    assert!(
+        shown(cx, "thread-unavailable"),
+        "the header counts replies, the cache holds none"
+    );
+    assert!(!shown(cx, "timeline-empty"), "no claim that there are none");
+
+    // The connection comes back and the server's page replaces the notice.
+    h.feed(
+        cx,
+        [
+            ClientEvent::Connection(ConnectionState::Online),
+            history(&tid(1).0, vec![reply_in(1, 1)], true),
+        ],
+    );
+    assert!(shown(cx, msg!(1)));
+}
+
+#[gpui::test]
+fn a_never_loaded_thread_is_unavailable_offline_whatever_its_row_counts(cx: &mut TestAppContext) {
+    // The cached list may be older than the thread: a row that counts no reply proves nothing.
+    let mut row = thread_row(1, 20, 0, false);
+    row.replies = 0;
+    let mut events = thread_events(vec![row]);
+    events.push(ClientEvent::Connection(ConnectionState::Offline));
+    let (h, cx) = harness_with(cx, events, |_, _| {});
+    open_thread_list(&h, cx);
+
+    click(cx, "thread-row-0");
+    h.feed(cx, [nothing_cached(1)]);
+    assert!(shown(cx, "thread-unavailable"));
+    assert!(!shown(cx, "timeline-empty"));
+}
+
+#[gpui::test]
+fn a_thread_known_to_have_no_replies_says_so_offline(cx: &mut TestAppContext) {
+    // Loaded earlier, the server's page was empty: the cache knows the start of the thread.
+    let mut events = thread_events(vec![thread_row(1, 20, 1, false)]);
+    events.push(ClientEvent::Connection(ConnectionState::Offline));
+    let (h, cx) = harness_with(cx, events, |_, _| {});
+    open_thread_list(&h, cx);
+
+    click(cx, "thread-row-0");
+    h.feed(cx, [history(&tid(1).0, Vec::new(), true)]);
+    assert!(shown(cx, "timeline-empty"));
+    assert!(!shown(cx, "thread-unavailable"));
+}
+
+#[gpui::test]
+fn the_back_arrow_of_the_list_closes_the_open_thread_and_the_chat_comes_back(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = threads_harness(cx, vec![thread_row(1, 20, 0, false)]);
+    open_group(&h, cx);
+    open_thread_list(&h, cx);
+    click(cx, "thread-row-0");
+    h.feed(cx, [history(&tid(1).0, vec![reply_in(1, 1)], true)]);
+    assert!(shown(cx, "thread-view"));
+    h.commands();
+
+    click(cx, "threads-back");
+    assert_eq!(h.commands(), [Command::OpenChat(chat_g())]);
+    h.store
+        .read_with(cx, |s, _| assert!(s.selected_thread().is_none()));
+    h.desktop.read_with(cx, |d, _| {
+        assert!(!d.thread_open(), "the pane left the thread")
+    });
+}
+
+#[gpui::test]
+fn the_back_arrow_closes_a_thread_opened_with_no_chat_selected(cx: &mut TestAppContext) {
+    let (h, cx) = threads_harness(cx, vec![thread_row(1, 20, 0, false)]);
+    open_thread_list(&h, cx);
+    click(cx, "thread-row-0");
+    h.feed(cx, [history(&tid(1).0, vec![reply_in(1, 1)], true)]);
+    h.commands();
+
+    click(cx, "threads-back");
+    assert!(h.commands().is_empty(), "no chat to come back to");
+    h.store
+        .read_with(cx, |s, _| assert!(s.selected_thread().is_none()));
+    h.desktop.read_with(cx, |d, _| assert!(!d.thread_open()));
+}

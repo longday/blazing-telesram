@@ -11,7 +11,7 @@ use crate::format::{Clock, chat_time, one_line, replies_label};
 use crate::store::{ChatStore, ThreadsState};
 use crate::theme::*;
 use crate::widgets::{Ellipsis, button};
-use bt_chat_core::model::{ThreadFilter, ThreadId, ThreadSummary};
+use bt_chat_core::model::{ConnectionState, ThreadFilter, ThreadId, ThreadSummary};
 use gpui::{prelude::*, *};
 use std::ops::Range;
 
@@ -95,6 +95,22 @@ pub(crate) fn header_title(row: Option<&ThreadSummary>) -> String {
             replies_label(row.replies)
         ),
         None => "Тред".to_string(),
+    }
+}
+
+/// What a loaded thread with no message to show says in the main area, as `(debug selector, text)`.
+/// `start_known` is the timeline's `reached_start`: the server (or the cache of its answer) said the
+/// thread begins here, so the empty page is the whole thread. An empty page that does not say so is
+/// only an unread cache: offline the thread is «unavailable» (whatever its row counts, the list may
+/// be older than the thread), while connecting its page is still to come.
+pub(crate) fn empty_notice(
+    start_known: bool,
+    connection: ConnectionState,
+) -> (&'static str, &'static str) {
+    match (start_known, connection) {
+        (true, _) => ("timeline-empty", "Ответов пока нет"),
+        (false, ConnectionState::Offline) => ("thread-unavailable", "Ответы недоступны без сети"),
+        (false, _) => ("timeline-loading-initial", "Загрузка сообщений…"),
     }
 }
 
