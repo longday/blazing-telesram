@@ -42,6 +42,7 @@ mod store;
 mod tests;
 mod text_lines;
 mod theme;
+mod threads;
 mod timeline;
 mod user_card;
 mod viewer;

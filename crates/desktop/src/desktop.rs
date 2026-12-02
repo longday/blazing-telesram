@@ -21,13 +21,14 @@ use crate::store::{
     UserCardState,
 };
 use crate::theme::*;
+use crate::threads;
 use crate::timeline::{self, RowBounds, RowContext, TextLayouts};
 use crate::user_card;
 use crate::viewer::{self, Viewer};
 use crate::widgets::{Ellipsis, avatar, button};
 use bt_chat_core::model::{
     ChatId, ChatKind, ChatSummary, ConnectionState, Delivery, GalleryItem, MessageBody,
-    MessagePreview, MessageTs, UserId,
+    MessagePreview, MessageTs, ThreadFilter, ThreadId, UserId, is_thread_id,
 };
 use composer::{Compose, MessageMenu, Toast};
 use gpui::{prelude::*, *};
@@ -122,6 +123,10 @@ pub struct Desktop {
     pub(crate) search: Entity<TextInput>,
     search_input: SearchInput,
     pub(crate) filter: ChatFilter,
+    /// Whether the sidebar shows the thread list in place of the filter pills and the chat list.
+    threads_mode: bool,
+    /// The filter of the thread list; `filter` stays as it was while the thread list is shown.
+    thread_filter: ThreadFilter,
     open: Option<OpenTimeline>,
     /// The chat whose info panel is open; always the open chat, or `None`.
     info: Option<ChatId>,
@@ -263,6 +268,8 @@ impl Desktop {
                 timer: None,
             },
             filter: ChatFilter::All,
+            threads_mode: false,
+            thread_filter: ThreadFilter::All,
             open: None,
             info: None,
             info_view: InfoView::Root,
@@ -314,7 +321,7 @@ impl Desktop {
             return;
         }
         self.covered = covered;
-        if !covered && self.open.is_some() && !self.in_mode(cx) {
+        if !covered && self.open.is_some() && !self.thread_open() && !self.in_mode(cx) {
             window.focus(&self.compose.input.focus_handle(cx));
         } else if let Some(dialog) = self.new_chat.as_ref() {
             window.focus(&dialog.first_field().focus_handle(cx));
@@ -349,6 +356,55 @@ impl Desktop {
             self.info_view = InfoView::Root;
             cx.notify();
         }
+    }
+
+    /// Whether a thread is the open conversation: its view has no composer and nothing in it writes.
+    pub(crate) fn thread_open(&self) -> bool {
+        self.open.as_ref().is_some_and(|o| is_thread_id(&o.chat.0))
+    }
+
+    /// The «Треды» entry: the sidebar shows the thread list and the core is asked for it (from its cache
+    /// first, then from the server when it can).
+    pub(crate) fn open_threads(&mut self, cx: &mut Context<Self>) {
+        self.threads_mode = true;
+        self.store.update(cx, |store, cx| store.load_threads(cx));
+        cx.notify();
+    }
+
+    /// The back control of the thread list: the filter pills and the chat list are shown again, as they
+    /// were. An open thread stays open.
+    pub(crate) fn close_threads(&mut self, cx: &mut Context<Self>) {
+        if self.threads_mode {
+            self.threads_mode = false;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_thread_filter(&mut self, cx: &mut Context<Self>) {
+        self.thread_filter = match self.thread_filter {
+            ThreadFilter::All => ThreadFilter::Unread,
+            ThreadFilter::Unread => ThreadFilter::All,
+        };
+        cx.notify();
+    }
+
+    /// The retry of a failed thread list.
+    pub(crate) fn retry_threads(&mut self, cx: &mut Context<Self>) {
+        self.store.update(cx, |store, cx| store.load_threads(cx));
+    }
+
+    /// A row of the thread list: opens the thread in the chat pane; ignored while something covers the chat.
+    pub(crate) fn open_thread(&mut self, thread: ThreadId, cx: &mut Context<Self>) {
+        if self.blocked(cx) {
+            return;
+        }
+        self.store
+            .update(cx, |store, cx| store.select_thread(thread, cx));
+    }
+
+    /// The close control of the thread view: the chat that was open comes back, if there was one.
+    pub(crate) fn close_thread(&mut self, cx: &mut Context<Self>) {
+        self.store.update(cx, |store, cx| store.close_thread(cx));
     }
 
     /// The first view's row «Участники»: shows the list of people in the panel.
@@ -1353,10 +1409,22 @@ impl Desktop {
             None
         };
         let connection = store.connection();
+        let threads_unread = store.threads().unread_total();
         let count = rows.len();
-        let results = self
-            .search_view(&rows, cx)
-            .map(|view| search_results::render(&view, &self.store, cx));
+        let results = if self.threads_mode {
+            None
+        } else {
+            self.search_view(&rows, cx)
+                .map(|view| search_results::render(&view, &self.store, cx))
+        };
+        let threads_mode = self.threads_mode;
+        let threads_list = threads_mode
+            .then(|| threads::list(&self.store, &query, self.thread_filter, self.clock, cx));
+        let threads_top = if threads_mode {
+            threads::list_header(self.thread_filter, cx).into_any_element()
+        } else {
+            threads::entry(threads_unread, cx).into_any_element()
+        };
 
         div()
             .w(px(SIDEBAR_WIDTH))
@@ -1448,38 +1516,44 @@ impl Desktop {
                                     .on_click(cx.listener(|this, _, _, cx| this.toggle_log(cx))),
                             ),
                     )
-                    .child(
-                        div()
-                            .flex_none()
-                            .px(px(8.))
-                            .pb(px(6.))
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(4.))
-                            .children(FILTERS.into_iter().map(|(id, label, filter)| {
-                                let active = self.filter == filter;
-                                div()
-                                    .id(id)
-                                    .debug_selector(move || id.to_string())
-                                    .px(px(10.))
-                                    .py(px(4.))
-                                    .rounded_full()
-                                    .text_size(px(13.))
-                                    .cursor_pointer()
-                                    .when(active, |d| d.bg(rgb(ROW_SELECTED)).text_color(rgb(INK)))
-                                    .when(!active, |d| {
-                                        d.text_color(rgb(MUTED)).hover(|s| s.bg(rgb(ROW_HOVER)))
-                                    })
-                                    .child(label)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.filter = filter;
-                                        cx.notify();
-                                    }))
-                            })),
-                    )
-                    .child(match (results, empty) {
+                    .child(threads_top)
+                    .when(!threads_mode, |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .px(px(8.))
+                                .pb(px(6.))
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(4.))
+                                .children(FILTERS.into_iter().map(|(id, label, filter)| {
+                                    let active = self.filter == filter;
+                                    div()
+                                        .id(id)
+                                        .debug_selector(move || id.to_string())
+                                        .px(px(10.))
+                                        .py(px(4.))
+                                        .rounded_full()
+                                        .text_size(px(13.))
+                                        .cursor_pointer()
+                                        .when(active, |d| {
+                                            d.bg(rgb(ROW_SELECTED)).text_color(rgb(INK))
+                                        })
+                                        .when(!active, |d| {
+                                            d.text_color(rgb(MUTED)).hover(|s| s.bg(rgb(ROW_HOVER)))
+                                        })
+                                        .child(label)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.filter = filter;
+                                            cx.notify();
+                                        }))
+                                })),
+                        )
+                    })
+                    .child(match (threads_list, results, empty) {
                         // Server results below the local rows: one scrolling column, the rows themselves unchanged.
-                        (Some(results), empty) => {
+                        (Some(list), _, _) => list,
+                        (None, Some(results), empty) => {
                             let local = match empty {
                                 Some(text) => div()
                                     .debug_selector(|| "chat-list-empty".into())
@@ -1504,7 +1578,7 @@ impl Desktop {
                                 .child(div().border_t_1().border_color(rgb(DIVIDER)).child(results))
                                 .into_any_element()
                         }
-                        (None, Some(text)) => div()
+                        (None, None, Some(text)) => div()
                             .debug_selector(|| "chat-list-empty".into())
                             .flex_1()
                             .flex()
@@ -1513,7 +1587,7 @@ impl Desktop {
                             .text_color(rgb(MUTED))
                             .child(text)
                             .into_any_element(),
-                        (None, None) => div()
+                        (None, None, None) => div()
                             .debug_selector(|| "chat-list".into())
                             .flex_1()
                             .min_h_0()
@@ -1701,7 +1775,12 @@ impl Desktop {
 
     fn chat_pane(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let store = self.store.read(cx);
-        let Some(selected) = store.selected().cloned() else {
+        let thread = store.selected_thread().cloned();
+        let Some(selected) = thread
+            .as_ref()
+            .map(|id| ChatId(id.0.clone()))
+            .or_else(|| store.selected().cloned())
+        else {
             return div()
                 .debug_selector(|| "no-chat".into())
                 .flex_1()
@@ -1763,6 +1842,15 @@ impl Desktop {
         let loaded = timeline.is_some_and(|t| t.loaded);
         let empty = timeline.is_some_and(|t| t.loaded && t.messages.is_empty());
         let loading_older = timeline.is_some_and(|t| t.loading_older);
+        let in_thread = thread.is_some();
+        // The title of an open thread and its parent message, both from the list the store holds.
+        let thread_head = thread.as_ref().map(|id| {
+            let row = store.threads().rows.iter().find(|row| &row.id == id);
+            (
+                threads::header_title(row),
+                row.and_then(|row| row.parent.clone()),
+            )
+        });
 
         #[cfg(test)]
         timeline::painted::CLAMPED.with(|all| all.borrow_mut().clear());
@@ -1807,21 +1895,36 @@ impl Desktop {
             )
         });
 
+        let ctx = RowContext {
+            store: self.store.clone(),
+            player: self.player.clone(),
+            desktop: cx.weak_entity(),
+            chat: selected.clone(),
+            clock: self.clock,
+            rows,
+            texts: self.texts.clone(),
+            picking: self.picking.clone(),
+            read_only: in_thread,
+        };
+        let parent = thread_head.as_ref().map(|(_, parent)| {
+            threads::parent_block(
+                parent
+                    .as_ref()
+                    .map(|message| timeline::parent_row(&ctx, message, cx)),
+            )
+        });
         let content = if !loaded {
             centered("timeline-loading-initial", "Загрузка сообщений…")
         } else if empty {
-            centered("timeline-empty", "Сообщений пока нет")
+            centered(
+                "timeline-empty",
+                if in_thread {
+                    "Ответов пока нет"
+                } else {
+                    "Сообщений пока нет"
+                },
+            )
         } else {
-            let ctx = RowContext {
-                store: self.store.clone(),
-                player: self.player.clone(),
-                desktop: cx.weak_entity(),
-                chat: selected.clone(),
-                clock: self.clock,
-                rows,
-                texts: self.texts.clone(),
-                picking: self.picking.clone(),
-            };
             let probe_list = list.clone();
             let (probe_store, probe_chat, probe_desktop) =
                 (self.store.clone(), selected.clone(), cx.weak_entity());
@@ -1981,8 +2084,10 @@ impl Desktop {
             .h_full()
             .flex()
             .flex_col()
-            .child(
-                div()
+            .when(in_thread, |d| d.debug_selector(|| "thread-view".into()))
+            .child(match thread_head {
+                Some((title, _)) => threads::pane_header(title, cx),
+                None => div()
                     .id("chat-header")
                     .debug_selector(|| "chat-header".into())
                     .cursor_pointer()
@@ -2018,11 +2123,17 @@ impl Desktop {
                                     .text_color(rgb(MUTED))
                                     .child(subtitle),
                             }),
-                    ),
-            )
+                    )
+                    .into_any_element(),
+            })
             .children(pinned_bar)
+            .children(parent)
             .child(div().flex_1().min_h_0().child(content))
-            .child(self.composer_view(cx))
+            .child(if in_thread {
+                threads::readonly_notice()
+            } else {
+                self.composer_view(cx).into_any_element()
+            })
             .into_any_element()
     }
 }

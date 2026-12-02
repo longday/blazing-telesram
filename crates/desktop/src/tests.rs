@@ -68,6 +68,8 @@ macro_rules! part {
     };
 }
 
+mod threads_read;
+
 fn chat(id: &str, kind: ChatKind, title: &str, last: Option<i64>) -> ChatSummary {
     ChatSummary {
         id: ChatId(id.into()),
