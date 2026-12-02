@@ -11,7 +11,7 @@ use crate::format::{Clock, chat_time, one_line, replies_label};
 use crate::store::{ChatStore, ThreadsState};
 use crate::theme::*;
 use crate::widgets::{Ellipsis, button};
-use bt_chat_core::model::{ThreadFilter, ThreadId, ThreadSummary};
+use bt_chat_core::model::{ConnectionState, ThreadFilter, ThreadId, ThreadSummary};
 use gpui::{prelude::*, *};
 use std::ops::Range;
 
@@ -95,6 +95,21 @@ pub(crate) fn header_title(row: Option<&ThreadSummary>) -> String {
             replies_label(row.replies)
         ),
         None => "Тред".to_string(),
+    }
+}
+
+/// What a loaded thread with no message to show says in the main area, as `(debug selector, text)`.
+/// `replies` is the count its row holds (`None`: no row). A page that is empty only because the
+/// cache holds none, while the connection cannot fetch it, is no proof of a thread without replies:
+/// the thread is «unavailable» offline and loads once the connection is up.
+pub(crate) fn empty_notice(
+    replies: Option<u32>,
+    connection: ConnectionState,
+) -> (&'static str, &'static str) {
+    match (replies, connection) {
+        (Some(0), _) | (_, ConnectionState::Online) => ("timeline-empty", "Ответов пока нет"),
+        (_, ConnectionState::Connecting) => ("timeline-loading-initial", "Загрузка сообщений…"),
+        (_, ConnectionState::Offline) => ("thread-unavailable", "Ответы недоступны без сети"),
     }
 }
 

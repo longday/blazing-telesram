@@ -828,10 +828,12 @@ struct ListedThreads {
 }
 
 /// Keeps the rows with a thread id the model accepts whose parent chat is not in a hidden
-/// namespace. Incomplete when the list may be cut (a full answer, or any entry the protocol
-/// layer skipped) or a row had to be dropped for its id; a hidden-namespace row is no loss.
+/// namespace. Incomplete when the answer has exactly [`THREAD_LIST_LIMIT`] entries (the size
+/// every answer had until one of 302; it may be cut there), any entry was skipped by the protocol
+/// layer, or a row had to be dropped for its id; a hidden-namespace row is no loss. Any other
+/// size is the whole list, so a thread the server no longer returns can be pruned.
 fn listed_threads(wire: Vec<WireThread>, skipped: usize, excluded: &[u32]) -> ListedThreads {
-    let mut complete = skipped == 0 && wire.len() + skipped < THREAD_LIST_LIMIT;
+    let mut complete = skipped == 0 && wire.len() != THREAD_LIST_LIMIT;
     let mut rows = Vec::with_capacity(wire.len());
     for row in wire {
         let Some(parent) = parse_thread_id(&row.id) else {
@@ -5495,7 +5497,24 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_skipped_entry_counts_toward_the_three_hundred() {
+    async fn an_answer_of_another_size_than_three_hundred_is_the_whole_list() {
+        // The live account answered 302 entries (THREADS 3.7): the count is no cap, so a list of
+        // any other size than the one observed cut must be able to prune.
+        let (backend, _) = threads_backend(vec![
+            threads_reply(inline_entries(301)),
+            threads_reply(inline_entries(302)),
+            threads_reply(inline_entries(0)),
+        ])
+        .await;
+
+        for rows in [301, 302, 0] {
+            let list = backend.threads().await.unwrap();
+            assert_eq!((list.rows.len(), list.complete), (rows, true));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_skipped_entry_makes_the_list_incomplete() {
         let mut entries = inline_entries(299);
         entries.push(serde_json::json!({ "LastSeqNo": 1 }));
         let (backend, _) = threads_backend(vec![threads_reply(entries)]).await;
