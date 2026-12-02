@@ -202,9 +202,10 @@ One signed-in live slot at a time (rule 5). In order: 2.1, 2.2, the live part of
        - **Search:** no server search is sent while the thread list is shown (the pause's request and the reconnect retry both stop in `run_search`); leaving the list sends the field's query.
        - **Account switch:** when the list was asked for, `switch_account` publishes the new account's cached thread rows (`Threads`) right after `AccountSwitched`, so the badge does not wait for the read that follows on connecting, which may fail (a failed read says nothing while rows are cached).
 
-- [ ] 3.5 Merge each of 3.1-3.4 into `integ/add-threads-read`
+- [x] 3.5 Merge each of 3.1-3.4 into `integ/add-threads-read`
   - **Owns:** no file (git, Integrator).
   - **Depends:** the task's own "Done when" and its own checks: 3.1: `cargo test -p yandex-proto` and the probe tests of 1.1 still green; 3.2: `cargo test -p bt-chat-core`; 3.3: the desktop crate compiles, tests green, warnings only from items 3.4 consumes; 3.4: the zero-warning workspace build and no new clippy warning. Intermediate integration commits may leave the workspace not compiling (3.2 before 3.3) or with 3.3's consumer-less warnings; from 3.4 on the integration branch is warning-free; the full gate runs again in 3.6. Nothing reaches `main` until 3.6 and 3.7 are done.
+  - **Done (Integrator, 2026-12-02):** 3.1 `ff9e4ad`, 3.2 `215dce9`, 3.3 `6b791af`, 3.4 `9215b2a` (`--no-ff` from `threads/u34` `9d20030`, ReviewThreads34 round 4 correct, no findings; clean merge, 13 files, +1873/-111), each plain-pushed; the sync with `main` `11127a5` is `3c6cbb1`.
 
 - [ ] 3.6 Gate A on `integ/add-threads-read`
   - **Owns:** `research-gate.md` (new; section "Gate A").
