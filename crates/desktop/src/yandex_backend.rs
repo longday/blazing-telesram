@@ -828,12 +828,12 @@ struct ListedThreads {
 }
 
 /// Keeps the rows with a thread id the model accepts whose parent chat is not in a hidden
-/// namespace. Incomplete when the answer has exactly [`THREAD_LIST_LIMIT`] entries (the size
-/// every answer had until one of 302; it may be cut there), any entry was skipped by the protocol
-/// layer, or a row had to be dropped for its id; a hidden-namespace row is no loss. Any other
-/// size is the whole list, so a thread the server no longer returns can be pruned.
+/// namespace. Incomplete when the answer has [`THREAD_LIST_LIMIT`] entries or more (300 was the
+/// size of every answer until one of 302, so it is no hard cap, but such a list is not known to
+/// be whole and prunes nothing: stale rows of a deleted thread may stay), any entry was skipped by
+/// the protocol layer, or a row had to be dropped for its id; a hidden-namespace row is no loss.
 fn listed_threads(wire: Vec<WireThread>, skipped: usize, excluded: &[u32]) -> ListedThreads {
-    let mut complete = skipped == 0 && wire.len() != THREAD_LIST_LIMIT;
+    let mut complete = skipped == 0 && wire.len() + skipped < THREAD_LIST_LIMIT;
     let mut rows = Vec::with_capacity(wire.len());
     for row in wire {
         let Some(parent) = parse_thread_id(&row.id) else {
@@ -5483,33 +5483,27 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn exactly_three_hundred_entries_are_not_known_to_be_the_whole_list() {
+    async fn three_hundred_entries_or_more_are_not_known_to_be_the_whole_list() {
+        // The live account answered 302 entries (THREADS 3.7): 300 is no hard cap, but a list of
+        // that size is not known to be whole either, and a wrong prune deletes cached replies.
         let (backend, _) = threads_backend(vec![
+            threads_reply(inline_entries(0)),
             threads_reply(inline_entries(299)),
             threads_reply(inline_entries(300)),
-        ])
-        .await;
-
-        let short = backend.threads().await.unwrap();
-        assert_eq!((short.rows.len(), short.complete), (299, true));
-        let full = backend.threads().await.unwrap();
-        assert_eq!((full.rows.len(), full.complete), (300, false));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn an_answer_of_another_size_than_three_hundred_is_the_whole_list() {
-        // The live account answered 302 entries (THREADS 3.7): the count is no cap, so a list of
-        // any other size than the one observed cut must be able to prune.
-        let (backend, _) = threads_backend(vec![
             threads_reply(inline_entries(301)),
             threads_reply(inline_entries(302)),
-            threads_reply(inline_entries(0)),
         ])
         .await;
 
-        for rows in [301, 302, 0] {
+        for (rows, complete) in [
+            (0, true),
+            (299, true),
+            (300, false),
+            (301, false),
+            (302, false),
+        ] {
             let list = backend.threads().await.unwrap();
-            assert_eq!((list.rows.len(), list.complete), (rows, true));
+            assert_eq!((list.rows.len(), list.complete), (rows, complete));
         }
     }
 

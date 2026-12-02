@@ -335,10 +335,9 @@ pub struct WireHistory {
 }
 
 /// The size of every thread-list answer seen until the live check (`research-live.md` R5, R5b:
-/// 300 whatever the request was), so an answer of exactly this many entries is not known to be
-/// the whole list (design D4). It is no cap: the same account later answered 302 entries
-/// (`research-live.md` App check A), so an answer of any other size is taken as the whole list.
-/// Decided, not proven.
+/// 300 whatever the request was). An answer of this many entries or more is not known to be the
+/// whole list and prunes nothing (design D4). It is no hard cap: the same account later answered
+/// 302 entries (`research-live.md` App check A). Unknown completeness stays incomplete.
 pub const THREAD_LIST_LIMIT: usize = 300;
 
 /// `ServerMessageInfo.ThreadState` of a thread's parent message. The observed object has these
