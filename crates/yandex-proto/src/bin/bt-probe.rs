@@ -76,7 +76,7 @@ use yandex_proto::search::{InChatReply, SearchSet};
 use yandex_proto::session::Session;
 use yandex_proto::wire::{
     DEFAULT_EXCLUDED_NAMESPACES, Relation, WireBody, WireChat, WireChatKind, WireFile, WireMessage,
-    WireUserStatus, check_status, without_refusal_reason,
+    WireUserStatus, check_status, parse_saved_statuses, without_refusal_reason,
 };
 use yandex_proto::write::{
     Availability, Committed, Notifications, ReactionChange, ReplyRef, StatusChange, WriteRequest,
@@ -142,7 +142,7 @@ threads, thread-parents and thread-history are read-only (socket history reads, 
 threads --since-newest, threads --after-newest and thread-history --next-page / --to-end chain the values the live reads need and print none of them: --since-newest reads the list, then again with MinTimestamp set to the newest LastTsMcs of the first answer (--after-newest: that value plus one, the web client's resync cursor), and prints both key reports and `-- compare first=<n> second=<n> fewer=<true|false>`; thread-history --thread <n> reads the list and takes the thread at 0-based position <n> of the server's order (no id is typed or printed). Every page it reads is followed by `page order: messages=<n> descending=<true|false|unknown> ascending=<true|false|unknown>` (whether the rows run newest first or oldest first). --next-page reads a second page with the exclusive cursor set to the oldest message time of the first page and prints both key reports and `-- pages first=<n> second=<n> overlap=<true|false|unknown> second-older=<true|false|unknown|->` (a message count per page; overlap is whether a time appears on both pages; second-older is whether every time of the second page is older than every time of the first, `-` when a page is empty). --to-end (not with --before or --next-page) prints the first page's key report, then keeps reading with the cursor set to the oldest time of the previous page until a page comes back empty, and prints `-- paging pages=<n> messages=<n> end-reached=<yes|no> stopped=<empty-page|no-progress|no-time|page-cap> short-page-before-end=<bool> descending=<true|false|unknown> older-across-pages=<true|false|unknown> overlap=<true|false|unknown>` (no-progress: a page did not move the cursor; no-time: a page had a row without a time, so paging stops there; page-cap: 200 pages). A row without a time never makes a property true: the times that exist decide what they can (a contradiction is false, a shared time is an overlap) and what they cannot decide prints `unknown`. A history page whose chat entry carries a refusal status exits 1 with the refusal class (`refused status <n> <NAME>`, never the server's reason), whatever the envelope says. threads also prints `thread ids: shaped=<n> other=<n> parent-hidden=<yes|no>`: how many entry ids have the thread shape (a leading 1xx segment, a numeric namespace and a 16-digit tail), how many do not, and whether the parent of any thread lies in a namespace the chat list hides (5, 15, 95); counts and a word, never ids
 chats --keys also prints `thread ids: shaped=<n> other=<n> parent-hidden=<yes|no>` for the ids of the ordinary chat list (the same counts as above), after the key report
 thread-derived is read-only (a history read, BT_WRITE_ONLY_CHAT does not apply) and reads one thread id built inside the command, never typed or printed: `refused <n>` takes the thread at position <n> among the account's listed threads whose parent namespace has a digit other than 0 and 1 (the namespace the web client's radix-2 derivation refuses), checks that deriving the id again from its parent by radix 10 gives the same id (`derivation-matches=<true|false>`) and reads it; `no-thread <n>` takes the chat at position <n> among the chats whose newest message has a derivable thread id that the account's thread list does not name and whose message does not carry ThreadState.LastSeqNo above 0 (a message with replies has a thread even when the list does not name it). The candidates whose message says LastSeqNo is 0 come first, then those whose message says nothing usable about it; `thread-state: known=<n> unknown=<n>` counts the two. It derives the id by radix 10 and reads it only when the chosen candidate's message says LastSeqNo is 0; otherwise it prints `answer: unknown` and reads nothing. It prints `candidates=<n>` and `answer: <words>`, one of: `answers with data messages=<n>`, `answers without messages`, `refused status <n> <NAME>` (also when only the chat entry of the reply carries the status), `refused (other protocol error)`, `network error`, `other error`, `unknown` (the thread state of the chosen candidate is not known) or `unavailable` (no candidate at all, exit 0); the server's reason is never printed
-buckets is read-only (one registry get_buckets for every bucket, so BT_WRITE_ONLY_CHAT does not apply) and prints shapes, never values: `get_buckets buckets=<n>` (the number of buckets), `buckets: <names>` (the bucket names, sorted, each a plain word or <other>), for custom_user_statuses and preferences whether the bucket is present (and, for the saved statuses, how many entries it holds), then the key paths and value kinds of the reply's envelope and, for each of those two buckets, one `path<TAB>kinds` line per key path (kinds: string, number, bool, object, array[n], null; array elements merged under `path[]`; a map key that is not a plain field name prints as <key>). Any other bucket is named and nothing more: its keys may be ids. No text, emoji, name or id is printed; --keys is accepted and changes nothing
+buckets is read-only (one registry get_buckets for every bucket, so BT_WRITE_ONLY_CHAT does not apply) and prints shapes, never values: `get_buckets buckets=<n>` (the number of buckets), `buckets: <names>` (the bucket names, sorted, each a plain word or <other>), for custom_user_statuses and preferences whether the bucket is present (and, for the saved statuses, `statuses=<n>` how many entries it holds, `parsed=<n>` how many the app's reader returns and `skipped=<n>` how many it leaves out: an entry with a blank text, no emoji, an availability or notification mode that is not a known number, or past the fifth; `-` when the reply is not one the reader accepts), then the key paths and value kinds of the reply's envelope and, for each of those two buckets, one `path<TAB>kinds` line per key path (kinds: string, number, bool, object, array[n], null; array elements merged under `path[]`; a map key that is not a plain field name prints as <key>). Any other bucket is named and nothing more: its keys may be ids. No text, emoji, name or id is printed; --keys is accepted and changes nothing
 status-watch is read-only (a socket subscribe to the statuses of the account's own guid, so BT_WRITE_ONLY_CHAT does not apply): it keeps the connection for --seconds <n> (1 to 3600, default 30), subscribing again every 50 s because a subscription lives 60 s, and prints per subscription `subscribe <k> entries=<n>` and one `status own=<bool> availability=<default|away|busy|dnd> notifications=<on|off> duration=<bool> custom=<bool> set-at=<bool>` line per entry: kinds and booleans only, never a guid, text, emoji or time, and no push (a status push is dropped by the transport; it is visible only in the log)
 presence is read-only (a socket subscribe to the presence of one person, body type HEARTBEAT, so BT_WRITE_ONLY_CHAT does not apply; the heartbeat as a request does not exist and nothing is sent from the account): <guid> names the person, or --partner <private chat id> takes the partner of the private chat `<partner>_<own>` (the own part must be the signed-in account), so that no guid is typed or printed. It subscribes once and prints `subscribe <k> presence=<online|last-seen|unknown>` (no time) and one `path<TAB>kinds` line per key path of the reply (kinds: string, number, bool, object, array[n], null; a map key that is not a plain field name prints as <key>): which keys the answer has, whether a time and an OnlineUntil are given. A server refusal prints `subscribe <k> refused: <status>` and the run goes on. --seconds <n> (1 to 3600) keeps the connection that long and subscribes again every 50 s, because a subscription lives 60 s, so that the pushes that follow can be seen: a heartbeat push is not decoded into an event, the transport drops it and logs `push ignored` with its kind and the key paths of the push (names only, never a value) at debug, which this command turns on for the transport whatever BT_LOG says. Its log never goes to trace; no name, id, time or text reaches the output
 call-entries is read-only (socket history reads of the account's chats, so BT_WRITE_ONLY_CHAT does not apply) and prints shapes and counts, never a value: it reads the newest history page of the first <n> chats of the list (--chats <n>, at least 1; default every chat) and counts the call and meeting entries in them, the system bodies CallInfo, MeetingStartedMessage, MeetingEndedMessage and PersonalMeetingEndedMessage. The first line is `call-entries chats=<n> unreadable=<n> messages=<n>` (the pages asked for, the pages that could not be read, the history rows seen). Per body kind it prints `<kind> entries=<n> chats=<n>`; for a kind that occurs `<kind> author own=<n> other=<n> none=<n>` (whether the row's sender is the signed-in account, another person or absent: what decides a call's direction), one `<kind><TAB><path><TAB><k>/<n><TAB><kinds>` line per key path of the system message (present in k of the n entries; kinds: string, number, bool, object, array[n], null; a map key that is not a plain field name prints as <key>) and per enum field a line `<kind> Reason|Status|CallType: <word>=<n> ...`, a word being absent, number:<0 to 99> or string:<ENUM_NAME> (anything else <other>: whether the server writes the enums as numbers or as names). For MeetingStartedMessage the last line is `<kind> unmatched=<n> of <m> no-id=<k>`: the started entries whose MeetingId has no MeetingEndedMessage with the same MeetingId and a later time in the same page (the times are compared inside the command and never printed), and those without a MeetingId. No id, name, time or text is printed
@@ -2866,17 +2866,14 @@ fn buckets_args(flags: &[&str]) -> bool {
 /// named and nothing more, because its keys may be ids (`chat_mutings` is keyed by chat id).
 const DETAIL_BUCKETS: [&str; 2] = ["custom_user_statuses", "preferences"];
 
-/// How many saved statuses a bucket record holds: the length of its `statuses` array, under
-/// `data` or `bucket_value` (the key that carries the value is one of the things the probe
-/// reports).
+/// How many saved statuses a bucket record holds: the length of its `bucket_value.statuses`
+/// array (the container key R7 observed).
 fn saved_statuses_count(record: &serde_json::Value) -> Option<usize> {
-    ["data", "bucket_value"].iter().find_map(|key| {
-        record
-            .get(key)?
-            .get("statuses")?
-            .as_array()
-            .map(|statuses| statuses.len())
-    })
+    record
+        .get("bucket_value")?
+        .get("statuses")?
+        .as_array()
+        .map(|statuses| statuses.len())
 }
 
 /// The report of a `get_buckets` reply (`data` object `{buckets: [...]}`): `get_buckets
@@ -2929,11 +2926,21 @@ fn buckets_report(data: &serde_json::Value) -> Vec<String> {
         format!("get_buckets buckets={count}"),
         format!("buckets: {names}"),
     ];
+    // What the app's reader makes of the saved statuses: how many it returns and how many it
+    // leaves out. A reply it refuses (not a bucket reply, a list of the wrong type) has no counts.
+    let counts = parse_saved_statuses(data).ok();
     for name in DETAIL_BUCKETS {
         let mut line = format!("{name}: present={}", details.contains_key(name));
         if name == "custom_user_statuses" {
-            let saved = saved.map_or_else(|| "-".to_owned(), |n| n.to_string());
-            line.push_str(&format!(" statuses={saved}"));
+            let dash = || "-".to_owned();
+            let saved = saved.map_or_else(dash, |n| n.to_string());
+            let parsed = counts
+                .as_ref()
+                .map_or_else(dash, |c| c.statuses.len().to_string());
+            let skipped = counts.as_ref().map_or_else(dash, |c| c.skipped.to_string());
+            line.push_str(&format!(
+                " statuses={saved} parsed={parsed} skipped={skipped}"
+            ));
         }
         lines.push(line);
     }
@@ -8954,14 +8961,15 @@ mod buckets_tests {
     const SENTINEL: &str = "SENTINEL-VALUE";
 
     /// A `get_buckets` reply with sentinel strings wherever a real account holds user data: the
-    /// saved statuses' text and emoji, a preference's value, a chat id as a map key, a bucket
-    /// named by free text and an envelope string.
+    /// saved statuses' text and emoji (in the shape R7 observed: `bucket_value.statuses[]`, one
+    /// entry with a string notification mode the parser drops), a preference's value, a chat id
+    /// as a map key, a bucket named by free text and an envelope string.
     fn marked_reply() -> serde_json::Value {
         json!({
             "buckets": [
                 {
                     "bucket_name": "custom_user_statuses",
-                    "data": { "statuses": [
+                    "bucket_value": { "statuses": [
                         { "text": SENTINEL, "emoji": SENTINEL, "availability": 1, "notification_mode": 0 },
                         { "text": SENTINEL, "emoji": SENTINEL, "availability": 3, "notification_mode": "DISABLED" },
                     ] },
@@ -9006,7 +9014,7 @@ mod buckets_tests {
             [
                 "get_buckets buckets=4",
                 "buckets: <other>,chat_mutings,custom_user_statuses,preferences",
-                "custom_user_statuses: present=true statuses=2",
+                "custom_user_statuses: present=true statuses=2 parsed=1 skipped=1",
                 "preferences: present=true",
                 "get_buckets envelope",
                 "buckets\tarray[4]",
@@ -9014,13 +9022,13 @@ mod buckets_tests {
                 "note\tstring",
                 "bucket custom_user_statuses",
                 "bucket_name\tstring",
-                "data\tobject",
-                "data.statuses\tarray[2]",
-                "data.statuses[]\tobject",
-                "data.statuses[].availability\tnumber",
-                "data.statuses[].emoji\tstring",
-                "data.statuses[].notification_mode\tnumber|string",
-                "data.statuses[].text\tstring",
+                "bucket_value\tobject",
+                "bucket_value.statuses\tarray[2]",
+                "bucket_value.statuses[]\tobject",
+                "bucket_value.statuses[].availability\tnumber",
+                "bucket_value.statuses[].emoji\tstring",
+                "bucket_value.statuses[].notification_mode\tnumber|string",
+                "bucket_value.statuses[].text\tstring",
                 "version\tnumber",
                 "bucket preferences",
                 "bucket_name\tstring",
@@ -9049,7 +9057,7 @@ mod buckets_tests {
             [
                 "get_buckets buckets=-",
                 "buckets: -",
-                "custom_user_statuses: present=false statuses=-",
+                "custom_user_statuses: present=false statuses=- parsed=- skipped=-",
                 "preferences: present=false",
                 "get_buckets envelope",
                 "max_version\tnumber",
@@ -9061,23 +9069,56 @@ mod buckets_tests {
         ] }));
         assert_eq!(lines[0], "get_buckets buckets=2");
         assert_eq!(lines[1], "buckets: <unnamed>,custom_user_statuses");
-        assert_eq!(lines[2], "custom_user_statuses: present=true statuses=-");
+        assert_eq!(
+            lines[2],
+            "custom_user_statuses: present=true statuses=- parsed=0 skipped=0"
+        );
     }
 
     #[test]
-    fn the_statuses_count_is_read_from_the_data_or_the_bucket_value_key() {
-        for key in ["data", "bucket_value"] {
-            let reply = json!({ "buckets": [{
+    fn the_counts_are_read_from_the_bucket_value_key_only_and_add_up() {
+        let entry = |availability: serde_json::Value| json!({ "text": "t", "emoji": "e", "availability": availability, "notification_mode": 0 });
+        let reply = |entries: Vec<serde_json::Value>| {
+            json!({ "buckets": [{
                 "bucket_name": "custom_user_statuses",
-                key: { "statuses": [{}, {}, {}] },
+                "bucket_value": { "statuses": entries },
                 "version": 1,
-            }] });
-            assert_eq!(
-                buckets_report(&reply)[2],
-                "custom_user_statuses: present=true statuses=3",
-                "{key}"
-            );
-        }
+            }] })
+        };
+        // Two usable entries, one outside 0-3, one a string, one empty object, one past the
+        // fifth: parsed and skipped add up to the raw count.
+        let lines = buckets_report(&reply(vec![
+            entry(json!(1)),
+            entry(json!(7)),
+            entry(json!("1")),
+            json!({}),
+            entry(json!(2)),
+            entry(json!(0)),
+        ]));
+        assert_eq!(
+            lines[2],
+            "custom_user_statuses: present=true statuses=6 parsed=2 skipped=4"
+        );
+        // The record is read from `bucket_value` (R7), not from another container key.
+        let reply = json!({ "buckets": [{
+            "bucket_name": "custom_user_statuses",
+            "data": { "statuses": [{}, {}, {}] },
+            "version": 1,
+        }] });
+        assert_eq!(
+            buckets_report(&reply)[2],
+            "custom_user_statuses: present=true statuses=- parsed=0 skipped=0"
+        );
+        // A list of the wrong type is a shape the parser refuses: no counts, not a zero.
+        let reply = json!({ "buckets": [{
+            "bucket_name": "custom_user_statuses",
+            "bucket_value": { "statuses": "SENTINEL-VALUE" },
+            "version": 1,
+        }] });
+        assert_eq!(
+            buckets_report(&reply)[2],
+            "custom_user_statuses: present=true statuses=- parsed=- skipped=-"
+        );
     }
 
     #[test]
@@ -9086,6 +9127,8 @@ mod buckets_tests {
             "bt-probe buckets [--keys]",
             "buckets is read-only",
             "BT_WRITE_ONLY_CHAT does not apply",
+            "`parsed=<n>`",
+            "`skipped=<n>`",
         ] {
             assert!(USAGE.contains(needle), "{needle}");
         }

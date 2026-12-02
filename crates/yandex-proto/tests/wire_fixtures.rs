@@ -59,6 +59,7 @@ fn fixtures_hold_no_credentials() {
         "buckets-chat-mutings",
         "media-files",
         "media-links",
+        "buckets-saved-statuses",
     ]
     .map(|n| format!("synthetic-{n}"));
     for name in research
@@ -1324,6 +1325,174 @@ fn synthetic_buckets_fixture_yields_the_muting_record_and_nothing_else() {
     let mut without = data.clone();
     without["buckets"].as_array_mut().unwrap().remove(1);
     assert!(parse_chat_mutings(&without).is_err());
+}
+
+/// A synthetic `get_buckets` reply in the shape R7 observed (`bucket_value.statuses[]`, the enums
+/// numbers): the saved statuses are exactly the two entries of the record found by name, in the
+/// server's order, and nothing of the other buckets reaches the result or its `Debug`.
+#[test]
+fn synthetic_saved_statuses_fixture_yields_the_two_entries_and_nothing_else() {
+    use yandex_proto::wire::parse_saved_statuses;
+    let saved = parse_saved_statuses(&fixture("synthetic-buckets-saved-statuses.json")).unwrap();
+    assert_eq!(saved.skipped, 0);
+    let shown: Vec<_> = saved
+        .statuses
+        .iter()
+        .map(|s| {
+            (
+                s.custom.text.as_str(),
+                s.custom.emoji.as_str(),
+                s.availability,
+                s.notifications,
+            )
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            (
+                "SENTINEL-SAVED-TEXT-1",
+                "SENTINEL-EMOJI-1",
+                Availability::Away,
+                Notifications::Enabled
+            ),
+            (
+                "SENTINEL-SAVED-TEXT-2",
+                "SENTINEL-EMOJI-2",
+                Availability::DoNotDisturb,
+                Notifications::Disabled
+            ),
+        ]
+    );
+    // The text and the emoji are the user's own words: `Debug` names neither.
+    let debug = format!("{saved:?}");
+    assert!(!debug.contains("SENTINEL"), "{debug}");
+}
+
+/// An entry the reader cannot use whole is dropped and counted, never shown half-parsed: a blank
+/// text, a missing or empty emoji, an availability outside 0-3 or not an integer (a string, a
+/// float), a notification mode outside 0-1, missing or not an integer. Only the first five
+/// entries of the server's list are read: the web client's limit.
+#[test]
+fn saved_statuses_drop_and_count_what_they_cannot_use() {
+    use serde_json::json;
+    use yandex_proto::wire::{SAVED_STATUS_LIMIT, parse_saved_statuses};
+    let entry = |text: &str| json!({"text": text, "emoji": "SENTINEL-EMOJI", "availability": 2, "notification_mode": 0});
+    let reply = |entries: Vec<Value>| {
+        json!({"buckets": [{"bucket_name": "custom_user_statuses", "version": 1,
+                            "bucket_value": {"statuses": entries}}]})
+    };
+    let broken = [
+        json!({"text": "  \t", "emoji": "e", "availability": 1, "notification_mode": 0}),
+        json!({"emoji": "e", "availability": 1, "notification_mode": 0}),
+        json!({"text": "t", "availability": 1, "notification_mode": 0}),
+        json!({"text": "t", "emoji": "", "availability": 1, "notification_mode": 0}),
+        json!({"text": "t", "emoji": "e", "notification_mode": 0}),
+        json!({"text": "t", "emoji": "e", "availability": 4, "notification_mode": 0}),
+        json!({"text": "t", "emoji": "e", "availability": -1, "notification_mode": 0}),
+        json!({"text": "t", "emoji": "e", "availability": "AWAY", "notification_mode": 0}),
+        json!({"text": "t", "emoji": "e", "availability": "1", "notification_mode": 0}),
+        json!({"text": "t", "emoji": "e", "availability": 1.5, "notification_mode": 0}),
+        json!({"text": "t", "emoji": "e", "availability": 1}),
+        json!({"text": "t", "emoji": "e", "availability": 1, "notification_mode": 2}),
+        json!({"text": "t", "emoji": "e", "availability": 1, "notification_mode": "DISABLED"}),
+        json!({"text": "t", "emoji": "e", "availability": 1, "notification_mode": null}),
+        json!("not an object"),
+    ];
+    for bad in broken {
+        let saved = parse_saved_statuses(&reply(vec![entry("kept"), bad.clone()])).unwrap();
+        assert_eq!(
+            (saved.statuses.len(), saved.skipped),
+            (1, 1),
+            "{bad} must be dropped and counted"
+        );
+        assert_eq!(saved.statuses[0].custom.text, "kept");
+    }
+
+    // A usable entry keeps its text as sent (no trimming) and each availability and mode.
+    let saved = parse_saved_statuses(&reply(vec![
+        json!({"text": " padded ", "emoji": "e", "availability": 0, "notification_mode": 1}),
+    ]))
+    .unwrap();
+    assert_eq!(saved.statuses[0].custom.text, " padded ");
+    assert_eq!(saved.statuses[0].availability, Availability::Default);
+    assert_eq!(saved.statuses[0].notifications, Notifications::Disabled);
+
+    // A sixth entry is dropped and counted whatever it holds, so is every one after it; a
+    // dropped entry among the first five does not let a later one in.
+    assert_eq!(SAVED_STATUS_LIMIT, 5);
+    let names = ["a", "b", "c", "d", "e", "f", "g"].map(entry);
+    let saved = parse_saved_statuses(&reply(names.to_vec())).unwrap();
+    assert_eq!((saved.statuses.len(), saved.skipped), (5, 2));
+    assert_eq!(saved.statuses[4].custom.text, "e");
+    let mut with_blank = names.to_vec();
+    with_blank[1] = entry(" ");
+    let saved = parse_saved_statuses(&reply(with_blank)).unwrap();
+    let texts: Vec<_> = saved
+        .statuses
+        .iter()
+        .map(|s| s.custom.text.as_str())
+        .collect();
+    assert_eq!((texts, saved.skipped), (["a", "c", "d", "e"].to_vec(), 3));
+}
+
+/// No record, an empty list and a record with no list are an empty list, not an error: an account
+/// that never saved a status may not have the record. A reply that is not a bucket reply, or
+/// whose list has the wrong type, is a protocol error, so "none" is never guessed.
+#[test]
+fn a_reply_without_saved_statuses_is_an_empty_list_and_a_wrong_shape_is_an_error() {
+    use serde_json::json;
+    use yandex_proto::wire::parse_saved_statuses;
+    let record = |value: Value| {
+        json!({"buckets": [{"bucket_name": "custom_user_statuses", "version": 1,
+                            "bucket_value": value}]})
+    };
+    for empty in [
+        json!({"buckets": []}),
+        json!({"buckets": [{"bucket_name": "preferences", "version": 1,
+                            "bucket_value": {"telemost_auto_status": true}}]}),
+        record(json!({"statuses": []})),
+        record(json!({})),
+        // The record is found by name and read from `bucket_value` only (R7): another container
+        // key is not read.
+        json!({"buckets": [{"bucket_name": "custom_user_statuses", "version": 1,
+                            "data": {"statuses": [{"text": "t", "emoji": "e",
+                                                   "availability": 1, "notification_mode": 0}]}}]}),
+    ] {
+        let saved = parse_saved_statuses(&empty).unwrap();
+        assert_eq!((saved.statuses.len(), saved.skipped), (0, 0), "{empty}");
+    }
+    for wrong in [
+        json!({}),
+        json!({"buckets": {}}),
+        json!([]),
+        record(json!({"statuses": {"text": "t"}})),
+        record(json!({"statuses": "none"})),
+        record(json!("none")),
+    ] {
+        assert!(parse_saved_statuses(&wrong).is_err(), "{wrong}");
+    }
+}
+
+/// The record is found by `bucket_name`, wherever it stands, and no other bucket is read, even
+/// one that carries a `statuses` list of its own.
+#[test]
+fn saved_statuses_come_from_the_named_record_only() {
+    use serde_json::json;
+    use yandex_proto::wire::parse_saved_statuses;
+    let usable =
+        |text: &str| json!({"text": text, "emoji": "e", "availability": 1, "notification_mode": 0});
+    let reply = json!({"buckets": [
+        {"bucket_name": "preferences", "version": 1,
+         "bucket_value": {"statuses": [usable("SENTINEL-OTHER-BUCKET")]}},
+        {"bucket_name": "folders", "version": 1, "bucket_value": {"SENTINEL-FOLDER": []}},
+        {"bucket_name": "custom_user_statuses", "version": 1,
+         "bucket_value": {"statuses": [usable("mine")]}},
+    ]});
+    let saved = parse_saved_statuses(&reply).unwrap();
+    assert_eq!(saved.statuses.len(), 1);
+    assert_eq!(saved.statuses[0].custom.text, "mine");
+    assert_eq!(saved.skipped, 0);
 }
 
 const MEDIA_CHAT: &str = "0/0/00000000-0000-4000-8000-0000000000c1";
