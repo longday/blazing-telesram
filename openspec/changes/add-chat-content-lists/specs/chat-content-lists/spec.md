@@ -57,7 +57,8 @@ The search view SHALL show a loading state while a request is in flight, an erro
 For a group or a private chat the panel SHALL offer a row «Важные сообщения» that lists the messages of the chat marked important, newest first, with no field, in the states and with the first-page bound of the requirement "Search states and bounds". The list SHALL have no action that changes importance. The row SHALL NOT be drawn for a channel.
 
 #### Scenario: Important messages exist
-- **WHEN** the user chooses «Важные сообщения» in a chat that has messages marked important
+- **GIVEN** a chat whose marked messages fit in one page
+- **WHEN** the user chooses «Важные сообщения»
 - **THEN** the view lists exactly those messages, newest first, with sender, time and text
 
 #### Scenario: None marked
