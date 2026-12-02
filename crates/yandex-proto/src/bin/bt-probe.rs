@@ -7362,7 +7362,7 @@ mod media_tests {
             "info": { "has_prev": false, "has_next": false },
             "messages": [text_row(CHAT, 1_111_111_111), text_row(CHAT, 2_222_222_222)],
             "metadata": [
-                { "links": [format!("https://{SENTINEL}.example"), "https://b.example"], "preview": [{ "title": SENTINEL }, {}] },
+                { "links": [format!("https://{SENTINEL}.example"), "https://b.example"], "preview": [{ "url": format!("https://{SENTINEL}.example"), "title": SENTINEL }, {}] },
                 { "links": [] },
             ],
         });
