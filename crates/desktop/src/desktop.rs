@@ -1893,10 +1893,9 @@ impl Desktop {
                 row.and_then(|row| row.parent.clone()),
             )
         });
-        // What the thread's row says it has, and whether the connection can still deliver it.
-        let thread_replies = (thread.as_ref())
-            .and_then(|id| store.threads().rows.iter().find(|row| &row.id == id))
-            .map(|row| row.replies);
+        // Whether the empty page is known to be the whole thread, and whether the connection can
+        // still deliver one.
+        let start_known = timeline.is_some_and(|t| t.reached_start);
         let connection = store.connection();
 
         #[cfg(test)]
@@ -1964,7 +1963,7 @@ impl Desktop {
             centered("timeline-loading-initial", "Загрузка сообщений…")
         } else if empty {
             let (selector, text) = if in_thread {
-                threads::empty_notice(thread_replies, connection)
+                threads::empty_notice(start_known, connection)
             } else {
                 ("timeline-empty", "Сообщений пока нет")
             };

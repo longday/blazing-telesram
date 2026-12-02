@@ -99,17 +99,18 @@ pub(crate) fn header_title(row: Option<&ThreadSummary>) -> String {
 }
 
 /// What a loaded thread with no message to show says in the main area, as `(debug selector, text)`.
-/// `replies` is the count its row holds (`None`: no row). A page that is empty only because the
-/// cache holds none, while the connection cannot fetch it, is no proof of a thread without replies:
-/// the thread is «unavailable» offline and loads once the connection is up.
+/// `start_known` is the timeline's `reached_start`: the server (or the cache of its answer) said the
+/// thread begins here, so the empty page is the whole thread. An empty page that does not say so is
+/// only an unread cache: offline the thread is «unavailable» (whatever its row counts, the list may
+/// be older than the thread), while connecting its page is still to come.
 pub(crate) fn empty_notice(
-    replies: Option<u32>,
+    start_known: bool,
     connection: ConnectionState,
 ) -> (&'static str, &'static str) {
-    match (replies, connection) {
-        (Some(0), _) | (_, ConnectionState::Online) => ("timeline-empty", "Ответов пока нет"),
-        (_, ConnectionState::Connecting) => ("timeline-loading-initial", "Загрузка сообщений…"),
-        (_, ConnectionState::Offline) => ("thread-unavailable", "Ответы недоступны без сети"),
+    match (start_known, connection) {
+        (true, _) => ("timeline-empty", "Ответов пока нет"),
+        (false, ConnectionState::Offline) => ("thread-unavailable", "Ответы недоступны без сети"),
+        (false, _) => ("timeline-loading-initial", "Загрузка сообщений…"),
     }
 }
 

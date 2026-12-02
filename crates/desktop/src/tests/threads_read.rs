@@ -826,7 +826,8 @@ fn a_thread_never_loaded_and_opened_offline_says_its_replies_are_unavailable(
 }
 
 #[gpui::test]
-fn a_thread_without_replies_says_so_offline_too(cx: &mut TestAppContext) {
+fn a_never_loaded_thread_is_unavailable_offline_whatever_its_row_counts(cx: &mut TestAppContext) {
+    // The cached list may be older than the thread: a row that counts no reply proves nothing.
     let mut row = thread_row(1, 20, 0, false);
     row.replies = 0;
     let mut events = thread_events(vec![row]);
@@ -836,6 +837,20 @@ fn a_thread_without_replies_says_so_offline_too(cx: &mut TestAppContext) {
 
     click(cx, "thread-row-0");
     h.feed(cx, [nothing_cached(1)]);
+    assert!(shown(cx, "thread-unavailable"));
+    assert!(!shown(cx, "timeline-empty"));
+}
+
+#[gpui::test]
+fn a_thread_known_to_have_no_replies_says_so_offline(cx: &mut TestAppContext) {
+    // Loaded earlier, the server's page was empty: the cache knows the start of the thread.
+    let mut events = thread_events(vec![thread_row(1, 20, 1, false)]);
+    events.push(ClientEvent::Connection(ConnectionState::Offline));
+    let (h, cx) = harness_with(cx, events, |_, _| {});
+    open_thread_list(&h, cx);
+
+    click(cx, "thread-row-0");
+    h.feed(cx, [history(&tid(1).0, Vec::new(), true)]);
     assert!(shown(cx, "timeline-empty"));
     assert!(!shown(cx, "thread-unavailable"));
 }
