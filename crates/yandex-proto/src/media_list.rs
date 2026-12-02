@@ -17,7 +17,7 @@ use serde_json::{Value as Json, json};
 use crate::error::ProtoError;
 use crate::request::MediaKind;
 use crate::wire::{
-    Micros, Relation, WireBody, WireFile, WireMessage, WireSender, parse_server_message,
+    Micros, Relation, WireBody, WireFile, WireImage, WireMessage, WireSender, parse_server_message,
 };
 
 /// One item of the files tab: a message that has a file, with the sender and the file's handle.
@@ -169,11 +169,11 @@ fn file_of(body: &WireBody) -> Option<&WireFile> {
     }
 }
 
-/// The file of the first original of `message` that holds one. `wire.rs` keeps one original for a
-/// forward with its own comment (it reads as a reply), so the originals are read from the raw
-/// `ForwardedMessages`, each as a message of its own to reuse the body parser. A deleted message
-/// (no relation) has none.
-fn forwarded_file(message: &WireMessage) -> Option<WireFile> {
+/// What `pick` finds in the body of the first original of `message` that it accepts. `wire.rs`
+/// keeps one original for a forward with its own comment (it reads as a reply), so the originals
+/// are read from the raw `ForwardedMessages`, each as a message of its own to reuse the body
+/// parser. A deleted message (no relation) has none.
+fn first_original<T>(message: &WireMessage, pick: impl Fn(&WireBody) -> Option<T>) -> Option<T> {
     if matches!(message.relation, Relation::None) {
         return None;
     }
@@ -188,8 +188,36 @@ fn forwarded_file(message: &WireMessage) -> Option<WireFile> {
                 "ServerMessageInfo": { "Timestamp": 0 },
             });
             let parsed = parse_server_message(&shell, Some(&message.chat)).ok()?;
-            file_of(&parsed.body).cloned()
+            pick(&parsed.body)
         })
+}
+
+/// The file of the first original of `message` that holds one.
+fn forwarded_file(message: &WireMessage) -> Option<WireFile> {
+    first_original(message, |body| file_of(body).cloned())
+}
+
+/// The pictures a body carries: an image gives one, a gallery its items in order; none for any
+/// other body (and none for a gallery without a readable item).
+fn own_pictures(body: &WireBody) -> Option<Vec<WireImage>> {
+    let pictures = match body {
+        WireBody::Image(image) => vec![image.clone()],
+        WireBody::Gallery { items, .. } => items.clone(),
+        _ => return None,
+    };
+    (!pictures.is_empty()).then_some(pictures)
+}
+
+/// The pictures of a message listed under `image` or `gallery`: its own (an image gives one, a
+/// gallery its items in order), else those of the first original, in the order of the raw
+/// `ForwardedMessages`, that holds some (a forward with a comment and a reply keep one original in
+/// `wire.rs`, so the originals are read from the raw message, as [`forwarded_file`] does). A
+/// message's own pictures win over a forwarded one; a deleted message and one with no original
+/// and no picture of its own have none.
+pub fn pictures_of(message: &WireMessage) -> Vec<WireImage> {
+    own_pictures(&message.body)
+        .or_else(|| first_original(message, own_pictures))
+        .unwrap_or_default()
 }
 
 /// The file of a message the server listed under `file`: its own, else the one of a forwarded
@@ -867,5 +895,153 @@ mod tests {
         let page = files(vec![deleted]);
         assert!(page.items.is_empty());
         assert_eq!(page.skipped, 1);
+    }
+
+    fn picture(id: &str) -> Json {
+        json!({ "Image": { "FileInfo": { "Id2": id, "Name": "p.png", "Size": 1 }, "Width": 4, "Height": 3 } })
+    }
+
+    fn gallery(ids: &[&str]) -> Json {
+        let items: Vec<Json> = ids.iter().map(|id| picture(id)).collect();
+        json!({ "Gallery": { "Items": items } })
+    }
+
+    fn original(payload: Json) -> Json {
+        json!({ "Payload": payload, "ServerMessageInfo": { "Timestamp": 5 } })
+    }
+
+    /// A message of `CHAT` as `parse_server_message` reads it: `own` is the plain body, `extra`
+    /// the siblings of `ClientMessage` (`ForwardedMessages`, `Deleted`...).
+    fn message(own: Json, extra: Json) -> WireMessage {
+        let mut plain = json!({ "ChatId": CHAT });
+        plain
+            .as_object_mut()
+            .unwrap()
+            .extend(own.as_object().unwrap().clone());
+        let mut server = json!({
+            "ClientMessage": { "Plain": plain },
+            "ServerMessageInfo": { "Timestamp": 10, "From": sender("g", "G") },
+        });
+        server
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        parse_server_message(&server, Some(CHAT)).unwrap()
+    }
+
+    fn picture_ids(message: &WireMessage) -> Vec<String> {
+        pictures_of(message)
+            .into_iter()
+            .map(|image| image.file.id)
+            .collect()
+    }
+
+    #[test]
+    fn an_own_image_is_its_one_picture() {
+        let pictures = pictures_of(&message(picture("b/one"), json!({})));
+        assert_eq!(pictures.len(), 1);
+        assert_eq!(pictures[0].file.id, "b/one");
+        assert_eq!((pictures[0].width, pictures[0].height), (4, 3));
+    }
+
+    #[test]
+    fn a_gallery_keeps_its_order() {
+        let m = message(gallery(&["b/3", "b/1", "b/2"]), json!({}));
+        assert_eq!(picture_ids(&m), ["b/3", "b/1", "b/2"]);
+    }
+
+    #[test]
+    fn a_forward_without_text_of_an_image_or_a_gallery_gives_the_originals_pictures() {
+        let image = message(
+            json!({}),
+            json!({ "ForwardedMessages": [original(json!({ "ChatId": "0/0/src", "Image": picture("b/orig")["Image"].clone() }))] }),
+        );
+        assert!(matches!(image.relation, Relation::Forward { .. }));
+        assert_eq!(picture_ids(&image), ["b/orig"]);
+
+        let mut payload = gallery(&["b/g2", "b/g1"]);
+        payload["ChatId"] = json!("0/0/src");
+        let album = message(
+            json!({}),
+            json!({ "ForwardedMessages": [original(payload)] }),
+        );
+        assert_eq!(picture_ids(&album), ["b/g2", "b/g1"]);
+    }
+
+    #[test]
+    fn a_forward_with_a_comment_finds_the_picture_in_the_second_original() {
+        let commented = message(
+            json!({ "Text": { "MessageText": "look" } }),
+            json!({ "ForwardedMessages": [
+                original(json!({ "ChatId": CHAT, "Text": { "MessageText": "first" } })),
+                original(json!({ "ChatId": CHAT, "Image": picture("b/second")["Image"].clone() })),
+            ] }),
+        );
+        // `wire.rs` keeps one original for a commented forward; the picture is in the other.
+        assert!(matches!(commented.relation, Relation::Reply { .. }));
+        assert_eq!(picture_ids(&commented), ["b/second"]);
+    }
+
+    #[test]
+    fn the_first_original_that_holds_pictures_wins() {
+        let m = message(
+            json!({}),
+            json!({ "ForwardedMessages": [
+                original(json!({ "ChatId": CHAT, "Text": { "MessageText": "words" } })),
+                original(json!({ "ChatId": CHAT, "Image": picture("b/early")["Image"].clone() })),
+                original(json!({ "ChatId": CHAT, "Image": picture("b/late")["Image"].clone() })),
+            ] }),
+        );
+        assert_eq!(picture_ids(&m), ["b/early"]);
+    }
+
+    #[test]
+    fn a_reply_that_quotes_a_picture_gives_the_quoted_picture() {
+        let m = message(
+            json!({
+                "Text": { "MessageText": "nice" },
+                "ForwardedMessageStyles": [{ "Quote": "the picture" }],
+            }),
+            json!({ "ForwardedMessages": [
+                original(json!({ "ChatId": CHAT, "Image": picture("b/quoted")["Image"].clone() })),
+            ] }),
+        );
+        assert!(matches!(m.relation, Relation::Reply { .. }));
+        assert_eq!(picture_ids(&m), ["b/quoted"]);
+    }
+
+    #[test]
+    fn own_pictures_win_over_a_forwarded_one() {
+        let m = message(
+            picture("b/own"),
+            json!({ "ForwardedMessages": [
+                original(json!({ "ChatId": CHAT, "Image": picture("b/forwarded")["Image"].clone() })),
+            ] }),
+        );
+        assert_eq!(picture_ids(&m), ["b/own"]);
+    }
+
+    #[test]
+    fn a_message_with_neither_and_a_deleted_one_have_no_pictures() {
+        assert!(
+            pictures_of(&message(
+                json!({ "Text": { "MessageText": "words" } }),
+                json!({})
+            ))
+            .is_empty()
+        );
+        let no_picture_original = message(
+            json!({}),
+            json!({ "ForwardedMessages": [original(json!({ "ChatId": CHAT, "Text": { "MessageText": "words" } }))] }),
+        );
+        assert!(pictures_of(&no_picture_original).is_empty());
+        let deleted = message(
+            json!({}),
+            json!({
+                "ServerMessageInfo": { "Timestamp": 90, "Deleted": true },
+                "ForwardedMessages": [original(json!({ "ChatId": CHAT, "Image": picture("b/gone")["Image"].clone() }))],
+            }),
+        );
+        assert!(pictures_of(&deleted).is_empty());
     }
 }
