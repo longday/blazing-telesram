@@ -3,9 +3,10 @@
 //! transfer code of [`crate::media`].
 //!
 //! The reply is `{info, messages, metadata}`: `messages` holds history rows (`{ServerMessage}`,
-//! the shape [`crate::wire::parse_history`] reads) oldest first, `metadata` is a parallel array
-//! (`metadata[i]` belongs to `messages[i]`) that carries the addresses and previews of the links
-//! tab, and `info.has_prev` says whether older items exist. Decoding is tolerant, as in
+//! the shape [`crate::wire::parse_history`] reads) oldest first, `metadata` is parallel to
+//! `messages` for files and links (`metadata[i]` belongs to `messages[i]`; the links tab's carries
+//! the addresses and previews) and an empty array for pictures and the important list, and
+//! `info.has_prev` says whether older items exist. Decoding is tolerant, as in
 //! `wire.rs`: a row that cannot be used is skipped and counted, never an error, and unknown keys
 //! are ignored. The page lists newest first.
 
@@ -206,8 +207,12 @@ fn file_item(message: &WireMessage) -> Option<WireFileItem> {
     })
 }
 
-/// One item per address of `metadata.links`; `metadata.preview` is one object (the first address's)
-/// or an array that stands at the addresses' positions.
+/// One item per address of `metadata.links`. An address's title is the `title` of the preview
+/// whose own `url` equals the address (both trimmed): `metadata.preview` is an array of objects
+/// that may be absent or shorter than `links`, so a preview is never matched by position, and an
+/// address no preview names has no title. A single object is read as an array of one. The first
+/// preview with a given `url` decides, even when its title is null or blank. A preview's favicon
+/// and description are not carried.
 fn link_items<'a>(
     message: &'a WireMessage,
     metadata: Option<&'a Json>,
@@ -217,15 +222,16 @@ fn link_items<'a>(
         .and_then(Json::as_array)
         .map(Vec::as_slice)
         .unwrap_or_default();
-    let preview = metadata.and_then(|meta| meta.get("preview"));
-    links.iter().enumerate().filter_map(move |(at, link)| {
+    let previews = match metadata.and_then(|meta| meta.get("preview")) {
+        Some(Json::Array(previews)) => previews.as_slice(),
+        Some(single @ Json::Object(_)) => std::slice::from_ref(single),
+        _ => &[],
+    };
+    links.iter().filter_map(move |link| {
         let address = link.as_str().map(str::trim).filter(|a| !a.is_empty())?;
-        let preview = match preview {
-            Some(Json::Array(previews)) => previews.get(at),
-            Some(single) if at == 0 => Some(single),
-            _ => None,
-        };
-        let title = preview
+        let title = previews
+            .iter()
+            .find(|p| p.get("url").and_then(Json::as_str).map(str::trim) == Some(address))
             .and_then(|p| p.get("title")?.as_str())
             .map(str::trim)
             .filter(|title| !title.is_empty());
@@ -507,15 +513,40 @@ mod tests {
             .collect()
     }
 
+    /// A link title of the live shape: the preview's `url` is the key.
+    fn preview(url: &str, title: Json) -> Json {
+        json!({ "url": url, "title": title, "description": "unused", "favicon": "unused" })
+    }
+
+    /// The titles of the items of one message whose `links` are `addresses` and whose `preview` is
+    /// `previews`, in the addresses' order.
+    fn titles(addresses: &[&str], previews: Json) -> Vec<Option<String>> {
+        let page = links(
+            vec![link_row(100)],
+            vec![json!({ "links": addresses, "preview": previews })],
+        );
+        link_items(&page)
+            .iter()
+            .map(|item| item.title.clone())
+            .collect()
+    }
+
+    fn some(title: &str) -> Option<String> {
+        Some(title.to_owned())
+    }
+
     #[test]
     fn a_links_page_gives_one_item_per_address_with_the_title_of_its_preview() {
         let page = links(
             vec![link_row(100), link_row(200)],
             vec![
-                json!({ "links": ["https://one.example/a"], "preview": { "title": "One", "favicon": "https://f.example/i" } }),
+                json!({ "links": ["https://one.example/a"], "preview": [preview("https://one.example/a", json!("One"))] }),
                 json!({
                     "links": ["https://two.example/a", "https://two.example/b", "mailto:x@y.example"],
-                    "preview": [{ "title": "Two A" }, { "description": "no title" }],
+                    "preview": [
+                        preview("https://two.example/a", json!("Two A")),
+                        { "url": "https://two.example/b", "description": "no title" },
+                    ],
                 }),
             ],
         );
@@ -541,18 +572,142 @@ mod tests {
     }
 
     #[test]
-    fn a_single_preview_object_belongs_to_the_first_address_only() {
-        let page = links(
-            vec![link_row(100)],
-            vec![
-                json!({ "links": ["https://a.example", "https://b.example"], "preview": { "title": "First" } }),
+    fn previews_in_another_order_than_the_addresses_give_each_address_its_own_title() {
+        let titles = titles(
+            &[
+                "https://a.example",
+                "https://b.example",
+                "https://c.example",
             ],
+            json!([
+                preview("https://c.example", json!("C")),
+                preview("https://a.example", json!("A")),
+                preview("https://b.example", json!("B")),
+            ]),
         );
-        let titles: Vec<Option<&str>> = link_items(&page)
-            .iter()
-            .map(|i| i.title.as_deref())
-            .collect();
-        assert_eq!(titles, [Some("First"), None]);
+        assert_eq!(titles, [some("A"), some("B"), some("C")]);
+    }
+
+    #[test]
+    fn fewer_previews_than_addresses_title_only_the_address_they_name() {
+        // One preview for three addresses, and it is the second's: the first must not take it.
+        let titles = titles(
+            &[
+                "https://a.example",
+                "https://b.example",
+                "https://c.example",
+            ],
+            json!([preview("https://b.example", json!("B"))]),
+        );
+        assert_eq!(titles, [None, some("B"), None]);
+    }
+
+    #[test]
+    fn previews_that_name_no_address_give_no_title_even_when_the_counts_are_equal() {
+        let titles = titles(
+            &["https://a.example", "https://b.example"],
+            json!([
+                preview("https://x.example", json!("X")),
+                preview("https://y.example", json!("Y")),
+            ]),
+        );
+        assert_eq!(titles, [None, None]);
+    }
+
+    #[test]
+    fn a_preview_without_a_url_is_ignored() {
+        let titles = titles(
+            &["https://a.example", "https://b.example"],
+            json!([
+                { "title": "No url" },
+                { "url": null, "title": "Null url" },
+                { "url": "  ", "title": "Blank url" },
+                preview("https://b.example", json!("B")),
+            ]),
+        );
+        assert_eq!(titles, [None, some("B")]);
+    }
+
+    #[test]
+    fn a_null_an_absent_and_a_blank_title_are_no_title() {
+        let titles = titles(
+            &[
+                "https://a.example",
+                "https://b.example",
+                "https://c.example",
+                "https://d.example",
+                "https://e.example",
+            ],
+            json!([
+                preview("https://a.example", Json::Null),
+                { "url": "https://b.example", "description": "description only" },
+                preview("https://c.example", json!("   ")),
+                preview("https://d.example", json!(7)),
+                preview("https://e.example", json!("E")),
+            ]),
+        );
+        assert_eq!(titles, [None, None, None, None, some("E")]);
+    }
+
+    #[test]
+    fn blanks_around_a_url_or_an_address_do_not_prevent_a_match() {
+        let titles = titles(
+            &["  https://a.example  ", "https://b.example"],
+            json!([
+                preview("\thttps://a.example ", json!("  A  ")),
+                preview(" https://b.example", json!("B")),
+            ]),
+        );
+        assert_eq!(titles, [some("A"), some("B")]);
+    }
+
+    #[test]
+    fn the_first_preview_of_an_address_decides_even_with_no_title() {
+        let first_wins = titles(
+            &["https://a.example"],
+            json!([
+                preview("https://a.example", json!("First")),
+                preview("https://a.example", json!("Second")),
+            ]),
+        );
+        assert_eq!(first_wins, [some("First")]);
+        // A match with a null title does not fall through to a later preview of the same url.
+        let null_first = titles(
+            &["https://a.example"],
+            json!([
+                preview("https://a.example", Json::Null),
+                preview("https://a.example", json!("Later")),
+            ]),
+        );
+        assert_eq!(null_first, [None]);
+    }
+
+    #[test]
+    fn two_addresses_with_the_same_string_both_get_the_title() {
+        let titles = titles(
+            &["https://a.example", "https://a.example"],
+            json!([preview("https://a.example", json!("A"))]),
+        );
+        assert_eq!(titles, [some("A"), some("A")]);
+    }
+
+    #[test]
+    fn a_single_preview_object_is_matched_by_its_url_and_not_given_to_the_first_address() {
+        // The form of the synthetic fixture, never seen live: read as an array of one.
+        let second = titles(
+            &["https://a.example", "https://b.example"],
+            preview("https://b.example", json!("Second")),
+        );
+        assert_eq!(second, [None, some("Second")]);
+        let unnamed = titles(&["https://a.example"], json!({ "title": "Nobody's" }));
+        assert_eq!(unnamed, [None]);
+    }
+
+    #[test]
+    fn a_preview_that_is_no_array_or_object_gives_no_title() {
+        for odd in [Json::Null, json!("https://a.example"), json!(5)] {
+            assert_eq!(titles(&["https://a.example"], odd), [None]);
+        }
     }
 
     #[test]
@@ -560,7 +715,7 @@ mod tests {
         let page = links(
             vec![link_row(100), link_row(200), link_row(300)],
             vec![
-                json!({ "links": ["https://a.example"], "preview": { "title": "   " } }),
+                json!({ "links": ["https://a.example"], "preview": [{ "url": "https://a.example", "title": "   " }] }),
                 json!({ "links": [] }),
             ],
         );
@@ -595,11 +750,12 @@ mod tests {
 
     #[test]
     fn pictures_and_the_important_list_give_the_messages_themselves() {
+        // The live reply has `"metadata": []` for both; the rows have no parallel entry.
         for kind in [MediaKind::Media, MediaKind::Important] {
             let page = parse_media_list(
                 &reply(
                     vec![text_row(CHAT, 10), text_row(OTHER, 20), text_row(CHAT, 30)],
-                    None,
+                    Some(vec![]),
                     json!({ "has_prev": true }),
                 ),
                 CHAT,

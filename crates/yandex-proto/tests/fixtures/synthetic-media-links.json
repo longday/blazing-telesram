@@ -1,8 +1,9 @@
 {
-  "_synthetic": "Built from the documented get_media_messages reply (info, messages oldest first, metadata parallel to messages); no live reply was read. Placeholders only.",
-  "info": { "has_prev": false, "has_next": false },
+  "_synthetic": "Built from the documented get_media_messages reply (info, messages oldest first, metadata parallel to messages) and the key paths recorded from live replies (rows are {Meta: {Origin}, ServerMessage}, info has_prev, has_next, next and prev, preview is an array of objects keyed by url); no live reply was read. Placeholders only.",
+  "info": { "has_prev": false, "has_next": false, "next": 1000000301, "prev": 1000000099 },
   "messages": [
     {
+      "Meta": { "Origin": 1 },
       "ServerMessage": {
         "ClientMessage": {
           "Plain": {
@@ -17,6 +18,7 @@
       }
     },
     {
+      "Meta": { "Origin": 1 },
       "ServerMessage": {
         "ClientMessage": {
           "Plain": {
@@ -31,6 +33,7 @@
       }
     },
     {
+      "Meta": { "Origin": 1 },
       "ServerMessage": {
         "ClientMessage": {
           "Plain": {
@@ -48,15 +51,54 @@
   "metadata": [
     {
       "links": ["https://one.example/a"],
-      "preview": { "title": "Synthetic page one", "description": "unused", "favicon": "unused" }
+      "preview": [
+        {
+          "url": "https://one.example/a",
+          "favicon": "https://one.example/favicon.ico",
+          "title": "Synthetic page one",
+          "description": "unused",
+          "image": "https://one.example/image.png",
+          "width": 64,
+          "height": 64
+        }
+      ]
     },
     {
       "links": ["https://elsewhere.example/"],
-      "preview": { "title": "Synthetic elsewhere" }
+      "preview": [
+        {
+          "url": "https://elsewhere.example/",
+          "favicon": "https://elsewhere.example/favicon.ico",
+          "title": null,
+          "description": "Synthetic description only",
+          "image": null,
+          "width": null,
+          "height": null
+        }
+      ]
     },
     {
       "links": ["https://two.example/b", "https://three.example/c"],
-      "preview": [{ "title": "Synthetic page two" }, {}]
+      "preview": [
+        {
+          "url": "https://two.example/b",
+          "favicon": "https://two.example/favicon.ico",
+          "title": "Synthetic page two",
+          "description": null,
+          "image": "https://two.example/image.png",
+          "width": 32,
+          "height": 32
+        },
+        {
+          "url": "https://three.example/c",
+          "favicon": null,
+          "title": null,
+          "description": null,
+          "image": null,
+          "width": null,
+          "height": null
+        }
+      ]
     }
   ]
 }
