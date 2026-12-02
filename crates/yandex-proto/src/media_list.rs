@@ -11,7 +11,7 @@
 
 use std::cmp::Reverse;
 
-use serde_json::Value as Json;
+use serde_json::{Value as Json, json};
 
 use crate::error::ProtoError;
 use crate::request::MediaKind;
@@ -168,28 +168,40 @@ fn file_of(body: &WireBody) -> Option<&WireFile> {
     }
 }
 
+/// The file of the first original of `message` that holds one. `wire.rs` keeps one original for a
+/// forward with its own comment (it reads as a reply), so the originals are read from the raw
+/// `ForwardedMessages`, each as a message of its own to reuse the body parser. A deleted message
+/// (no relation) has none.
+fn forwarded_file(message: &WireMessage) -> Option<WireFile> {
+    if matches!(message.relation, Relation::None) {
+        return None;
+    }
+    message
+        .raw
+        .get("ForwardedMessages")?
+        .as_array()?
+        .iter()
+        .find_map(|original| {
+            let shell = json!({
+                "ClientMessage": { "Plain": original.get("Payload")? },
+                "ServerMessageInfo": { "Timestamp": 0 },
+            });
+            let parsed = parse_server_message(&shell, Some(&message.chat)).ok()?;
+            file_of(&parsed.body).cloned()
+        })
+}
+
 /// The file of a message the server listed under `file`: its own, else the one of a forwarded
 /// or quoted original (the web client lists those under the forwarding message too).
 fn file_item(message: &WireMessage) -> Option<WireFileItem> {
     let (file, forwarded) = match file_of(&message.body) {
-        Some(file) => (file, false),
-        None => {
-            let original = match &message.relation {
-                Relation::Forward { originals } => originals
-                    .iter()
-                    .find_map(|original| file_of(&original.body)),
-                Relation::Reply { original, .. } => original
-                    .as_ref()
-                    .and_then(|original| file_of(&original.body)),
-                Relation::None => None,
-            };
-            (original?, true)
-        }
+        Some(file) => (file.clone(), false),
+        None => (forwarded_file(message)?, true),
     };
     Some(WireFileItem {
         timestamp: message.timestamp,
         from: message.from.clone(),
-        file: file.clone(),
+        file,
         forwarded,
     })
 }
@@ -657,5 +669,47 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].file.id, "b/quoted");
         assert!(items[0].forwarded);
+    }
+
+    #[test]
+    fn a_commented_forward_lists_the_file_of_any_original_not_only_the_first() {
+        // The wire models a forward with its own comment as a reply and keeps one original, so
+        // the file is found in the raw `ForwardedMessages`: a text original, then a file one.
+        let original = |body: Json| {
+            json!({
+                "Payload": body,
+                "ServerMessageInfo": { "Timestamp": 60 },
+            })
+        };
+        let commented = json!({ "ServerMessage": {
+            "ClientMessage": { "Plain": { "ChatId": CHAT, "Text": { "MessageText": "look" } } },
+            "ServerMessageInfo": { "Timestamp": 80, "From": sender("g", "G") },
+            "ForwardedMessages": [
+                original(json!({ "ChatId": CHAT, "Text": { "MessageText": "first" } })),
+                original(json!({ "ChatId": CHAT, "MiscFile": { "FileInfo": { "Id2": "b/second", "Name": "s.bin", "Size": 2 } } })),
+            ],
+        }});
+        let page = files(vec![commented]);
+        let items = file_items(&page);
+        assert_eq!(items.len(), 1);
+        assert_eq!(page.skipped, 0);
+        assert_eq!(items[0].file.id, "b/second");
+        assert_eq!(items[0].timestamp, 80);
+        assert!(items[0].forwarded);
+    }
+
+    #[test]
+    fn a_deleted_message_lists_no_forwarded_file() {
+        let deleted = json!({ "ServerMessage": {
+            "ClientMessage": { "Plain": { "ChatId": CHAT } },
+            "ServerMessageInfo": { "Timestamp": 90, "Deleted": true },
+            "ForwardedMessages": [{
+                "Payload": { "ChatId": CHAT, "MiscFile": { "FileInfo": { "Id2": "b/gone", "Name": "g.bin", "Size": 1 } } },
+                "ServerMessageInfo": { "Timestamp": 60 },
+            }],
+        }});
+        let page = files(vec![deleted]);
+        assert!(page.items.is_empty());
+        assert_eq!(page.skipped, 1);
     }
 }
