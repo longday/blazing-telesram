@@ -79,11 +79,24 @@ For a group or a private chat the panel SHALL offer a row «Важные соо�
 - **THEN** no control in it marks, unmarks or otherwise changes a message
 
 ### Requirement: Files and links of a chat
-The panel SHALL offer a row «Медиа, файлы и ссылки» that opens a view with the tabs «Файлы» and «Ссылки». A file row SHALL show the file name, size, sender and date and SHALL offer the same explicit download action as the timeline (`attachment-download`). A link row SHALL show the address and its title as text. A tab SHALL load newest first and SHALL load the next page when the user reaches its end, one page at a time.
+For every kind of chat the panel SHALL offer a row «Медиа, файлы и ссылки» that opens a view with the tabs «Файлы» and «Ссылки». A file row SHALL show name, size, sender and date and the timeline's explicit download action (`attachment-download`); a video is a file. A link row SHALL show the address and, when the server gave one for that address, its title.
+
+#### Scenario: Every chat kind
+- **WHEN** the user opens the panel of a group, a private chat, a channel or the chat with oneself
+- **THEN** the row «Медиа, файлы и ссылки» is offered and opens the view on the tab «Файлы»
 
 #### Scenario: Files
 - **WHEN** the user opens the tab «Файлы» of a chat that has files
 - **THEN** the files are listed newest first, each with name, size, sender and date
+
+#### Scenario: A forwarded file
+- **GIVEN** a message that has no file of its own but forwards one
+- **WHEN** the tab «Файлы» lists it
+- **THEN** the file is shown under the time and the sender of the forwarding message
+
+#### Scenario: A video
+- **WHEN** the chat has a video file
+- **THEN** it is listed in the tab «Файлы» as a file with a download action, and nothing plays by itself
 
 #### Scenario: Download from the list
 - **WHEN** the user uses the download action of a file row
@@ -91,31 +104,72 @@ The panel SHALL offer a row «Медиа, файлы и ссылки» that open
 
 #### Scenario: Links
 - **WHEN** the user opens the tab «Ссылки»
-- **THEN** each link is shown as text with its title, and nothing opens when it is clicked
+- **THEN** each link is shown as text, with its title when it has one, and nothing opens when it is clicked
+
+#### Scenario: Titles belong to their addresses
+- **GIVEN** a message with several links of which the server gave a title for only some, in any order
+- **WHEN** the tab «Ссылки» lists them
+- **THEN** each address shows its own title or none, never the title of another address
+
+### Requirement: Paging and states of the media lists
+Each tab of the «Медиа, файлы и ссылки» view SHALL load newest first and SHALL load the next page when the user reaches its end and the server says that older items exist, one page at a time, and SHALL NOT offer a page after the last one. A tab SHALL show a loading state, an error with a retry when a page failed, and a notice when the client is offline, and SHALL send nothing while offline. A failed page SHALL be retried only by the user.
 
 #### Scenario: Next page
-- **GIVEN** a tab loaded a full page
+- **GIVEN** the server says that older items exist than the tab holds
 - **WHEN** the user reaches the end of the list
 - **THEN** exactly one further page is requested, and a second one is not requested while it is in flight
 
+#### Scenario: The last page
+- **GIVEN** the last page came back full and the server says no older item exists
+- **WHEN** the user reaches the end of the list
+- **THEN** no further page is requested
+
 #### Scenario: A page fails
 - **WHEN** a further page fails to load
-- **THEN** the loaded items stay and a retry is shown at the end
+- **THEN** the loaded items stay, a retry is shown at the end, and nothing is requested again until the user chooses it
+
+#### Scenario: The first page fails
+- **WHEN** the first page of a tab fails, as the list of links sometimes does for a moment
+- **THEN** the tab shows an error with a retry, not an empty list and not a loading state that never ends, and nothing is requested again until the user chooses the retry
+
+#### Scenario: Offline
+- **GIVEN** the client is offline
+- **WHEN** the user opens a tab
+- **THEN** the tab says the connection is missing and sends nothing, and when the connection returns the request is sent once
 
 #### Scenario: Empty tab
-- **WHEN** the chat has no file (or no link)
+- **WHEN** the chat has no file (or no link) and the server says no more exist
 - **THEN** the tab says so
 
 ### Requirement: Media of a chat
-The «Медиа, файлы и ссылки» view SHALL also have a tab «Медиа» with the chat's pictures and videos as a grid of thumbnails, newest first, paged like the other tabs. Choosing a picture SHALL open it in the viewer; the tab SHALL NOT start any download or playback by itself.
+The view SHALL also have a tab «Медиа»: the chat's pictures as thumbnails, newest first, one for each message (with a count when it holds several). A forwarded picture SHALL be listed under the forwarding message's time and sender; videos SHALL NOT be listed. Choosing a thumbnail SHALL open the viewer on that message's pictures, loaded in the chat or not. The tab SHALL NOT start any download or playback by itself.
 
 #### Scenario: Pictures
 - **WHEN** the user opens the tab «Медиа» of a chat that has pictures
 - **THEN** their thumbnails are shown newest first
 
+#### Scenario: Several pictures in one message
+- **GIVEN** a message that holds three pictures
+- **WHEN** the tab lists it
+- **THEN** it is one thumbnail that shows the number 3
+
+#### Scenario: A forwarded picture
+- **GIVEN** a message that has no picture of its own but forwards one
+- **WHEN** the tab lists it
+- **THEN** the forwarded picture is shown under the time and the sender of the forwarding message
+
+#### Scenario: A video
+- **WHEN** the chat has a video
+- **THEN** it is not in the tab «Медиа» and is in the tab «Файлы»
+
 #### Scenario: Open a picture
 - **WHEN** the user chooses a thumbnail
-- **THEN** that picture opens in the viewer
+- **THEN** the viewer opens on that message's pictures, and the arrows of the viewer move through the others
+
+#### Scenario: Closing the list
+- **GIVEN** the viewer was opened from the tab
+- **WHEN** the user leaves the view or opens another chat
+- **THEN** the viewer closes
 
 ### Requirement: Content lists are read-only and per chat
 Opening, searching or paging any of these lists SHALL send only read requests, SHALL NOT mark anything as read and SHALL NOT write to the offline cache. Closing the panel or opening another chat SHALL drop the lists' queries and loaded items.
