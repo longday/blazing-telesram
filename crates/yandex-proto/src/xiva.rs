@@ -851,7 +851,10 @@ impl<C: Connector> Actor<C> {
             IncomingFrame::Push { body, .. } => {
                 match decode_push(&body) {
                     Ok(PushEvent::Ignored { kind }) => {
-                        debug!(%kind, keys = %push_shape(&body), "push ignored");
+                        // The kind is a `ClientMessage` key the server chose: an id-shaped one
+                        // is not logged, like any other key of the push.
+                        let kind = if is_field_name(&kind) { &kind } else { "<key>" };
+                        debug!(kind, keys = %push_shape(&body), "push ignored");
                     }
                     Ok(event) => {
                         debug!(kind = push_kind(&event), "push");
@@ -1625,6 +1628,35 @@ mod tests {
             assert!(text.contains(path), "{path}\n{text}");
         }
         capture.assert_absent(&[GUID, "4711", "1795172228977025"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_id_shaped_push_kind_is_not_logged() {
+        const KEY: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
+        let capture = Capture::default();
+        let _guard = capture.install_at(tracing::Level::DEBUG);
+        let connector = FakeConnector::default();
+        let server = connector.accept();
+        let (_handle, mut events) = start(&connector);
+        next(&mut events).await;
+        server.push_frame(json!({
+            "ClientMessage": { KEY: { "Type": 1 } },
+            "ServerMessageInfo": { "Timestamp": 5 }
+        }));
+        server.push_frame(json!({
+            "ClientMessage": { "Plain": { "ChatId": "chat-9", "Text": { "MessageText": "t" } } },
+            "ServerMessageInfo": { "Timestamp": 5 }
+        }));
+        assert!(matches!(
+            next(&mut events).await,
+            XivaEvent::Push(PushEvent::MessageUpserted(_))
+        ));
+        let text = capture.text();
+        assert!(
+            text.contains("push ignored") && text.contains("<key>"),
+            "{text}"
+        );
+        capture.assert_absent(&[KEY]);
     }
 
     #[test]
