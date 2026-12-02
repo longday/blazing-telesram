@@ -10,6 +10,7 @@ pub mod manage;
 pub mod media;
 pub mod media_list;
 mod net;
+pub mod presence;
 pub mod registry;
 pub mod request;
 pub mod runtime;

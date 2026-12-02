@@ -2,7 +2,7 @@
 //! socket (`history`, `subscribe`), operation frames (`subscribed`, `ping`) and push decoding.
 //! The socket is abstracted by [`Connector`]/[`Socket`] so tests run on a fake.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,6 +19,63 @@ use crate::request::{ReadRequest, Route, SocketContext};
 use crate::session::{SessionCookie, cookie_header};
 use crate::wire::{PushEvent, check_status, decode_push, without_refusal_reason};
 use crate::write::{Committed, WriteRequest, parse_commit};
+
+/// Most key paths a push's log line names; the rest is summed up as `...`.
+const SHAPE_PATHS: usize = 40;
+/// How deep into a push's objects its key paths go (`ServerMessageInfo.From.Guid` is 3).
+const SHAPE_DEPTH: usize = 4;
+
+/// The key paths of a push body for the log, space-separated and sorted: names only, never a
+/// value (an array is a leaf), so a push kind the client does not decode yet can be recognised by
+/// its keys without its content reaching the log. A key that could be an id prints as `<key>`.
+fn push_shape(body: &Json) -> String {
+    fn walk(value: &Json, prefix: &str, depth: usize, paths: &mut BTreeSet<String>) {
+        let Json::Object(map) = value else { return };
+        for (key, child) in map {
+            if paths.len() > SHAPE_PATHS {
+                return;
+            }
+            let key = if is_field_name(key) { key } else { "<key>" };
+            let path = if prefix.is_empty() {
+                key.to_owned()
+            } else {
+                format!("{prefix}.{key}")
+            };
+            paths.insert(path.clone());
+            if depth < SHAPE_DEPTH {
+                walk(child, &path, depth + 1, paths);
+            }
+        }
+    }
+    let mut paths = BTreeSet::new();
+    walk(body, "", 1, &mut paths);
+    let mut text = paths
+        .iter()
+        .take(SHAPE_PATHS)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(" ");
+    if paths.len() > SHAPE_PATHS {
+        text.push_str(" ...");
+    }
+    text
+}
+
+/// Whether a JSON key is a plain field name (an ASCII letter, then letters, digits and `_`, at
+/// most 48 characters, no run of 16 hex digits) rather than something that may be an id.
+fn is_field_name(key: &str) -> bool {
+    let mut hex_run = 0;
+    key.len() <= 48
+        && key.starts_with(|c: char| c.is_ascii_alphabetic())
+        && key.chars().all(|c| {
+            hex_run = if c.is_ascii_hexdigit() {
+                hex_run + 1
+            } else {
+                0
+            };
+            (c.is_ascii_alphanumeric() || c == '_') && hex_run < 16
+        })
+}
 
 const TOPICS: &str = "version5*common+version5*main";
 /// Chat subscriptions live 60 s; refresh at half that.
@@ -793,7 +850,9 @@ impl<C: Connector> Actor<C> {
             }
             IncomingFrame::Push { body, .. } => {
                 match decode_push(&body) {
-                    Ok(PushEvent::Ignored { kind }) => debug!(%kind, "push ignored"),
+                    Ok(PushEvent::Ignored { kind }) => {
+                        debug!(%kind, keys = %push_shape(&body), "push ignored");
+                    }
                     Ok(event) => {
                         debug!(kind = push_kind(&event), "push");
                         self.emit(XivaEvent::Push(event));
@@ -1528,6 +1587,68 @@ mod tests {
             "1795070677887127",
             "1795172185683559",
         ]);
+    }
+
+    /// An undecoded push is dropped, and its debug line names the kind and the key paths of the
+    /// push (what a probe needs to see which keys a new kind carries) and never a value.
+    #[tokio::test(start_paused = true)]
+    async fn debug_level_logs_the_key_paths_of_an_ignored_push_and_none_of_its_values() {
+        const GUID: &str = "c9a71201-70b5-992e-61f2-b27e2d3fc8fb";
+        let capture = Capture::default();
+        let _guard = capture.install_at(tracing::Level::DEBUG);
+        let connector = FakeConnector::default();
+        let server = connector.accept();
+        let (_handle, mut events) = start(&connector);
+        next(&mut events).await;
+        server.push_frame(json!({
+            "ClientMessage": { "Heartbeat": { "Type": 2, "OnlineUntil": 4711 } },
+            "ServerMessageInfo": { "From": { "Guid": GUID }, "Timestamp": 1795172228977025_i64 }
+        }));
+        // Frames are handled in order: the next event proves the ignored push was handled.
+        server.push_frame(json!({
+            "ClientMessage": { "Plain": { "ChatId": "chat-9", "Text": { "MessageText": "t" } } },
+            "ServerMessageInfo": { "Timestamp": 5 }
+        }));
+        assert!(matches!(
+            next(&mut events).await,
+            XivaEvent::Push(PushEvent::MessageUpserted(_))
+        ));
+        let text = capture.text();
+        assert!(text.contains("push ignored"), "{text}");
+        for path in [
+            "Heartbeat",
+            "ClientMessage.Heartbeat.OnlineUntil",
+            "ClientMessage.Heartbeat.Type",
+            "ServerMessageInfo.From.Guid",
+            "ServerMessageInfo.Timestamp",
+        ] {
+            assert!(text.contains(path), "{path}\n{text}");
+        }
+        capture.assert_absent(&[GUID, "4711", "1795172228977025"]);
+    }
+
+    #[test]
+    fn the_key_paths_of_a_push_hide_keys_that_could_be_ids_and_stay_bounded() {
+        let shape = push_shape(&json!({
+            "ClientMessage": {
+                "State": {
+                    "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0": { "Deep": { "Deeper": { "Deepest": 1 } } },
+                    "abcdef0123456789abcdef0123456789": 1,
+                    "Counts": [1, 2],
+                },
+            },
+        }));
+        assert_eq!(
+            shape,
+            "ClientMessage ClientMessage.State ClientMessage.State.<key> \
+             ClientMessage.State.<key>.Deep ClientMessage.State.Counts"
+        );
+        let many: serde_json::Map<String, serde_json::Value> =
+            (0..200).map(|i| (format!("Key{i}"), json!(i))).collect();
+        let shape = push_shape(&serde_json::Value::Object(many));
+        assert!(shape.split(' ').count() <= 41, "{shape}");
+        assert!(shape.ends_with("..."), "{shape}");
+        assert_eq!(push_shape(&json!(7)), "");
     }
 
     #[tokio::test(start_paused = true)]
