@@ -3,15 +3,19 @@
 ## ADDED Requirements
 
 ### Requirement: Search in a chat
-The chat info panel SHALL offer a row «Поиск в чате» that opens a search view for the open chat: a field and the list of that chat's messages that match the typed text. Only that chat SHALL be searched. An empty or blank field SHALL send no request and show no results. A result row SHALL show the sender, the time and the text of the message, and SHALL open nothing.
+The chat info panel SHALL offer a row «Поиск в чате» («Поиск в канале» in a channel) that opens a search view for the open chat: a field and the list of that chat's messages that match the typed text. Only that chat SHALL be searched. A field that is blank, or whose trimmed text is shorter than 2 characters, SHALL send no request and show no results. A result row SHALL show the sender, the time and the text of the message, and SHALL open nothing.
 
 #### Scenario: Matching messages
-- **WHEN** the user types text in the field of the search view
+- **WHEN** the user types text of at least 2 characters in the field of the search view
 - **THEN** the view lists messages of this chat only, each with its sender, time and text
 
-#### Scenario: Blank field
-- **WHEN** the field is empty or only blanks
+#### Scenario: Blank or one-character field
+- **WHEN** the field is empty, only blanks, or its trimmed text is a single character
 - **THEN** no request is sent and no results or "nothing found" text is shown
+
+#### Scenario: Channel
+- **WHEN** the user opens the panel of a channel
+- **THEN** the row «Поиск в канале» is offered and opens the same search view
 
 #### Scenario: Nothing found
 - **WHEN** the search answers with no message
@@ -28,7 +32,7 @@ The search view SHALL show a loading state while a request is in flight, an erro
 #### Scenario: Full page
 - **GIVEN** the search returned as many messages as one page holds
 - **WHEN** the results are shown
-- **THEN** the view says that only the first results are shown
+- **THEN** the view says that only the first results are shown, and states no total
 
 #### Scenario: Stale reply
 - **GIVEN** the user typed a second query while the first was in flight
@@ -44,16 +48,31 @@ The search view SHALL show a loading state while a request is in flight, an erro
 - **WHEN** the user opens the search view
 - **THEN** the view says the connection is missing and sends nothing
 
+#### Scenario: The connection returns
+- **GIVEN** the view showed the missing connection
+- **WHEN** the connection returns
+- **THEN** the request is sent once and its answer is shown
+
 ### Requirement: Important messages of a chat
-For a chat whose server supports it, the panel SHALL offer a row «Важные сообщения» that lists the messages of the chat that are marked important, newest first, in the states and with the first-page bound of the requirement "Search states and bounds". The list SHALL have no action that changes importance. Where the chat kind does not support important messages the row SHALL NOT be drawn.
+For a group or a private chat the panel SHALL offer a row «Важные сообщения» that lists the messages of the chat marked important, newest first, with no field, in the states and with the first-page bound of the requirement "Search states and bounds". The list SHALL have no action that changes importance. The row SHALL NOT be drawn for a channel.
 
 #### Scenario: Important messages exist
-- **WHEN** the user chooses «Важные сообщения» in a chat that has messages marked important
-- **THEN** the view lists exactly those messages with sender, time and text
+- **GIVEN** a chat whose marked messages fit in one page
+- **WHEN** the user chooses «Важные сообщения»
+- **THEN** the view lists exactly those messages, newest first, with sender, time and text
 
 #### Scenario: None marked
 - **WHEN** the chat has no message marked important
 - **THEN** the view says that the chat has no important messages
+
+#### Scenario: More than one page
+- **GIVEN** the chat has more important messages than one page holds
+- **WHEN** the user chooses «Важные сообщения»
+- **THEN** the view lists the newest ones and says that only the first are shown
+
+#### Scenario: Channel
+- **WHEN** the user opens the panel of a channel
+- **THEN** no row «Важные сообщения» is drawn
 
 #### Scenario: Read-only
 - **WHEN** the important list is shown
