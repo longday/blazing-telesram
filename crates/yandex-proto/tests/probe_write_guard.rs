@@ -844,6 +844,55 @@ fn status_watch_usage_errors_exit_with_code_2_before_the_session_or_a_connection
 }
 
 #[test]
+fn the_presence_read_is_not_gated_by_the_write_limit_and_sends_nothing_without_a_session() {
+    if !sandbox_ready() {
+        return;
+    }
+    // A read (a subscribe to one person's presence): a limit that names another chat does not
+    // refuse it (no `refusing`, no exit 2); with no stored session it stops at loading it,
+    // before any connection, and prints nothing on stdout.
+    for args in [
+        vec!["presence", "00000000-0000-4000-8000-000000000001"],
+        vec!["presence", "g1", "--seconds", "5"],
+        vec!["presence", "--partner", "peer_me"],
+    ] {
+        let run = probe(&args, OTHER_CHAT, false);
+        let stderr = run.stderr();
+        assert_eq!(run.output.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains("no stored session") && !stderr.contains("refusing"),
+            "{args:?}: {stderr}"
+        );
+        assert!(run.output.stdout.is_empty(), "{args:?}");
+        assert_eq!(run.connections, 0, "{args:?}");
+    }
+}
+
+#[test]
+fn presence_usage_errors_exit_with_code_2_before_the_session_or_a_connection() {
+    if !sandbox_ready() {
+        return;
+    }
+    for args in [
+        vec!["presence"],
+        vec!["presence", "--seconds", "5"],
+        vec!["presence", "g1", "--seconds"],
+        vec!["presence", "g1", "--seconds", "0"],
+        vec!["presence", "g1", "--seconds", "3601"],
+        vec!["presence", "g1", "g2"],
+        vec!["presence", "--partner", "no-separator"],
+        vec!["presence", "g1", "--heartbeat"],
+    ] {
+        let run = probe(&args, &own_chat(), true);
+        let stderr = run.stderr();
+        assert_eq!(run.output.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(stderr.contains("usage: bt-probe"), "{args:?}: {stderr}");
+        assert!(run.output.stdout.is_empty(), "{args:?}");
+        assert_eq!(run.connections, 0, "{args:?}");
+    }
+}
+
+#[test]
 fn the_call_entries_read_is_not_gated_by_the_write_limit_and_sends_nothing_without_a_session() {
     if !sandbox_ready() {
         return;

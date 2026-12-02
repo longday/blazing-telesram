@@ -12,6 +12,7 @@ use crate::manage::{CreatedChat, ManageError, ManageRequest, created_chat_id, pa
 use crate::media::{MediaClient, MediaConfig, MediaTarget};
 use crate::media_list::{MediaPage, parse_media_list};
 use crate::net::HttpSettings;
+use crate::presence::{WirePresence, parse_presence};
 use crate::registry::RegistryClient;
 use crate::request::{HISTORY_CHUNK, MediaKind, ReadRequest, SEARCH_LIMIT, SearchEntity};
 use crate::search::{InChatReply, SearchReply, parse_in_chat};
@@ -274,6 +275,34 @@ impl Client {
             })
             .await?;
         parse_status_subscription(&reply)
+    }
+
+    /// Subscribes to the presence of one person (socket `subscribe`, body type `HEARTBEAT`) and
+    /// reads the answer: [`WirePresence::Online`], the last-seen time or `Unknown`. A read: the
+    /// client never sends a heartbeat. The subscription lives one `TtlMcs` (60 s); the caller
+    /// that keeps watching subscribes again. A blank guid is refused before anything is sent.
+    /// The pushes that follow are not decoded into events: they stay `PushEvent::Ignored`.
+    pub async fn subscribe_presence(&self, guid: &str) -> Result<WirePresence, ProtoError> {
+        parse_presence(
+            &self.subscribe_presence_raw(guid).await?,
+            guid,
+            now_micros(),
+        )
+    }
+
+    /// The unparsed reply of [`Client::subscribe_presence`], for the probe's shape research
+    /// (`bt-probe presence`); it carries a guid and a time, so it is never logged above `trace`.
+    pub async fn subscribe_presence_raw(&self, guid: &str) -> Result<Json, ProtoError> {
+        if guid.trim().is_empty() {
+            return Err(ProtoError::Protocol(
+                "a presence subscription needs a guid".into(),
+            ));
+        }
+        self.xiva
+            .request(ReadRequest::SubscribePresence {
+                guid: guid.to_owned(),
+            })
+            .await
     }
 
     /// The unparsed socket `whoami` reply for `guid` (the account's own or another user's), for
@@ -1569,6 +1598,67 @@ mod tests {
                 .await
                 .is_ok()
         );
+        assert_eq!(sent.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn subscribing_to_presence_sends_the_one_guid_once_and_reads_the_heartbeat() {
+        let reply = json!({
+            "LastMessage": {
+                "ServerMessageInfo": { "From": { "Guid": "h" }, "Timestamp": 5_000_000 },
+                "ClientMessage": { "Heartbeat": { "Type": 2 } },
+            },
+            "CurrentTime": 6_000_000,
+        });
+        let (client, sent) = client_with_replies(vec![reply]).await;
+        assert_eq!(
+            client.subscribe_presence("h").await.unwrap(),
+            WirePresence::Online
+        );
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 1, "one read, nothing else");
+        let (method, body) = &sent[0];
+        assert_eq!(method, "subscribe");
+        assert_eq!(body["ToGuid"], "h");
+        assert_eq!(body["MessageBodyType"], 2);
+        assert_eq!(body["ClientTransportId"]["XivaSubscriptionId"], "s1");
+        for absent in ["ToGuids", "MessageBodyTypes", "ChatId", "ClientMessage"] {
+            assert!(body.get(absent).is_none(), "{absent}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn presence_of_another_person_in_the_reply_is_dropped() {
+        let reply = json!({
+            "LastMessage": {
+                "ServerMessageInfo": { "From": { "Guid": "someone-else" }, "Timestamp": 5_000_000 },
+                "ClientMessage": { "Heartbeat": { "Type": 2 } },
+            },
+            "CurrentTime": 6_000_000,
+        });
+        let (client, _) = client_with_replies(vec![reply]).await;
+        assert_eq!(
+            client.subscribe_presence("h").await.unwrap(),
+            WirePresence::Unknown
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_blank_presence_guid_is_refused_before_anything_is_sent_and_a_refusal_is_an_error() {
+        let (client, sent) =
+            client_with_replies(vec![json!({ "Status": 4, "Details": "gone" })]).await;
+        for blank in ["", "  "] {
+            assert!(matches!(
+                client.subscribe_presence(blank).await,
+                Err(ProtoError::Protocol(_))
+            ));
+        }
+        assert!(sent.lock().unwrap().is_empty(), "no frame for no guid");
+        // The scripted refusal is still unused: it is the first frame on the wire.
+        assert!(matches!(
+            client.subscribe_presence("h").await,
+            Err(ProtoError::Protocol(m)) if m.contains("ENTITY_NOT_FOUND")
+        ));
         assert_eq!(sent.lock().unwrap().len(), 1);
     }
 }
