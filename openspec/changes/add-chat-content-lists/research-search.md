@@ -64,3 +64,51 @@ What this means for the tasks (a decision for 0.5, recorded here so that it is n
 | Whether the important list is `search` | **no**: it is `get_media_messages` with `types: ["important"]` (see above) |
 | Wire spelling of `types` for the gallery | see `research-media.md` (`["image", "gallery"]`) |
 | Link items carry title and favicon | see `research-media.md` (`preview.title`, `preview.favicon`, `preview.description`) |
+
+## R-search-live (task 0.3, live, reads only, 2026-12-02)
+
+### Method
+
+`bt-probe search-chat <chat> <query> [--important]` of `main` `12e737b` (task 1.1's request and parser, `2157110`), built in `bt-vm` (`cargo build --locked --offline --release -p yandex-proto --bin bt-probe`, own copy of the tree, removed afterwards), run with the VM's signed-in session and `BT_WRITE_ONLY_CHAT` set to an id that matches no chat (the command is a read and the guard does not apply to it; the variable is the belt). **Capture route as decided in `tasks.md` 0.3: counts and booleans only, no raw capture, no fixture, no code.** Only what the command prints was kept: `items`, `hits`, `foreign`, `skipped`, `limit`, `full`, the envelope's `total/limit/page/pages`, `newest-first`, `bodies text/other`; the stderr log of the command was not kept (and it stops at `debug`). The chat ids were read by a script inside the VM (`bt-probe chats`, a list with names and ids that stayed in the VM and was deleted) and never printed; the member counts used to pick the small groups come from `members` (the first page of 50, counted, nothing printed). The probe's first page is fixed at `limit` 100.
+
+The account's chat list: **72 groups, 43 private chats, 1 self chat, 3 channels** (119). Queries: the common Russian words «не» (a plain 2-letter query), «что», one letter «и», and the empty query. Altogether 518 `search-chat` requests (every request a read) and 40 `members` reads.
+
+### Result per chat kind
+
+Rows are the sweep of **every** chat of the kind with the query «не», three ways: plain, `--important`, and `--important` with the empty query. "answers" = the reply parsed by `parse_in_chat` (exit 0, an envelope, `items == hits`); "refuses" = an error or a reply `parse_in_chat` rejects.
+
+| Chat kind | Answers / refuses / not tried | Plain «не» | `--important` «не» | `--important`, empty query |
+|---|---|---|---|---|
+| Small group (3-8 members; 9 tried with «не» and «что», and all 72 groups in the sweep) | **answers** 72 of 72 groups, 0 refused | hits in 46 of 72, 3 full (100 of 100) | hits in 4 of 72 (at most 4) | hits in 6 of 72 (at most 9) |
+| Private chat (43 partners) | **answers** 43 of 43, 0 refused | hits in 38 of 43, 9 full | 0 of 43 | hits in 1 of 43 (1) |
+| Channel (3) | **answers** 3 of 3, 0 refused | hits in 2 of 3 (at most 46) | 0 of 3 (empty only: **no channel has an important message**, so the filter's effect on a channel is not shown, only that it is accepted) | 0 of 3 (empty only, same reason) |
+| Self chat (1) | **answers** 1 of 1, 0 refused | 1 hit | 0 (empty only) | 0 (empty only) |
+
+Nothing is "not tried" per kind. What was **not** tried: a limit other than 100 (the probe's request is fixed), a second page (no request key exists, R-bundle), a channel that holds an important message, a chat the account is not in, a filter of sender or period, and a query of only blanks.
+
+### What the 518 replies show (booleans and counts)
+
+- **No reply was refused or malformed**: every request exited 0 with a parsed envelope; the contingency of the task (a `parse_in_chat` refusal, or `items` above 0 with `skipped` equal to `items`) **did not occur**; no probe-chain task is needed.
+- **`foreign=0` on every reply** (0 of 360 sweep replies and of the 158 others): the server honours `chat_id` for every chat kind and with and without the filter. The drop of a foreign hit stays as the belt it is; the server was never seen to send one.
+- **`skipped=0` on every reply**: every item has an address `(chat, timestamp)`; `hits == items` always.
+- **Newest first**: `newest-first=true` on every reply that has at least two hits (82 replies in the sweep), `false` on none; the rest are `unknown` (zero or one hit).
+- **Non-text hits exist**: `bodies other>0` on replies of 5 of the 9 small groups tried first (other 1-8 per reply), so the placeholder of design D2/D4 is exercised by real data.
+- **Envelope**: `total == items` on every reply, `limit` the asked 100, `page=1`, **`pages=1` on all 360 sweep replies, including the 12 full ones (`items=100`, `total=100`)**. The envelope of a full page does not say that more exist: `total` is capped at the page. Only `items == limit` says "there may be more" (design D3's `full` is the only usable signal).
+- **The importance filter filters**: `--important` with «не» is a subset of the same chat's replies (never above the plain count, never above the empty-query `--important` count: 1 against 9, 4 against 6, 2 against 3, 2 against 2 in the four groups that have hits; 0 elsewhere). The largest important reply holds 9 hits against a limit of 100.
+
+### The empty query
+
+- **Empty query, no filter: answers with no hits** on every chat: 120 of 120 replies, `items=0`, **0 of 120 with a hit** (the chats that give 100 hits for «не» give 0 for the empty query). The server does not list a chat's messages for an empty query; the unit S field must not send one (it never did, design D2).
+- **Empty query with `--important`: answers with the important messages of the chat**: hits in 6 groups and 1 private chat of 120 chats (1 to 9 hits), none elsewhere, in the same reply shape (same parser, newest first on every reply with 2 or more hits). So the web client's `query: ""` with `messages_filter: { is_important: true }` (R-bundle) is accepted by the server and means "every important message of the chat".
+- **One letter** (the web client never sends one): «и» **without** the filter gave 0 hits on 6 of 6 chats (a self chat, a channel, 2 private chats, 2 groups) that give 46 or 100 hits (or 1, the self chat) for «не»; «и» **with** `--important` gave 2 and 4 hits in the two groups that have important messages (0 in the others, which have none). So a one-letter query is accepted and answered empty without the filter, and is used with the filter. **[INFERENCE]** this is the web client's own rule (a term longer than one character, or a filter set); only the effect was measured, not the server's reason.
+
+### Amendments (for 0.5; not applied here)
+
+0.5 owns the artifacts. What it must change or confirm:
+
+1. **Design D1, channels.** The server answers the in-chat search for a channel (3 of 3, hits 2 of 3, no foreign, newest first): the sentence «search and media are shown if the live read says the server answers for a channel, otherwise hidden by a rule recorded in 0.3, 0.4» resolves, **for search, to: shown for a channel** (the same row, «Поиск в канале» is the web client's own label, R-bundle). No rule hiding the search for a channel is needed. The importance row stays hidden for a channel as D1 says (R1 row 10); this is unchanged by 0.3 (no channel has an important message, so the filter's effect on a channel was not observable), and the media half of the sentence belongs to 0.4.
+2. **Design D2, empty query.** Replace «Empty query is allowed only with `important_only`» by what was measured: the server answers an empty query with `important_only` with that chat's important messages (a valid answer with hits), and **an empty query without the filter answers with no hits** (so the app never sends it: a blank field sends no request, as 1.2 already tests). **Unit I's routing is 0.5's decision**: both the empty-query `search` with `important_only` (answers, same parser, newest first, no new request; the reply has no cursor (R-bundle) and the probe's page is 100, so **[INFERENCE]** a chat with more than 100 important messages would lose the oldest; the most seen is 9) and the web client's `get_media_messages` with `types: ["important"]` (R-bundle; pages with `has_prev`, needs unit M's request; its answer is task 0.4's) are candidates; unit I is therefore **not** split off for want of an answer from `search`, and the choice is between the two requests (the R-bundle finding says which one is the web client's route).
+3. **Design D2 and spec «Search states and bounds», one-letter query.** A query of **one character** without the filter is answered empty by the server (6 of 6): the field must send no request for a trimmed query shorter than 2 characters (as the web client does) and show what a blank field shows, not «nothing found» (which would claim a search was made and found nothing for a letter the server does not search). The 1.2 tests list needs «a one-character query sends no request».
+4. **Design D3, `full`.** Confirmed and made exact: `full` is `hits.len() == limit`, and **the envelope's `total` and `pages` must not be shown or used** (`total` equals the page's item count even when the page is full: 12 full replies with `total=100`, `pages=1`). The text is «Показаны первые N» (N = limit) on a full page, nothing on a short one.
+5. **Order.** The server's order is newest first (true on every reply that can tell, false on none): D4's «newest first» needs no sort in the app; whether the app sorts anyway is 0.5's choice, a hit list keeps the server's order.
+6. **Fixture wording (0.5 owns these files).** Design D2's «the exact keys are fixed by the sanitised fixture of 0.3» reads «fixed by 1.1's request test and `tests/fixtures/live-search.json`» (D1 and D2 are otherwise as above), and the «a sanitised fixture» of the proposal's unit S line reads the same; no fixture of 0.3 exists, by the capture route.
