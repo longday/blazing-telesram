@@ -28,7 +28,7 @@ The client SHALL show the threads of the account in a list opened from the «Т�
 - **THEN** every returned thread is listed, and cached threads absent from the response remain listed with their last-known state (a response of that size is not known to be the whole list, so nothing is removed from the cache)
 
 #### Scenario: Response below 300 threads
-- **GIVEN** the server's response holds fewer than 300 threads, every entry was read and no row was dropped, and the cache holds a thread that the response does not mention
+- **GIVEN** the server's response holds fewer than 300 threads, every entry was read, no row was dropped and any required parent lookup succeeded, and the cache holds a thread that the response does not mention
 - **WHEN** the list is shown
 - **THEN** that thread is no longer listed and its cached replies are removed (unless it is the open thread)
 
