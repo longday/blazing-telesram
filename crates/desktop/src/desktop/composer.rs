@@ -375,7 +375,7 @@ impl Desktop {
             .update(cx, |store, cx| store.save_draft(draft, cx));
     }
 
-    fn submit(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn submit(&mut self, cx: &mut Context<Self>) {
         if self.blocked(cx) {
             return;
         }
@@ -824,13 +824,17 @@ impl Desktop {
 
     /// Sends one delete per entry of the dialog, in timeline order, and closes message mode. A refused
     /// one is reported through the store's usual action failure and leaves its message in place.
-    fn confirm_delete(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn confirm_delete(&mut self, cx: &mut Context<Self>) {
         let pending = std::mem::take(&mut self.delete_pending);
         if pending.is_empty() {
             return;
         }
         let store = self.store.read(cx);
-        for (chat, timestamp) in pending {
+        // A thread is read only in this version: none of its messages is deleted from here.
+        for (chat, timestamp) in pending
+            .into_iter()
+            .filter(|(chat, _)| !is_thread_id(&chat.0))
+        {
             store.delete_message(chat, timestamp);
         }
         self.clear_selection(cx);

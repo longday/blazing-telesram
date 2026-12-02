@@ -154,7 +154,7 @@ pub struct Desktop {
     reactors_popover: Option<ReactorsPopover>,
     /// The messages the open delete dialog asks about, in timeline order; empty when it is closed. One
     /// entry for the menu's «Удалить», the marked messages for the bar's.
-    delete_pending: Vec<(ChatId, MessageTs)>,
+    pub(crate) delete_pending: Vec<(ChatId, MessageTs)>,
     toast: Option<Toast>,
     viewer: Option<Viewer>,
     log: Option<LogView>,

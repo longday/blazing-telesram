@@ -583,6 +583,8 @@ fn the_dispatch_of_every_write_is_refused_in_a_thread(cx: &mut TestAppContext) {
             d.start_reply(ts(1), window, cx);
             d.start_edit(ts(2), cx);
             d.enter_mode(thread_chat(1), ts(1), window, cx);
+            d.delete_pending = vec![(thread_chat(1), ts(2))];
+            d.confirm_delete(cx);
         })
     });
     cx.run_until_parked();
@@ -592,4 +594,26 @@ fn the_dispatch_of_every_write_is_refused_in_a_thread(cx: &mut TestAppContext) {
     assert_eq!(h.desktop.read_with(cx, |d, _| d.composer_editing()), None);
     assert_eq!(composer_text(&h, cx), "");
     assert!(!h.desktop.read_with(cx, |d, cx| d.in_mode(cx)));
+}
+
+#[gpui::test]
+fn a_draft_typed_in_a_chat_is_not_sent_into_a_thread_opened_after_it(cx: &mut TestAppContext) {
+    let (h, cx) = threads_harness(cx, vec![thread_row(1, 20, 0, false)]);
+    open_group(&h, cx);
+    cx.update(|_, app| {
+        h.desktop.update(app, |d, cx| {
+            d.composer_input()
+                .update(cx, |input, cx| input.set_text("привет", cx))
+        })
+    });
+    open_thread_list(&h, cx);
+    click(cx, "thread-row-0");
+    h.feed(cx, [history(&tid(1).0, vec![reply_in(1, 1)], true)]);
+    assert!(shown(cx, "thread-view"));
+    h.commands();
+
+    cx.update(|_, app| h.desktop.update(app, |d, cx| d.submit(cx)));
+    cx.run_until_parked();
+
+    assert!(h.commands().is_empty(), "nothing is sent from a thread");
 }
