@@ -1291,6 +1291,97 @@ pub fn parse_status_subscription(body: &Json) -> Result<Vec<WireUserStatus>, Pro
         .collect())
 }
 
+/// The most saved statuses the web client keeps (R3). The server's list is read up to this many:
+/// an entry from the sixth on is skipped, not shown.
+pub const SAVED_STATUS_LIMIT: usize = 5;
+
+/// One entry of the account's saved statuses (the bucket `custom_user_statuses`): the text and
+/// emoji of a custom status and the availability and notification mode it is applied with. The
+/// text and emoji are the user's own words, so `Debug` names neither.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireSavedStatus {
+    pub availability: Availability,
+    pub notifications: Notifications,
+    pub custom: CustomStatus,
+}
+
+/// The saved statuses of a bucket reply, in the server's order, and how many entries were left
+/// out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireSavedStatuses {
+    pub statuses: Vec<WireSavedStatus>,
+    /// Entries not returned: the ones the reader cannot use whole, and every one past
+    /// [`SAVED_STATUS_LIMIT`]. With the entries returned they add up to the length of the list.
+    pub skipped: usize,
+}
+
+/// One saved status entry `{text, emoji, availability, notification_mode}`; `None` for one that
+/// is not usable whole: a blank text, a missing or empty emoji, an availability that is not an
+/// integer from 0 to 3, a notification mode that is not the integer 0 or 1 (R7 observed numbers
+/// only: a string is not accepted). The text is kept as sent.
+fn read_saved_status(entry: &Json) -> Option<WireSavedStatus> {
+    let text = string(entry, "text").filter(|text| !text.trim().is_empty())?;
+    let emoji = string(entry, "emoji")?;
+    let availability = match present(entry, "availability")?.as_i64()? {
+        0 => Availability::Default,
+        1 => Availability::Away,
+        2 => Availability::Busy,
+        3 => Availability::DoNotDisturb,
+        _ => return None,
+    };
+    let notifications = match present(entry, "notification_mode")?.as_i64()? {
+        0 => Notifications::Enabled,
+        1 => Notifications::Disabled,
+        _ => return None,
+    };
+    Some(WireSavedStatus {
+        availability,
+        notifications,
+        custom: CustomStatus { text, emoji },
+    })
+}
+
+/// The saved statuses of a `get_buckets` reply (`data` = `{buckets: [...]}`): the record named
+/// `custom_user_statuses`, found by name and read from `bucket_value.statuses[]` (R7); every other
+/// bucket is skipped without being looked into. No such record, or no list in it, is an empty
+/// list (an account that never saved a status may not have the record). A reply that is not an
+/// object with a `buckets` array, or whose list (or `bucket_value`) has the wrong type, is a
+/// protocol error: "none" is not guessed from a shape that changed.
+pub fn parse_saved_statuses(data: &Json) -> Result<WireSavedStatuses, ProtoError> {
+    let records = data
+        .get("buckets")
+        .and_then(Json::as_array)
+        .ok_or_else(|| ProtoError::Protocol("buckets reply has no buckets array".into()))?;
+    let record = records.iter().find(|record| {
+        record.get("bucket_name").and_then(Json::as_str) == Some("custom_user_statuses")
+    });
+    let value = record.and_then(|record| present(record, "bucket_value"));
+    let list = match value {
+        None => None,
+        Some(value) if value.is_object() => present(value, "statuses"),
+        Some(_) => {
+            return Err(ProtoError::Protocol(
+                "custom_user_statuses bucket_value is not an object".into(),
+            ));
+        }
+    };
+    let entries = match list {
+        None => &[],
+        Some(list) => list.as_array().map(Vec::as_slice).ok_or_else(|| {
+            ProtoError::Protocol("custom_user_statuses statuses is not an array".into())
+        })?,
+    };
+    let statuses: Vec<_> = entries
+        .iter()
+        .take(SAVED_STATUS_LIMIT)
+        .filter_map(read_saved_status)
+        .collect();
+    Ok(WireSavedStatuses {
+        skipped: entries.len() - statuses.len(),
+        statuses,
+    })
+}
+
 /// Decodes a server push body: a flat `{ClientMessage, ServerMessageInfo, ...}`.
 /// Edits and deletions are `Plain` pushes distinguished by `LastEditTimestamp` and `Deleted`.
 pub fn decode_push(body: &Json) -> Result<PushEvent, WireError> {
