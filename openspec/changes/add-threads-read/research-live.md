@@ -236,3 +236,27 @@ Run: 2026-12-02, VM clock 02:47 to 03:23 UTC, `bt-vm`, the VM's own session, age
 3. Seen, not judged: «←» in the list header returns to the chat list and leaves the open thread's pane as it was.
 
 Pending: **user, in the signed-in web client:** the number of threads (more or fewer than 302, and by how many), the order of the first rows, the number of unmuted threads with unread replies (the app says 0, so the absent-`Muted` assumption is not exercised by this account today); **thread activity (e), approval not given:** the Dock badge and chat counters under thread activity, the live row and count update, R3.5.
+
+### App check A, second run (3.7, 2026-12-02, ThreadsLive37b)
+
+Run: `bt-vm`, the VM's own session, agent ThreadsLive37b, reads only (the app sent no write: 0 guard lines, the socket requests of the app session were 40 of 40 `history`; `bt-probe` ran `threads --keys` and `threads` (reads) and `chat-counters` of the test group (a read)). The release build of `integ/add-threads-read` `cb2b958` (it holds the 3.7a fixes; `~/bt/src-ThreadsLive37b`, `--locked`, directory and the VM copy of the cache removed afterwards), started with `BT_LOG=debug` and `BT_WRITE_ONLY_CHAT` set to an id that matches no chat; the plain binary, not the bundle (so no Dock icon and no notifications: **the Dock badge cannot be observed in this build**, as in the first run). Fixture of the main session in the SIGNAL space: a new two-member group (the administrator and the app's account) with 3 parent messages and threads of 1, 2 and 3 replies from the administrator («thread 1/2/3»). Screenshots stayed in `.runtime/vm` (not committed). No note holds an id, a name, a time or a text.
+
+| Item | Result |
+|------|--------|
+| (a) list size | `threads rows=304 skipped=0 complete=false` (was 302); `bt-probe threads --keys`: `entries=304`, the same on two reads about 2 minutes apart; the app and the probe agree |
+| (a) the three new threads listed | **no, 0 of 3**. The app's cache table of thread rows holds 304 rows; 0 of them carry the test group's title, its chat id or the test texts (the same match method finds 19 rows of another group with a known title, so the method works). The newest row of the list (the top row on screen) has a last-activity stamp older than the test group's newest message, so no row is newer than the fixture: the three threads are neither on top nor elsewhere |
+| (a) order, row reply numbers 1/2/3 | **not checkable**: the rows are not listed |
+| (a) entry number | none: **0** (before and after opening the list); «Непрочитанные» shows the empty notice «Нет непрочитанных тредов» |
+| (a) group chat's own counter | 0 on the app's chat row (no counter; not muted); the server agrees: `chat-counters` says `unread 0`, `LastSeenByMeSeqNo` = `LastSeenSeqNo` = `LastSeqNo` = 3, the 14 newest history rows are 1 system row and the 3 text rows (the parents); thread replies are not rows of the chat's history. The app had sent nothing, so the read position of 3 is the server's own |
+| (a) Dock badge | not observable (no Dock icon for the plain binary) |
+| (a) growth 302 to 304 | the list grew by 2 entries, not by 3 and none of the new rows is the test group's; which rows are the two new ones was not looked at |
+| (d), (e) | **not run**: the new threads are not listed, so, as the task says, nothing was opened and **nothing was sent by this run** (no reply text from the web client, no write from the app or the probe) |
+| push lines in the app session (about 5 minutes) | 9 `push` debug lines: 7 `Typing`, 2 `MessageUpserted`; no `StateSync` kind and no other kind. The debug line prints the kind only, no chat id, so whether any of the 9 had a thread-shaped `ChatId` is **unknown**; they were not caused by this run (nothing was sent) |
+
+Answers:
+
+1. **The server's thread list of the app's account did not contain the three new threads** (304 entries by the app and by the probe, 0 matching). The account is a member of the group and its parent messages are already seen (counter 0), but it has written in none of the threads and has not opened them; the list of this account seems to hold only threads it takes part in or follows **[INFERENCE: from this one absence; nothing here separates «only participated threads», «a delay of the list» (a second read about 2 minutes later still said 304) and a filter of the list by something else; the web client of this account was not available]**. If so, a thread's unread replies reach the account's list and the «Треды» number only after the account has joined the thread (a write: the web client's `join_to_thread` or a reply), and the app, which sends none, would show no number for a thread the user never took part in.
+2. **R3.5 (thread-shaped `ChatId` push, `StateSync` naming a thread): not observed**, same as before; 3.7b's trigger («3.7 (e) observes the thread state-sync shape») is not met by this run, and nothing was decided about it.
+3. 3.7a's fixes were not exercised by this run (no thread was opened; the offline text and the 300 rule are covered by tests).
+
+Still pending: the web client's count of the app's own account (the signed-in web client in Orca's embedded browser is another account, the organisation's administrator, so it cannot be compared with this account's list; fact, not an omission); (d) and (e) with a thread the app's account takes part in (the main session decides how: a thread in which the account already wrote, or one it joins with an approved write).
