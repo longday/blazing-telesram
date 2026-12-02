@@ -696,8 +696,14 @@ impl ChatStore {
             ClientEvent::CreationUnverified { reason } => {
                 self.creation_failed(CreationState::Unverified { reason }, cx)
             }
-            ClientEvent::Threads(rows) => self.threads.replace(rows),
-            ClientEvent::ThreadUpdated(row) => self.threads.update(row),
+            ClientEvent::Threads(rows) => {
+                self.threads.replace(rows);
+                self.want_thread_media();
+            }
+            ClientEvent::ThreadUpdated(row) => {
+                self.threads.update(row);
+                self.want_thread_media();
+            }
             // The message carries the thread's id as its chat, so the thread's timeline is
             // kept by the code that keeps a chat's.
             ClientEvent::ThreadMessage { message, .. } => self.upsert(message, cx),
@@ -947,6 +953,14 @@ impl ChatStore {
         cx.notify();
     }
 
+    /// The request of the thread list that no screen asks for, made once when the window opens (the
+    /// chat list does not matter: with no chat cached it may never come): the cache answers at once,
+    /// then the server, so the sidebar badge counts the unread threads before the list is opened. The
+    /// core reads the list again on every connection after this.
+    pub fn ask_threads(&mut self) {
+        self.send(Command::LoadThreads);
+    }
+
     pub fn selected_thread(&self) -> Option<&ThreadId> {
         self.selected_thread.as_ref()
     }
@@ -961,6 +975,7 @@ impl ChatStore {
         }
         self.selected_thread = Some(thread.clone());
         self.send(Command::OpenThread(thread));
+        self.want_thread_media();
         cx.notify();
     }
 
@@ -1753,6 +1768,17 @@ impl ChatStore {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Thumbnails of the open thread's parent message, which is held by the thread's row and so is
+    /// never part of a history chunk. Each is requested once, like every other.
+    fn want_thread_media(&mut self) {
+        let parent = (self.selected_thread.as_ref())
+            .and_then(|id| self.threads.rows.iter().find(|row| &row.id == id))
+            .and_then(|row| row.parent.clone());
+        if let Some(parent) = parent {
+            self.want_message_media(&parent);
         }
     }
 
@@ -6220,6 +6246,29 @@ mod tests {
             rig.apply(cx, ClientEvent::ThreadsFailed);
             assert_eq!(rig.order(cx), [1]);
             assert!(rig.store.read_with(cx, |s, _| s.threads().error));
+        }
+
+        #[gpui::test]
+        fn the_start_up_request_is_one_load_threads_that_no_chat_list_adds_to(
+            cx: &mut TestAppContext,
+        ) {
+            // With no chat cached the first list may never come: the request does not wait for it.
+            let rig = Rig::new(cx);
+            assert!(rig.commands().is_empty());
+            rig.store.update(cx, |s, _| s.ask_threads());
+            assert_eq!(rig.commands(), [Command::LoadThreads]);
+            assert!(rig.store.read_with(cx, |s, _| !s.threads().loaded));
+
+            rig.apply(
+                cx,
+                ClientEvent::ChatsReplaced(vec![chat_row("a", 0, false)]),
+            );
+            rig.apply(cx, ClientEvent::Threads(vec![row(1, 10, 2, false)]));
+            assert!(rig.commands().is_empty(), "a chat list asks nothing");
+            assert_eq!(
+                rig.store.read_with(cx, |s, _| s.threads().unread_total()),
+                1
+            );
         }
 
         #[gpui::test]

@@ -1,0 +1,789 @@
+//! The thread list and the read-only thread view (THREADS 3.4).
+
+use super::*;
+
+fn tid(n: i64) -> ThreadId {
+    ThreadId(format!("100/0/p_{}", 1_700_000_000_000_000 + n))
+}
+
+/// The id a thread's messages and pages go under.
+fn thread_chat(n: i64) -> ChatId {
+    ChatId(tid(n).0)
+}
+
+/// A thread row of the chat "g": the parent message has timestamp `900 + n`, so that its selector never
+/// meets a reply's.
+fn thread_row(n: i64, last_ts: i64, unread: u32, muted: bool) -> ThreadSummary {
+    ThreadSummary {
+        id: tid(n),
+        parent_chat: chat_g(),
+        parent_chat_title: format!("Команда {n}"),
+        parent: Some(message(
+            "g",
+            900 + n,
+            "bob",
+            false,
+            MessageBody::Text(format!("исходное {n}")),
+        )),
+        replies: unread + 1,
+        unread,
+        last_ts,
+        last_seen_seq: 1,
+        muted,
+    }
+}
+
+fn parentless(mut row: ThreadSummary) -> ThreadSummary {
+    row.parent = None;
+    row
+}
+
+fn reply_in(n: i64, i: i64) -> Message {
+    text(&tid(n).0, i)
+}
+
+fn thread_events(rows: Vec<ThreadSummary>) -> Vec<ClientEvent> {
+    vec![
+        ClientEvent::ChatsReplaced(vec![
+            chat("g", ChatKind::Group, "Команда", Some(1)),
+            chat("p", ChatKind::Private, "Анна", Some(1)),
+        ]),
+        ClientEvent::Threads(rows),
+    ]
+}
+
+fn threads_harness(
+    cx: &mut TestAppContext,
+    rows: Vec<ThreadSummary>,
+) -> (Harness, &mut VisualTestContext) {
+    harness_with(cx, thread_events(rows), |_, _| {})
+}
+
+/// The thread list opened through the sidebar entry; the commands of the opening are dropped.
+fn open_thread_list(h: &Harness, cx: &mut VisualTestContext) {
+    click(cx, "sidebar-threads");
+    h.commands();
+}
+
+/// Thread `n` opened in a session with no chat selected, `messages` loaded as its newest page; the
+/// commands of the opening are dropped.
+fn open_thread_view(
+    h: &Harness,
+    cx: &mut VisualTestContext,
+    n: i64,
+    messages: Vec<Message>,
+    reached_start: bool,
+) {
+    h.store.update(cx, |s, cx| s.select_thread(tid(n), cx));
+    h.feed(cx, [history(&tid(n).0, messages, reached_start)]);
+    h.commands();
+}
+
+const MENU_ENTRIES: [&str; 8] = [
+    "menu-reactions",
+    "menu-reactors",
+    "menu-quote",
+    "menu-reply",
+    "menu-copy",
+    "menu-select",
+    "menu-edit",
+    "menu-delete",
+];
+
+fn shown_menu_entries(cx: &mut VisualTestContext) -> Vec<&'static str> {
+    MENU_ENTRIES
+        .into_iter()
+        .filter(|selector| shown(cx, selector))
+        .collect()
+}
+
+#[test]
+fn replies_are_counted_with_the_russian_plural() {
+    use crate::format::replies_label;
+    for (n, label) in [
+        (0, "0 ответов"),
+        (1, "1 ответ"),
+        (2, "2 ответа"),
+        (4, "4 ответа"),
+        (5, "5 ответов"),
+        (11, "11 ответов"),
+        (12, "12 ответов"),
+        (14, "14 ответов"),
+        (21, "21 ответ"),
+        (22, "22 ответа"),
+        (25, "25 ответов"),
+        (101, "101 ответ"),
+        (111, "111 ответов"),
+        (112, "112 ответов"),
+    ] {
+        assert_eq!(replies_label(n), label);
+    }
+}
+
+#[test]
+fn the_list_body_follows_the_state_and_the_query() {
+    use crate::store::ThreadsState;
+    use crate::threads::{ListBody, list_body};
+    let mut state = ThreadsState::default();
+    assert_eq!(
+        list_body(&state, 0, ""),
+        ListBody::Loading,
+        "nothing is known yet"
+    );
+    state.error = true;
+    assert_eq!(list_body(&state, 0, ""), ListBody::Failed);
+
+    state.error = false;
+    state.loaded = true;
+    assert_eq!(
+        list_body(&state, 0, ""),
+        ListBody::Empty,
+        "no thread at all, whatever the filter"
+    );
+
+    state.rows = vec![thread_row(1, 10, 0, false), thread_row(2, 20, 0, false)];
+    assert_eq!(list_body(&state, 2, ""), ListBody::Rows);
+    assert_eq!(
+        list_body(&state, 0, ""),
+        ListBody::UnreadEmpty,
+        "threads exist and none passes: only the unread filter can do that"
+    );
+    assert_eq!(
+        list_body(&state, 0, "нет такого"),
+        ListBody::NoMatch,
+        "a query that matches nothing is not «no unread threads»"
+    );
+    state.error = true;
+    assert_eq!(
+        list_body(&state, 2, ""),
+        ListBody::Rows,
+        "a failed refresh keeps the rows"
+    );
+}
+
+#[test]
+fn a_row_shows_the_chat_the_time_the_parent_and_the_reply_count() {
+    use crate::format::chat_time;
+    use crate::threads::row_text;
+    let clock = Clock::fixed(ts(10_000), 0);
+    let mut row = thread_row(1, 40, 2, false);
+    row.parent_chat_title = "Команда".into();
+    row.parent.as_mut().unwrap().author_name = Some("Борис".into());
+    row.parent.as_mut().unwrap().body = MessageBody::Text("первая\nвторая   строка".into());
+    row.replies = 3;
+    let shown = row_text(&row, clock);
+    assert_eq!(shown.chat, "Команда");
+    assert_eq!(shown.time, chat_time(ts(40), clock));
+    assert_eq!(shown.author.as_deref(), Some("Борис"));
+    assert_eq!(shown.text, "первая вторая строка", "one line");
+    assert_eq!(shown.replies, "3 ответа");
+
+    let gone = row_text(&parentless(row), clock);
+    assert_eq!(gone.author, None);
+    assert_eq!(gone.text, "Сообщение недоступно");
+}
+
+#[test]
+fn the_view_header_names_the_parent_chat_and_counts_the_replies() {
+    use crate::threads::header_title;
+    let mut row = thread_row(1, 10, 0, false);
+    row.parent_chat_title = "Команда".into();
+    row.replies = 2;
+    assert_eq!(header_title(Some(&row)), "Тред · Команда · 2 ответа");
+    assert_eq!(
+        header_title(None),
+        "Тред",
+        "a thread that is not in the list yet"
+    );
+}
+
+#[gpui::test]
+fn the_threads_entry_sits_between_the_search_row_and_the_filter_pills(cx: &mut TestAppContext) {
+    let (_h, cx) = threads_harness(cx, vec![]);
+    assert!(shown(cx, "sidebar-threads"));
+    assert!(y(cx, "search") < y(cx, "sidebar-threads"));
+    assert!(y(cx, "sidebar-threads") < y(cx, "filter-all"));
+}
+
+#[gpui::test]
+fn the_entry_badge_is_shown_for_unmuted_unread_threads(cx: &mut TestAppContext) {
+    let (_h, cx) = threads_harness(
+        cx,
+        vec![
+            thread_row(1, 30, 2, false),
+            thread_row(2, 20, 0, false),
+            thread_row(3, 10, 4, true),
+        ],
+    );
+    assert!(shown(cx, "sidebar-threads-badge"));
+}
+
+#[gpui::test]
+fn the_entry_has_no_badge_when_only_muted_or_read_threads_are_unread(cx: &mut TestAppContext) {
+    let (_h, cx) = threads_harness(
+        cx,
+        vec![thread_row(1, 30, 0, false), thread_row(2, 10, 4, true)],
+    );
+    assert!(shown(cx, "sidebar-threads"));
+    assert!(!shown(cx, "sidebar-threads-badge"));
+}
+
+#[gpui::test]
+fn the_entry_opens_the_list_and_asks_for_it(cx: &mut TestAppContext) {
+    let (h, cx) = threads_harness(
+        cx,
+        vec![thread_row(1, 20, 0, false), thread_row(2, 30, 0, false)],
+    );
+    assert!(!shown(cx, "threads-list"));
+    assert!(h.commands().is_empty());
+
+    click(cx, "sidebar-threads");
+    assert_eq!(h.commands(), [Command::LoadThreads]);
+    assert!(shown(cx, "threads-list"));
+    assert!(shown(cx, "thread-row-0") && shown(cx, "thread-row-1"));
+    assert!(
+        y(cx, "thread-row-0") < y(cx, "thread-row-1"),
+        "the newest reply first"
+    );
+    assert!(shown(cx, "threads-back") && shown(cx, "threads-filter-unread"));
+}
+
+#[gpui::test]
+fn the_list_takes_the_place_of_the_filter_pills_and_the_chat_list_and_back_restores_them(
+    cx: &mut TestAppContext,
+) {
+    let (_h, cx) = harness_with(
+        cx,
+        thread_events(vec![thread_row(1, 20, 0, false)]),
+        |d, cx| d.open_threads(cx),
+    );
+    assert!(shown(cx, "threads-list") && shown(cx, "threads-back"));
+    assert!(!shown(cx, "filter-all"), "the pills are not painted");
+    assert!(!shown(cx, "chat-list"), "nor the chat list");
+    assert!(
+        shown(cx, "search"),
+        "the search row stays, it filters the threads"
+    );
+
+    click(cx, "threads-back");
+    assert!(shown(cx, "filter-all"));
+    assert!(shown(cx, "chat-list"));
+}
+
+#[gpui::test]
+fn an_unread_thread_has_a_mark_and_a_muted_one_keeps_it(cx: &mut TestAppContext) {
+    let (h, cx) = threads_harness(
+        cx,
+        vec![
+            thread_row(1, 30, 2, false),
+            thread_row(2, 20, 0, false),
+            thread_row(3, 10, 3, true),
+        ],
+    );
+    open_thread_list(&h, cx);
+    assert!(shown(cx, "thread-row-0-unread"));
+    assert!(!shown(cx, "thread-row-1-unread"), "a read thread has none");
+    assert!(shown(cx, "thread-row-2-unread"), "muted, still marked");
+}
+
+#[gpui::test]
+fn the_unread_filter_toggles_and_keeps_muted_unread_threads(cx: &mut TestAppContext) {
+    let (h, cx) = threads_harness(
+        cx,
+        vec![thread_row(1, 30, 0, false), thread_row(2, 20, 1, true)],
+    );
+    open_thread_list(&h, cx);
+    assert!(
+        !shown(cx, "thread-row-0-unread"),
+        "the read thread is first"
+    );
+
+    click(cx, "threads-filter-unread");
+    assert!(
+        shown(cx, "thread-row-0-unread"),
+        "the unread muted one moved up"
+    );
+
+    click(cx, "threads-filter-unread");
+    assert!(
+        shown(cx, "thread-row-1-unread"),
+        "the filter is off: the read thread is first again"
+    );
+    assert!(h.commands().is_empty(), "filtering asks nothing");
+}
+
+#[gpui::test]
+fn an_empty_list_says_there_are_no_threads(cx: &mut TestAppContext) {
+    let (h, cx) = threads_harness(cx, vec![]);
+    open_thread_list(&h, cx);
+    assert!(shown(cx, "threads-empty"));
+    assert!(!shown(cx, "thread-row-0"));
+}
+
+#[gpui::test]
+fn an_unread_filter_without_unread_threads_says_so(cx: &mut TestAppContext) {
+    let (h, cx) = threads_harness(cx, vec![thread_row(1, 30, 0, false)]);
+    open_thread_list(&h, cx);
+    assert!(!shown(cx, "threads-unread-empty"));
+    click(cx, "threads-filter-unread");
+    assert!(shown(cx, "threads-unread-empty"));
+    assert!(!shown(cx, "threads-empty"));
+}
+
+#[gpui::test]
+fn a_list_that_is_not_loaded_shows_the_loading_state(cx: &mut TestAppContext) {
+    let (h, cx) = harness_with(
+        cx,
+        vec![ClientEvent::ChatsReplaced(vec![chat(
+            "g",
+            ChatKind::Group,
+            "Команда",
+            Some(1),
+        )])],
+        |_, _| {},
+    );
+    open_thread_list(&h, cx);
+    assert!(shown(cx, "threads-loading"));
+    assert!(!shown(cx, "threads-empty") && !shown(cx, "threads-error"));
+}
+
+#[gpui::test]
+fn a_failed_list_shows_the_error_and_the_retry_asks_again(cx: &mut TestAppContext) {
+    let (h, cx) = harness_with(
+        cx,
+        vec![ClientEvent::ChatsReplaced(vec![chat(
+            "g",
+            ChatKind::Group,
+            "Команда",
+            Some(1),
+        )])],
+        |_, _| {},
+    );
+    open_thread_list(&h, cx);
+    h.feed(cx, [ClientEvent::ThreadsFailed]);
+    assert!(shown(cx, "threads-error"));
+    assert!(!shown(cx, "threads-loading"));
+
+    click(cx, "threads-retry");
+    assert_eq!(h.commands(), [Command::LoadThreads]);
+    assert!(shown(cx, "threads-loading"), "the retry is on its way");
+
+    h.feed(
+        cx,
+        [ClientEvent::Threads(vec![thread_row(1, 20, 0, false)])],
+    );
+    assert!(shown(cx, "thread-row-0"));
+}
+
+#[gpui::test]
+fn a_row_opens_its_thread_and_the_close_control_leaves_it(cx: &mut TestAppContext) {
+    let (h, cx) = threads_harness(cx, vec![thread_row(1, 20, 0, false)]);
+    open_group(&h, cx);
+    open_thread_list(&h, cx);
+
+    click(cx, "thread-row-0");
+    assert_eq!(h.commands(), [Command::OpenThread(tid(1))]);
+    h.feed(cx, [history(&tid(1).0, vec![reply_in(1, 1)], true)]);
+    assert!(shown(cx, "thread-view"));
+    assert!(shown(cx, "thread-header-title"));
+    assert!(shown(cx, msg!(1)));
+
+    click(cx, "thread-close");
+    assert_eq!(
+        h.commands(),
+        [Command::OpenChat(chat_g())],
+        "the chat that was open comes back"
+    );
+    h.store
+        .read_with(cx, |s, _| assert!(s.selected_thread().is_none()));
+}
+
+#[gpui::test]
+fn a_thread_shows_its_parent_above_the_replies_and_a_notice_in_place_of_the_composer(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = threads_harness(cx, vec![thread_row(1, 20, 0, false)]);
+    open_thread_view(&h, cx, 1, vec![reply_in(1, 1), reply_in(1, 2)], true);
+
+    assert!(shown(cx, "thread-view"));
+    assert!(shown(cx, "thread-close"));
+    assert!(shown(cx, "thread-parent"));
+    assert!(!shown(cx, "thread-parent-missing"));
+    assert!(y(cx, "thread-header-title") < y(cx, "thread-parent"));
+    assert!(y(cx, "thread-parent") < y(cx, msg!(1)));
+    assert!(y(cx, msg!(1)) < y(cx, msg!(2)));
+    assert!(shown(cx, "thread-readonly-notice"));
+    assert!(y(cx, msg!(2)) < y(cx, "thread-readonly-notice"));
+    assert!(!shown(cx, "composer") && !shown(cx, "composer-send"));
+}
+
+#[gpui::test]
+fn a_thread_whose_parent_is_unknown_shows_a_placeholder_in_its_place(cx: &mut TestAppContext) {
+    let (h, cx) = threads_harness(cx, vec![parentless(thread_row(1, 20, 0, false))]);
+    open_thread_view(&h, cx, 1, vec![reply_in(1, 1)], true);
+    assert!(shown(cx, "thread-parent-missing"));
+    assert!(!shown(cx, "thread-parent"));
+    assert!(shown(cx, msg!(1)), "the replies are shown all the same");
+}
+
+#[gpui::test]
+fn the_menu_of_a_thread_message_offers_only_what_reads(cx: &mut TestAppContext) {
+    let (h, cx) = threads_harness(cx, vec![thread_row(1, 20, 0, false)]);
+    let mut liked = reply_in(1, 1);
+    liked.reactions = reactions_of(&[(LIKE, 2)], None);
+    open_thread_view(&h, cx, 1, vec![liked], true);
+
+    right_click(cx, msg!(1));
+    assert!(shown(cx, "message-menu"));
+    assert_eq!(shown_menu_entries(cx), ["menu-reactors", "menu-copy"]);
+}
+
+#[gpui::test]
+fn the_menu_of_an_own_thread_message_has_no_edit_and_no_delete(cx: &mut TestAppContext) {
+    let (h, cx) = threads_harness(cx, vec![thread_row(1, 20, 0, false)]);
+    open_thread_view(&h, cx, 1, vec![own(&tid(1).0, 1, "мой ответ")], true);
+
+    right_click(cx, msg!(1));
+    assert!(shown(cx, "message-menu"));
+    assert_eq!(shown_menu_entries(cx), ["menu-copy"]);
+}
+
+#[gpui::test]
+fn a_reaction_chip_of_a_thread_message_is_not_a_control(cx: &mut TestAppContext) {
+    let (h, cx) = threads_harness(cx, vec![thread_row(1, 20, 0, false)]);
+    let mut liked = reply_in(1, 1);
+    liked.reactions = reactions_of(&[(LIKE, 2)], Some(LIKE));
+    open_thread_view(&h, cx, 1, vec![liked], true);
+
+    assert!(shown(cx, msg!(1, "reaction-100102")), "the chip is shown");
+    click(cx, msg!(1, "reaction-100102"));
+    assert!(h.commands().is_empty(), "and sends nothing");
+}
+
+#[gpui::test]
+fn a_primary_click_on_a_thread_message_does_not_enter_message_mode(cx: &mut TestAppContext) {
+    let (h, cx) = threads_harness(cx, vec![thread_row(1, 20, 0, false)]);
+    open_thread_view(&h, cx, 1, vec![reply_in(1, 1)], true);
+
+    let b = bounds(cx, msg!(1)).unwrap();
+    cx.simulate_click(b.center(), Modifiers::secondary_key());
+    assert!(!shown(cx, "selection-bar"));
+    assert!(!shown(cx, msg!(1, "check")));
+    assert!(h.commands().is_empty());
+}
+
+#[gpui::test]
+fn older_replies_are_requested_under_the_thread_id(cx: &mut TestAppContext) {
+    let (h, cx) = threads_harness(cx, vec![thread_row(1, 200, 0, false)]);
+    let id = tid(1).0;
+    let page: Vec<Message> = (41..=100).map(|i| text(&id, i)).collect();
+    open_thread_view(&h, cx, 1, page, false);
+    assert!(h.commands().is_empty(), "the top is off screen");
+
+    scroll_to_top(&h, cx);
+    assert_eq!(
+        h.commands(),
+        [Command::LoadOlder {
+            chat: thread_chat(1),
+            before: ts(41)
+        }]
+    );
+    assert!(loading_older(&h, cx, &id));
+    assert!(shown(cx, "timeline-loading"));
+
+    h.feed(
+        cx,
+        [history(
+            &id,
+            (21..=40).map(|i| text(&id, i)).collect(),
+            true,
+        )],
+    );
+    assert!(!loading_older(&h, cx, &id));
+}
+
+#[gpui::test]
+fn opening_a_thread_and_receiving_replies_in_it_never_marks_anything_read(cx: &mut TestAppContext) {
+    let (h, cx) = threads_harness(cx, vec![thread_row(1, 20, 3, false)]);
+    activate(cx);
+    h.store.update(cx, |s, cx| s.select_thread(tid(1), cx));
+    h.feed(
+        cx,
+        [history(
+            &tid(1).0,
+            vec![reply_in(1, 1), reply_in(1, 2)],
+            true,
+        )],
+    );
+    assert_eq!(h.commands(), [Command::OpenThread(tid(1))]);
+
+    h.feed(
+        cx,
+        [ClientEvent::ThreadMessage {
+            thread: tid(1),
+            message: reply_in(1, 3),
+        }],
+    );
+    assert!(shown(cx, msg!(3)), "the live reply is shown");
+    assert!(h.commands().is_empty(), "nothing is reported as read");
+}
+
+#[gpui::test]
+fn the_list_and_an_open_thread_are_shown_from_the_store_while_offline(cx: &mut TestAppContext) {
+    let mut events = thread_events(vec![thread_row(1, 20, 1, false)]);
+    events.push(ClientEvent::Connection(ConnectionState::Offline));
+    let (h, cx) = harness_with(cx, events, |_, _| {});
+    click(cx, "sidebar-threads");
+    assert_eq!(h.commands(), [Command::LoadThreads]);
+    assert!(shown(cx, "thread-row-0"));
+    assert!(!shown(cx, "threads-error") && !shown(cx, "threads-empty"));
+
+    click(cx, "thread-row-0");
+    h.feed(cx, [history(&tid(1).0, vec![reply_in(1, 1)], true)]);
+    assert_eq!(h.commands(), [Command::OpenThread(tid(1))]);
+    assert!(shown(cx, "thread-view") && shown(cx, msg!(1)));
+}
+
+#[gpui::test]
+fn a_reply_to_a_thread_changes_neither_the_open_chat_nor_the_chat_list(cx: &mut TestAppContext) {
+    let (h, cx) = threads_harness(cx, vec![thread_row(1, 20, 0, false)]);
+    open_with(&h, cx, vec![text("g", 1), text("g", 2)]);
+    let before = h.store.read_with(cx, |s, _| s.badge_count());
+
+    h.feed(
+        cx,
+        [
+            ClientEvent::ThreadUpdated(thread_row(1, 50, 1, false)),
+            ClientEvent::ThreadMessage {
+                thread: tid(1),
+                message: reply_in(1, 5),
+            },
+        ],
+    );
+    assert_eq!(stamps(&h, cx), [1, 2], "the chat's timeline is the same");
+    assert_eq!(h.store.read_with(cx, |s, _| s.badge_count()), before);
+    assert!(!shown(cx, msg!(5)), "the open chat does not show the reply");
+    assert!(h.commands().is_empty());
+}
+
+#[gpui::test]
+fn the_dispatch_of_every_write_is_refused_in_a_thread(cx: &mut TestAppContext) {
+    let (h, cx) = threads_harness(cx, vec![thread_row(1, 20, 0, false)]);
+    open_thread_view(
+        &h,
+        cx,
+        1,
+        vec![reply_in(1, 1), own(&tid(1).0, 2, "мой ответ")],
+        true,
+    );
+
+    cx.update(|window, app| {
+        h.desktop.update(app, |d, cx| {
+            d.toggle_reaction(thread_chat(1), ts(1), ReactionCode(LIKE), cx);
+            d.start_reply(ts(1), window, cx);
+            d.start_edit(ts(2), cx);
+            d.enter_mode(thread_chat(1), ts(1), window, cx);
+            d.delete_pending = vec![(thread_chat(1), ts(2))];
+            d.confirm_delete(cx);
+        })
+    });
+    cx.run_until_parked();
+
+    assert!(h.commands().is_empty(), "no command reached the core");
+    assert_eq!(composer_reply(&h, cx), None);
+    assert_eq!(h.desktop.read_with(cx, |d, _| d.composer_editing()), None);
+    assert_eq!(composer_text(&h, cx), "");
+    assert!(!h.desktop.read_with(cx, |d, cx| d.in_mode(cx)));
+}
+
+#[gpui::test]
+fn a_draft_typed_in_a_chat_is_not_sent_into_a_thread_opened_after_it(cx: &mut TestAppContext) {
+    let (h, cx) = threads_harness(cx, vec![thread_row(1, 20, 0, false)]);
+    open_group(&h, cx);
+    cx.update(|_, app| {
+        h.desktop.update(app, |d, cx| {
+            d.composer_input()
+                .update(cx, |input, cx| input.set_text("привет", cx))
+        })
+    });
+    open_thread_list(&h, cx);
+    click(cx, "thread-row-0");
+    h.feed(cx, [history(&tid(1).0, vec![reply_in(1, 1)], true)]);
+    assert!(shown(cx, "thread-view"));
+    h.commands();
+
+    cx.update(|_, app| h.desktop.update(app, |d, cx| d.submit(cx)));
+    cx.run_until_parked();
+
+    assert!(h.commands().is_empty(), "nothing is sent from a thread");
+}
+
+// ---- review findings ----
+
+/// A thread row of the chat "g" whose parent is a gallery of the pictures `ids`.
+fn with_pictures(mut row: ThreadSummary, ids: &[&str]) -> ThreadSummary {
+    let items = ids.iter().copied().map(picture).collect();
+    if let Some(parent) = row.parent.as_mut() {
+        parent.body = MessageBody::Gallery {
+            items,
+            caption: None,
+        };
+    }
+    row
+}
+
+#[gpui::test]
+fn a_message_in_the_chat_an_open_thread_hides_is_announced(cx: &mut TestAppContext) {
+    let (h, cx) = notify_rig(cx);
+    h.feed(
+        cx,
+        [ClientEvent::Threads(vec![thread_row(1, 20, 0, false)])],
+    );
+    click(cx, "sidebar-threads");
+    click(cx, "thread-row-0");
+    h.feed(cx, [history(&tid(1).0, vec![reply_in(1, 1)], true)]);
+    activate(cx);
+    h.commands();
+    h.alerts.take_notifier_calls();
+
+    arrive(&h, cx, group_g(1), None, "один", 1);
+    assert_eq!(
+        notes(&h).len(),
+        1,
+        "the chat is selected in the store but the thread is what is on screen"
+    );
+
+    click(cx, "thread-close");
+    arrive(&h, cx, group_g(2), None, "два", 2);
+    assert_eq!(notes(&h), [], "back in the chat it is on screen again");
+}
+
+#[gpui::test]
+fn the_parent_of_a_thread_has_a_menu_with_its_reactors_and_copy(cx: &mut TestAppContext) {
+    let mut row = thread_row(1, 20, 0, false);
+    row.parent.as_mut().unwrap().reactions = reactions_of(&[(LIKE, 2)], None);
+    let (h, cx) = threads_harness(cx, vec![row]);
+    open_thread_view(&h, cx, 1, vec![reply_in(1, 1)], true);
+
+    right_click(cx, msg!(901));
+    assert!(shown(cx, "message-menu"));
+    assert_eq!(shown_menu_entries(cx), ["menu-reactors", "menu-copy"]);
+
+    click(cx, "menu-reactors");
+    let commands = h.commands();
+    let [
+        Command::LoadReactors {
+            chat, timestamp, ..
+        },
+    ] = commands.as_slice()
+    else {
+        panic!("one reactors request expected: {commands:?}")
+    };
+    assert_eq!(
+        (chat, *timestamp),
+        (&chat_g(), ts(901)),
+        "the parent's reactors are asked of the chat it was written in"
+    );
+}
+
+#[gpui::test]
+fn the_pictures_of_a_threads_parent_open_in_the_viewer(cx: &mut TestAppContext) {
+    let row = with_pictures(thread_row(1, 20, 0, false), &["v/1", "v/2"]);
+    let (h, cx) = threads_harness(cx, vec![row]);
+    open_thread_view(&h, cx, 1, vec![reply_in(1, 1)], true);
+
+    h.desktop
+        .update(cx, |d, cx| d.open_viewer(thread_chat(1), ts(901), 1, cx));
+    cx.run_until_parked();
+    assert_eq!(viewer_at(&h, cx), Some((ts(901), 1)));
+    assert!(shown(cx, "viewer-pos-2-2"));
+}
+
+#[gpui::test]
+fn opening_a_thread_requests_the_thumbnails_of_its_parent(cx: &mut TestAppContext) {
+    let row = with_pictures(thread_row(1, 20, 0, false), &["p/1", "p/2"]);
+    let (h, cx) = threads_harness(cx, vec![row]);
+    h.commands();
+
+    h.store.update(cx, |s, cx| s.select_thread(tid(1), cx));
+    assert_eq!(
+        h.commands(),
+        [
+            Command::OpenThread(tid(1)),
+            Command::FetchMedia(media("p/1", MediaKind::Thumbnail)),
+            Command::FetchMedia(media("p/2", MediaKind::Thumbnail)),
+        ],
+        "the parent is no part of the replies' history, so it is asked for here"
+    );
+}
+
+#[gpui::test]
+fn a_parent_that_arrives_in_the_list_after_its_thread_was_opened_is_requested_too(
+    cx: &mut TestAppContext,
+) {
+    let row = with_pictures(thread_row(1, 20, 0, false), &["p/1"]);
+    let (h, cx) = threads_harness(cx, vec![parentless(row.clone())]);
+    h.commands();
+    h.store.update(cx, |s, cx| s.select_thread(tid(1), cx));
+    assert_eq!(h.commands(), [Command::OpenThread(tid(1))]);
+
+    h.feed(cx, [ClientEvent::ThreadUpdated(row.clone())]);
+    assert_eq!(
+        h.commands(),
+        [Command::FetchMedia(media("p/1", MediaKind::Thumbnail))]
+    );
+
+    h.feed(cx, [ClientEvent::Threads(vec![row])]);
+    assert!(h.commands().is_empty(), "each picture is asked for once");
+}
+
+#[gpui::test]
+fn no_server_search_is_sent_while_the_thread_list_is_shown(cx: &mut TestAppContext) {
+    let (h, cx) = online_with_chats(cx);
+    h.feed(
+        cx,
+        [ClientEvent::Threads(vec![thread_row(1, 20, 0, false)])],
+    );
+    click(cx, "sidebar-threads");
+    h.commands();
+
+    type_search(cx, "ab");
+    pass(cx, SEARCH_DEBOUNCE * 3);
+    assert!(h.commands().is_empty(), "the pause ends and sends nothing");
+
+    h.feed(
+        cx,
+        [
+            ClientEvent::Connection(ConnectionState::Offline),
+            ClientEvent::Connection(ConnectionState::Online),
+        ],
+    );
+    pass(cx, SEARCH_DEBOUNCE * 3);
+    assert!(h.commands().is_empty(), "a reconnect retries nothing");
+
+    click(cx, "threads-back");
+    assert_eq!(
+        h.commands(),
+        [search_command(1, "ab")],
+        "the chat list is back and its search goes out"
+    );
+}
+
+#[gpui::test]
+fn the_badge_shows_the_unread_threads_the_new_account_publishes_after_a_switch(
+    cx: &mut TestAppContext,
+) {
+    // Account A has no unread thread to show; the switch drops its rows, and B's cached list
+    // (published by the engine after the switch) is what the badge counts.
+    let (h, cx) = threads_harness(cx, vec![thread_row(1, 20, 0, false)]);
+    assert!(!shown(cx, "sidebar-threads-badge"));
+
+    h.feed(cx, [ClientEvent::AccountSwitched]);
+    assert_eq!(h.store.read_with(cx, |s, _| s.threads().rows.len()), 0);
+
+    h.feed(
+        cx,
+        [ClientEvent::Threads(vec![thread_row(2, 30, 1, false)])],
+    );
+    assert!(shown(cx, "sidebar-threads-badge"));
+}

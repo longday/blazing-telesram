@@ -318,16 +318,27 @@ pub fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// A count of messages with the Russian plural of the noun: 1 сообщение, 2-4 сообщения, 5-20 сообщений,
-/// 21 сообщение, 22-24 сообщения, 111-114 сообщений.
-pub fn messages_count(n: usize) -> String {
+/// `n` and the Russian plural of the noun, from its three forms `[one, few, many]`: 1 сообщение,
+/// 2-4 сообщения, 5-20 сообщений, 21 сообщение, 22-24 сообщения, 111-114 сообщений.
+fn counted(n: usize, forms: [&str; 3]) -> String {
     let noun = match (n % 10, n % 100) {
-        (_, 11..=14) => "сообщений",
-        (1, _) => "сообщение",
-        (2..=4, _) => "сообщения",
-        _ => "сообщений",
+        (_, 11..=14) => forms[2],
+        (1, _) => forms[0],
+        (2..=4, _) => forms[1],
+        _ => forms[2],
     };
     format!("{n} {noun}")
+}
+
+/// A count of messages with the Russian plural of the noun.
+pub fn messages_count(n: usize) -> String {
+    counted(n, ["сообщение", "сообщения", "сообщений"])
+}
+
+/// A count of replies of a thread with the Russian plural of the noun: 1 ответ, 2-4 ответа, 5-20 ответов,
+/// 21 ответ, 111-114 ответов.
+pub fn replies_label(n: u32) -> String {
+    counted(n as usize, ["ответ", "ответа", "ответов"])
 }
 
 #[cfg(test)]

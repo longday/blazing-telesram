@@ -653,7 +653,10 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.open.as_ref().map(|o| &o.chat) != Some(&chat) || self.blocked(cx) {
+        if self.open.as_ref().map(|o| &o.chat) != Some(&chat)
+            || self.blocked(cx)
+            || self.thread_open()
+        {
             return;
         }
         self.message_menu = None;

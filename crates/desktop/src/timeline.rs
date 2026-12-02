@@ -104,6 +104,9 @@ pub struct RowContext {
     pub rows: RowBounds,
     pub texts: TextLayouts,
     pub picking: Entity<PickState>,
+    /// The rows belong to a thread's view: no control of a message writes (a reaction chip is not a control,
+    /// a primary-modifier click does not enter message mode) and every author is named, as in a group.
+    pub read_only: bool,
 }
 
 /// Renders message `ix` of the context's chat; pure in the store so it can run inside list callbacks.
@@ -117,7 +120,11 @@ pub fn message_row(ctx: &RowContext, ix: usize, cx: &App) -> AnyElement {
     };
     let prev = ix.checked_sub(1).map(|i| &messages[i]);
     let next = messages.get(ix + 1);
-    let kind = store.chat(chat).map(|c| c.kind);
+    let kind = if ctx.read_only {
+        Some(ChatKind::Group)
+    } else {
+        store.chat(chat).map(|c| c.kind)
+    };
 
     let new_day = prev.is_none_or(|p| day_key(p.timestamp, clock) != day_key(m.timestamp, clock));
     let group_start = new_day || prev.is_none_or(|p| !grouped(p, m, clock));
@@ -327,10 +334,23 @@ fn author_target(ctx: &RowContext, m: &Message, suffix: &str) -> Option<Stateful
     )
 }
 
+/// The parent message of a thread above its replies: a bubble with the author's name, on the side its
+/// direction gives it. It is not a row of the timeline, so it takes no part in marking or reading.
+pub fn parent_row(ctx: &RowContext, m: &Message, cx: &App) -> Div {
+    let store = ctx.store.read(cx);
+    div()
+        .w_full()
+        .px(px(16.))
+        .py(px(8.))
+        .flex()
+        .when(m.outgoing, |d| d.justify_end())
+        .child(bubble(ctx, store, cx, m, true))
+}
+
 fn bubble(ctx: &RowContext, store: &ChatStore, cx: &App, m: &Message, show_name: bool) -> Div {
     let ts = m.timestamp;
     let (desktop, chat) = (ctx.desktop.clone(), ctx.chat.clone());
-    let markable = eligible(m);
+    let markable = eligible(m) && !ctx.read_only;
     div()
         .on_mouse_down(MouseButton::Right, move |event, _, cx| {
             desktop
@@ -480,7 +500,7 @@ fn reaction_chips(ctx: &RowContext, m: &Message) -> Option<Div> {
     {
         return None;
     }
-    let ts = m.timestamp;
+    let (ts, read_only) = (m.timestamp, ctx.read_only);
     let chips = m
         .reactions
         .counts
@@ -498,7 +518,7 @@ fn reaction_chips(ctx: &RowContext, m: &Message) -> Option<Div> {
                 .py(px(2.))
                 .rounded_full()
                 .bg(rgb(if own { REACTION_OWN } else { REACTION_CHIP }))
-                .cursor_pointer()
+                .when(!read_only, |d| d.cursor_pointer())
                 .child(
                     div()
                         .text_size(px(14.))
@@ -511,12 +531,14 @@ fn reaction_chips(ctx: &RowContext, m: &Message) -> Option<Div> {
                         .text_color(rgb(INK))
                         .child(count.to_string()),
                 )
-                .on_click(move |_, _, cx| {
-                    desktop
-                        .update(cx, |desktop, cx| {
-                            desktop.toggle_reaction(chat.clone(), ts, code, cx)
-                        })
-                        .ok();
+                .when(!read_only, |d| {
+                    d.on_click(move |_, _, cx| {
+                        desktop
+                            .update(cx, |desktop, cx| {
+                                desktop.toggle_reaction(chat.clone(), ts, code, cx)
+                            })
+                            .ok();
+                    })
                 })
         });
     Some(

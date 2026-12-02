@@ -9,7 +9,9 @@ use crate::selection::{
 use crate::theme::*;
 use crate::timeline::fragment_lines;
 use crate::widgets::{Ellipsis, Icon, button, icon};
-use bt_chat_core::model::{ChatId, Delivery, Draft, Message, MessageBody, MessageTs, ReplyTarget};
+use bt_chat_core::model::{
+    ChatId, Delivery, Draft, Message, MessageBody, MessageTs, ReplyTarget, is_thread_id,
+};
 use bt_chat_core::reactions::{KNOWN, ReactionCode};
 use gpui::{prelude::*, *};
 use std::borrow::Cow;
@@ -157,6 +159,19 @@ fn menu_actions(m: &Message, quotable: bool) -> Vec<MenuAction> {
     actions
 }
 
+/// The entries of a thread message's menu: what reads. A thread is read only in this version, so there is
+/// no reply, quote, select, edit or delete, and no reaction row either.
+fn read_actions(m: &Message) -> Vec<MenuAction> {
+    let mut actions = Vec::new();
+    if has_reactors(m) {
+        actions.push(MenuAction::Reactors);
+    }
+    if copy_text(m).is_some() {
+        actions.push(MenuAction::Copy);
+    }
+    actions
+}
+
 /// «Кто отреагировал» is offered for a sent, non-deleted message with at least one reaction
 /// (`counts` never holds a zero count); a pending or failed one has none to list.
 fn has_reactors(m: &Message) -> bool {
@@ -215,7 +230,11 @@ impl Desktop {
     /// Makes the open timeline and the composer follow the store's selected chat.
     pub(super) fn sync_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let store = self.store.read(cx);
-        let selected = store.selected().cloned();
+        // A thread is shown in the place of a chat: its messages are the store's timeline under its id.
+        let selected = store
+            .selected_thread()
+            .map(|thread| ChatId(thread.0.clone()))
+            .or_else(|| store.selected().cloned());
         if self.open.as_ref().map(|o| &o.chat) == selected.as_ref() {
             return;
         }
@@ -249,6 +268,11 @@ impl Desktop {
         let Some(chat) = self.open.as_ref().map(|o| o.chat.clone()) else {
             return;
         };
+        if is_thread_id(&chat.0) {
+            // A thread has no composer: no draft to restore, and keyboard focus stays with the window.
+            window.focus(&self.focus);
+            return;
+        }
         let draft = self.store.read(cx).draft(&chat).cloned();
         self.compose.chat = Some(chat);
         self.compose.reply = draft.as_ref().and_then(|d| d.reply_to.clone());
@@ -351,7 +375,7 @@ impl Desktop {
             .update(cx, |store, cx| store.save_draft(draft, cx));
     }
 
-    fn submit(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn submit(&mut self, cx: &mut Context<Self>) {
         if self.blocked(cx) {
             return;
         }
@@ -440,11 +464,18 @@ impl Desktop {
 
     fn find_message(&self, timestamp: MessageTs, cx: &App) -> Option<Message> {
         let chat = &self.open.as_ref()?.chat;
-        let messages = &self.store.read(cx).timeline(chat)?.messages;
-        let ix = messages
-            .binary_search_by_key(&timestamp, |m| m.timestamp)
-            .ok()?;
-        Some(messages[ix].clone())
+        let held = self.store.read(cx).timeline(chat).and_then(|timeline| {
+            let ix = timeline
+                .messages
+                .binary_search_by_key(&timestamp, |m| m.timestamp)
+                .ok()?;
+            Some(timeline.messages[ix].clone())
+        });
+        // The parent of an open thread is held by the thread's row, not by its timeline.
+        held.or_else(|| {
+            let (_, parent) = self.thread_parent(cx)?;
+            (parent.timestamp == timestamp).then_some(parent)
+        })
     }
 
     /// Whether the text selection is live and reaches message `ts` (D6): what the menu's Copy label and
@@ -505,7 +536,12 @@ impl Desktop {
             .unwrap_or(false)
     }
 
-    fn start_reply(&mut self, timestamp: MessageTs, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn start_reply(
+        &mut self,
+        timestamp: MessageTs,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.begin_reply(timestamp, None, window, cx);
     }
 
@@ -533,7 +569,7 @@ impl Desktop {
     ) {
         let Some(message) = self
             .find_message(timestamp, cx)
-            .filter(|m| m.delivery == Delivery::Sent && !self.blocked(cx))
+            .filter(|m| m.delivery == Delivery::Sent && !self.blocked(cx) && !self.thread_open())
         else {
             return;
         };
@@ -555,10 +591,10 @@ impl Desktop {
         cx.notify();
     }
 
-    fn start_edit(&mut self, timestamp: MessageTs, cx: &mut Context<Self>) {
+    pub(crate) fn start_edit(&mut self, timestamp: MessageTs, cx: &mut Context<Self>) {
         let Some(message) = self
             .find_message(timestamp, cx)
-            .filter(|m| editable(m) && !self.blocked(cx))
+            .filter(|m| editable(m) && !self.blocked(cx) && !self.thread_open())
         else {
             return;
         };
@@ -675,6 +711,24 @@ impl Desktop {
         }
     }
 
+    /// The entries of the menu of `message` and whether it opens with the reaction row. A thread offers only
+    /// what reads.
+    fn menu_entries(
+        &self,
+        message: &Message,
+        timestamp: MessageTs,
+        cx: &App,
+    ) -> (Vec<MenuAction>, bool) {
+        if self.thread_open() {
+            (read_actions(message), false)
+        } else {
+            (
+                menu_actions(message, self.quotable(timestamp, cx)),
+                reactable(message),
+            )
+        }
+    }
+
     pub(crate) fn open_menu(
         &mut self,
         chat: ChatId,
@@ -695,7 +749,8 @@ impl Desktop {
         if !self.selection_touches(timestamp, cx) {
             self.clear_selection(cx);
         }
-        if menu_actions(&message, self.quotable(timestamp, cx)).is_empty() && !reactable(&message) {
+        let (actions, reactions) = self.menu_entries(&message, timestamp, cx);
+        if actions.is_empty() && !reactions {
             return;
         }
         self.message_menu = Some(MessageMenu {
@@ -715,7 +770,10 @@ impl Desktop {
         code: ReactionCode,
         cx: &mut Context<Self>,
     ) {
-        if self.open.as_ref().map(|o| &o.chat) != Some(&chat) || self.blocked(cx) {
+        if self.open.as_ref().map(|o| &o.chat) != Some(&chat)
+            || is_thread_id(&chat.0)
+            || self.blocked(cx)
+        {
             return;
         }
         self.store.read(cx).toggle_reaction(chat, timestamp, code);
@@ -737,9 +795,16 @@ impl Desktop {
             cx.notify();
             return;
         }
+        if is_thread_id(&menu.chat.0) && !matches!(action, MenuAction::Reactors | MenuAction::Copy)
+        {
+            cx.notify();
+            return;
+        }
         match action {
             MenuAction::Reactors => {
-                self.open_reactors(menu.chat, menu.timestamp, menu.position, cx)
+                // The parent of a thread is a message of its own chat, which is where its reactors are.
+                let chat = (self.find_message(menu.timestamp, cx)).map_or(menu.chat, |m| m.chat);
+                self.open_reactors(chat, menu.timestamp, menu.position, cx)
             }
             MenuAction::Quote => {
                 if let Some(selected) = self.with_selected_in(menu.timestamp, cx, str::to_owned) {
@@ -768,13 +833,17 @@ impl Desktop {
 
     /// Sends one delete per entry of the dialog, in timeline order, and closes message mode. A refused
     /// one is reported through the store's usual action failure and leaves its message in place.
-    fn confirm_delete(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn confirm_delete(&mut self, cx: &mut Context<Self>) {
         let pending = std::mem::take(&mut self.delete_pending);
         if pending.is_empty() {
             return;
         }
         let store = self.store.read(cx);
-        for (chat, timestamp) in pending {
+        // A thread is read only in this version: none of its messages is deleted from here.
+        for (chat, timestamp) in pending
+            .into_iter()
+            .filter(|(chat, _)| !is_thread_id(&chat.0))
+        {
             store.delete_message(chat, timestamp);
         }
         self.clear_selection(cx);
@@ -825,6 +894,10 @@ impl Desktop {
         };
         // Drained even when unused, so a frame's report never outlives it.
         let rows = std::mem::take(&mut *open.rows.borrow_mut());
+        // A thread is read only in this version: looking at it reports nothing.
+        if is_thread_id(&open.chat.0) {
+            return;
+        }
         if !window.is_window_active() || self.blocked(cx) {
             return;
         }
@@ -1027,9 +1100,8 @@ impl Desktop {
     pub(super) fn message_menu_view(&self, cx: &mut Context<Self>) -> Option<Div> {
         let menu = self.message_menu.as_ref()?;
         let message = self.find_message(menu.timestamp, cx)?;
-        let actions = menu_actions(&message, self.quotable(menu.timestamp, cx));
+        let (actions, reactions) = self.menu_entries(&message, menu.timestamp, cx);
         let picked = self.selection_touches(menu.timestamp, cx);
-        let reactions = reactable(&message);
         if actions.is_empty() && !reactions {
             return None;
         }

@@ -1330,6 +1330,14 @@ impl<B: Backend> Engine<B> {
         self.void_transfers();
         self.emit(ClientEvent::AccountSwitched);
         self.emit_drafts();
+        // The new account's cached thread list is published now when the list was asked for: the read
+        // that follows on connecting may fail, and a failed read shows nothing while rows are cached.
+        if self.threads_requested {
+            let cached = self.db(self.cache.threads()).unwrap_or_default();
+            if !cached.is_empty() {
+                self.emit(ClientEvent::Threads(cached));
+            }
+        }
     }
 
     fn sign_out(&mut self) {
@@ -2654,11 +2662,30 @@ impl<B: Backend> Engine<B> {
         }
     }
 
+    /// The cached message `(chat, timestamp)`, or else the parent of a cached thread that is that
+    /// message: a parent lives only in its thread's row (never in the chat's history), and still
+    /// has reactions to list.
+    fn cached_message_or_thread_parent(
+        &self,
+        chat: &ChatId,
+        timestamp: MessageTs,
+    ) -> Option<Message> {
+        self.db(self.cache.message(chat, timestamp))
+            .flatten()
+            .or_else(|| {
+                self.db(self.cache.threads())?
+                    .into_iter()
+                    .filter_map(|row| row.parent)
+                    .find(|parent| parent.chat == *chat && parent.timestamp == timestamp)
+            })
+    }
+
     /// Reads one page of the people who reacted to `(chat, timestamp)`. A plain read: never
     /// queued, never cached, never deduplicated (the store tells answers apart by `request`,
     /// which is echoed on every outcome, refusals included, and never interpreted). Only a
-    /// cached, server-confirmed, non-deleted message has a list; offline answers at once with
-    /// nothing sent. The message and its `reactions` are not touched.
+    /// cached, server-confirmed, non-deleted message (or the parent of a cached thread) has a
+    /// list; offline answers at once with nothing sent. The message and its `reactions` are not
+    /// touched.
     fn load_reactors(
         &mut self,
         chat: ChatId,
@@ -2667,8 +2694,7 @@ impl<B: Backend> Engine<B> {
         request: u64,
     ) {
         let listable = self
-            .db(self.cache.message(&chat, timestamp))
-            .flatten()
+            .cached_message_or_thread_parent(&chat, timestamp)
             .is_some_and(|m| m.delivery == Delivery::Sent && m.body != MessageBody::Deleted);
         if !listable {
             return self.emit(ClientEvent::ReactorsFailed {
