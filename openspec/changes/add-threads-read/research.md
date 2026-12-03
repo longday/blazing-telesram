@@ -92,3 +92,11 @@ The recommended answer is what the tasks are written for; each can be changed be
 | Q8 | Is the parent message copied into the parent chat's cache? | No. The parent lives in the thread row (denormalised `Message`), because inserting it into the parent chat's `messages` would put a message into a history range the chat's `chat_state` did not load. |
 | Q9 | Mention marks (`MentionTsMcs`) in the list? | Not in this change; the field is parsed and kept so that the mark can be added without a migration. |
 | Q10 | One change or two? | Two: this one (read) and `add-threads-write` (subscribe/unsubscribe, replies, read marker, notifications), gated on G1 of `tasks.md`. |
+
+### Open question added by the live checks
+
+`proposal.md` lists Q11-Q15 (what the live reads left open); the next one is:
+
+| # | Question | Status |
+|---|----------|--------|
+| Q16 | What does the web client's «Треды» number count: **threads** with unread replies (R2.4, design Q3 and the app's `ThreadsState::unread_total`) or the **sum of unread replies** over the unmuted threads? The reducer reads like a message count (`conversation.unread = max(0, last_seqno - last_seen_by_me_seqno)` added to `threadsUnmuted`, per organisation) **[INFERENCE: minified code]**; the third run of 3.7 (two threads with one unread reply each) cannot tell them apart. | **Open; design and spec unchanged** (a decision for later). 3.7 (a) records three numbers: the web client's, the threads with unread, the sum of unread replies (`research-live.md` "Same-account comparison: routes"). If the web client counts replies, design Q3 and the chat-list requirement «Threads entry above the filters» need an amendment before archive. |
