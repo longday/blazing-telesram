@@ -1,6 +1,7 @@
 //! `Backend` over the Yandex web protocol: maps wire types to the domain model.
 
 use crate::selection::{body_text, is_fragment};
+use bt_chat_core::backend::StatusError;
 use bt_chat_core::model::*;
 use bt_chat_core::reactions::{ReactionCode, ReactionCount, Reactions, ReactionsUpdate};
 use bt_chat_core::{Backend, BackendError, CreateError, LiveEvent};
@@ -16,12 +17,13 @@ use yandex_proto::media::{AvatarSize, MediaTarget};
 use yandex_proto::search::SearchItems;
 use yandex_proto::session::Session;
 use yandex_proto::wire::{
-    PushEvent, ReactionAction, Relation, WireBody, WireChat, WireChatKind, WireFile, WireMember,
-    WireMemberRole, WireMembers, WireMessage, WireProfile, WireReactions, WireReactorEntry,
-    WireReactors, WireSender, WireUser, WireUserCard, refusal_reason, without_refusal_reason,
+    PushEvent, ReactionAction, Relation, WireBody, WireCall, WireChat, WireChatKind, WireFile,
+    WireMember, WireMemberRole, WireMembers, WireMessage, WireOwnStatus, WireProfile,
+    WireReactions, WireReactorEntry, WireReactors, WireSender, WireUser, WireUserCard,
+    refusal_reason, without_refusal_reason,
 };
-use yandex_proto::write::{Committed, ReactionChange, ReplyRef, WriteRequest};
-use yandex_proto::xiva::{XivaEvent, XivaEvents};
+use yandex_proto::write::{self, Committed, ReactionChange, ReplyRef, WriteRequest};
+use yandex_proto::xiva::{SUBSCRIBE_REFRESH, XivaEvent, XivaEvents};
 
 /// How long bootstrap waits for the Xiva subscription before reporting a network error.
 const CONNECT_DEADLINE: Duration = Duration::from_secs(30);
@@ -171,6 +173,85 @@ fn creation_guard(allowed: Option<&ChatId>) -> Result<(), BackendError> {
     }
 }
 
+/// A status is visible outside any one chat, so no chat limit permits a change.
+fn status_guard(allowed: Option<&ChatId>) -> Result<(), StatusError> {
+    if allowed.is_some() {
+        tracing::warn!(kind = "set_status", "write blocked by BT_WRITE_ONLY_CHAT");
+        return Err(StatusError::Failed(BackendError::Rejected {
+            reason: "изменение статуса запрещено BT_WRITE_ONLY_CHAT".into(),
+            permanent: true,
+        }));
+    }
+    Ok(())
+}
+
+fn status_request(change: &StatusChange) -> WriteRequest {
+    WriteRequest::SetStatus(write::StatusChange {
+        availability: match change.availability {
+            Availability::Default => write::Availability::Default,
+            Availability::Away => write::Availability::Away,
+            Availability::Busy => write::Availability::Busy,
+            Availability::DoNotDisturb => write::Availability::DoNotDisturb,
+        },
+        notifications: match change.notifications {
+            Notifications::Enabled => write::Notifications::Enabled,
+            Notifications::Disabled => write::Notifications::Disabled,
+        },
+        duration: change.duration,
+        custom: change.custom.as_ref().map(|custom| write::CustomStatus {
+            text: custom.text.clone(),
+            emoji: custom.emoji.clone(),
+        }),
+    })
+}
+
+fn status_of(wire: WireOwnStatus) -> OwnStatus {
+    OwnStatus {
+        change: StatusChange {
+            availability: match wire.availability {
+                write::Availability::Default => Availability::Default,
+                write::Availability::Away => Availability::Away,
+                write::Availability::Busy => Availability::Busy,
+                write::Availability::DoNotDisturb => Availability::DoNotDisturb,
+            },
+            notifications: match wire.notifications {
+                write::Notifications::Enabled => Notifications::Enabled,
+                write::Notifications::Disabled => Notifications::Disabled,
+            },
+            duration: wire.duration_secs,
+            custom: wire.custom.map(|custom| CustomStatus {
+                text: custom.text,
+                emoji: custom.emoji,
+            }),
+        },
+        set_at: wire.set_at_micros,
+    }
+}
+
+/// POSTPROC_COMMITTED (9) is not a refusal for a status. Like a lost or unreadable
+/// acknowledgement it calls for one fresh read, never another write.
+fn status_error(error: ProtoError) -> StatusError {
+    match error {
+        ProtoError::Commit { status: 9, .. } | ProtoError::Protocol(_) | ProtoError::Network(_) => {
+            StatusError::Unknown(backend_error(error).to_string())
+        }
+        _ => StatusError::Failed(backend_error(error)),
+    }
+}
+
+/// The snapshot comes from `whoami`, not the subscription reply. Keep renewals on one
+/// clock even when the socket is slow, without holding up delivery of pushes.
+async fn follow_status(client: &Client, guids: &[String]) {
+    let next = tokio::time::Instant::now() + SUBSCRIBE_REFRESH;
+    let mut refresh = tokio::time::interval_at(next, SUBSCRIBE_REFRESH);
+    refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        let ok = client.subscribe_user_statuses(guids).await.is_ok();
+        tracing::debug!(kind = "subscribe_status", ok, "status subscription");
+        refresh.tick().await;
+    }
+}
+
 /// What `create_chat` is never sent: a blank or over-long title (the web client's own limit) or no
 /// participant. The same rule as the probe's `create-chat` and the dialog.
 fn group_request_check(title: &str, users: &[UserId]) -> Result<(), BackendError> {
@@ -261,7 +342,7 @@ impl YandexBackend {
         ))
     }
 
-    /// Every write goes through here: the guard, then one log line without content.
+    /// Every chat push goes through here: the guard, then one log line without content.
     async fn push(&self, chat: &ChatId, request: WriteRequest) -> Result<Committed, BackendError> {
         let kind = request.kind();
         if let Err(error) = write_guard(self.write_only.as_ref(), chat) {
@@ -296,6 +377,42 @@ impl Backend for YandexBackend {
             me: identity.guid.clone(),
         });
         Ok(UserId(identity.xiva_user().to_owned()))
+    }
+
+    async fn own_status(&self) -> Result<OwnStatusRead, BackendError> {
+        let (client, _) = self.client()?;
+        let result = client.own_status().await;
+        tracing::debug!(kind = "own_status", ok = result.is_ok(), "status read");
+        let wire = result.map_err(backend_error)?;
+        Ok(OwnStatusRead {
+            server_time_micros: wire.server_time_micros,
+            status: status_of(wire),
+        })
+    }
+
+    async fn set_status(&self, change: StatusChange) -> Result<OwnStatus, StatusError> {
+        status_guard(self.write_only.as_ref())?;
+        let (client, _) = self.client().map_err(StatusError::Failed)?;
+        let result = client
+            .push(status_request(&change))
+            .await
+            .map_err(status_error)
+            .and_then(|commit| {
+                let info = commit.message.ok_or_else(|| {
+                    StatusError::Unknown("сервер не подтвердил время изменения статуса".into())
+                })?;
+                Ok(OwnStatus {
+                    change,
+                    set_at: Some(info.timestamp_mcs),
+                })
+            });
+        let outcome = match &result {
+            Ok(_) => "ok",
+            Err(StatusError::Failed(_)) => "failed",
+            Err(StatusError::Unknown(_)) => "unknown",
+        };
+        tracing::info!(kind = "set_status", outcome, "write");
+        result
     }
 
     async fn chat_list(&self) -> Result<Vec<ChatSummary>, BackendError> {
@@ -388,10 +505,36 @@ impl Backend for YandexBackend {
         let users = self.users.clone();
         tokio::spawn(async move {
             // Bootstrap consumed the first `Connected`; every later one is a reconnect.
-            while let Some(event) = events.recv().await {
+            let mut online = true;
+            let follow = || follow_status(&client, std::slice::from_ref(&me));
+            let subscription = follow();
+            tokio::pin!(subscription);
+            loop {
+                let event = tokio::select! {
+                    _ = tx.closed() => return,
+                    _ = &mut subscription, if online => return,
+                    event = events.recv() => match event {
+                        Some(event) => event,
+                        None => return,
+                    },
+                };
                 let live = match event {
-                    XivaEvent::Connected { .. } => vec![LiveEvent::Reconnected],
-                    XivaEvent::Disconnected { .. } => vec![LiveEvent::Disconnected],
+                    XivaEvent::Connected { .. } => {
+                        subscription.set(follow());
+                        online = true;
+                        vec![LiveEvent::Reconnected]
+                    }
+                    XivaEvent::Disconnected { .. } => {
+                        online = false;
+                        vec![LiveEvent::Disconnected]
+                    }
+                    XivaEvent::Push(PushEvent::UserStatus { guid, status, .. }) => {
+                        if guid != me {
+                            continue;
+                        }
+                        tracing::debug!(kind = "status_push", ok = true, "status routed");
+                        vec![LiveEvent::OwnStatus(status_of(status))]
+                    }
                     XivaEvent::SessionExpired => {
                         vec![LiveEvent::Failed(BackendError::SessionExpired)]
                     }
@@ -1440,6 +1583,16 @@ fn file_body(file: &WireFile, hint: Option<(u32, u32, u64)>) -> MessageBody {
     }
 }
 
+fn call_outcome(reason: Option<i64>) -> CallOutcome {
+    match reason {
+        Some(0) => CallOutcome::Declined,
+        Some(1) => CallOutcome::Canceled,
+        Some(2 | 4 | 5) => CallOutcome::Completed,
+        Some(3) => CallOutcome::Missed,
+        _ => CallOutcome::Unknown,
+    }
+}
+
 fn body(wire: &WireBody) -> MessageBody {
     match wire {
         WireBody::Text(text) => MessageBody::Text(text.clone()),
@@ -1471,6 +1624,19 @@ fn body(wire: &WireBody) -> MessageBody {
             name: file.name.clone(),
             waveform: waveform.clone(),
         },
+        WireBody::Call(call) => MessageBody::Call(match call {
+            WireCall::Personal {
+                reason,
+                video,
+                duration_secs,
+            } => CallEntry::Personal {
+                outcome: call_outcome(*reason),
+                video: *video,
+                duration_secs: *duration_secs,
+            },
+            WireCall::GroupStarted => CallEntry::Group(GroupCall::Started),
+            WireCall::GroupEnded => CallEntry::Group(GroupCall::Ended),
+        }),
         WireBody::Sticker { .. } => MessageBody::Unsupported("Стикер".into()),
         WireBody::Poll { title } => MessageBody::Unsupported(format!("Опрос: {title}")),
         WireBody::System {
@@ -1709,6 +1875,7 @@ fn typing_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use yandex_proto::frame::{IncomingFrame, RequestFrame};
     use yandex_proto::search::{WireSearchChat, WireSearchMessage, WireSearchUser};
     use yandex_proto::wire::{WireForwarded, WireReactionCount, WireReactor, WireRef};
@@ -2723,6 +2890,50 @@ mod tests {
             (preview.author.as_deref(), preview.text.as_str()),
             (Some("Вы"), "hey")
         );
+    }
+
+    #[test]
+    fn call_outcomes_and_last_message_preview() {
+        for (reason, outcome) in [
+            (Some(0), CallOutcome::Declined),
+            (Some(1), CallOutcome::Canceled),
+            (Some(2), CallOutcome::Completed),
+            (Some(3), CallOutcome::Missed),
+            (Some(4), CallOutcome::Completed),
+            (Some(5), CallOutcome::Completed),
+            (Some(-1), CallOutcome::Unknown),
+            (None, CallOutcome::Unknown),
+        ] {
+            let call = WireBody::Call(WireCall::Personal {
+                reason,
+                video: true,
+                duration_secs: Some(312),
+            });
+            let entry = CallEntry::Personal {
+                outcome,
+                video: true,
+                duration_secs: Some(312),
+            };
+            assert_eq!(body(&call), MessageBody::Call(entry));
+            let mut chat = wire_chat(WireChatKind::Private, None, None);
+            chat.last_message = Some(wire(call, Relation::None, "other"));
+            assert_eq!(
+                summary(&chat, "me", &HashMap::new())
+                    .last_message
+                    .unwrap()
+                    .text,
+                entry.text()
+            );
+        }
+        for (wire, group) in [
+            (WireCall::GroupStarted, GroupCall::Started),
+            (WireCall::GroupEnded, GroupCall::Ended),
+        ] {
+            assert_eq!(
+                body(&WireBody::Call(wire)),
+                MessageBody::Call(CallEntry::Group(group))
+            );
+        }
     }
 
     fn wire_chat(kind: WireChatKind, title: Option<&str>, partner: Option<&str>) -> WireChat {
@@ -4500,9 +4711,10 @@ mod tests {
             else {
                 return Err("not a request frame".into());
             };
-            let mut reply = self.replies.pop_front().ok_or("no reply scripted")?;
-            reply["RequestId"] = body["RequestId"].clone();
+            let request_id = body["RequestId"].clone();
             self.sent.lock().unwrap().push((method.clone(), body));
+            let mut reply = self.replies.pop_front().ok_or("no reply scripted")?;
+            reply["RequestId"] = request_id;
             let bytes = RequestFrame {
                 service_index: 0,
                 req_id,
@@ -4552,6 +4764,20 @@ mod tests {
         replies: Vec<serde_json::Value>,
         cache: HashMap<String, WireUser>,
     ) -> (YandexBackend, Arc<Mutex<Vec<(String, serde_json::Value)>>>) {
+        let (backend, sent, _) = scripted_backend(config, write_only, replies, cache).await;
+        (backend, sent)
+    }
+
+    async fn scripted_backend(
+        config: ClientConfig,
+        write_only: Option<ChatId>,
+        replies: Vec<serde_json::Value>,
+        cache: HashMap<String, WireUser>,
+    ) -> (
+        YandexBackend,
+        Arc<Mutex<Vec<(String, serde_json::Value)>>>,
+        tokio::sync::mpsc::UnboundedSender<SocketEvent>,
+    ) {
         let (echo, incoming) = tokio::sync::mpsc::unbounded_channel();
         echo.send(SocketEvent::Text(
             serde_json::json!({ "operation": "subscribed", "subscription-id": "s1" }).to_string(),
@@ -4560,7 +4786,7 @@ mod tests {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let socket = ScriptedSocket {
             incoming,
-            echo,
+            echo: echo.clone(),
             sent: sent.clone(),
             replies: replies.into(),
         };
@@ -4578,7 +4804,226 @@ mod tests {
             events: Some(events),
             me: "me".into(),
         });
-        (backend, sent)
+        (backend, sent, echo)
+    }
+
+    fn status_capture() -> serde_json::Value {
+        serde_json::from_str(include_str!(
+            "../../yandex-proto/tests/fixtures/live-own-status.json"
+        ))
+        .unwrap()
+    }
+
+    fn custom_change() -> StatusChange {
+        StatusChange {
+            availability: Availability::Busy,
+            notifications: Notifications::Disabled,
+            duration: std::num::NonZeroU32::new(900),
+            custom: Some(CustomStatus {
+                text: "SENTINEL-TEXT".into(),
+                emoji: "SENTINEL-EMOJI".into(),
+            }),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn guarded_status_sends_nothing_and_logs_no_content() {
+        let (sink, _guards) = capture_debug_log();
+        let (backend, sent) = backend_with_replies(
+            Some(ChatId("SENTINEL-CHAT".into())),
+            vec![status_capture()["set_reply"].take()],
+            HashMap::new(),
+        )
+        .await;
+        assert_eq!(
+            backend.set_status(custom_change()).await,
+            Err(StatusError::Failed(BackendError::Rejected {
+                reason: "изменение статуса запрещено BT_WRITE_ONLY_CHAT".into(),
+                permanent: true,
+            }))
+        );
+        assert!(sent.lock().unwrap().is_empty());
+        let log = sink.text();
+        assert!(
+            log.contains("set_status") && log.contains("blocked"),
+            "{log}"
+        );
+        assert!(!log.contains("SENTINEL"), "{log}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn status_ack_and_read_use_the_server_clocks_and_exact_frame() {
+        let mut capture = status_capture();
+        let (backend, sent) = backend_with_replies(
+            None,
+            vec![capture["set_reply"].take(), capture["whoami_away"].take()],
+            HashMap::new(),
+        )
+        .await;
+        let change = StatusChange::builtin(Availability::Away, std::num::NonZeroU32::new(1800));
+        let status = backend.set_status(change.clone()).await.unwrap();
+        assert_eq!(status.change, change);
+        assert_eq!(status.set_at, Some(1_795_000_100_123_456));
+        assert_eq!(
+            backend.own_status().await.unwrap(),
+            OwnStatusRead {
+                status,
+                server_time_micros: Some(1_795_000_144_052_697),
+            }
+        );
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        let (method, body) = &sent[0];
+        assert_eq!(method, "push");
+        assert!(body["RequestId"].is_string());
+        assert_eq!(
+            body,
+            &json!({
+                "RequestId": body["RequestId"],
+                "ClientTransportId": {"XivaSubscriptionId": "s1"},
+                "UserAgent": "chats-web/3.22.0",
+                "ClientMessage": {
+                    "LogData": {"YandexUid": "uid-test"},
+                    "UserStatus": {"Availability": 1, "NotificationMode": 0, "Duration": 1800}
+                },
+                "Meta": {"Origin": 27},
+                "ClientSupportedFeatures": 0
+            })
+        );
+        assert_eq!(sent[1].0, "whoami");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn status_refusals_keep_permanence_and_uncertain_writes_are_never_retried() {
+        let (backend, sent) = backend_with_replies(
+            None,
+            vec![
+                json!({"Status": 15}),
+                json!({"Status": 18}),
+                json!({"Status": 9, "MessageInfo": {"TimestampMcs": 10}}),
+                json!({"MessageInfo": {"TimestampMcs": 10}}),
+                json!({"Status": 1, "MessageInfo": {}}),
+                json!({"Status": 8}),
+                // With no further reply scripted the socket drops the next send.
+            ],
+            HashMap::new(),
+        )
+        .await;
+        for (reason, permanent) in [("NO_PERMISSION (15)", true), ("THROTTLED (18)", false)] {
+            assert_eq!(
+                backend.set_status(custom_change()).await,
+                Err(StatusError::Failed(BackendError::Rejected {
+                    reason: reason.into(),
+                    permanent,
+                }))
+            );
+        }
+        for _ in 0..5 {
+            assert!(matches!(
+                backend.set_status(custom_change()).await,
+                Err(StatusError::Unknown(_))
+            ));
+        }
+        assert_eq!(sent.lock().unwrap().len(), 7);
+    }
+
+    /// Xiva push header: msgpack [1, "messenger", "event", 1], then the data marker.
+    fn status_push(guid: &str, at: i64, status: &serde_json::Value) -> SocketEvent {
+        let mut bytes = b"\x03\x94\x01\xa9messenger\xa5event\x01\x05".to_vec();
+        bytes.extend_from_slice(&[0; 11]);
+        let body = json!({
+            "ServerMessageInfo": {"From": {"Guid": guid}, "Timestamp": at},
+            "ClientMessage": {"UserStatus": status},
+        });
+        serde_json::to_writer(&mut bytes, &body).unwrap();
+        SocketEvent::Binary(bytes)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_own_status_is_routed_and_debug_logs_never_carry_the_content() {
+        let (sink, _guards) = capture_debug_log();
+        let status = json!({
+            "Availability": 2, "NotificationMode": 1, "Duration": 900,
+            "CustomStatus": {"Text": "SENTINEL-TEXT", "Emoji": "SENTINEL-EMOJI"}
+        });
+        let (backend, sent, socket) = scripted_backend(
+            ClientConfig::production(),
+            None,
+            vec![
+                json!({"Status": 1, "MessageInfo": {"TimestampMcs": 10}}),
+                json!({"UserStatusInfo": {"UserStatus": status, "Timestamp": 10}}),
+                json!({}),
+            ],
+            HashMap::new(),
+        )
+        .await;
+        let expected = OwnStatus {
+            change: custom_change(),
+            set_at: Some(10),
+        };
+        assert_eq!(backend.set_status(custom_change()).await.unwrap(), expected);
+        assert_eq!(backend.own_status().await.unwrap().status, expected);
+        assert_eq!(
+            sent.lock().unwrap()[0].1["ClientMessage"]["UserStatus"],
+            status
+        );
+        let live = backend.subscribe().await.unwrap();
+        socket.send(status_push("other", 9, &status)).unwrap();
+        socket.send(status_push("me", 10, &status)).unwrap();
+        assert_eq!(live.recv().await.unwrap(), LiveEvent::OwnStatus(expected));
+        socket.send(status_push("me", 11, &json!({}))).unwrap();
+        assert_eq!(
+            live.recv().await.unwrap(),
+            LiveEvent::OwnStatus(OwnStatus {
+                change: StatusChange::builtin(Availability::Default, None),
+                set_at: Some(11),
+            })
+        );
+        let log = sink.text();
+        for kind in ["set_status", "own_status", "status_push"] {
+            assert!(
+                log.lines().any(|l| l.contains(kind) && l.contains("ok")),
+                "{log}"
+            );
+        }
+        assert!(!log.contains("SENTINEL"), "{log}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn status_subscription_is_own_only_renewed_and_restarted_on_connect() {
+        let mut config = ClientConfig::production();
+        config.xiva.first_ping_timeout = Duration::from_secs(120);
+        let (backend, sent, socket) = scripted_backend(
+            config,
+            Some(ChatId("self".into())),
+            vec![json!({}); 4],
+            HashMap::new(),
+        )
+        .await;
+        let live = backend.subscribe().await.unwrap();
+        let check = |n: usize, id: &str| {
+            let sent = sent.lock().unwrap();
+            assert_eq!(sent.len(), n);
+            let (method, body) = &sent[n - 1];
+            assert_eq!(method, "subscribe");
+            assert_eq!(body["ToGuids"], json!(["me"]));
+            assert_eq!(body["MessageBodyTypes"], json!([26]));
+            assert_eq!(body["ClientTransportId"]["XivaSubscriptionId"], id);
+        };
+        tokio::time::sleep(Duration::from_secs(29)).await;
+        check(1, "s1");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        check(2, "s1");
+        socket
+            .send(SocketEvent::Text(
+                json!({"operation": "subscribed", "subscription-id": "s2"}).to_string(),
+            ))
+            .unwrap();
+        assert_eq!(live.recv().await.unwrap(), LiveEvent::Reconnected);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        check(3, "s2");
+        tokio::time::sleep(Duration::from_secs(31)).await;
+        check(4, "s2");
     }
 
     #[tokio::test(start_paused = true)]

@@ -2,8 +2,8 @@
 
 use crate::desktop::{Desktop, PickState};
 use crate::format::{
-    Clock, avatar_color, clock_time, day_key, day_label, duration_label, duration_size_line,
-    fit_thumbnail, human_size,
+    Clock, avatar_color, call_row_text, clock_time, day_key, day_label, duration_label,
+    duration_size_line, fit_thumbnail, human_size,
 };
 use crate::player::{PlayFailure, Player, VoiceKey, VoicePhase, VoiceView, failure_label};
 use crate::selection::{Pos, eligible, fragment_quote, snap};
@@ -63,6 +63,8 @@ const VIDEO_CIRCLE: f32 = 44.;
 /// Consecutive messages by one author within a few minutes of each other on the same day share a group.
 pub fn grouped(earlier: &Message, later: &Message, clock: Clock) -> bool {
     earlier.author == later.author
+        && !matches!(earlier.body, MessageBody::Call(_))
+        && !matches!(later.body, MessageBody::Call(_))
         && earlier.outgoing == later.outgoing
         && later.timestamp - earlier.timestamp < GROUP_GAP_US
         && day_key(earlier.timestamp, clock) == day_key(later.timestamp, clock)
@@ -127,7 +129,7 @@ pub fn message_row(ctx: &RowContext, ix: usize, cx: &App) -> AnyElement {
     let mode = ctx.picking.read(cx).marked();
     let (in_mode, marked) = (mode.is_some(), mode.is_some_and(|set| set.contains(ts)));
 
-    let avatar_slot = in_group_chat.then(|| {
+    let avatar_slot = (in_group_chat && !matches!(m.body, MessageBody::Call(_))).then(|| {
         let name = m.author_name.as_deref().unwrap_or("?");
         if group_end {
             let avatar = avatar(
@@ -147,7 +149,7 @@ pub fn message_row(ctx: &RowContext, ix: usize, cx: &App) -> AnyElement {
         }
     });
 
-    div()
+    let row = div()
         .w_full()
         .flex()
         .flex_col()
@@ -181,33 +183,63 @@ pub fn message_row(ctx: &RowContext, ix: usize, cx: &App) -> AnyElement {
                             .child(day_label(ts, clock)),
                     ),
             )
-        })
-        .child(
-            div()
-                .w_full()
-                .px(px(16.))
-                .pt(px(if group_start { 6. } else { 2. }))
-                .when(next.is_none(), |d| d.pb(px(10.)))
-                .flex()
-                .items_end()
-                .gap(px(8.))
-                .when(m.outgoing, |d| d.justify_end())
-                .when(in_mode, |d| {
-                    // The check's gutter is paid for by the right padding, so the width left for the
-                    // bubble (and with it the wrapping and the row's height) stays what it is outside
-                    // the mode: 16 + 16 before, CHECK_GUTTER + (32 - CHECK_GUTTER) now.
-                    d.relative().pl(px(CHECK_GUTTER)).pr(px(32. - CHECK_GUTTER))
-                })
-                .when(marked, |d| {
-                    d.debug_selector(move || format!("msg-{ts}-marked"))
-                        .bg(rgba(MARKED_ROW))
-                })
-                .when(in_mode, |d| d.child(check_gutter(ts, marked)))
-                .children(avatar_slot)
-                .child(bubble(ctx, store, cx, m, in_group_chat && group_start))
-                .when(in_mode, |d| d.child(mark_layer(ctx, ts))),
-        )
-        .into_any_element()
+        });
+    if let MessageBody::Call(entry) = &m.body {
+        return row
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .justify_center()
+                    .px(px(16.))
+                    .pt(px(6.))
+                    .when(next.is_none(), |d| d.pb(px(10.)))
+                    .child(
+                        div()
+                            .debug_selector(move || format!("msg-{ts}-call"))
+                            .flex()
+                            .min_w_0()
+                            .h(px(20.))
+                            .line_height(px(20.))
+                            .gap(px(8.))
+                            .text_size(px(13.))
+                            .text_color(rgb(MUTED))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .ellipsis(call_row_text(entry, m.author_name.as_deref())),
+                            )
+                            .child(div().flex_none().child(clock_time(ts, clock))),
+                    ),
+            )
+            .into_any_element();
+    }
+    row.child(
+        div()
+            .w_full()
+            .px(px(16.))
+            .pt(px(if group_start { 6. } else { 2. }))
+            .when(next.is_none(), |d| d.pb(px(10.)))
+            .flex()
+            .items_end()
+            .gap(px(8.))
+            .when(m.outgoing, |d| d.justify_end())
+            .when(in_mode, |d| {
+                // The check's gutter is paid for by the right padding, so the width left for the
+                // bubble (and with it the wrapping and the row's height) stays what it is outside
+                // the mode: 16 + 16 before, CHECK_GUTTER + (32 - CHECK_GUTTER) now.
+                d.relative().pl(px(CHECK_GUTTER)).pr(px(32. - CHECK_GUTTER))
+            })
+            .when(marked, |d| {
+                d.debug_selector(move || format!("msg-{ts}-marked"))
+                    .bg(rgba(MARKED_ROW))
+            })
+            .when(in_mode, |d| d.child(check_gutter(ts, marked)))
+            .children(avatar_slot)
+            .child(bubble(ctx, store, cx, m, in_group_chat && group_start))
+            .when(in_mode, |d| d.child(mark_layer(ctx, ts))),
+    )
+    .into_any_element()
 }
 
 /// The ○ or ✓ at the left edge of a row in message mode (D11), `msg-{ts}-check`.
@@ -824,6 +856,7 @@ fn body(ctx: &RowContext, store: &ChatStore, cx: &App, m: &Message) -> AnyElemen
             .text_color(rgb(MUTED))
             .child("Сообщение удалено")
             .into_any_element(),
+        MessageBody::Call(_) => unreachable!("call rows have no bubble"),
         MessageBody::Unsupported(kind) => div()
             .debug_selector(move || format!("msg-{ts}-unsupported"))
             .italic()

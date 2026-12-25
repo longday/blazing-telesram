@@ -129,6 +129,9 @@ impl MenuAction {
 /// The entries of a message's menu; `quotable` is whether the text selection lies inside this one message
 /// and is not blank (D6), which adds «Цитировать» in front of «Ответить».
 fn menu_actions(m: &Message, quotable: bool) -> Vec<MenuAction> {
+    if matches!(m.body, MessageBody::Call(_)) {
+        return Vec::new();
+    }
     let sent = m.delivery == Delivery::Sent;
     let own = m.outgoing && sent;
     let content = !matches!(m.body, MessageBody::Deleted | MessageBody::Unsupported(_));
@@ -168,7 +171,7 @@ fn has_reactors(m: &Message) -> bool {
 /// The menu offers the reaction row on any sent, non-deleted message, as the chips do; the row
 /// is hidden while the table of reaction types is empty.
 fn reactable(m: &Message) -> bool {
-    !KNOWN.is_empty() && m.delivery == Delivery::Sent && !matches!(m.body, MessageBody::Deleted)
+    !KNOWN.is_empty() && eligible(m)
 }
 
 /// The display line of a whole-message reply target; nothing of it is sent.
@@ -180,7 +183,9 @@ fn quote_text(m: &Message) -> String {
         }
         MessageBody::File { name, .. } => Cow::Borrowed(name.as_str()),
         MessageBody::Voice { .. } | MessageBody::Video { .. } => Cow::Owned(m.body.preview_text()),
-        MessageBody::Deleted | MessageBody::Unsupported(_) => Cow::Borrowed(""),
+        MessageBody::Deleted | MessageBody::Unsupported(_) | MessageBody::Call(_) => {
+            Cow::Borrowed("")
+        }
     };
     text.chars().take(LEGACY_QUOTE_CHARS).collect()
 }
@@ -533,7 +538,7 @@ impl Desktop {
     ) {
         let Some(message) = self
             .find_message(timestamp, cx)
-            .filter(|m| m.delivery == Delivery::Sent && !self.blocked(cx))
+            .filter(|m| eligible(m) && !self.blocked(cx))
         else {
             return;
         };
@@ -660,6 +665,12 @@ impl Desktop {
         } else if self.reactors_popover.is_some() {
             self.close_reactors(cx);
         } else if self.message_menu.take().is_some() {
+            cx.notify();
+        } else if let AccountMenu::Status(selected) = self.menu {
+            self.menu = match selected {
+                Some(_) => AccountMenu::Status(None),
+                None => AccountMenu::Closed,
+            };
             cx.notify();
         } else if self.menu == AccountMenu::Open {
             // Open under a popup that a click passed through to: top-down it closes after the popups and
@@ -1247,6 +1258,18 @@ mod tests {
             important: false,
             seq: None,
         }
+    }
+
+    #[test]
+    fn calls_offer_no_actions_even_for_an_outgoing_entry() {
+        use bt_chat_core::model::{CallEntry, GroupCall};
+        let mut m = voice();
+        m.outgoing = true;
+        m.body = MessageBody::Call(CallEntry::Group(GroupCall::Started));
+        assert!(menu_actions(&m, true).is_empty());
+        assert!(!super::reactable(&m));
+        assert!(!super::eligible(&m));
+        assert_eq!(copy_text(&m), None);
     }
 
     #[test]

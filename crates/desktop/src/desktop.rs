@@ -18,7 +18,7 @@ use crate::search_results::{self, SearchView, StatusLine};
 use crate::store::{
     ChatFilter, ChatStore, CreationState, MembersState, ProfileState, SEARCH_DEBOUNCE,
     SEARCH_MIN_CHARS, SearchStatus, SessionState, StoreEvent, TimelineChange, UserCardSeed,
-    UserCardState,
+    UserCardState, next_local_midnight_secs, status_title,
 };
 use crate::theme::*;
 use crate::timeline::{self, RowBounds, RowContext, TextLayouts};
@@ -26,14 +26,15 @@ use crate::user_card;
 use crate::viewer::{self, Viewer};
 use crate::widgets::{Ellipsis, avatar, button};
 use bt_chat_core::model::{
-    ChatId, ChatKind, ChatSummary, ConnectionState, Delivery, GalleryItem, MessageBody,
-    MessagePreview, MessageTs, SearchFailure, UserId,
+    Availability, ChatId, ChatKind, ChatSummary, ConnectionState, Delivery, GalleryItem,
+    MessageBody, MessagePreview, MessageTs, SearchFailure, StatusChange, UserId,
 };
 use composer::{Compose, MessageMenu, Toast};
 use gpui::{prelude::*, *};
 pub(crate) use selecting::PickState;
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::num::NonZeroU32;
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
@@ -72,6 +73,25 @@ pub enum AccountMenu {
     Closed,
     Open,
     ConfirmSignOut,
+    /// The status menu, optionally with the duration panel for the chosen row.
+    Status(Option<Availability>),
+}
+
+#[derive(Clone, Copy)]
+enum StatusDuration {
+    Seconds(u32),
+    Midnight,
+    Indefinite,
+}
+
+impl StatusDuration {
+    fn seconds(self, clock: Clock) -> Option<NonZeroU32> {
+        match self {
+            Self::Seconds(seconds) => NonZeroU32::new(seconds),
+            Self::Midnight => NonZeroU32::new(next_local_midnight_secs(clock)),
+            Self::Indefinite => None,
+        }
+    }
 }
 
 struct OpenTimeline {
@@ -1397,6 +1417,208 @@ impl Desktop {
         cx.notify();
     }
 
+    fn status_row(&self, cx: &mut Context<Self>) -> Div {
+        let store = self.store.read(cx);
+        let view = store.status_view();
+        let pill = div()
+            .id("status-pill")
+            .debug_selector(|| "status-pill".into())
+            .max_w_full()
+            .h(px(26.))
+            .px(px(10.))
+            .rounded_full()
+            .bg(rgb(FIELD))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .text_size(px(13.))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(ROW_HOVER)))
+            .when_some(view.dot, |d, availability| {
+                let color = match availability {
+                    Availability::Default => 0x50b47b,
+                    Availability::Away => LOG_WARN,
+                    Availability::Busy => ACCENT,
+                    Availability::DoNotDisturb => DANGER,
+                };
+                d.child(div().flex_none().size(px(8.)).rounded_full().bg(rgb(color)))
+            })
+            .child(div().flex_none().child(view.title))
+            .when(view.notifications_off, |d| {
+                d.child(
+                    div()
+                        .debug_selector(|| "status-muted".into())
+                        .flex_none()
+                        .child("🔕"),
+                )
+            })
+            .when_some(view.emoji, |d, emoji| {
+                d.child(
+                    div()
+                        .debug_selector(|| "status-emoji".into())
+                        .flex_none()
+                        .child(emoji.to_owned()),
+                )
+            })
+            .when_some(view.text, |d, text| {
+                d.child(
+                    div()
+                        .debug_selector(|| "status-text".into())
+                        .min_w_0()
+                        .ellipsis(one_line(text)),
+                )
+            })
+            .when(view.pending, |d| {
+                d.child(
+                    div()
+                        .debug_selector(|| "status-pending".into())
+                        .flex_none()
+                        .text_color(rgb(ACCENT))
+                        .child("Отправка…"),
+                )
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.menu = match this.menu {
+                    AccountMenu::Status(_) => AccountMenu::Closed,
+                    _ => AccountMenu::Status(None),
+                };
+                cx.notify();
+            }));
+        div()
+            .flex_none()
+            .px(px(8.))
+            .pb(px(6.))
+            .child(div().flex().child(pill))
+            .when_some(store.status_error(), |d, error| {
+                d.child(
+                    div()
+                        .debug_selector(|| "status-error".into())
+                        .text_color(rgb(LOG_ERROR))
+                        .text_size(px(13.))
+                        .child(error.to_owned()),
+                )
+            })
+    }
+
+    fn choose_status(
+        &mut self,
+        availability: Availability,
+        duration: StatusDuration,
+        cx: &mut Context<Self>,
+    ) {
+        let change = StatusChange::builtin(availability, duration.seconds(self.clock));
+        if self.store.update(cx, |s, cx| s.set_status(change, cx)) {
+            self.menu = AccountMenu::Closed;
+            cx.notify();
+        }
+    }
+
+    fn status_menu(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let AccountMenu::Status(selected) = self.menu else {
+            return None;
+        };
+        let store = self.store.read(cx);
+        let enabled = store.connection() == ConnectionState::Online
+            && store.session() == SessionState::Active
+            && !store.status_view().pending;
+        let mut panel = div()
+            .debug_selector(|| "status-menu".into())
+            .absolute()
+            .top(px(0.))
+            .left(px(8.))
+            .w(px(176.))
+            .occlude()
+            .rounded(px(10.))
+            .bg(rgb(FIELD))
+            .p(px(6.));
+        for (id, availability) in [
+            ("status-menu-default", Availability::Default),
+            ("status-menu-away", Availability::Away),
+            ("status-menu-busy", Availability::Busy),
+            ("status-menu-dnd", Availability::DoNotDisturb),
+        ] {
+            let immediate = availability == Availability::Default;
+            let entry = menu_entry(id, status_title(availability), enabled)
+                .flex()
+                .items_center()
+                .justify_between()
+                .when(!immediate, |d| d.child("›"))
+                .when(selected == Some(availability), |d| d.bg(rgb(ROW_SELECTED)))
+                .when(enabled, |d| {
+                    d.on_click(cx.listener(move |this, _, _, cx| {
+                        if immediate {
+                            this.choose_status(availability, StatusDuration::Indefinite, cx);
+                        } else if this.store.read(cx).connection() == ConnectionState::Online {
+                            this.menu = AccountMenu::Status(Some(availability));
+                            cx.notify();
+                        }
+                    }))
+                });
+            let mut row = div()
+                .relative()
+                .when(!enabled, |d| {
+                    d.debug_selector(move || format!("{id}-disabled"))
+                })
+                .child(entry);
+            if selected == Some(availability) {
+                row = row.child(self.status_durations(availability, enabled, cx));
+            }
+            panel = panel.child(row);
+        }
+        Some(panel)
+    }
+
+    fn status_durations(
+        &self,
+        availability: Availability,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut panel = div()
+            .absolute()
+            .left(px(174.))
+            .top(px(-6.))
+            .w(px(144.))
+            .occlude()
+            .rounded(px(10.))
+            .bg(rgb(FIELD))
+            .p(px(6.));
+        for (id, label, duration) in [
+            (
+                "status-duration-30m",
+                "На 30 минут",
+                StatusDuration::Seconds(1800),
+            ),
+            (
+                "status-duration-1h",
+                "На 1 час",
+                StatusDuration::Seconds(3600),
+            ),
+            (
+                "status-duration-4h",
+                "На 4 часа",
+                StatusDuration::Seconds(14400),
+            ),
+            (
+                "status-duration-midnight",
+                "До конца дня",
+                StatusDuration::Midnight,
+            ),
+            (
+                "status-duration-none",
+                "Пока не сменю",
+                StatusDuration::Indefinite,
+            ),
+        ] {
+            panel = panel.child(menu_entry(id, label, enabled).when(enabled, |d| {
+                d.on_click(cx.listener(move |this, _, _, cx| {
+                    this.choose_status(availability, duration, cx);
+                }))
+            }));
+        }
+        panel
+    }
+
     fn sidebar(&mut self, cx: &mut Context<Self>) -> Div {
         let query = self.search.read(cx).content.to_string();
         let store = self.store.read(cx);
@@ -1473,10 +1695,9 @@ impl Desktop {
                                     .hover(|s| s.bg(rgb(ROW_HOVER)))
                                     .child("≡")
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.menu = if this.menu == AccountMenu::Closed {
-                                            AccountMenu::Open
-                                        } else {
-                                            AccountMenu::Closed
+                                        this.menu = match this.menu {
+                                            AccountMenu::Open => AccountMenu::Closed,
+                                            _ => AccountMenu::Open,
                                         };
                                         cx.notify();
                                     })),
@@ -1510,90 +1731,112 @@ impl Desktop {
                                     .on_click(cx.listener(|this, _, _, cx| this.toggle_log(cx))),
                             ),
                     )
+                    .child(self.status_row(cx))
+                    // Anchor the popup to the actual start of the filters. The search field's
+                    // line height can make the header taller than its two fixed-size buttons.
                     .child(
                         div()
-                            .flex_none()
-                            .px(px(8.))
-                            .pb(px(6.))
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(4.))
-                            .children(FILTERS.into_iter().map(|(id, label, filter)| {
-                                let active = self.filter == filter;
-                                div()
-                                    .id(id)
-                                    .debug_selector(move || id.to_string())
-                                    .px(px(10.))
-                                    .py(px(4.))
-                                    .rounded_full()
-                                    .text_size(px(13.))
-                                    .cursor_pointer()
-                                    .when(active, |d| d.bg(rgb(ROW_SELECTED)).text_color(rgb(INK)))
-                                    .when(!active, |d| {
-                                        d.text_color(rgb(MUTED)).hover(|s| s.bg(rgb(ROW_HOVER)))
-                                    })
-                                    .child(label)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.filter = filter;
-                                        cx.notify();
-                                    }))
-                            })),
-                    )
-                    .child(match (results, empty) {
-                        // Server results below the local rows: one scrolling column, the rows themselves unchanged.
-                        (Some(results), empty) => {
-                            let local = match empty {
-                                Some(text) => div()
-                                    .debug_selector(|| "chat-list-empty".into())
-                                    .flex()
-                                    .justify_center()
-                                    .py(px(12.))
-                                    .text_color(rgb(MUTED))
-                                    .child(text),
-                                None => div()
-                                    .debug_selector(|| "chat-list".into())
-                                    .flex()
-                                    .flex_col()
-                                    .children(rows.iter().map(|id| self.chat_row(id, cx))),
-                            };
-                            div()
-                                .id("search-scroll")
-                                .debug_selector(|| "search-scroll".into())
-                                .flex_1()
-                                .min_h_0()
-                                .overflow_y_scroll()
-                                .child(local)
-                                .child(div().border_t_1().border_color(rgb(DIVIDER)).child(results))
-                                .into_any_element()
-                        }
-                        (None, Some(text)) => div()
-                            .debug_selector(|| "chat-list-empty".into())
-                            .flex_1()
-                            .flex()
-                            .justify_center()
-                            .pt(px(40.))
-                            .text_color(rgb(MUTED))
-                            .child(text)
-                            .into_any_element(),
-                        (None, None) => div()
-                            .debug_selector(|| "chat-list".into())
+                            .relative()
                             .flex_1()
                             .min_h_0()
+                            .flex()
+                            .flex_col()
                             .child(
-                                uniform_list(
-                                    "chat-list",
-                                    count,
-                                    cx.processor(move |this, range: Range<usize>, _, cx| {
-                                        range
-                                            .filter_map(|ix| rows.get(ix))
-                                            .map(|id| this.chat_row(id, cx))
-                                            .collect::<Vec<_>>()
-                                    }),
-                                )
-                                .size_full(),
+                                div()
+                                    .flex_none()
+                                    .px(px(8.))
+                                    .pb(px(6.))
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(4.))
+                                    .children(FILTERS.into_iter().map(|(id, label, filter)| {
+                                        let active = self.filter == filter;
+                                        div()
+                                            .id(id)
+                                            .debug_selector(move || id.to_string())
+                                            .px(px(10.))
+                                            .py(px(4.))
+                                            .rounded_full()
+                                            .text_size(px(13.))
+                                            .cursor_pointer()
+                                            .when(active, |d| {
+                                                d.bg(rgb(ROW_SELECTED)).text_color(rgb(INK))
+                                            })
+                                            .when(!active, |d| {
+                                                d.text_color(rgb(MUTED))
+                                                    .hover(|s| s.bg(rgb(ROW_HOVER)))
+                                            })
+                                            .child(label)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.filter = filter;
+                                                cx.notify();
+                                            }))
+                                    })),
                             )
-                            .into_any_element(),
-                    })
+                            .child(match (results, empty) {
+                                // Server results below the local rows: one scrolling column, the rows themselves unchanged.
+                                (Some(results), empty) => {
+                                    let local = match empty {
+                                        Some(text) => div()
+                                            .debug_selector(|| "chat-list-empty".into())
+                                            .flex()
+                                            .justify_center()
+                                            .py(px(12.))
+                                            .text_color(rgb(MUTED))
+                                            .child(text),
+                                        None => div()
+                                            .debug_selector(|| "chat-list".into())
+                                            .flex()
+                                            .flex_col()
+                                            .children(rows.iter().map(|id| self.chat_row(id, cx))),
+                                    };
+                                    div()
+                                        .id("search-scroll")
+                                        .debug_selector(|| "search-scroll".into())
+                                        .flex_1()
+                                        .min_h_0()
+                                        .overflow_y_scroll()
+                                        .child(local)
+                                        .child(
+                                            div()
+                                                .border_t_1()
+                                                .border_color(rgb(DIVIDER))
+                                                .child(results),
+                                        )
+                                        .into_any_element()
+                                }
+                                (None, Some(text)) => div()
+                                    .debug_selector(|| "chat-list-empty".into())
+                                    .flex_1()
+                                    .flex()
+                                    .justify_center()
+                                    .pt(px(40.))
+                                    .text_color(rgb(MUTED))
+                                    .child(text)
+                                    .into_any_element(),
+                                (None, None) => div()
+                                    .debug_selector(|| "chat-list".into())
+                                    .flex_1()
+                                    .min_h_0()
+                                    .child(
+                                        uniform_list(
+                                            "chat-list",
+                                            count,
+                                            cx.processor(
+                                                move |this, range: Range<usize>, _, cx| {
+                                                    range
+                                                        .filter_map(|ix| rows.get(ix))
+                                                        .map(|id| this.chat_row(id, cx))
+                                                        .collect::<Vec<_>>()
+                                                },
+                                            ),
+                                        )
+                                        .size_full(),
+                                    )
+                                    .into_any_element(),
+                            })
+                            .children(self.status_menu(cx)),
+                    )
                     .when(self.menu == AccountMenu::Open, |d| {
                         let online = connection == ConnectionState::Online;
                         d.child(

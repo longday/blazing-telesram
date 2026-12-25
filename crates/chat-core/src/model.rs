@@ -2,6 +2,7 @@
 
 use crate::reactions::{ReactionCode, Reactions};
 use serde::{Deserialize, Serialize};
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -243,9 +244,53 @@ pub struct GalleryItem {
     pub name: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CallOutcome {
+    Completed,
+    Missed,
+    Declined,
+    Canceled,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GroupCall {
+    Started,
+    Ended,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CallEntry {
+    Personal {
+        video: bool,
+        outcome: CallOutcome,
+        duration_secs: Option<u64>,
+    },
+    Group(GroupCall),
+}
+
+impl CallEntry {
+    pub fn text(&self) -> &'static str {
+        match self {
+            Self::Group(GroupCall::Started) => "Групповой звонок начался",
+            Self::Group(GroupCall::Ended) => "Групповой звонок завершился",
+            Self::Personal { video, outcome, .. } => match outcome {
+                CallOutcome::Completed => "Звонок завершён",
+                CallOutcome::Missed if *video => "Пропущенный видеозвонок",
+                CallOutcome::Missed => "Пропущенный звонок",
+                CallOutcome::Declined => "Звонок отклонён",
+                CallOutcome::Canceled => "Звонок отменён",
+                CallOutcome::Unknown if *video => "Видеозвонок",
+                CallOutcome::Unknown => "Звонок",
+            },
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum MessageBody {
     Text(String),
+    Call(CallEntry),
     /// `name` is absent in rows cached before downloads existed.
     Image {
         media: MediaRef,
@@ -326,6 +371,7 @@ impl MessageBody {
             MessageBody::File { name, .. } => name.clone(),
             MessageBody::Voice { .. } => "Голосовое сообщение".into(),
             MessageBody::Video { .. } => "Видео".into(),
+            MessageBody::Call(entry) => entry.text().into(),
             MessageBody::Deleted => "Сообщение удалено".into(),
             MessageBody::Unsupported(kind) => format!("[{kind}]"),
         }
@@ -466,9 +512,83 @@ pub enum SearchFailure {
     Failed,
 }
 
+/// The account's chosen availability, not a presence signal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Availability {
+    Default,
+    Away,
+    Busy,
+    DoNotDisturb,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Notifications {
+    Enabled,
+    Disabled,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct CustomStatus {
+    pub text: String,
+    pub emoji: String,
+}
+
+impl std::fmt::Debug for CustomStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CustomStatus").finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatusChange {
+    pub availability: Availability,
+    pub notifications: Notifications,
+    /// Whole seconds, or no end.
+    pub duration: Option<NonZeroU32>,
+    pub custom: Option<CustomStatus>,
+}
+
+impl StatusChange {
+    /// Only built-in choices derive their notification mode from the availability.
+    pub fn builtin(availability: Availability, duration: Option<NonZeroU32>) -> Self {
+        Self {
+            availability,
+            notifications: match availability {
+                Availability::DoNotDisturb => Notifications::Disabled,
+                _ => Notifications::Enabled,
+            },
+            duration,
+            custom: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnStatus {
+    pub change: StatusChange,
+    /// Server time in microseconds of the last change, when known.
+    pub set_at: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnStatusRead {
+    pub status: OwnStatus,
+    pub server_time_micros: Option<i64>,
+}
+
 /// Core to UI.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ClientEvent {
+    /// A snapshot or live change. A failed read is unknown, not the default availability.
+    OwnStatus {
+        status: Option<OwnStatus>,
+        server_time_micros: Option<i64>,
+    },
+    StatusSent(OwnStatus),
+    StatusFailed {
+        reason: String,
+        offline: bool,
+    },
     ChatsReplaced(Vec<ChatSummary>),
     ChatUpdated(ChatSummary),
     History(HistoryChunk),
@@ -659,9 +779,12 @@ pub enum ClientEvent {
 }
 
 /// UI to core. Writes are only the user's own actions: send, edit, delete, react, read, typing,
-/// creating a chat.
+/// creating a chat and setting the account's status.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
+    /// Issued by the engine on connection and to resolve an uncertain write.
+    LoadOwnStatus,
+    SetStatus(StatusChange),
     OpenChat(ChatId),
     LoadOlder {
         chat: ChatId,
@@ -1077,6 +1200,48 @@ mod tests {
         assert_ne!(old, json);
         let loaded: Draft = serde_json::from_str(&old).unwrap();
         assert!(!loaded.reply_to.unwrap().partial);
+    }
+
+    #[test]
+    fn call_previews_and_cached_bodies() {
+        for (outcome, voice, video_text) in [
+            (CallOutcome::Completed, "Звонок завершён", "Звонок завершён"),
+            (
+                CallOutcome::Missed,
+                "Пропущенный звонок",
+                "Пропущенный видеозвонок",
+            ),
+            (CallOutcome::Declined, "Звонок отклонён", "Звонок отклонён"),
+            (CallOutcome::Canceled, "Звонок отменён", "Звонок отменён"),
+            (CallOutcome::Unknown, "Звонок", "Видеозвонок"),
+        ] {
+            for (video, expected) in [(true, video_text), (false, voice)] {
+                let body = MessageBody::Call(CallEntry::Personal {
+                    outcome,
+                    video,
+                    duration_secs: Some(312),
+                });
+                assert_eq!(body.preview_text(), expected);
+                let json = serde_json::to_string(&body).unwrap();
+                assert_eq!(serde_json::from_str::<MessageBody>(&json).unwrap(), body);
+            }
+        }
+        for (group, expected) in [
+            (GroupCall::Started, "Групповой звонок начался"),
+            (GroupCall::Ended, "Групповой звонок завершился"),
+        ] {
+            assert_eq!(
+                MessageBody::Call(CallEntry::Group(group)).preview_text(),
+                expected
+            );
+        }
+        for kind in ["PersonalMeetingEndedMessage", "IncrementUnreadCounter"] {
+            let old = serde_json::json!({"Unsupported": kind});
+            assert_eq!(
+                serde_json::from_value::<MessageBody>(old).unwrap(),
+                MessageBody::Unsupported(kind.into())
+            );
+        }
     }
 
     #[test]

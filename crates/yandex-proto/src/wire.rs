@@ -173,6 +173,18 @@ pub struct WireVideo {
     pub duration_ms: u64,
 }
 
+/// History events only. Meeting identifiers are not needed to display a call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WireCall {
+    Personal {
+        reason: Option<i64>,
+        duration_secs: Option<u64>,
+        video: bool,
+    },
+    GroupStarted,
+    GroupEnded,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WireBody {
     Text(String),
@@ -200,6 +212,7 @@ pub enum WireBody {
     Poll {
         title: String,
     },
+    Call(WireCall),
     /// Chat event; `kind` is the variant key (`ChatCreatedInfo`, `ParticipantsChangedDiffV2`, ...).
     System {
         kind: String,
@@ -375,6 +388,12 @@ pub enum PushEvent {
         action: Option<ReactionAction>,
         code: Option<i64>,
         reactions: WireReactions,
+    },
+    /// The sender changed status. An empty `UserStatus` means a reset.
+    UserStatus {
+        guid: String,
+        at: Option<Micros>,
+        status: WireOwnStatus,
     },
     /// Presence and other events this client does not act on.
     Ignored {
@@ -668,6 +687,23 @@ fn plain_body(plain: &Json) -> WireBody {
         .map_or(WireBody::Empty, |key| WireBody::Other(key.clone()))
 }
 
+// A sibling such as IncrementUnreadCounter can precede the body key.
+fn call_body(system: &Json) -> Option<WireCall> {
+    if let Some(call) = system.get("PersonalMeetingEndedMessage") {
+        return Some(WireCall::Personal {
+            reason: call.get("Reason").and_then(Json::as_i64),
+            duration_secs: call.get("DurationSeconds").and_then(Json::as_u64),
+            video: call.get("CallType").is_none_or(|v| v.as_f64() == Some(0.0)),
+        });
+    }
+    if system.get("MeetingStartedMessage").is_some() {
+        return Some(WireCall::GroupStarted);
+    }
+    system
+        .get("MeetingEndedMessage")
+        .map(|_| WireCall::GroupEnded)
+}
+
 fn system_body(system: &Json) -> WireBody {
     let kind = system
         .as_object()
@@ -797,7 +833,8 @@ pub fn parse_server_message(raw: &Json, chat_hint: Option<&str>) -> Result<WireM
         let own = !matches!(body, WireBody::Empty);
         (body, relation(Some(plain), originals, own))
     } else if let Some(system) = system {
-        (system_body(system), Relation::None)
+        let body = call_body(system).map_or_else(|| system_body(system), WireBody::Call);
+        (body, Relation::None)
     } else {
         let kind = client
             .and_then(|c| c.as_object()?.keys().next().cloned())
@@ -1259,6 +1296,22 @@ pub fn parse_own_status(body: &Json) -> Result<WireOwnStatus, ProtoError> {
     ))
 }
 
+/// A status push has the same envelope as one `LastMessages` entry, but no reply clock.
+fn status_entry(message: &Json, server_time_micros: Option<Micros>) -> Option<WireUserStatus> {
+    let user_status = message
+        .pointer("/ClientMessage/UserStatus")
+        .filter(|v| v.is_object())?;
+    let info = present(message, "ServerMessageInfo")?;
+    Some(WireUserStatus {
+        guid: string(present(info, "From")?, "Guid")?,
+        status: read_user_status(
+            user_status,
+            int_field(info, "Timestamp"),
+            server_time_micros,
+        ),
+    })
+}
+
 /// The reply of a status subscription: `LastMessages[]`, each `{ClientMessage: {UserStatus},
 /// ServerMessageInfo: {From: {Guid}, Timestamp}}`. An entry that is not a status or has no author
 /// is skipped; no `LastMessages` is an empty list.
@@ -1273,21 +1326,7 @@ pub fn parse_status_subscription(body: &Json) -> Result<Vec<WireUserStatus>, Pro
     let server_time_micros = reply_clock(body);
     Ok(messages
         .iter()
-        .filter_map(|message| {
-            let user_status = message
-                .pointer("/ClientMessage/UserStatus")
-                .filter(|v| v.is_object())?;
-            let info = present(message, "ServerMessageInfo")?;
-            let guid = sender(info)?.guid?;
-            Some(WireUserStatus {
-                guid,
-                status: read_user_status(
-                    user_status,
-                    int_field(info, "Timestamp"),
-                    server_time_micros,
-                ),
-            })
-        })
+        .filter_map(|message| status_entry(message, server_time_micros))
         .collect())
 }
 
@@ -1398,6 +1437,13 @@ pub fn decode_push(body: &Json) -> Result<PushEvent, WireError> {
             }
         } else {
             PushEvent::MessageUpserted(message)
+        });
+    }
+    if let Some(WireUserStatus { guid, status }) = status_entry(body, None) {
+        return Ok(PushEvent::UserStatus {
+            guid,
+            at: status.set_at_micros,
+            status,
         });
     }
     if let Some(typing) = present(client, "Typing") {

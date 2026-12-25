@@ -78,8 +78,8 @@ fn is_field_name(key: &str) -> bool {
 }
 
 const TOPICS: &str = "version5*common+version5*main";
-/// Chat subscriptions live 60 s; refresh at half that.
-const SUBSCRIBE_REFRESH: Duration = Duration::from_secs(30);
+/// Chat and status subscriptions live 60 s; refresh at half that.
+pub const SUBSCRIBE_REFRESH: Duration = Duration::from_secs(30);
 /// Close reasons that mean the cookie session is dead (research §14.5).
 const AUTH_CLOSE_REASONS: [&str; 3] = ["cookie auth failed", "no credentials", "bad sign"];
 
@@ -375,6 +375,7 @@ fn push_kind(event: &PushEvent) -> &'static str {
         PushEvent::PinChanged { .. } => "PinChanged",
         PushEvent::Typing { .. } => "Typing",
         PushEvent::Reaction { .. } => "Reaction",
+        PushEvent::UserStatus { .. } => "UserStatus",
         PushEvent::Ignored { .. } => "Ignored",
     }
 }

@@ -68,31 +68,31 @@ State at `main` `adefdcb` (2026-12-01); the holders are read from `.runtime/clai
 
 ## 2. Showing the entries [unit C: one merge]
 
-- [ ] 2.1 Decode the call bodies
+- [x] 2.1 Decode the call bodies
   - **Owns:** `crates/yandex-proto/src/wire.rs` (`WireBody::Call`, `WireCall`, the branch before `system_body`), `crates/yandex-proto/tests/wire_fixtures.rs`, `crates/yandex-proto/src/bin/bt-probe.rs` (**one arm `WireBody::Call(_) => "call"` in `body_kind()`**, the exhaustive match over `WireBody` at its lines 349-363 on `main` `adefdcb`; nothing else of the probe changes), and any other exhaustive `match` over `WireBody` in `yandex-proto` that the compiler names; reads the fixture of 0.2 (`tests/fixtures/synthetic-history-calls.json`, synthetic: built from key paths, not captured).
   - **Depends:** 0.3; OS 1.2b merged (it holds `wire.rs`, `tests/wire_fixtures.rs` and, for two test literals, `bin/bt-probe.rs`).
   - **Tests (red first):** each of the three bodies decodes to its `WireCall` from the fixture (they decode as `System` today); the personal entry that carries the sibling `IncrementUnreadCounter` decodes as a call, not as `System { kind: "IncrementUnreadCounter" }` (design D1: branch by the presence of the key); `CallType` absent is video, the number `0` is video, the number `1` is not, and a present non-number or another number is not; `Reason` is `Some(n)` for a number, `None` when absent, a name or another form; `DurationSeconds` is `Some` for a non-negative integer, `None` when absent or not one; a body with a call key and nothing else still decodes; a `System` body with another key (`ParticipantsChangedDiffV2`, and `CallInfo`, which stays the unsupported placeholder: spec «An entry of the older call engine») decodes as before; **no id is read** (the type has no id field).
   - **Done when:** green with the rest of the unit.
 
-- [ ] 2.2 The model and the one text function
+- [x] 2.2 The model and the one text function
   - **Owns:** `crates/chat-core/src/model.rs` (`MessageBody::Call`, `CallEntry`, `CallOutcome`, `text()`, `preview_text`), `crates/chat-core/src/fixtures.rs` and `cache.rs` only if an exhaustive match needs an arm.
   - **Depends:** 0.3; 2.1 on the same branch.
   - **Tests (red first):** `text()` for every outcome and the voice / video forms against the table of design D2; the group lines; `preview_text` equals `text()`; a `MessageBody::Call` round-trips through the cache's serialisation; a row cached as `Unsupported("PersonalMeetingEndedMessage")` or `Unsupported("IncrementUnreadCounter")` loads as it is, with no error (D5).
   - **Done when:** green with the rest of the unit.
 
-- [ ] 2.3 The adapter
+- [x] 2.3 The adapter
   - **Owns:** `crates/desktop/src/yandex_backend.rs` (`body()` arm, the reason mapping, its `#[cfg(test)]` tests).
   - **Depends:** 2.1, 2.2 on the same branch.
   - **Tests (red first):** the mapping table of design D2: `2` → Completed, `1` → Canceled, `0` → Declined, `3` → Missed, `4` and `5` → Completed, absent or any other number → Unknown; the chat summary's last-message preview of a call entry equals `text()` (the path at `preview_text` in `yandex_backend.rs`); a group-call entry maps to `Group(Started)` / `Group(Ended)`; nothing is logged about the body at `debug`.
   - **Done when:** green with the rest of the unit.
 
-- [ ] 2.4 The row and the exhaustive matches
+- [x] 2.4 The row and the exhaustive matches
   - **Owns:** `crates/desktop/src/timeline.rs` (the call row, selector `msg-{ts}-call`, the branch before the bubble, and the right-click handler: the message menu is built there, `on_mouse_down(MouseButton::Right, ..)`), `crates/desktop/src/format.rs` (`call_row_text`, the duration helper), `crates/desktop/src/selection.rs` (`body_text` arm) and `crates/desktop/src/desktop/composer.rs` (the arms and the `content` filter: a call is treated like `Unsupported`). `desktop.rs` only if a `matches!(.., Deleted)` filter there (a read of it first) must exclude a call; then it is named in the claim.
   - **Depends:** 2.2 on the same branch; `ELL-1` and THREADS 3.4 merged (they hold `timeline.rs`, `desktop/composer.rs`, `desktop.rs`).
   - **Tests (red first), in `tests.rs` (2.5) and unit tests next to the code:** `call_row_text` (duration form `5 мин 12 с`, hours, seconds only, zero and `None` give no duration; the group-started line with and without a name); the row renders the text in the muted, centred form with the time and has none of author line, avatar, reactions, read marker; the row between two bubbles keeps their positions and the measured height is one line plus the gap (D3); the context menu on a call row opens nothing; reply, forward, copy, react, pin and importance start nothing for a call row (a test per match, D4).
   - **Done when:** green with the rest of the unit.
 
-- [ ] 2.5 The tests that need the window
+- [x] 2.5 The tests that need the window
   - **Owns:** `crates/desktop/src/tests.rs` (a section `// ---- call events (CALL 2.5) ----`).
   - **Depends:** 2.3, 2.4 on the same branch; `ELL-1` and THREADS 3.4 merged (they hold `tests.rs`).
   - **Tests (red first):** the timeline of a chat with a completed call, a missed video call, a declined call, a group start and a group end shows five lines, none a placeholder and none a bubble; a personal call entry with no reason reads «Звонок»; a start and an end of one meeting are two lines, not merged; the chat list's last line of a chat whose last entry is a call reads the text, never `[…]`; a notification for a new call entry reads the same text (O2: unchanged path); selecting across a call line copies nothing for it; opening such a chat sends no request other than the usual history requests and **no write** (the fake backend's write log is empty); a ringing push is not turned into any command.
@@ -100,7 +100,7 @@ State at `main` `adefdcb` (2026-12-01); the holders are read from `.runtime/clai
 
 ## 3. Live app check and gate
 
-- [ ] 3.1 [live, reads only] App check
+- [x] 3.1 [live, reads only] App check
   - **Owns:** `research.md` (section "App check"), nothing else.
   - **Depends:** unit C on the integration branch; the live slot; `BT_WRITE_ONLY_CHAT` set to an id that matches no chat.
   - **Do:** in the release app in the VM, open the chats that 0.2 found to hold call entries: the lines read as the spec says for each kind seen (audio personal calls completed, canceled and with no reason; group start and end), no placeholder remains for a call, no write was sent (count of write methods in the log), the chat list's last line of such a chat is the text. A declined, a missed, a video personal call and an `EMPTY` or `ABANDONED` reason were not in the newest pages (0.2): record each as **not observed**, unless the page shows it now. Booleans and counts only.
