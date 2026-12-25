@@ -948,6 +948,64 @@ mod tests {
         ]);
     }
 
+    #[tokio::test]
+    async fn saved_status_and_creation_share_one_guarded_multipart_send_and_failure_classes() {
+        use crate::bucket::CustomStatuses;
+        use crate::test_log::Capture;
+        use crate::wire::WireSavedStatus;
+        use crate::write::{Availability, CustomStatus, Notifications};
+
+        let capture = Capture::default();
+        let _guard = capture.install();
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let write = BucketWrite::CustomStatuses {
+            statuses: CustomStatuses::try_from(vec![WireSavedStatus {
+                availability: Availability::Default,
+                notifications: Notifications::Enabled,
+                custom: CustomStatus {
+                    text: "SENTINEL-STATUS".into(),
+                    emoji: "\u{2615}".into(),
+                },
+            }])
+            .unwrap(),
+            version: 7,
+        };
+        for method in ["create_chat", "set_bucket"] {
+            for (status, body, rejected) in [
+                (
+                    "200 OK",
+                    r#"{"status":"error","data":{"code":"denied"}}"#,
+                    true,
+                ),
+                ("502 Bad Gateway", "{}", false),
+            ] {
+                let (base, seen) = serve(vec![csrf_ok(), json_response(status, body)]);
+                let c = client(&base, Duration::from_secs(5));
+                let error = if method == "create_chat" {
+                    c.manage(&group_creation()).await
+                } else {
+                    c.write_bucket(&write).await
+                }
+                .unwrap_err();
+                match error {
+                    ManageError::Rejected(_) => assert!(rejected),
+                    ManageError::Unknown(_) => assert!(!rejected),
+                    ManageError::NotSent(e) => panic!("unexpected unsent mutation: {e}"),
+                }
+                let seen = seen.lock().unwrap();
+                assert_eq!(seen.len(), 2);
+                assert!(seen[0].starts_with("POST /csrf/"));
+                let request = seen[1].to_lowercase();
+                assert_eq!(request.matches("x-csrf-token: t0k").count(), 1);
+                assert!(request.contains("multipart/form-data"));
+                assert_eq!(request.matches("name=\"request\"").count(), 1);
+                assert!(request.contains(method));
+            }
+        }
+        assert!(capture.text().contains("set_bucket"));
+        capture.assert_absent(&["SENTINEL-STATUS", "\u{2615}"]);
+    }
+
     fn muting() -> BucketWrite {
         BucketWrite::ChatMuting {
             chat: "0/0/chat-SENTINEL".into(),
