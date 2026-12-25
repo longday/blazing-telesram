@@ -106,7 +106,7 @@ State at `main` `adefdcb` (2026-12-01); the holders are read from `.runtime/clai
   - **Do:** in the release app in the VM, open the chats that 0.2 found to hold call entries: the lines read as the spec says for each kind seen (audio personal calls completed, canceled and with no reason; group start and end), no placeholder remains for a call, no write was sent (count of write methods in the log), the chat list's last line of such a chat is the text. A declined, a missed, a video personal call and an `EMPTY` or `ABANDONED` reason were not in the newest pages (0.2): record each as **not observed**, unless the page shows it now. Booleans and counts only.
   - **Done when:** recorded; the live slot is released.
 
-- [ ] 3.2 Gate
+- [x] 3.2 Gate
   - **Owns:** `research.md` (section "Gate"), nothing else.
   - **Depends:** 3.1.
   - **Done when:** the gate of the unit (see above) is recorded and the Integrator merged unit C and recorded the hash.
