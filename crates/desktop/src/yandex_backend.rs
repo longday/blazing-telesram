@@ -17,8 +17,8 @@ use yandex_proto::media::{AvatarSize, MediaTarget};
 use yandex_proto::search::SearchItems;
 use yandex_proto::session::Session;
 use yandex_proto::wire::{
-    PushEvent, ReactionAction, Relation, WireBody, WireChat, WireChatKind, WireFile, WireMember,
-    WireMemberRole, WireMembers, WireMessage, WireOwnStatus, WireProfile, WireReactions,
+    PushEvent, ReactionAction, Relation, WireBody, WireCall, WireChat, WireChatKind, WireFile,
+    WireMember, WireMemberRole, WireMembers, WireMessage, WireOwnStatus, WireProfile, WireReactions,
     WireReactorEntry, WireReactors, WireSender, WireUser, WireUserCard, refusal_reason,
     without_refusal_reason,
 };
@@ -1543,6 +1543,16 @@ fn file_body(file: &WireFile, hint: Option<(u32, u32, u64)>) -> MessageBody {
     }
 }
 
+fn call_outcome(reason: Option<i64>) -> CallOutcome {
+    match reason {
+        Some(0) => CallOutcome::Declined,
+        Some(1) => CallOutcome::Canceled,
+        Some(2 | 4 | 5) => CallOutcome::Completed,
+        Some(3) => CallOutcome::Missed,
+        _ => CallOutcome::Unknown,
+    }
+}
+
 fn body(wire: &WireBody) -> MessageBody {
     match wire {
         WireBody::Text(text) => MessageBody::Text(text.clone()),
@@ -1574,6 +1584,19 @@ fn body(wire: &WireBody) -> MessageBody {
             name: file.name.clone(),
             waveform: waveform.clone(),
         },
+        WireBody::Call(call) => MessageBody::Call(match call {
+            WireCall::Personal {
+                reason,
+                video,
+                duration_secs,
+            } => CallEntry::Personal {
+                outcome: call_outcome(*reason),
+                video: *video,
+                duration_secs: *duration_secs,
+            },
+            WireCall::GroupStarted => CallEntry::Group(GroupCall::Started),
+            WireCall::GroupEnded => CallEntry::Group(GroupCall::Ended),
+        }),
         WireBody::Sticker { .. } => MessageBody::Unsupported("Стикер".into()),
         WireBody::Poll { title } => MessageBody::Unsupported(format!("Опрос: {title}")),
         WireBody::System {
@@ -2827,6 +2850,50 @@ mod tests {
             (preview.author.as_deref(), preview.text.as_str()),
             (Some("Вы"), "hey")
         );
+    }
+
+    #[test]
+    fn call_outcomes_and_last_message_preview() {
+        for (reason, outcome) in [
+            (Some(0), CallOutcome::Declined),
+            (Some(1), CallOutcome::Canceled),
+            (Some(2), CallOutcome::Completed),
+            (Some(3), CallOutcome::Missed),
+            (Some(4), CallOutcome::Completed),
+            (Some(5), CallOutcome::Completed),
+            (Some(-1), CallOutcome::Unknown),
+            (None, CallOutcome::Unknown),
+        ] {
+            let call = WireBody::Call(WireCall::Personal {
+                reason,
+                video: true,
+                duration_secs: Some(312),
+            });
+            let entry = CallEntry::Personal {
+                outcome,
+                video: true,
+                duration_secs: Some(312),
+            };
+            assert_eq!(body(&call), MessageBody::Call(entry));
+            let mut chat = wire_chat(WireChatKind::Private, None, None);
+            chat.last_message = Some(wire(call, Relation::None, "other"));
+            assert_eq!(
+                summary(&chat, "me", &HashMap::new())
+                    .last_message
+                    .unwrap()
+                    .text,
+                entry.text()
+            );
+        }
+        for (wire, group) in [
+            (WireCall::GroupStarted, GroupCall::Started),
+            (WireCall::GroupEnded, GroupCall::Ended),
+        ] {
+            assert_eq!(
+                body(&WireBody::Call(wire)),
+                MessageBody::Call(CallEntry::Group(group))
+            );
+        }
     }
 
     fn wire_chat(kind: WireChatKind, title: Option<&str>, partner: Option<&str>) -> WireChat {
