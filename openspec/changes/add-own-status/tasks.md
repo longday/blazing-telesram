@@ -144,7 +144,7 @@ Rules every task follows (DEPENDENCIES.md): one owner per file at task granulari
   - **Do:** release build of the integration branch in the VM, started with `BT_WRITE_ONLY_CHAT` set to an id that matches **no chat**. No account write. Record booleans and counts only (no name, no text): (a) the pill shows the account's status after start (what the 0.4 reset left: «В сети» or none) and is **not** «В сети» before the read answers; (b) the menu lists the four entries, screenshot; (c) «Нет на месте» → «На 1 час» shows the refusal naming the limit, the pill keeps its status, and the log has **no** `push` line of kind `set_status` sent (the log lists kind and outcome only); (d) the status changed in the web client by the user (needs-user, optional) appears in the pill without a restart; (e) the profile still opens and still shows no control that changes the status. Screenshots are deleted after reading (real names).
   - **Done when:** (a)-(c), (e) are recorded as true/false (d as true/false/not run); the live slot is released.
 
-- [ ] 1.9 Merge unit S into `main` (the Integrator)
+- [x] 1.9 Merge unit S into `main` (the Integrator)
   - **Owns:** none.
   - **Depends:** 1.7, 1.8, 0.4, 0.5.
   - **Do:** merge `integ/add-own-status` into `main` `--no-ff`; the Integrator records the merge hash; rerun `cargo build --workspace --all-targets` and `cargo test --workspace` on `main` in the VM.
@@ -183,7 +183,7 @@ Rules every task follows (DEPENDENCIES.md): one owner per file at task granulari
   - **Do:** the commands of 1.7; `ALLOWED_METHODS` has nine names, `get_buckets` is in it and `set_bucket` is not; `MANAGE_METHODS` unchanged; `CLIENT_MESSAGE_VARIANTS` unchanged since 1.7.
   - **Done when:** each result is recorded with its totals.
 
-- [ ] 2.5 [live, reads only] App check of the saved statuses, then merge unit P into `main` (the Integrator)
+- [x] 2.5 [live, reads only] App check of the saved statuses, then merge unit P into `main` (the Integrator)
   - **Owns:** `research-live.md` (section "App check P", after 1.8, before 3.2).
   - **Depends:** 2.4; 1.9 merged; the slot free; the guard set to an id matching no chat. **Do:** in the manner of 1.8: the menu lists the saved statuses as a count and a screenshot read and deleted, none applied (booleans and counts only).
   - **Done when:** `main` carries P with a green run.

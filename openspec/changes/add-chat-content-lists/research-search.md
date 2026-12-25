@@ -1,5 +1,13 @@
 # Research: in-chat search and the important filter
 
+## R-app-search
+
+Guarded release app, 2026-12-25. Hits for a common word: yes. Blank field sent a request: no. Nonsense word showed no results: yes. Switching chats reset the panel: yes. No-connection notice with outbound networking denied to the process: yes. Foreign hits are excluded in the protocol tests; live messages were not exported to check identity.
+
+## R-app-important
+
+Row visible in a group and a private chat: yes. Row visible in a channel: no. Empty notice: yes. Importance toggle in the list: no. Group count equal to `bt-probe media <chat> important --limit 100`: yes. Probe full: no. More-results notice observed: no. Outbound writes observed: no. Newest-first order checked by engine tests. Mark/unmark in the web client and re-open: not run; requires user action.
+
 Notes of the change `add-chat-content-lists` (CCL) for units S (search in a chat) and I (important messages). One writer at a time per section: **R-bundle** is task 0.2 (static, below); R-search-live is 0.3 (after 1.1), R-app-search 1.3, R-app-important 2.2. The sister note is `research-media.md` (get_media_messages); both read the same bundle, the findings that concern both are in the section "Finding that changes unit I" below and again in the media note.
 
 ## R-bundle (task 0.2, static, 2026-11-30)
