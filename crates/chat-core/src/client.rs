@@ -4,7 +4,7 @@
 //! All state lives in one single-threaded event loop. Network calls run as spawned tasks that
 //! post their results back as inputs, so cache writes and event emission are totally ordered.
 
-use crate::backend::{Backend, BackendError, CreateError, LiveEvent};
+use crate::backend::{Backend, BackendError, CreateError, LiveEvent, StatusError};
 use crate::cache::{self, Cache, CacheError, OutboxEntry};
 use crate::model::*;
 use crate::paths::{
@@ -265,6 +265,15 @@ enum Input {
         request: u64,
         result: Result<ReactorsPage, BackendError>,
     },
+    OwnStatus {
+        token: u64,
+        known_at: Option<i64>,
+        result: Result<OwnStatusRead, BackendError>,
+    },
+    StatusSet {
+        token: u64,
+        result: Result<OwnStatus, StatusError>,
+    },
     /// The answer to a `LoadProfile`.
     Profile(Result<Profile, BackendError>),
     /// The answer to a `LoadUserCard` for `user`; `request` is the command's token, echoed
@@ -404,6 +413,12 @@ struct Engine<B> {
     /// Chats whose member list is being read; a request for one of them is dropped, and an answer
     /// for a chat not in here (the account changed meanwhile) is ignored.
     members_inflight: HashSet<ChatId>,
+    /// Each read supersedes earlier snapshots, including across live reconnects where
+    /// `epoch` does not change. Writes remember the read generation in which they began.
+    status_read: u64,
+    status_sending: Option<u64>,
+    /// High-water mark for feed duplicates and snapshots overtaken by another device.
+    status_at: Option<i64>,
     /// A profile read is running.
     profile_inflight: bool,
     /// A chat creation is running (or its list refresh is); a second one is dropped meanwhile.
@@ -897,6 +912,9 @@ impl<B: Backend> Engine<B> {
             search_latest: None,
             reaction_inflight: HashMap::new(),
             members_inflight: HashSet::new(),
+            status_read: 0,
+            status_sending: None,
+            status_at: None,
             profile_inflight: false,
             creation_inflight: false,
             creation_unverified: false,
@@ -1009,6 +1027,12 @@ impl<B: Backend> Engine<B> {
                 request,
                 result,
             } => self.handle_reactors(chat, timestamp, request, result),
+            Input::OwnStatus {
+                token,
+                known_at,
+                result,
+            } => self.handle_own_status(token, known_at, result),
+            Input::StatusSet { token, result } => self.handle_status_set(token, result),
             Input::Profile(result) => self.handle_profile(result),
             Input::UserCard {
                 user,
@@ -1106,6 +1130,8 @@ impl<B: Backend> Engine<B> {
                 before,
                 request,
             } => self.load_reactors(chat, timestamp, before, request),
+            Command::LoadOwnStatus => self.load_own_status(),
+            Command::SetStatus(change) => self.set_status(change),
             Command::LoadProfile => self.load_profile(),
             Command::LoadUserCard { user, request } => self.load_user_card(user, request),
             Command::CreatePrivateChat { user } => self.create(Creation::Private(user)),
@@ -1174,11 +1200,16 @@ impl<B: Backend> Engine<B> {
     }
 
     fn become_online(&mut self, refresh_chats: bool) {
+        if !self.is_online() {
+            self.status_sending = None;
+            self.status_at = None;
+        }
         self.phase = Phase::Online;
         self.attempt = 0;
         // A connection starts with nothing watched, including after a reconnect.
         self.backend.watch(self.open_chat.as_ref());
         self.set_connection(ConnectionState::Online);
+        self.handle_command(Command::LoadOwnStatus);
         // An edit or deletion made while we were away is not in the cached preview.
         if let Some(chat) = self.open_chat.clone() {
             self.resolve_pin_preview(&chat, true);
@@ -1412,6 +1443,16 @@ impl<B: Backend> Engine<B> {
                 self.resolve_pin_preview(&chat, false);
             }
             LiveEvent::PinChanged { chat, pinned, at } => self.handle_pin_push(chat, pinned, at),
+            LiveEvent::OwnStatus(status) => {
+                if self.is_online() && (self.status_at.is_none() || status.set_at > self.status_at)
+                {
+                    self.status_at = status.set_at;
+                    self.emit(ClientEvent::OwnStatus {
+                        status: Some(status),
+                        server_time_micros: None,
+                    });
+                }
+            }
             LiveEvent::Disconnected => {
                 if self.phase == Phase::Online {
                     self.phase = Phase::Reconnecting;
@@ -2499,6 +2540,104 @@ impl<B: Backend> Engine<B> {
         }
     }
 
+    fn load_own_status(&mut self) {
+        if !self.is_online() {
+            return;
+        }
+        self.status_read += 1;
+        let token = self.status_read;
+        let known_at = self.status_at;
+        let (backend, inputs) = (self.backend.clone(), self.inputs.clone());
+        tokio::spawn(async move {
+            let result = backend.own_status().await;
+            post(
+                &inputs,
+                Input::OwnStatus {
+                    token,
+                    known_at,
+                    result,
+                },
+            );
+        });
+    }
+
+    fn handle_own_status(
+        &mut self,
+        token: u64,
+        known_at: Option<i64>,
+        result: Result<OwnStatusRead, BackendError>,
+    ) {
+        if token != self.status_read || !self.is_online() {
+            return;
+        }
+        match result {
+            Ok(read) => {
+                if read.status.set_at < self.status_at {
+                    return;
+                }
+                self.status_at = read.status.set_at;
+                self.emit(ClientEvent::OwnStatus {
+                    status: Some(read.status),
+                    server_time_micros: read.server_time_micros,
+                });
+            }
+            Err(BackendError::SessionExpired) => self.expire(),
+            // A push or acknowledgement already established the status during this read.
+            Err(_) if self.status_at != known_at => {}
+            Err(_) => {
+                self.status_at = None;
+                self.emit(ClientEvent::OwnStatus {
+                    status: None,
+                    server_time_micros: None,
+                });
+            }
+        }
+    }
+
+    fn set_status(&mut self, change: StatusChange) {
+        if !self.is_online() {
+            return self.emit(ClientEvent::StatusFailed {
+                reason: OFFLINE_REASON.into(),
+                offline: true,
+            });
+        }
+        if self.status_sending.is_some() {
+            return;
+        }
+        let token = self.status_read;
+        self.status_sending = Some(token);
+        let (backend, inputs) = (self.backend.clone(), self.inputs.clone());
+        tokio::spawn(async move {
+            let result = backend.set_status(change).await;
+            post(&inputs, Input::StatusSet { token, result });
+        });
+    }
+
+    fn handle_status_set(&mut self, token: u64, result: Result<OwnStatus, StatusError>) {
+        if self.status_sending != Some(token) || !self.is_online() {
+            return;
+        }
+        self.status_sending = None;
+        match result {
+            Ok(status) => {
+                self.status_at = self.status_at.max(status.set_at);
+                self.emit(ClientEvent::StatusSent(status));
+            }
+            Err(StatusError::Failed(BackendError::SessionExpired)) => self.expire(),
+            Err(StatusError::Failed(error)) => self.emit(ClientEvent::StatusFailed {
+                reason: read_failure_reason(error),
+                offline: false,
+            }),
+            Err(StatusError::Unknown(reason)) => {
+                self.emit(ClientEvent::StatusFailed {
+                    reason,
+                    offline: false,
+                });
+                self.handle_command(Command::LoadOwnStatus);
+            }
+        }
+    }
+
     /// Reads the signed-in account's own profile, with the same rules as `load_members`.
     fn load_profile(&mut self) {
         if self.profile_inflight {
@@ -3390,6 +3529,8 @@ impl<B: Backend> Engine<B> {
 
 #[cfg(test)]
 mod tests {
+    mod own_status;
+
     use super::*;
     use crate::fixtures::{chat, id, msg, reactor, user_card};
     use crate::reactions::ReactionCount;
@@ -3419,6 +3560,11 @@ mod tests {
     #[derive(Default)]
     struct FakeState {
         account: String,
+        status_reads: usize,
+        status_result: Option<Result<OwnStatusRead, BackendError>>,
+        status_writes: Vec<StatusChange>,
+        status_error: Option<StatusError>,
+        status_gate: Option<Arc<tokio::sync::Notify>>,
         chats: Vec<ChatSummary>,
         history: HashMap<ChatId, Vec<Message>>,
         media: HashMap<String, Vec<u8>>,
@@ -3794,6 +3940,35 @@ mod tests {
                 })
             })
         }
+        async fn own_status(&self) -> Result<OwnStatusRead, BackendError> {
+            let mut s = self.state();
+            s.status_reads += 1;
+            s.status_result.clone().unwrap_or_else(|| {
+                Ok(OwnStatusRead {
+                    status: crate::fixtures::own_status(Availability::Default, 10),
+                    server_time_micros: Some(20),
+                })
+            })
+        }
+
+        async fn set_status(&self, change: StatusChange) -> Result<OwnStatus, StatusError> {
+            let (error, gate) = {
+                let mut s = self.state();
+                s.status_writes.push(change.clone());
+                (s.status_error.take(), s.status_gate.take())
+            };
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
+            match error {
+                Some(error) => Err(error),
+                None => Ok(OwnStatus {
+                    change,
+                    set_at: Some(SERVER_TS),
+                }),
+            }
+        }
+
         async fn profile(&self) -> Result<Profile, BackendError> {
             let (result, gate) = {
                 let mut s = self.state();

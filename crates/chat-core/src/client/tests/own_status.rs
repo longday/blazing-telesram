@@ -1,0 +1,264 @@
+use super::*;
+use crate::fixtures::own_status;
+use std::num::NonZeroU32;
+
+fn next_status(h: &Harness) -> ClientEvent {
+    h.next("own status", |e| {
+        matches!(
+            e,
+            ClientEvent::OwnStatus { .. }
+                | ClientEvent::StatusSent(_)
+                | ClientEvent::StatusFailed { .. }
+        )
+    })
+}
+
+fn away() -> StatusChange {
+    StatusChange::builtin(Availability::Away, NonZeroU32::new(1800))
+}
+
+#[test]
+fn reads_once_per_connection_and_forwards_each_push_once_without_writing() {
+    let h = start(|_, _| {}, 50);
+    h.online();
+    assert_eq!(
+        next_status(&h),
+        ClientEvent::OwnStatus {
+            status: Some(own_status(Availability::Default, 10)),
+            server_time_micros: Some(20),
+        }
+    );
+    assert_eq!(h.fake.state().status_reads, 1);
+    h.fake.push(LiveEvent::Disconnected);
+    let busy = own_status(Availability::Busy, 30);
+    h.fake.state().status_result = Some(Ok(OwnStatusRead {
+        status: busy.clone(),
+        server_time_micros: Some(40),
+    }));
+    h.fake.push(LiveEvent::Reconnected);
+    h.online();
+    assert_eq!(
+        next_status(&h),
+        ClientEvent::OwnStatus {
+            status: Some(busy),
+            server_time_micros: Some(40),
+        }
+    );
+    for at in [50, 50, 60] {
+        h.fake
+            .push(LiveEvent::OwnStatus(own_status(Availability::Away, at)));
+    }
+    for at in [50, 60] {
+        assert_eq!(
+            next_status(&h),
+            ClientEvent::OwnStatus {
+                status: Some(own_status(Availability::Away, at)),
+                server_time_micros: None,
+            }
+        );
+    }
+    let s = h.fake.state();
+    assert_eq!(s.status_reads, 2);
+    assert!(s.status_writes.is_empty());
+}
+
+#[test]
+fn failed_read_reports_unknown_without_retrying() {
+    let h = start(
+        |s, _| s.status_result = Some(Err(BackendError::Network("down".into()))),
+        50,
+    );
+    h.online();
+    assert_eq!(
+        next_status(&h),
+        ClientEvent::OwnStatus {
+            status: None,
+            server_time_micros: None,
+        }
+    );
+    h.quiet();
+    assert_eq!(h.fake.state().status_reads, 1);
+}
+
+#[test]
+fn offline_refuses_without_sending() {
+    let h = start(|_, _| {}, 50);
+    h.online();
+    next_status(&h);
+    h.fake.push(LiveEvent::Disconnected);
+    h.next("disconnected", |e| {
+        *e == ClientEvent::Connection(ConnectionState::Connecting)
+    });
+    h.client.send(Command::SetStatus(away()));
+    assert_eq!(
+        next_status(&h),
+        ClientEvent::StatusFailed {
+            reason: OFFLINE_REASON.into(),
+            offline: true,
+        }
+    );
+    assert!(h.fake.state().status_writes.is_empty());
+}
+
+#[test]
+fn only_the_first_choice_is_sent_until_acknowledged_at_the_server_time() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let h = start(|s, _| s.status_gate = Some(gate.clone()), 50);
+    h.online();
+    next_status(&h);
+    h.client.send(Command::SetStatus(away()));
+    h.wait_for("write started", |s| !s.status_writes.is_empty());
+    h.client.send(Command::SetStatus(StatusChange::builtin(
+        Availability::Busy,
+        None,
+    )));
+    // A command behind the second choice has run, while the first is still blocked.
+    h.client.send(Command::LoadProfile);
+    h.next("profile", |e| matches!(e, ClientEvent::Profile(_)));
+    let sent = OwnStatus {
+        change: away(),
+        set_at: Some(SERVER_TS),
+    };
+    h.fake.push(LiveEvent::OwnStatus(sent.clone()));
+    assert_eq!(
+        next_status(&h),
+        ClientEvent::OwnStatus {
+            status: Some(sent.clone()),
+            server_time_micros: None,
+        }
+    );
+    gate.notify_one();
+    assert_eq!(next_status(&h), ClientEvent::StatusSent(sent));
+    let s = h.fake.state();
+    assert_eq!(s.status_writes, [away()]);
+    assert_eq!(s.status_reads, 1);
+}
+
+#[test]
+fn rejection_reports_the_reason_without_resending_or_reading() {
+    let h = start(
+        |s, _| s.status_error = Some(StatusError::Failed(rejected("refused", false))),
+        50,
+    );
+    h.online();
+    next_status(&h);
+    h.client.send(Command::SetStatus(away()));
+    assert_eq!(
+        next_status(&h),
+        ClientEvent::StatusFailed {
+            reason: "refused".into(),
+            offline: false,
+        }
+    );
+    h.quiet();
+    let s = h.fake.state();
+    assert_eq!(s.status_writes, [away()]);
+    assert_eq!(s.status_reads, 1);
+}
+
+#[test]
+fn uncertain_write_reports_failure_then_reads_once_without_resending() {
+    let h = start(
+        |s, _| s.status_error = Some(StatusError::Unknown("no reply".into())),
+        50,
+    );
+    h.online();
+    next_status(&h);
+    let current = own_status(Availability::Busy, 80);
+    h.fake.state().status_result = Some(Ok(OwnStatusRead {
+        status: current.clone(),
+        server_time_micros: Some(90),
+    }));
+    h.client.send(Command::SetStatus(away()));
+    assert_eq!(
+        next_status(&h),
+        ClientEvent::StatusFailed {
+            reason: "no reply".into(),
+            offline: false,
+        }
+    );
+    assert_eq!(
+        next_status(&h),
+        ClientEvent::OwnStatus {
+            status: Some(current),
+            server_time_micros: Some(90),
+        }
+    );
+    h.quiet();
+    let s = h.fake.state();
+    assert_eq!(s.status_writes, [away()]);
+    assert_eq!(s.status_reads, 2);
+}
+
+#[test]
+fn a_late_snapshot_or_failure_cannot_undo_a_newer_push() {
+    let mut h = Bare::new();
+    let _guard = h.rt.enter();
+    h.engine.handle_command(Command::LoadOwnStatus);
+    let token = h.engine.status_read;
+    let current = own_status(Availability::Away, 50);
+    h.engine.handle_live(LiveEvent::OwnStatus(current.clone()));
+    assert_eq!(
+        h.drain(),
+        [ClientEvent::OwnStatus {
+            status: Some(current),
+            server_time_micros: None,
+        }]
+    );
+    h.engine.handle_own_status(
+        token,
+        None,
+        Ok(OwnStatusRead {
+            status: own_status(Availability::Default, 20),
+            server_time_micros: Some(30),
+        }),
+    );
+    h.engine
+        .handle_own_status(token, None, Err(BackendError::Network("down".into())));
+    assert!(h.drain().is_empty());
+}
+
+#[test]
+fn an_old_connections_answers_do_not_replace_the_new_connections_status() {
+    let mut h = Bare::new();
+    let _guard = h.rt.enter();
+    h.engine.handle_command(Command::LoadOwnStatus);
+    let token = h.engine.status_read;
+    h.engine.handle_command(Command::SetStatus(away()));
+    h.engine.handle_live(LiveEvent::Disconnected);
+    h.engine.handle_live(LiveEvent::Reconnected);
+    assert_eq!(
+        h.drain(),
+        [
+            ClientEvent::Connection(ConnectionState::Connecting),
+            ClientEvent::Connection(ConnectionState::Online),
+        ]
+    );
+    h.engine.handle_command(Command::SetStatus(away()));
+    h.engine.handle_own_status(
+        token,
+        None,
+        Ok(OwnStatusRead {
+            status: own_status(Availability::Busy, 100),
+            server_time_micros: Some(120),
+        }),
+    );
+    h.engine
+        .handle_status_set(token, Ok(own_status(Availability::Busy, 110)));
+    assert!(h.drain().is_empty());
+    let current = own_status(Availability::Away, 130);
+    h.engine
+        .handle_status_set(h.engine.status_read, Ok(current.clone()));
+    assert_eq!(h.drain(), [ClientEvent::StatusSent(current)]);
+}
+
+#[test]
+fn custom_status_debug_omits_text_and_emoji() {
+    let mut change = away();
+    change.custom = Some(CustomStatus {
+        text: "SENTINEL_TEXT".into(),
+        emoji: "SENTINEL_ICON".into(),
+    });
+    let description = format!("{:?}", Command::SetStatus(change));
+    assert!(!description.contains("SENTINEL"));
+}

@@ -41,6 +41,13 @@ pub fn msg(chat: &str, ts: MessageTs, text: &str) -> Message {
     }
 }
 
+pub fn own_status(availability: Availability, set_at: i64) -> OwnStatus {
+    OwnStatus {
+        change: StatusChange::builtin(availability, None),
+        set_at: Some(set_at),
+    }
+}
+
 pub fn id(chat: &str) -> ChatId {
     ChatId(chat.into())
 }
