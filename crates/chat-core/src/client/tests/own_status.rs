@@ -201,7 +201,7 @@ fn a_late_snapshot_or_failure_cannot_undo_a_newer_push() {
     assert_eq!(
         h.drain(),
         [ClientEvent::OwnStatus {
-            status: Some(current),
+            status: Some(current.clone()),
             server_time_micros: None,
         }]
     );
@@ -215,7 +215,39 @@ fn a_late_snapshot_or_failure_cannot_undo_a_newer_push() {
     );
     h.engine
         .handle_own_status(token, None, Err(BackendError::Network("down".into())));
-    assert!(h.drain().is_empty());
+    assert_eq!(
+        h.drain(),
+        [ClientEvent::OwnStatus {
+            status: Some(current),
+            server_time_micros: Some(30),
+        }]
+    );
+}
+
+#[test]
+fn a_fresh_read_can_report_a_reset_without_a_timestamp() {
+    let mut h = Bare::new();
+    h.engine
+        .handle_live(LiveEvent::OwnStatus(own_status(Availability::Busy, 50)));
+    let reset = OwnStatus {
+        change: StatusChange::builtin(Availability::Default, None),
+        set_at: None,
+    };
+    h.engine.handle_own_status(
+        h.engine.status_read,
+        Some(50),
+        Ok(OwnStatusRead {
+            status: reset.clone(),
+            server_time_micros: Some(70),
+        }),
+    );
+    assert_eq!(
+        h.drain().last(),
+        Some(&ClientEvent::OwnStatus {
+            status: Some(reset),
+            server_time_micros: Some(70),
+        })
+    );
 }
 
 #[test]
@@ -227,13 +259,14 @@ fn an_old_connections_answers_do_not_replace_the_new_connections_status() {
     h.engine.handle_command(Command::SetStatus(away()));
     h.engine.handle_live(LiveEvent::Disconnected);
     h.engine.handle_live(LiveEvent::Reconnected);
-    assert_eq!(
-        h.drain(),
+    assert!(matches!(
+        h.drain().as_slice(),
         [
+            ClientEvent::StatusFailed { reason, offline: false },
             ClientEvent::Connection(ConnectionState::Connecting),
             ClientEvent::Connection(ConnectionState::Online),
-        ]
-    );
+        ] if reason.contains("неизвестен")
+    ));
     h.engine.handle_command(Command::SetStatus(away()));
     h.engine.handle_own_status(
         token,

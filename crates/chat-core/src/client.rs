@@ -417,8 +417,8 @@ struct Engine<B> {
     /// `epoch` does not change. Writes remember the read generation in which they began.
     status_read: u64,
     status_sending: Option<u64>,
-    /// High-water mark for feed duplicates and snapshots overtaken by another device.
-    status_at: Option<i64>,
+    /// A push can overtake a snapshot. In that case only the snapshot's clock is new.
+    current_status: Option<OwnStatus>,
     /// A profile read is running.
     profile_inflight: bool,
     /// A chat creation is running (or its list refresh is); a second one is dropped meanwhile.
@@ -914,7 +914,7 @@ impl<B: Backend> Engine<B> {
             members_inflight: HashSet::new(),
             status_read: 0,
             status_sending: None,
-            status_at: None,
+            current_status: None,
             profile_inflight: false,
             creation_inflight: false,
             creation_unverified: false,
@@ -1200,10 +1200,6 @@ impl<B: Backend> Engine<B> {
     }
 
     fn become_online(&mut self, refresh_chats: bool) {
-        if !self.is_online() {
-            self.status_sending = None;
-            self.status_at = None;
-        }
         self.phase = Phase::Online;
         self.attempt = 0;
         // A connection starts with nothing watched, including after a reconnect.
@@ -1239,6 +1235,17 @@ impl<B: Backend> Engine<B> {
         }
     }
 
+    fn disconnect_status(&mut self) {
+        self.current_status = None;
+        if self.status_sending.take().is_some() {
+            // The reconnect's normal read resolves this uncertainty; never resend.
+            self.emit(ClientEvent::StatusFailed {
+                reason: "Соединение прервано, результат изменения статуса неизвестен".into(),
+                offline: false,
+            });
+        }
+    }
+
     fn connection_lost(&mut self) {
         if self.phase == Phase::Expired {
             return;
@@ -1247,6 +1254,7 @@ impl<B: Backend> Engine<B> {
         if let Some(pump) = self.live_pump.take() {
             pump.abort();
         }
+        self.disconnect_status();
         self.phase = Phase::Offline;
         self.epoch += 1;
         self.set_connection(ConnectionState::Offline);
@@ -1444,9 +1452,13 @@ impl<B: Backend> Engine<B> {
             }
             LiveEvent::PinChanged { chat, pinned, at } => self.handle_pin_push(chat, pinned, at),
             LiveEvent::OwnStatus(status) => {
-                if self.is_online() && (self.status_at.is_none() || status.set_at > self.status_at)
+                if self.is_online()
+                    && self
+                        .current_status
+                        .as_ref()
+                        .is_none_or(|current| status.set_at > current.set_at)
                 {
-                    self.status_at = status.set_at;
+                    self.current_status = Some(status.clone());
                     self.emit(ClientEvent::OwnStatus {
                         status: Some(status),
                         server_time_micros: None,
@@ -1455,6 +1467,7 @@ impl<B: Backend> Engine<B> {
             }
             LiveEvent::Disconnected => {
                 if self.phase == Phase::Online {
+                    self.disconnect_status();
                     self.phase = Phase::Reconnecting;
                     self.set_connection(ConnectionState::Connecting);
                 }
@@ -2546,7 +2559,10 @@ impl<B: Backend> Engine<B> {
         }
         self.status_read += 1;
         let token = self.status_read;
-        let known_at = self.status_at;
+        let known_at = self
+            .current_status
+            .as_ref()
+            .and_then(|status| status.set_at);
         let (backend, inputs) = (self.backend.clone(), self.inputs.clone());
         tokio::spawn(async move {
             let result = backend.own_status().await;
@@ -2570,22 +2586,30 @@ impl<B: Backend> Engine<B> {
         if token != self.status_read || !self.is_online() {
             return;
         }
+        let current_at = self
+            .current_status
+            .as_ref()
+            .and_then(|status| status.set_at);
         match result {
             Ok(read) => {
-                if read.status.set_at < self.status_at {
-                    return;
+                // An untimestamped reset is authoritative unless a change raced this read.
+                let stale = match read.status.set_at {
+                    Some(at) => current_at.is_some_and(|current| current > at),
+                    None => current_at != known_at,
+                };
+                if !stale {
+                    self.current_status = Some(read.status);
                 }
-                self.status_at = read.status.set_at;
                 self.emit(ClientEvent::OwnStatus {
-                    status: Some(read.status),
+                    status: self.current_status.clone(),
                     server_time_micros: read.server_time_micros,
                 });
             }
             Err(BackendError::SessionExpired) => self.expire(),
             // A push or acknowledgement already established the status during this read.
-            Err(_) if self.status_at != known_at => {}
+            Err(_) if current_at != known_at => {}
             Err(_) => {
-                self.status_at = None;
+                self.current_status = None;
                 self.emit(ClientEvent::OwnStatus {
                     status: None,
                     server_time_micros: None,
@@ -2620,7 +2644,13 @@ impl<B: Backend> Engine<B> {
         self.status_sending = None;
         match result {
             Ok(status) => {
-                self.status_at = self.status_at.max(status.set_at);
+                if self
+                    .current_status
+                    .as_ref()
+                    .is_none_or(|current| status.set_at >= current.set_at)
+                {
+                    self.current_status = Some(status.clone());
+                }
                 self.emit(ClientEvent::StatusSent(status));
             }
             Err(StatusError::Failed(BackendError::SessionExpired)) => self.expire(),
