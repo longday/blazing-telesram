@@ -6,9 +6,9 @@ use bt_chat_core::client::REACTORS_PAGE;
 use bt_chat_core::model::{
     Availability, ChatId, ChatKind, ChatMembers, ChatSummary, ClientEvent, Command,
     ConnectionState, Delivery, DownloadFailure, Draft, HistoryChunk, MediaKind, MediaRef, Message,
-    MessageBody, MessageHit, MessagePreview, MessageTs, Notifications, OwnStatus, PayloadId, PinnedMessage,
-    Profile, Reactor, ReactorsPage, ReplyTarget, SearchFailure, SearchHits, SearchId, StatusChange,
-    UserCard, UserId,
+    MessageBody, MessageHit, MessagePreview, MessageTs, Notifications, OwnStatus, PayloadId,
+    PinnedMessage, Profile, Reactor, ReactorsPage, ReplyTarget, SearchFailure, SearchHits,
+    SearchId, StatusChange, UserCard, UserId,
 };
 use bt_chat_core::reactions::{ReactionCode, Reactions};
 use gpui::{Context, EventEmitter, Task};

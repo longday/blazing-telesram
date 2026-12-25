@@ -362,7 +362,10 @@ impl Desktop {
     ) {
         let before = self.info_view;
         action(self, cx);
-        if before == InfoView::Search && self.info_view != InfoView::Search {
+        if before == InfoView::Search
+            && self.info_view != InfoView::Search
+            && !self.search.focus_handle(cx).is_focused(window)
+        {
             self.place_focus(window, cx);
         }
     }
@@ -394,15 +397,22 @@ impl Desktop {
     }
 
     pub(crate) fn set_info_view(&mut self, view: InfoView, cx: &mut Context<Self>) {
-        if self.info_view == InfoView::Search && view != InfoView::Search {
-            // Dropping the task cancels the debounce even if the view is reopened immediately.
-            self.chat_search_input = SearchInput::default();
-            self.chat_search
-                .update(cx, |field, cx| field.set_text("", cx));
-            self.store
-                .update(cx, |store, cx| store.close_in_chat_search(cx));
+        if self.info_view != view {
+            if self.info_view == InfoView::Search {
+                // Dropping the task cancels the debounce even if the view is reopened immediately.
+                self.chat_search_input = SearchInput::default();
+                self.chat_search
+                    .update(cx, |field, cx| field.set_text("", cx));
+            }
+            if matches!(self.info_view, InfoView::Search | InfoView::Important) {
+                self.store
+                    .update(cx, |store, cx| store.close_in_chat_search(cx));
+            }
+            self.info_view = view;
+            if view == InfoView::Important {
+                self.run_chat_search(cx);
+            }
         }
-        self.info_view = view;
         cx.notify();
     }
 
@@ -988,23 +998,27 @@ impl Desktop {
     /// Also used by the retry control. A pending edit owns its debounce, even across reconnects.
     pub(crate) fn run_chat_search(&mut self, cx: &mut Context<Self>) {
         let input = &self.chat_search_input;
-        if self.info_view != InfoView::Search || input.settled != input.generation {
-            return;
-        }
-        let Some(query) = search_query(&input.seen) else {
-            return;
+        let (query, important) = match self.info_view {
+            InfoView::Important => ("", true),
+            InfoView::Search if input.settled == input.generation => {
+                let Some(query) = search_query(&input.seen) else {
+                    return;
+                };
+                (query, false)
+            }
+            _ => return,
         };
         let Some(chat) = self.info_chat() else { return };
         if self.store.read(cx).in_chat_search_state().is_some_and(|s| {
             s.chat == chat
-                && !s.important
+                && s.important == important
                 && s.query == query
                 && !matches!(s.status, SearchStatus::Failed(_))
         }) {
             return;
         }
         self.store.update(cx, |store, cx| {
-            store.search_in_chat(chat, query.to_owned(), false, cx)
+            store.search_in_chat(chat, query.to_owned(), important, cx)
         });
     }
 

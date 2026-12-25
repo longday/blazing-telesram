@@ -18118,27 +18118,25 @@ fn the_first_view_has_the_members_row_for_groups_and_channels_and_none_for_a_pri
     use crate::info_panel::{RootRow, root_rows};
     let ready = layout_members(2, false);
     for kind in [ChatKind::Group, ChatKind::Channel] {
-        let search = || RootRow::Search {
-            channel: kind == ChatKind::Channel,
-        };
-        assert_eq!(
-            root_rows(kind, Some(&ready), ConnectionState::Online),
-            [
-                RootRow::Members {
-                    count: Some("2".into())
-                },
-                search()
-            ]
-        );
-        assert_eq!(
-            root_rows(kind, None, ConnectionState::Offline),
-            [RootRow::Members { count: None }, search()],
-            "the row is there in every state"
-        );
+        for (state, connection, count) in [
+            (Some(&ready), ConnectionState::Online, Some("2".into())),
+            (None, ConnectionState::Offline, None),
+        ] {
+            let members = RootRow::Members { count };
+            let search = RootRow::Search {
+                channel: kind == ChatKind::Channel,
+            };
+            let rows = root_rows(kind, state, connection);
+            if kind == ChatKind::Group {
+                assert_eq!(rows, [members, search, RootRow::Important]);
+            } else {
+                assert_eq!(rows, [members, search]);
+            }
+        }
     }
     assert_eq!(
         root_rows(ChatKind::Private, Some(&ready), ConnectionState::Online),
-        [RootRow::Search { channel: false }]
+        [RootRow::Search { channel: false }, RootRow::Important]
     );
 }
 

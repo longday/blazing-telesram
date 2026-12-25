@@ -44,6 +44,136 @@ fn assert_reset(h: &Harness, cx: &mut VisualTestContext) {
     });
 }
 
+fn important_request(id: u64, chat: ChatId) -> Command {
+    Command::SearchInChat {
+        id: SearchId(id),
+        chat,
+        query: String::new(),
+        important_only: true,
+    }
+}
+
+#[gpui::test]
+fn important_messages_are_available_for_groups_and_private_chats_only(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_info(&h, cx);
+    assert!(y(cx, "info-row-important") > y(cx, "info-row-search"));
+    click(cx, "info-row-important");
+    assert_eq!(h.commands(), [important_request(1, chat_g())]);
+    assert!(shown(cx, "important-list"));
+    assert!(shown(cx, "info-back"));
+    assert!(shown(cx, "chat-search-loading"));
+    assert!(!shown(cx, "chat-search-field"));
+    h.feed(cx, [reply(1, 0)]);
+    assert!(shown(cx, "important-empty"));
+    assert!(!shown(cx, "chat-search-empty"));
+    assert!(!shown(cx, "chat-search-more"));
+
+    click(cx, row!("p"));
+    assert_reset(&h, cx);
+    h.feed(cx, [chunk("p", 1..=2, true)]);
+    click(cx, "chat-header");
+    h.commands();
+    assert!(y(cx, "info-row-important") > y(cx, "info-row-search"));
+    click(cx, "info-row-important");
+    assert_eq!(h.commands(), [important_request(2, ChatId("p".into()))]);
+}
+
+#[gpui::test]
+fn channel_info_has_search_but_no_important_list(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    go_online(&h, cx);
+    open_group(&h, cx);
+    click(cx, row!("ch"));
+    assert_reset(&h, cx);
+    h.feed(cx, [chunk("ch", 1..=2, true)]);
+    click(cx, "chat-header");
+    assert!(shown(cx, "info-row-search"));
+    assert!(!shown(cx, "info-row-important"));
+}
+
+#[gpui::test]
+fn important_retry_reads_once_and_hits_are_read_only(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_info(&h, cx);
+    click(cx, "info-row-important");
+    assert_eq!(h.commands(), [important_request(1, chat_g())]);
+    h.feed(
+        cx,
+        [ClientEvent::InChatSearchFailed {
+            id: SearchId(1),
+            chat: chat_g(),
+            reason: SearchFailure::Failed,
+        }],
+    );
+    assert!(shown(cx, "chat-search-error"));
+    click(cx, "chat-search-retry");
+    pass(cx, SEARCH_DEBOUNCE);
+    assert_eq!(h.commands(), [important_request(2, chat_g())]);
+    h.feed(cx, [reply(2, 1)]);
+    h.store.read_with(cx, |s, _| {
+        assert_eq!(
+            s.in_chat_search_state().unwrap().status,
+            crate::store::SearchStatus::Ready
+        );
+    });
+    assert!(!shown(cx, "chat-search-field"));
+    assert!(!shown(cx, "chat-search-more"));
+    click(cx, "chat-search-hit");
+    assert!(shown(cx, "important-list"));
+    assert!(!shown(cx, "menu-important"));
+    assert!(!shown(cx, "menu-unimportant"));
+    assert!(h.commands().is_empty());
+
+    click(cx, "info-back");
+    assert_reset(&h, cx);
+    click(cx, "info-row-important");
+    assert_eq!(h.commands(), [important_request(3, chat_g())]);
+    h.store.read_with(cx, |s, _| {
+        assert!(s.in_chat_search_state().unwrap().hits.is_empty())
+    });
+    h.feed(cx, [reply(3, 100)]);
+    assert!(shown(cx, "chat-search-more"));
+    click(cx, "info-close");
+    assert_reset(&h, cx);
+}
+
+#[gpui::test]
+fn offline_important_list_resumes_once_and_cannot_replace_search(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_info(&h, cx);
+    h.feed(cx, [ClientEvent::Connection(ConnectionState::Offline)]);
+    click(cx, "info-row-important");
+    assert!(shown(cx, "chat-search-offline"));
+    assert!(h.commands().is_empty());
+    go_online(&h, cx);
+    assert_eq!(h.commands(), [important_request(1, chat_g())]);
+    h.feed(cx, [reply(1, 1)]);
+    assert!(shown(cx, "chat-search-hit"));
+    h.feed(cx, [ClientEvent::Connection(ConnectionState::Offline)]);
+    go_online(&h, cx);
+    assert!(h.commands().is_empty());
+
+    click(cx, "info-back");
+    click(cx, "info-row-important");
+    assert_eq!(h.commands(), [important_request(2, chat_g())]);
+    click(cx, "info-back");
+    click(cx, "info-row-search");
+    assert!(shown(cx, "chat-search-field"));
+    cx.simulate_input("ab");
+    pass(cx, SEARCH_DEBOUNCE);
+    assert_eq!(h.commands(), [request(3, "ab")]);
+    h.feed(cx, [reply(2, 1)]);
+    h.store.read_with(cx, |s, _| {
+        let state = s.in_chat_search_state().unwrap();
+        assert!(!state.important);
+        assert!(state.hits.is_empty());
+    });
+    h.feed(cx, [reply(3, 0)]);
+    assert!(shown(cx, "chat-search-empty"));
+    assert!(!shown(cx, "important-empty"));
+}
+
 #[gpui::test]
 fn private_and_channel_search_target_the_open_chat(cx: &mut TestAppContext) {
     let (h, cx) = harness(cx);
@@ -247,6 +377,19 @@ fn reconnect_resumes_an_offline_query_once_but_not_a_ready_one(cx: &mut TestAppC
     go_online(&h, cx);
     pass(cx, SEARCH_DEBOUNCE);
     assert!(h.commands().is_empty());
+}
+
+#[gpui::test]
+fn escape_closes_chat_search_without_stealing_sidebar_input(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_search(&h, cx);
+    type_search(cx, "a");
+    cx.simulate_keystrokes("escape");
+    assert!(!info_open(&h, cx));
+    cx.simulate_input("b");
+    assert_eq!(composer_text(&h, cx), "");
+    pass(cx, SEARCH_DEBOUNCE);
+    assert_eq!(h.commands(), [search_command(1, "ab")]);
 }
 
 #[gpui::test]

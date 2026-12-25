@@ -18,6 +18,7 @@ use std::ops::Range;
 
 pub const WIDTH: f32 = 320.;
 const ROW_HEIGHT: f32 = 52.;
+const IMPORTANT_TITLE: &str = "Важные сообщения";
 /// The header holds the 56 px avatar (design D1) with 8 px above and below.
 const HEADER_HEIGHT: f32 = 72.;
 
@@ -67,6 +68,7 @@ pub enum InfoView {
     Root,
     Members,
     Search,
+    Important,
 }
 
 /// One navigation row of the first view.
@@ -79,6 +81,7 @@ pub enum RootRow {
     Search {
         channel: bool,
     },
+    Important,
 }
 
 /// The number beside the row «Участники»: the people of a loaded list while the client is online, followed
@@ -106,14 +109,13 @@ pub fn root_rows(
     let search = RootRow::Search {
         channel: kind == ChatKind::Channel,
     };
+    let members = || RootRow::Members {
+        count: members_count_text(state, connection),
+    };
     match kind {
-        ChatKind::Private => vec![search],
-        ChatKind::Group | ChatKind::Channel => vec![
-            RootRow::Members {
-                count: members_count_text(state, connection),
-            },
-            search,
-        ],
+        ChatKind::Private => vec![search, RootRow::Important],
+        ChatKind::Group => vec![members(), search, RootRow::Important],
+        ChatKind::Channel => vec![members(), search],
     }
 }
 
@@ -322,6 +324,12 @@ fn root_row(row: RootRow, cx: &mut Context<Desktop>) -> Stateful<Div> {
             None,
             InfoView::Search,
         ),
+        RootRow::Important => (
+            "info-row-important",
+            IMPORTANT_TITLE,
+            None,
+            InfoView::Important,
+        ),
     };
     div()
         .id(id)
@@ -354,7 +362,7 @@ fn root_row(row: RootRow, cx: &mut Context<Desktop>) -> Stateful<Div> {
 
 fn search(
     store: &Entity<ChatStore>,
-    field: &Entity<TextInput>,
+    field: Option<&Entity<TextInput>>,
     clock: Clock,
     cx: &mut Context<Desktop>,
 ) -> Div {
@@ -387,17 +395,17 @@ fn search(
             Some(notice("chat-search-loading", StatusLine::Loading.text()))
         }
         Some(SearchStatus::Ready) if state.is_some_and(|s| s.hits.is_empty()) => {
-            Some(notice("chat-search-empty", "Ничего не найдено"))
+            Some(if field.is_some() {
+                notice("chat-search-empty", "Ничего не найдено")
+            } else {
+                notice("important-empty", "В этом чате нет важных сообщений")
+            })
         }
         _ => None,
     };
-    div()
-        .debug_selector(|| "chat-search".into())
-        .flex_1()
-        .min_h_0()
-        .flex()
-        .flex_col()
-        .child(
+    let (selector, heading) = match field {
+        Some(field) => (
+            "chat-search",
             div()
                 .debug_selector(|| "chat-search-field".into())
                 .flex_none()
@@ -408,7 +416,24 @@ fn search(
                 .bg(rgb(FIELD))
                 .key_context("Search")
                 .child(field.clone()),
-        )
+        ),
+        None => (
+            "important-list",
+            div()
+                .flex_none()
+                .px(px(16.))
+                .py(px(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .child(IMPORTANT_TITLE),
+        ),
+    };
+    div()
+        .debug_selector(move || selector.into())
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .child(heading)
         .children(message)
         .when_some(state, |d, state| {
             d.when(state.full, |d| {
@@ -479,7 +504,8 @@ pub fn render(
         (header_avatar, title, kind, summary.map(|c| c.kind))
     };
     let content = match (view, chat_kind) {
-        (InfoView::Search, _) => search(store, field, clock, cx).into_any_element(),
+        (InfoView::Search, _) => search(store, Some(field), clock, cx).into_any_element(),
+        (InfoView::Important, _) => search(store, None, clock, cx).into_any_element(),
         (InfoView::Root, Some(kind)) => {
             let state = store.read(cx);
             let members = state.members_state(chat);
