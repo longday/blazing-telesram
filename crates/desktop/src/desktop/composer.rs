@@ -129,6 +129,9 @@ impl MenuAction {
 /// The entries of a message's menu; `quotable` is whether the text selection lies inside this one message
 /// and is not blank (D6), which adds «Цитировать» in front of «Ответить».
 fn menu_actions(m: &Message, quotable: bool) -> Vec<MenuAction> {
+    if matches!(m.body, MessageBody::Call(_)) {
+        return Vec::new();
+    }
     let sent = m.delivery == Delivery::Sent;
     let own = m.outgoing && sent;
     let content = !matches!(m.body, MessageBody::Deleted | MessageBody::Unsupported(_));
@@ -168,7 +171,7 @@ fn has_reactors(m: &Message) -> bool {
 /// The menu offers the reaction row on any sent, non-deleted message, as the chips do; the row
 /// is hidden while the table of reaction types is empty.
 fn reactable(m: &Message) -> bool {
-    !KNOWN.is_empty() && m.delivery == Delivery::Sent && !matches!(m.body, MessageBody::Deleted)
+    !KNOWN.is_empty() && eligible(m)
 }
 
 /// The display line of a whole-message reply target; nothing of it is sent.
@@ -180,7 +183,9 @@ fn quote_text(m: &Message) -> String {
         }
         MessageBody::File { name, .. } => Cow::Borrowed(name.as_str()),
         MessageBody::Voice { .. } | MessageBody::Video { .. } => Cow::Owned(m.body.preview_text()),
-        MessageBody::Deleted | MessageBody::Unsupported(_) => Cow::Borrowed(""),
+        MessageBody::Deleted | MessageBody::Unsupported(_) | MessageBody::Call(_) => {
+            Cow::Borrowed("")
+        }
     };
     text.chars().take(LEGACY_QUOTE_CHARS).collect()
 }
@@ -533,7 +538,7 @@ impl Desktop {
     ) {
         let Some(message) = self
             .find_message(timestamp, cx)
-            .filter(|m| m.delivery == Delivery::Sent && !self.blocked(cx))
+            .filter(|m| eligible(m) && !self.blocked(cx))
         else {
             return;
         };

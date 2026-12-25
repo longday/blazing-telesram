@@ -1254,6 +1254,67 @@ fn short_history_asks_for_more_until_the_start(cx: &mut TestAppContext) {
     assert!(!shown(cx, "timeline-loading"));
 }
 
+// ---- call events (CALL 2.5) ----
+#[gpui::test]
+fn calls_are_inert_lines_between_bubbles(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    let personal = |outcome| CallEntry::Personal {
+        video: outcome == CallOutcome::Missed,
+        outcome,
+        duration_secs: Some(312),
+    };
+    let mut messages = vec![text("g", 1)];
+    for (i, entry) in [
+        personal(CallOutcome::Completed),
+        personal(CallOutcome::Missed),
+        personal(CallOutcome::Declined),
+        CallEntry::Group(GroupCall::Started),
+        CallEntry::Group(GroupCall::Ended),
+        personal(CallOutcome::Unknown),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        messages.push(message(
+            "g",
+            i as i64 + 2,
+            "alice",
+            false,
+            MessageBody::Call(entry),
+        ));
+    }
+    messages.push(text("g", 8));
+    open_group(&h, cx);
+    h.feed(cx, [history("g", messages, true)]);
+    assert!(shown(cx, msg!(1, "avatar")));
+    assert!(shown(cx, msg!(8, "author")));
+    for selector in [
+        msg!(2, "call"),
+        msg!(3, "call"),
+        msg!(4, "call"),
+        msg!(5, "call"),
+        msg!(6, "call"),
+        msg!(7, "call"),
+    ] {
+        let line = bounds(cx, selector).expect("call line");
+        assert_eq!(line.size.height, px(20.));
+        assert!((line.center().x - bounds(cx, "timeline").unwrap().center().x).abs() <= px(1.));
+    }
+    assert_eq!(y(cx, msg!(3, "call")) - y(cx, msg!(2, "call")), 26.);
+    for selector in [
+        msg!(2),
+        msg!(2, "avatar"),
+        msg!(2, "author"),
+        msg!(2, "unsupported"),
+        msg!(2, "read"),
+    ] {
+        assert!(!shown(cx, selector));
+    }
+    right_click(cx, msg!(2, "call"));
+    assert!(!menu_is_open(&h, cx));
+    assert!(h.commands().is_empty());
+}
+
 #[gpui::test]
 fn author_lines_avatars_and_bubble_sides(cx: &mut TestAppContext) {
     let (h, cx) = harness(cx);

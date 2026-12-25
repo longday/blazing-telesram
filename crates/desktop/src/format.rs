@@ -1,6 +1,7 @@
 //! Pure presentation helpers: local time, initials, avatar colors, sizes.
 
 use crate::reactors::UNKNOWN_NAME;
+use bt_chat_core::model::{CallEntry, CallOutcome, GroupCall};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const US: i64 = 1_000_000;
@@ -284,6 +285,35 @@ pub fn human_size(bytes: u64) -> String {
     }
 }
 
+pub fn call_row_text(entry: &CallEntry, author: Option<&str>) -> String {
+    use std::fmt::Write;
+    if let (CallEntry::Group(GroupCall::Started), Some(name)) =
+        (entry, author.filter(|s| !s.trim().is_empty()))
+    {
+        return format!("{name} начал(а) групповой звонок");
+    }
+    let mut text = entry.text().to_owned();
+    if let CallEntry::Personal {
+        outcome: CallOutcome::Completed,
+        duration_secs: Some(seconds),
+        ..
+    } = *entry
+        && seconds > 0
+    {
+        text.push_str(" ·");
+        for (value, unit) in [
+            (seconds / 3600, "ч"),
+            (seconds / 60 % 60, "мин"),
+            (seconds % 60, "с"),
+        ] {
+            if value > 0 {
+                write!(text, " {value} {unit}").unwrap();
+            }
+        }
+    }
+    text
+}
+
 /// Playback duration: `m:ss` below one hour, `h:mm:ss` from one hour; whole seconds, rounded down.
 pub fn duration_label(ms: u64) -> String {
     let secs = ms / 1000;
@@ -458,6 +488,30 @@ mod tests {
         assert_eq!(fit_thumbnail(800, 1600, 320.0), (160.0, 320.0));
         assert_eq!(fit_thumbnail(100, 50, 320.0), (100.0, 50.0));
         assert_eq!(fit_thumbnail(0, 50, 320.0), (192.0, 192.0));
+    }
+
+    #[test]
+    fn call_details_are_only_on_the_timeline() {
+        let completed = |duration_secs| CallEntry::Personal {
+            video: false,
+            outcome: CallOutcome::Completed,
+            duration_secs,
+        };
+        for (duration, expected) in [
+            (Some(312), "Звонок завершён · 5 мин 12 с"),
+            (Some(3605), "Звонок завершён · 1 ч 5 с"),
+            (Some(9), "Звонок завершён · 9 с"),
+            (Some(0), "Звонок завершён"),
+            (None, "Звонок завершён"),
+        ] {
+            assert_eq!(call_row_text(&completed(duration), Some("А")), expected);
+        }
+        let start = CallEntry::Group(GroupCall::Started);
+        assert_eq!(
+            call_row_text(&start, Some("А")),
+            "А начал(а) групповой звонок"
+        );
+        assert_eq!(call_row_text(&start, None), "Групповой звонок начался");
     }
 
     #[test]
