@@ -666,6 +666,12 @@ impl Desktop {
             self.close_reactors(cx);
         } else if self.message_menu.take().is_some() {
             cx.notify();
+        } else if let AccountMenu::Status(selected) = self.menu {
+            self.menu = match selected {
+                Some(_) => AccountMenu::Status(None),
+                None => AccountMenu::Closed,
+            };
+            cx.notify();
         } else if self.menu == AccountMenu::Open {
             // Open under a popup that a click passed through to: top-down it closes after the popups and
             // before the text selection and the modes beneath.

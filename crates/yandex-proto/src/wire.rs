@@ -389,6 +389,12 @@ pub enum PushEvent {
         code: Option<i64>,
         reactions: WireReactions,
     },
+    /// The sender changed status. An empty `UserStatus` means a reset.
+    UserStatus {
+        guid: String,
+        at: Option<Micros>,
+        status: WireOwnStatus,
+    },
     /// Presence and other events this client does not act on.
     Ignored {
         kind: String,
@@ -1290,6 +1296,22 @@ pub fn parse_own_status(body: &Json) -> Result<WireOwnStatus, ProtoError> {
     ))
 }
 
+/// A status push has the same envelope as one `LastMessages` entry, but no reply clock.
+fn status_entry(message: &Json, server_time_micros: Option<Micros>) -> Option<WireUserStatus> {
+    let user_status = message
+        .pointer("/ClientMessage/UserStatus")
+        .filter(|v| v.is_object())?;
+    let info = present(message, "ServerMessageInfo")?;
+    Some(WireUserStatus {
+        guid: string(present(info, "From")?, "Guid")?,
+        status: read_user_status(
+            user_status,
+            int_field(info, "Timestamp"),
+            server_time_micros,
+        ),
+    })
+}
+
 /// The reply of a status subscription: `LastMessages[]`, each `{ClientMessage: {UserStatus},
 /// ServerMessageInfo: {From: {Guid}, Timestamp}}`. An entry that is not a status or has no author
 /// is skipped; no `LastMessages` is an empty list.
@@ -1304,21 +1326,7 @@ pub fn parse_status_subscription(body: &Json) -> Result<Vec<WireUserStatus>, Pro
     let server_time_micros = reply_clock(body);
     Ok(messages
         .iter()
-        .filter_map(|message| {
-            let user_status = message
-                .pointer("/ClientMessage/UserStatus")
-                .filter(|v| v.is_object())?;
-            let info = present(message, "ServerMessageInfo")?;
-            let guid = sender(info)?.guid?;
-            Some(WireUserStatus {
-                guid,
-                status: read_user_status(
-                    user_status,
-                    int_field(info, "Timestamp"),
-                    server_time_micros,
-                ),
-            })
-        })
+        .filter_map(|message| status_entry(message, server_time_micros))
         .collect())
 }
 
@@ -1429,6 +1437,13 @@ pub fn decode_push(body: &Json) -> Result<PushEvent, WireError> {
             }
         } else {
             PushEvent::MessageUpserted(message)
+        });
+    }
+    if let Some(WireUserStatus { guid, status }) = status_entry(body, None) {
+        return Ok(PushEvent::UserStatus {
+            guid,
+            at: status.set_at_micros,
+            status,
         });
     }
     if let Some(typing) = present(client, "Typing") {

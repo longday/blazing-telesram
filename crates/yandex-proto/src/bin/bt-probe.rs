@@ -38,7 +38,7 @@
 //! `debug` like that of `search-chat`.
 //! Every command that sends a write (`send-self`, `send-reply`, `edit-self`, `delete-self`,
 //! `react-self`, `typing-self`, `seen`, `delete`, `typing`, `create-private`, `create-chat`,
-//! `create-channel`, `status-set`, `mute`) obeys
+//! `create-channel`, `status-set`, `saved-status-set`, `mute`) obeys
 //! `BT_WRITE_ONLY_CHAT` like the desktop app: set, it limits writes to the chat it names, and it
 //! refuses every creation. `send-reply` is stricter: it refuses unless the variable is set and
 //! names its `<chat>`; without `--quote` its reply carries no quote (a whole-message reply), and
@@ -76,15 +76,16 @@ use yandex_proto::search::{InChatReply, SearchSet};
 use yandex_proto::session::Session;
 use yandex_proto::wire::{
     DEFAULT_EXCLUDED_NAMESPACES, Relation, WireBody, WireChat, WireChatKind, WireFile, WireMessage,
-    WireUserStatus, check_status, parse_saved_statuses, without_refusal_reason,
+    WireSavedStatus, WireUserStatus, check_status, parse_saved_statuses, without_refusal_reason,
 };
 use yandex_proto::write::{
-    Availability, Committed, Notifications, ReactionChange, ReplyRef, StatusChange, WriteRequest,
+    Availability, Committed, CustomStatus, Notifications, ReactionChange, ReplyRef, StatusChange,
+    WriteRequest,
 };
 use yandex_proto::xiva::{XivaEvent, XivaEvents, without_overload_details};
 use yandex_proto::{
-    ChatMutings, Client, ClientConfig, MAX_CHAT_TITLE, ManageError, MuteWritten, ProtoError,
-    parse_chat_mutings,
+    ChatMutings, Client, ClientConfig, CustomStatuses, MAX_CHAT_TITLE, ManageError, MuteWritten,
+    ProtoError, SavedStatusError, parse_chat_mutings, saved_status_snapshot,
 };
 
 const USAGE: &str = "usage: bt-probe me | chats [--keys] | history <chat> [--before <micros>] | listen [--watch <chat>]
@@ -112,11 +113,14 @@ const USAGE: &str = "usage: bt-probe me | chats [--keys] | history <chat> [--bef
        bt-probe create-channel <title> --confirm-create
        bt-probe mute <chat> on|off --confirm-write
        bt-probe status-set <availability> [--minutes <n> | --until-midnight] --confirm-status
+       bt-probe saved-status-set add <emoji> <text> --confirm-bucket
+       bt-probe saved-status-set remove <version> <emoji> <text> --confirm-bucket
        bt-probe status-watch [--seconds <n>]
        bt-probe presence <guid> | --partner <private chat id> [--seconds <n>]
        bt-probe call-entries [--chats <n>]
        bt-probe meeting-info
 the *-self commands refuse any chat but the account's own self chat
+saved-status-set changes only the real account's saved list, never its current status. It appends a new entry with notifications on or removes that exact last entry at the version printed after add. It requires --confirm-bucket and an unset BT_WRITE_ONLY_CHAT before connecting. It sends one set_bucket, never retries, and checks the list by reading it back. No status text or emoji is printed or logged.
 seen reports the message with timestamp <micros> and its own sequence number <n> (both from one history row) as read: the server moves the chat's read position to it. A report without --seq is not accepted: a timestamp-only marker is answered DUPLICATE and moves nothing
 delete removes the message <micros> of <chat> (a write, guarded by BT_WRITE_ONLY_CHAT like seen; it exists to clean up disposable test messages). chat-counters is a read (BT_WRITE_ONLY_CHAT does not apply): it prints `unread` and the numeric and boolean top-level keys of the chat's list entry and of its ChatInfo / PrivateChatInfo object as `path<TAB>value`, then the 14 newest history rows as `msg<TAB>timestamp<TAB>seq<TAB>kind` (seq `-` when absent, kind the body's variant name); never a title, an id or a text
 BT_WRITE_ONLY_CHAT limits every write command to the chat it names: a write to another chat, a set but empty value, and create-private / create-chat / create-channel (a new chat is never the named one) are refused with exit code 2 before any connection or request
@@ -143,7 +147,7 @@ threads --since-newest, threads --after-newest and thread-history --next-page / 
 chats --keys also prints `thread ids: shaped=<n> other=<n> parent-hidden=<yes|no>` for the ids of the ordinary chat list (the same counts as above), after the key report
 thread-derived is read-only (a history read, BT_WRITE_ONLY_CHAT does not apply) and reads one thread id built inside the command, never typed or printed: `refused <n>` takes the thread at position <n> among the account's listed threads whose parent namespace has a digit other than 0 and 1 (the namespace the web client's radix-2 derivation refuses), checks that deriving the id again from its parent by radix 10 gives the same id (`derivation-matches=<true|false>`) and reads it; `no-thread <n>` takes the chat at position <n> among the chats whose newest message has a derivable thread id that the account's thread list does not name and whose message does not carry ThreadState.LastSeqNo above 0 (a message with replies has a thread even when the list does not name it). The candidates whose message says LastSeqNo is 0 come first, then those whose message says nothing usable about it; `thread-state: known=<n> unknown=<n>` counts the two. It derives the id by radix 10 and reads it only when the chosen candidate's message says LastSeqNo is 0; otherwise it prints `answer: unknown` and reads nothing. It prints `candidates=<n>` and `answer: <words>`, one of: `answers with data messages=<n>`, `answers without messages`, `refused status <n> <NAME>` (also when only the chat entry of the reply carries the status), `refused (other protocol error)`, `network error`, `other error`, `unknown` (the thread state of the chosen candidate is not known) or `unavailable` (no candidate at all, exit 0); the server's reason is never printed
 buckets is read-only (one registry get_buckets for every bucket, so BT_WRITE_ONLY_CHAT does not apply) and prints shapes, never values: `get_buckets buckets=<n>` (the number of buckets), `buckets: <names>` (the bucket names, sorted, each a plain word or <other>), for custom_user_statuses and preferences whether the bucket is present (and, for the saved statuses, `statuses=<n>` how many entries it holds, `parsed=<n>` how many the app's reader returns and `skipped=<n>` how many it leaves out: an entry with a blank text, no emoji, an availability or notification mode that is not a known number, or past the fifth; `-` when the reply is not one the reader accepts), then the key paths and value kinds of the reply's envelope and, for each of those two buckets, one `path<TAB>kinds` line per key path (kinds: string, number, bool, object, array[n], null; array elements merged under `path[]`; a map key that is not a plain field name prints as <key>). Any other bucket is named and nothing more: its keys may be ids. No text, emoji, name or id is printed; --keys is accepted and changes nothing
-status-watch is read-only (a socket subscribe to the statuses of the account's own guid, so BT_WRITE_ONLY_CHAT does not apply): it keeps the connection for --seconds <n> (1 to 3600, default 30), subscribing again every 50 s because a subscription lives 60 s, and prints per subscription `subscribe <k> entries=<n>` and one `status own=<bool> availability=<default|away|busy|dnd> notifications=<on|off> duration=<bool> custom=<bool> set-at=<bool>` line per entry: kinds and booleans only, never a guid, text, emoji or time, and no push (a status push is dropped by the transport; it is visible only in the log)
+status-watch is read-only (a socket subscribe to the statuses of the account's own guid, so BT_WRITE_ONLY_CHAT does not apply): it keeps the connection for --seconds <n> (1 to 3600, default 30), subscribing again every 50 s because a subscription lives 60 s, and prints per subscription `subscribe <k> entries=<n>` and one `status own=<bool> availability=<default|away|busy|dnd> notifications=<on|off> duration=<bool> custom=<bool> set-at=<bool>` line per entry: kinds and booleans only, never a guid, text, emoji or time. The transport decodes status pushes, but this command prints only subscription replies.
 presence is read-only (a socket subscribe to the presence of one person, body type HEARTBEAT, so BT_WRITE_ONLY_CHAT does not apply; the heartbeat as a request does not exist and nothing is sent from the account): <guid> names the person, or --partner <private chat id> takes the partner of the private chat `<partner>_<own>` (the own part must be the signed-in account), so that no guid is typed or printed. It subscribes once and prints `subscribe <k> presence=<online|last-seen|unknown>` (no time) and one `path<TAB>kinds` line per key path of the reply (kinds: string, number, bool, object, array[n], null; a map key that is not a plain field name prints as <key>): which keys the answer has, whether a time and an OnlineUntil are given. A server refusal prints `subscribe <k> refused: <status>` and the run goes on. --seconds <n> (1 to 3600) keeps the connection that long and subscribes again every 50 s, because a subscription lives 60 s, so that the pushes that follow can be seen: a heartbeat push is not decoded into an event, the transport drops it and logs `push ignored` with its kind and the key paths of the push (names only, never a value) at debug, which this command turns on for the transport whatever BT_LOG says. Its log never goes to trace; no name, id, time or text reaches the output
 call-entries is read-only (socket history reads of the account's chats, so BT_WRITE_ONLY_CHAT does not apply) and prints shapes and counts, never a value: it reads the newest history page of the first <n> chats of the list (--chats <n>, at least 1; default every chat) and counts the call and meeting entries in them, the system bodies CallInfo, MeetingStartedMessage, MeetingEndedMessage and PersonalMeetingEndedMessage. The first line is `call-entries chats=<n> unreadable=<n> messages=<n>` (the pages asked for, the pages that could not be read, the history rows seen). Per body kind it prints `<kind> entries=<n> chats=<n>`; for a kind that occurs `<kind> author own=<n> other=<n> none=<n>` (whether the row's sender is the signed-in account, another person or absent: what decides a call's direction), one `<kind><TAB><path><TAB><k>/<n><TAB><kinds>` line per key path of the system message (present in k of the n entries; kinds: string, number, bool, object, array[n], null; a map key that is not a plain field name prints as <key>) and per enum field a line `<kind> Reason|Status|CallType: <word>=<n> ...`, a word being absent, number:<0 to 99> or string:<ENUM_NAME> (anything else <other>: whether the server writes the enums as numbers or as names). For MeetingStartedMessage the last line is `<kind> unmatched=<n> of <m> no-id=<k>`: the started entries whose MeetingId has no MeetingEndedMessage with the same MeetingId and a later time in the same page (the times are compared inside the command and never printed), and those without a MeetingId. No id, name, time or text is printed
 meeting-info is read-only (the chat list over the raw layer, so BT_WRITE_ONLY_CHAT does not apply, nothing is written) and prints shapes and counts, never an id, name, link, time or text: `meeting-info entries=<n> with-meeting=<m> infos=<k>` (the chat entries, those that carry a MeetingInfo key anywhere in them, and the MeetingInfo values found), `found at: <path>=<n> ...` (where the key sits in the entry), `kind with-meeting: Private=<n> Group=<n> Channel=<n>`, one `<path><TAB><k>/<infos><TAB><kinds>` line per key path of the MeetingInfo values (kinds: string, number, bool, object, array[n], null; a map key that is not a plain field name prints as <key>), `Status: <word>=<n> ...` (a word is absent, number:<0 to 99> or string:<ENUM_NAME>, anything else <other>), `Status/ParticipantsCount: <word>/<class>=<n> ...` (the class absent, zero, positive or <other>), `MeetingId shape: <class>/<length>=<n> ...` (the class absent, not-string:<kind>, empty, digits, word for letters, digits, _ and -, url-j-digits:<common|legal|other> for exactly https://<host>/j/<digits> with the host telemost.yandex.ru, telemost.360.yandex.ru or another, url-other or other; the length in characters, 999+ above 999) and `ChatId equals the entry's id: <n> of <infos>`; a histogram with nothing to count prints -
@@ -157,7 +161,10 @@ type Failure = (u8, String);
 /// data. The registry logs a complete reply body (ids, times, texts) at `trace`, so these
 /// commands run under a log ceiling that `BT_LOG` cannot lift.
 fn counts_only(args: &[&str]) -> bool {
-    matches!(args, ["search-chat", ..] | ["media", ..] | ["presence", ..])
+    matches!(
+        args,
+        ["search-chat", ..] | ["media", ..] | ["presence", ..] | ["saved-status-set", ..]
+    )
 }
 
 /// The subscriber of the probe: the `BT_LOG` filter, the dependency ceiling and, for a
@@ -372,6 +379,16 @@ fn main() -> ExitCode {
             Some(plan) if plan.confirmed => block_on(mute(plan)),
             Some(plan) => {
                 eprintln!("{}", mute_refusal(&plan));
+                return ExitCode::from(2);
+            }
+            None => return usage(),
+        },
+        ["saved-status-set", rest @ ..] => match saved_status_args(rest) {
+            Some(plan) if plan.confirmed => block_on(saved_status_set(plan)),
+            Some(_) => {
+                eprintln!(
+                    "saved-status-set would change the real account's saved list; nothing was sent. Repeat with --confirm-bucket to send it"
+                );
                 return ExitCode::from(2);
             }
             None => return usage(),
@@ -3291,6 +3308,120 @@ fn status_guard(allowed: Option<&str>) -> Result<(), Failure> {
     }
 }
 
+struct SavedStatusPlan {
+    entry: WireSavedStatus,
+    remove_at: Option<u64>,
+    confirmed: bool,
+}
+
+fn saved_status_args(args: &[&str]) -> Option<SavedStatusPlan> {
+    let unconfirmed = args.strip_suffix(&["--confirm-bucket"]);
+    let (remove_at, emoji, text) = match unconfirmed.unwrap_or(args) {
+        ["add", emoji, text] => (None, *emoji, *text),
+        ["remove", version, emoji, text] => (Some(version.parse().ok()?), *emoji, *text),
+        _ => return None,
+    };
+    let entry = WireSavedStatus {
+        availability: Availability::Default,
+        notifications: Notifications::Enabled,
+        custom: CustomStatus {
+            text: text.to_owned(),
+            emoji: emoji.to_owned(),
+        },
+    };
+    CustomStatuses::validate_entry(&entry).ok()?;
+    Some(SavedStatusPlan {
+        entry,
+        remove_at,
+        confirmed: unconfirmed.is_some(),
+    })
+}
+
+impl SavedStatusPlan {
+    /// Undo only the exact entry appended by `add`, never a similar pre-existing one.
+    fn edit(
+        &self,
+        version: u64,
+        mut entries: Vec<WireSavedStatus>,
+    ) -> Result<Vec<WireSavedStatus>, Failure> {
+        if let Some(expected) = self.remove_at {
+            if expected != version || entries.last() != Some(&self.entry) {
+                return Err((1, "saved status list changed; nothing was sent".into()));
+            }
+            entries.pop();
+        }
+        if entries
+            .iter()
+            .any(|entry| entry.custom == self.entry.custom)
+        {
+            return Err((1, "duplicate saved status; nothing was sent".into()));
+        }
+        if self.remove_at.is_none() {
+            entries.push(self.entry.clone());
+        }
+        Ok(entries)
+    }
+}
+
+async fn read_saved_list(client: &Client) -> Result<(u64, Vec<WireSavedStatus>), ProtoError> {
+    saved_status_snapshot(&client.buckets_raw(0).await?)
+}
+
+async fn saved_status_set(plan: SavedStatusPlan) -> Result<(), Failure> {
+    status_guard(write_only()?.as_deref())?;
+    let (client, _events) =
+        Client::start(&load_session()?, ClientConfig::production()).map_err(fail)?;
+    let (version, before) = read_saved_list(&client).await.map_err(|_| {
+        (
+            1,
+            "cannot read the complete saved list; nothing was written".to_owned(),
+        )
+    })?;
+    let count = before.len();
+    let expected = plan.edit(version, before)?;
+    let statuses = CustomStatuses::try_from(expected.clone()).map_err(fail)?;
+    let reply = match client.set_saved_statuses(statuses, version).await {
+        Ok(reply) => reply,
+        Err(SavedStatusError::ListChanged) => {
+            let refreshed = read_saved_list(&client).await.is_ok();
+            return Err((
+                1,
+                format!(
+                    "saved status list changed (object_version_is_mismatch); refreshed={refreshed}, edit dropped"
+                ),
+            ));
+        }
+        Err(SavedStatusError::Write(ManageError::Unknown(_))) => {
+            return Err((
+                3,
+                "set_bucket outcome unknown; check the saved list before repeating".into(),
+            ));
+        }
+        Err(SavedStatusError::Write(_)) => return Err((1, "saved list not changed".into())),
+    };
+    println!("set_bucket accepted before={count}");
+    for line in bucket_reply_envelope(&reply).lines() {
+        println!("{line}");
+    }
+    let (new_version, after) = read_saved_list(&client).await.map_err(|_| {
+        (
+            3,
+            "set_bucket accepted; saved list read-back failed".to_owned(),
+        )
+    })?;
+    if new_version <= version || after != expected {
+        return Err((
+            3,
+            "set_bucket accepted; saved list changed or not confirmed".into(),
+        ));
+    }
+    println!(
+        "saved statuses={} version={new_version} verified=true",
+        after.len()
+    );
+    Ok(())
+}
+
 /// What `mute <chat> on|off [--confirm-write]` asks for.
 #[derive(Debug, PartialEq, Eq)]
 struct MutePlan<'a> {
@@ -3380,16 +3511,7 @@ fn mute_sent_report(
     let kept = before
         .get(plan.chat)
         .is_some_and(|entry| entry.mute_mentions);
-    let mut envelope = Shape::scrubbed();
-    match reply {
-        serde_json::Value::Object(map) => {
-            for (key, value) in map {
-                let key = envelope.key(key);
-                envelope.note(&key, value);
-            }
-        }
-        other => envelope.note("(root)", other),
-    }
+    let envelope = bucket_reply_envelope(reply);
     let record = parse_chat_mutings(reply).ok();
     let mut lines = vec![
         muting_line("chat_mutings before:", before, plan.chat),
@@ -3405,6 +3527,20 @@ fn mute_sent_report(
     ];
     lines.extend(envelope.lines());
     lines
+}
+
+fn bucket_reply_envelope(reply: &serde_json::Value) -> Shape {
+    let mut envelope = Shape::scrubbed();
+    match reply {
+        serde_json::Value::Object(map) => {
+            for (key, value) in map {
+                let key = envelope.key(key);
+                envelope.note(&key, value);
+            }
+        }
+        other => envelope.note("(root)", other),
+    }
+    envelope
 }
 
 /// The bucket read again after the write: its counts and booleans, whether the version advanced
@@ -3689,8 +3825,7 @@ where
 
 /// Subscribes to the account's own status, keeps the connection for `seconds` and prints each
 /// subscription's parsed reply as [`watch_report`] says. A read: nothing is written. No
-/// subscription id reaches stdout (`connect_silent`), and no push is printed: the transport
-/// drops a push of a kind it does not decode, so `_events` only has to stay alive.
+/// subscription id reaches stdout (`connect_silent`); decoded pushes are not printed.
 async fn status_watch(seconds: u32) -> Result<(), Failure> {
     let session = load_session()?;
     let own = session.identity.guid.clone();
@@ -5725,6 +5860,32 @@ mod tests {
     }
 
     #[test]
+    fn saved_status_probe_only_removes_its_exact_addition_at_the_confirmed_version() {
+        let emoji = "\u{2615}";
+        let add = saved_status_args(&["add", emoji, "SENTINEL", "--confirm-bucket"]).unwrap();
+        let remove =
+            saved_status_args(&["remove", "17", emoji, "SENTINEL", "--confirm-bucket"]).unwrap();
+        assert!(saved_status_args(&["add", emoji, "text", "--confirm-write"]).is_none());
+        assert!(saved_status_args(&["add", emoji, " ", "--confirm-bucket"]).is_none());
+        assert!(saved_status_args(&["add", "x", "text", "--confirm-bucket"]).is_none());
+        assert!(saved_status_args(&["remove", emoji, "text", "--confirm-bucket"]).is_none());
+        let mut original = add.entry.clone();
+        original.custom.text = "keep".into();
+        original.availability = Availability::Busy;
+        let before = vec![original];
+        let after = add.edit(16, before.clone()).unwrap();
+        assert_eq!(after, [before[0].clone(), add.entry.clone()]);
+        assert!(add.edit(17, after.clone()).is_err());
+        assert!(remove.edit(16, after.clone()).is_err());
+        assert!(remove.edit(18, after.clone()).is_err());
+        assert!(remove.edit(17, before.clone()).is_err());
+        let mut changed = after.clone();
+        changed[1].notifications = Notifications::Disabled;
+        assert!(remove.edit(17, changed).is_err());
+        assert_eq!(remove.edit(17, after).unwrap(), before);
+    }
+
+    #[test]
     fn mute_takes_a_chat_a_word_and_only_the_confirm_flag() {
         let plan = |muted, confirmed| MutePlan {
             chat: "c",
@@ -7203,6 +7364,7 @@ mod search_chat_log_tests {
     fn only_the_commands_that_print_counts_are_counts_only() {
         assert!(counts_only(&["search-chat", "0/0/c", "q"]));
         assert!(counts_only(&["search-chat"]));
+        assert!(counts_only(&["saved-status-set", "add"]));
         assert!(counts_only(&["media", "0/0/c", "files"]));
         assert!(counts_only(&["media"]));
         for other in [&[][..], &["search", "q"], &["history", "0/0/c"], &["me"]] {

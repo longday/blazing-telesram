@@ -2,6 +2,7 @@
 
 use crate::reactions::{ReactionCode, Reactions};
 use serde::{Deserialize, Serialize};
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -500,9 +501,93 @@ pub enum SearchFailure {
     Failed,
 }
 
+/// The account's chosen availability, not a presence signal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Availability {
+    Default,
+    Away,
+    Busy,
+    DoNotDisturb,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Notifications {
+    Enabled,
+    Disabled,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct CustomStatus {
+    pub text: String,
+    pub emoji: String,
+}
+
+impl std::fmt::Debug for CustomStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CustomStatus").finish_non_exhaustive()
+    }
+}
+
+/// A saved choice has its own notification mode; duration is chosen when applying it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedStatus {
+    pub availability: Availability,
+    pub notifications: Notifications,
+    pub custom: CustomStatus,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatusChange {
+    pub availability: Availability,
+    pub notifications: Notifications,
+    /// Whole seconds, or no end.
+    pub duration: Option<NonZeroU32>,
+    pub custom: Option<CustomStatus>,
+}
+
+impl StatusChange {
+    /// Only built-in choices derive their notification mode from the availability.
+    pub fn builtin(availability: Availability, duration: Option<NonZeroU32>) -> Self {
+        Self {
+            availability,
+            notifications: match availability {
+                Availability::DoNotDisturb => Notifications::Disabled,
+                _ => Notifications::Enabled,
+            },
+            duration,
+            custom: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnStatus {
+    pub change: StatusChange,
+    /// Server time in microseconds of the last change, when known.
+    pub set_at: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnStatusRead {
+    pub status: OwnStatus,
+    pub server_time_micros: Option<i64>,
+}
+
 /// Core to UI.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ClientEvent {
+    /// A snapshot or live change. A failed read is unknown, not the default availability.
+    OwnStatus {
+        status: Option<OwnStatus>,
+        server_time_micros: Option<i64>,
+    },
+    /// In server order, empty when the read failed or nothing was saved.
+    SavedStatuses(Vec<SavedStatus>),
+    StatusSent(OwnStatus),
+    StatusFailed {
+        reason: String,
+        offline: bool,
+    },
     ChatsReplaced(Vec<ChatSummary>),
     ChatUpdated(ChatSummary),
     History(HistoryChunk),
@@ -682,9 +767,12 @@ pub enum ClientEvent {
 }
 
 /// UI to core. Writes are only the user's own actions: send, edit, delete, react, read, typing,
-/// creating a chat.
+/// creating a chat and setting the account's status.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
+    /// Issued by the engine on connection and to resolve an uncertain write.
+    LoadOwnStatus,
+    SetStatus(StatusChange),
     OpenChat(ChatId),
     LoadOlder {
         chat: ChatId,

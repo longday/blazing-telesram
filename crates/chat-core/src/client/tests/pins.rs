@@ -92,8 +92,7 @@ fn refresh(h: &Harness, chats: Vec<ChatSummary>) {
 
 fn online_with(chats: Vec<ChatSummary>) -> Harness {
     let h = start(move |s, _| s.chats = chats, 50);
-    h.online();
-    settle(&h);
+    h.online_with_statuses();
     h
 }
 
@@ -351,7 +350,7 @@ fn a_failed_read_leaves_the_preview_empty_and_is_retried_on_the_next_opening() {
         },
         50,
     );
-    h.online();
+    h.online_with_statuses();
     h.client.send(Command::OpenChat(id("a")));
     h.wait_for("the first read", |s| s.preview_calls.len() == 1);
     let events = settle(&h);

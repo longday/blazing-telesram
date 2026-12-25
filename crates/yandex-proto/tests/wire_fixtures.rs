@@ -1208,9 +1208,7 @@ fn live_whoami_fixture() {
 }
 
 /// Synthetic captures of the status shapes (the live ones are task 0.4's): a `whoami` with a
-/// populated `UserStatus`, a `subscribe` reply with `LastMessages[]`, and the status push. The
-/// push stays `Ignored` until task 1.4 gives the decoder its variant, so the transport drops it
-/// and the probe sees it only in the log.
+/// populated `UserStatus`, a `subscribe` reply with `LastMessages[]`, and a custom status push.
 #[test]
 fn synthetic_own_status_fixtures() {
     let status = parse_own_status(&fixture("synthetic-own-status-whoami.json")).unwrap();
@@ -1258,8 +1256,26 @@ fn synthetic_own_status_fixtures() {
     assert_eq!(entries[1].guid, "00000000-0000-4000-8000-000000000002");
     assert_eq!(entries[1].status.availability, Availability::Default);
 
+    let mut body = fixture("synthetic-push-user-status.json");
+    let push = decode_push(&body).unwrap();
+    let debug = format!("{push:?}");
+    let PushEvent::UserStatus { guid, at, status } = push else {
+        panic!("expected a user status");
+    };
+    assert_eq!(guid, entries[0].guid);
+    assert_eq!(at, Some(1_700_000_700_000_000));
+    assert_eq!(status.set_at_micros, at);
+    assert_eq!(status.server_time_micros, None);
+    assert_eq!(status.availability, Availability::DoNotDisturb);
+    assert_eq!(status.notifications, Notifications::Disabled);
+    assert_eq!(status.duration_secs, std::num::NonZeroU32::new(900));
+    assert_eq!(status.custom, Some(custom));
+    assert!(!debug.contains("synthetic status text"));
+    assert!(!debug.contains("<emoji>"));
+
+    body["ServerMessageInfo"]["From"] = Value::Null;
     assert_eq!(
-        decode_push(&fixture("synthetic-push-user-status.json")),
+        decode_push(&body),
         Ok(PushEvent::Ignored {
             kind: "UserStatus".into()
         })
@@ -1409,6 +1425,20 @@ fn live_own_status_fixture() {
         assert_eq!(
             entries[0].status.set_at_micros, away.set_at_micros,
             "{clock:?}"
+        );
+    }
+
+    for (push, expected) in [("set_push", away), ("reset_push", reset)] {
+        assert_eq!(
+            decode_push(&capture[push]),
+            Ok(PushEvent::UserStatus {
+                guid: guid.into(),
+                at: expected.set_at_micros,
+                status: WireOwnStatus {
+                    server_time_micros: None,
+                    ..expected
+                },
+            })
         );
     }
 }

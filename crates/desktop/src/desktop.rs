@@ -18,7 +18,7 @@ use crate::search_results::{self, SearchView, StatusLine};
 use crate::store::{
     ChatFilter, ChatStore, CreationState, MembersState, ProfileState, SEARCH_DEBOUNCE,
     SEARCH_MIN_CHARS, SearchStatus, SessionState, StoreEvent, TimelineChange, UserCardSeed,
-    UserCardState,
+    UserCardState, next_local_midnight_secs, status_title,
 };
 use crate::theme::*;
 use crate::timeline::{self, RowBounds, RowContext, TextLayouts};
@@ -26,14 +26,15 @@ use crate::user_card;
 use crate::viewer::{self, Viewer};
 use crate::widgets::{Ellipsis, avatar, button};
 use bt_chat_core::model::{
-    ChatId, ChatKind, ChatSummary, ConnectionState, Delivery, GalleryItem, MessageBody,
-    MessagePreview, MessageTs, UserId,
+    Availability, ChatId, ChatKind, ChatSummary, ConnectionState, Delivery, GalleryItem,
+    MessageBody, MessagePreview, MessageTs, StatusChange, UserId,
 };
 use composer::{Compose, MessageMenu, Toast};
 use gpui::{prelude::*, *};
 pub(crate) use selecting::PickState;
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::num::NonZeroU32;
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
@@ -72,6 +73,31 @@ pub enum AccountMenu {
     Closed,
     Open,
     ConfirmSignOut,
+    /// The status menu, optionally with the duration panel for the chosen row.
+    Status(Option<StatusChoice>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusChoice {
+    Builtin(Availability),
+    Saved(usize),
+}
+
+#[derive(Clone, Copy)]
+enum StatusDuration {
+    Seconds(u32),
+    Midnight,
+    Indefinite,
+}
+
+impl StatusDuration {
+    fn seconds(self, clock: Clock) -> Option<NonZeroU32> {
+        match self {
+            Self::Seconds(seconds) => NonZeroU32::new(seconds),
+            Self::Midnight => NonZeroU32::new(next_local_midnight_secs(clock)),
+            Self::Indefinite => None,
+        }
+    }
 }
 
 struct OpenTimeline {
@@ -217,6 +243,12 @@ impl Desktop {
                         this.clear_selection(cx);
                     }
                     StoreEvent::Connection => {
+                        // A saved row index belongs only to the current connection's list.
+                        if matches!(this.menu, AccountMenu::Status(Some(StatusChoice::Saved(_))))
+                            && this.store.read(cx).saved_statuses().is_empty()
+                        {
+                            this.menu = AccountMenu::Status(None);
+                        }
                         this.resume_search(cx);
                         this.resume_reads(cx);
                     }
@@ -1335,6 +1367,247 @@ impl Desktop {
         cx.notify();
     }
 
+    fn status_row(&self, cx: &mut Context<Self>) -> Div {
+        let store = self.store.read(cx);
+        let view = store.status_view();
+        let pill = div()
+            .id("status-pill")
+            .debug_selector(|| "status-pill".into())
+            .max_w_full()
+            .h(px(26.))
+            .px(px(10.))
+            .rounded_full()
+            .bg(rgb(FIELD))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .text_size(px(13.))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(ROW_HOVER)))
+            .when_some(view.dot, |d, availability| {
+                let color = match availability {
+                    Availability::Default => 0x50b47b,
+                    Availability::Away => LOG_WARN,
+                    Availability::Busy => ACCENT,
+                    Availability::DoNotDisturb => DANGER,
+                };
+                d.child(div().flex_none().size(px(8.)).rounded_full().bg(rgb(color)))
+            })
+            .child(div().flex_none().child(view.title))
+            .when(view.notifications_off, |d| {
+                d.child(
+                    div()
+                        .debug_selector(|| "status-muted".into())
+                        .flex_none()
+                        .child("🔕"),
+                )
+            })
+            .when_some(view.emoji, |d, emoji| {
+                d.child(
+                    div()
+                        .debug_selector(|| "status-emoji".into())
+                        .flex_none()
+                        .child(emoji.to_owned()),
+                )
+            })
+            .when_some(view.text, |d, text| {
+                d.child(
+                    div()
+                        .debug_selector(|| "status-text".into())
+                        .min_w_0()
+                        .ellipsis(one_line(text)),
+                )
+            })
+            .when(view.pending, |d| {
+                d.child(
+                    div()
+                        .debug_selector(|| "status-pending".into())
+                        .flex_none()
+                        .text_color(rgb(ACCENT))
+                        .child("Отправка…"),
+                )
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.menu = match this.menu {
+                    AccountMenu::Status(_) => AccountMenu::Closed,
+                    _ => AccountMenu::Status(None),
+                };
+                cx.notify();
+            }));
+        div()
+            .flex_none()
+            .px(px(8.))
+            .pb(px(6.))
+            .child(div().flex().child(pill))
+            .when_some(store.status_error(), |d, error| {
+                d.child(
+                    div()
+                        .debug_selector(|| "status-error".into())
+                        .text_color(rgb(LOG_ERROR))
+                        .text_size(px(13.))
+                        .child(error.to_owned()),
+                )
+            })
+    }
+
+    fn choose_status(
+        &mut self,
+        choice: StatusChoice,
+        duration: StatusDuration,
+        cx: &mut Context<Self>,
+    ) {
+        let duration = duration.seconds(self.clock);
+        let change = match choice {
+            StatusChoice::Builtin(availability) => StatusChange::builtin(availability, duration),
+            StatusChoice::Saved(index) => {
+                let Some(saved) = self.store.read(cx).saved_statuses().get(index) else {
+                    return;
+                };
+                StatusChange {
+                    availability: saved.availability,
+                    notifications: saved.notifications,
+                    custom: Some(saved.custom.clone()),
+                    duration,
+                }
+            }
+        };
+        if self.store.update(cx, |s, cx| s.set_status(change, cx)) {
+            self.menu = AccountMenu::Closed;
+            cx.notify();
+        }
+    }
+
+    fn status_menu(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let AccountMenu::Status(selected) = self.menu else {
+            return None;
+        };
+        let store = self.store.read(cx);
+        let enabled = store.connection() == ConnectionState::Online
+            && store.session() == SessionState::Active
+            && !store.status_view().pending;
+        let mut panel = div()
+            .debug_selector(|| "status-menu".into())
+            .absolute()
+            .top(px(0.))
+            .left(px(8.))
+            .w(px(176.))
+            .occlude()
+            .rounded(px(10.))
+            .bg(rgb(FIELD))
+            .p(px(6.));
+        let status_entry = |id: SharedString, choice: StatusChoice, label: Div| {
+            let immediate = choice == StatusChoice::Builtin(Availability::Default);
+            let entry = menu_entry(id.clone(), label, enabled)
+                .flex()
+                .items_center()
+                .justify_between()
+                .when(!immediate, |d| d.child("›"))
+                .when(selected == Some(choice), |d| d.bg(rgb(ROW_SELECTED)))
+                .when(enabled, |d| {
+                    d.on_click(cx.listener(move |this, _, _, cx| {
+                        if immediate {
+                            this.choose_status(choice, StatusDuration::Indefinite, cx);
+                        } else if this.store.read(cx).connection() == ConnectionState::Online {
+                            this.menu = AccountMenu::Status(Some(choice));
+                            cx.notify();
+                        }
+                    }))
+                });
+            let mut row = div()
+                .relative()
+                .when(!enabled, |d| {
+                    d.debug_selector(move || format!("{id}-disabled"))
+                })
+                .child(entry);
+            if selected == Some(choice) {
+                row = row.child(self.status_durations(choice, enabled, cx));
+            }
+            row
+        };
+        for (id, availability) in [
+            ("status-menu-default", Availability::Default),
+            ("status-menu-away", Availability::Away),
+            ("status-menu-busy", Availability::Busy),
+            ("status-menu-dnd", Availability::DoNotDisturb),
+        ] {
+            panel = panel.child(status_entry(
+                id.into(),
+                StatusChoice::Builtin(availability),
+                div().child(status_title(availability)),
+            ));
+        }
+        if !store.saved_statuses().is_empty() {
+            panel = panel.child(
+                div()
+                    .debug_selector(|| "status-menu-separator".into())
+                    .h(px(1.))
+                    .mx(px(8.))
+                    .my(px(6.))
+                    .bg(rgb(DIVIDER)),
+            );
+        }
+        for (index, saved) in store.saved_statuses().iter().enumerate() {
+            let label = format!("{} {}", saved.custom.emoji, saved.custom.text);
+            panel = panel.child(status_entry(
+                format!("status-menu-saved-{index}").into(),
+                StatusChoice::Saved(index),
+                div().min_w_0().flex_1().ellipsis(label),
+            ));
+        }
+        Some(panel)
+    }
+
+    fn status_durations(&self, choice: StatusChoice, enabled: bool, cx: &Context<Self>) -> Div {
+        let mut panel = div()
+            .absolute()
+            .left(px(174.))
+            // Saved choices follow all four built-ins. Open upwards to fit a short window.
+            .when_else(
+                matches!(choice, StatusChoice::Saved(_)),
+                |d| d.bottom(px(-6.)),
+                |d| d.top(px(-6.)),
+            )
+            .w(px(144.))
+            .occlude()
+            .rounded(px(10.))
+            .bg(rgb(FIELD))
+            .p(px(6.));
+        for (id, label, duration) in [
+            (
+                "status-duration-30m",
+                "На 30 минут",
+                StatusDuration::Seconds(1800),
+            ),
+            (
+                "status-duration-1h",
+                "На 1 час",
+                StatusDuration::Seconds(3600),
+            ),
+            (
+                "status-duration-4h",
+                "На 4 часа",
+                StatusDuration::Seconds(14400),
+            ),
+            (
+                "status-duration-midnight",
+                "До конца дня",
+                StatusDuration::Midnight,
+            ),
+            (
+                "status-duration-none",
+                "Пока не сменю",
+                StatusDuration::Indefinite,
+            ),
+        ] {
+            panel = panel.child(menu_entry(id, label, enabled).when(enabled, |d| {
+                d.on_click(cx.listener(move |this, _, _, cx| {
+                    this.choose_status(choice, duration, cx);
+                }))
+            }));
+        }
+        panel
+    }
+
     fn sidebar(&mut self, cx: &mut Context<Self>) -> Div {
         let query = self.search.read(cx).content.to_string();
         let store = self.store.read(cx);
@@ -1411,10 +1684,9 @@ impl Desktop {
                                     .hover(|s| s.bg(rgb(ROW_HOVER)))
                                     .child("≡")
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.menu = if this.menu == AccountMenu::Closed {
-                                            AccountMenu::Open
-                                        } else {
-                                            AccountMenu::Closed
+                                        this.menu = match this.menu {
+                                            AccountMenu::Open => AccountMenu::Closed,
+                                            _ => AccountMenu::Open,
                                         };
                                         cx.notify();
                                     })),
@@ -1448,90 +1720,112 @@ impl Desktop {
                                     .on_click(cx.listener(|this, _, _, cx| this.toggle_log(cx))),
                             ),
                     )
+                    .child(self.status_row(cx))
+                    // Anchor the popup to the actual start of the filters. The search field's
+                    // line height can make the header taller than its two fixed-size buttons.
                     .child(
                         div()
-                            .flex_none()
-                            .px(px(8.))
-                            .pb(px(6.))
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(4.))
-                            .children(FILTERS.into_iter().map(|(id, label, filter)| {
-                                let active = self.filter == filter;
-                                div()
-                                    .id(id)
-                                    .debug_selector(move || id.to_string())
-                                    .px(px(10.))
-                                    .py(px(4.))
-                                    .rounded_full()
-                                    .text_size(px(13.))
-                                    .cursor_pointer()
-                                    .when(active, |d| d.bg(rgb(ROW_SELECTED)).text_color(rgb(INK)))
-                                    .when(!active, |d| {
-                                        d.text_color(rgb(MUTED)).hover(|s| s.bg(rgb(ROW_HOVER)))
-                                    })
-                                    .child(label)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.filter = filter;
-                                        cx.notify();
-                                    }))
-                            })),
-                    )
-                    .child(match (results, empty) {
-                        // Server results below the local rows: one scrolling column, the rows themselves unchanged.
-                        (Some(results), empty) => {
-                            let local = match empty {
-                                Some(text) => div()
-                                    .debug_selector(|| "chat-list-empty".into())
-                                    .flex()
-                                    .justify_center()
-                                    .py(px(12.))
-                                    .text_color(rgb(MUTED))
-                                    .child(text),
-                                None => div()
-                                    .debug_selector(|| "chat-list".into())
-                                    .flex()
-                                    .flex_col()
-                                    .children(rows.iter().map(|id| self.chat_row(id, cx))),
-                            };
-                            div()
-                                .id("search-scroll")
-                                .debug_selector(|| "search-scroll".into())
-                                .flex_1()
-                                .min_h_0()
-                                .overflow_y_scroll()
-                                .child(local)
-                                .child(div().border_t_1().border_color(rgb(DIVIDER)).child(results))
-                                .into_any_element()
-                        }
-                        (None, Some(text)) => div()
-                            .debug_selector(|| "chat-list-empty".into())
-                            .flex_1()
-                            .flex()
-                            .justify_center()
-                            .pt(px(40.))
-                            .text_color(rgb(MUTED))
-                            .child(text)
-                            .into_any_element(),
-                        (None, None) => div()
-                            .debug_selector(|| "chat-list".into())
+                            .relative()
                             .flex_1()
                             .min_h_0()
+                            .flex()
+                            .flex_col()
                             .child(
-                                uniform_list(
-                                    "chat-list",
-                                    count,
-                                    cx.processor(move |this, range: Range<usize>, _, cx| {
-                                        range
-                                            .filter_map(|ix| rows.get(ix))
-                                            .map(|id| this.chat_row(id, cx))
-                                            .collect::<Vec<_>>()
-                                    }),
-                                )
-                                .size_full(),
+                                div()
+                                    .flex_none()
+                                    .px(px(8.))
+                                    .pb(px(6.))
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(4.))
+                                    .children(FILTERS.into_iter().map(|(id, label, filter)| {
+                                        let active = self.filter == filter;
+                                        div()
+                                            .id(id)
+                                            .debug_selector(move || id.to_string())
+                                            .px(px(10.))
+                                            .py(px(4.))
+                                            .rounded_full()
+                                            .text_size(px(13.))
+                                            .cursor_pointer()
+                                            .when(active, |d| {
+                                                d.bg(rgb(ROW_SELECTED)).text_color(rgb(INK))
+                                            })
+                                            .when(!active, |d| {
+                                                d.text_color(rgb(MUTED))
+                                                    .hover(|s| s.bg(rgb(ROW_HOVER)))
+                                            })
+                                            .child(label)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.filter = filter;
+                                                cx.notify();
+                                            }))
+                                    })),
                             )
-                            .into_any_element(),
-                    })
+                            .child(match (results, empty) {
+                                // Server results below the local rows: one scrolling column, the rows themselves unchanged.
+                                (Some(results), empty) => {
+                                    let local = match empty {
+                                        Some(text) => div()
+                                            .debug_selector(|| "chat-list-empty".into())
+                                            .flex()
+                                            .justify_center()
+                                            .py(px(12.))
+                                            .text_color(rgb(MUTED))
+                                            .child(text),
+                                        None => div()
+                                            .debug_selector(|| "chat-list".into())
+                                            .flex()
+                                            .flex_col()
+                                            .children(rows.iter().map(|id| self.chat_row(id, cx))),
+                                    };
+                                    div()
+                                        .id("search-scroll")
+                                        .debug_selector(|| "search-scroll".into())
+                                        .flex_1()
+                                        .min_h_0()
+                                        .overflow_y_scroll()
+                                        .child(local)
+                                        .child(
+                                            div()
+                                                .border_t_1()
+                                                .border_color(rgb(DIVIDER))
+                                                .child(results),
+                                        )
+                                        .into_any_element()
+                                }
+                                (None, Some(text)) => div()
+                                    .debug_selector(|| "chat-list-empty".into())
+                                    .flex_1()
+                                    .flex()
+                                    .justify_center()
+                                    .pt(px(40.))
+                                    .text_color(rgb(MUTED))
+                                    .child(text)
+                                    .into_any_element(),
+                                (None, None) => div()
+                                    .debug_selector(|| "chat-list".into())
+                                    .flex_1()
+                                    .min_h_0()
+                                    .child(
+                                        uniform_list(
+                                            "chat-list",
+                                            count,
+                                            cx.processor(
+                                                move |this, range: Range<usize>, _, cx| {
+                                                    range
+                                                        .filter_map(|ix| rows.get(ix))
+                                                        .map(|id| this.chat_row(id, cx))
+                                                        .collect::<Vec<_>>()
+                                                },
+                                            ),
+                                        )
+                                        .size_full(),
+                                    )
+                                    .into_any_element(),
+                            })
+                            .children(self.status_menu(cx)),
+                    )
                     .when(self.menu == AccountMenu::Open, |d| {
                         let online = connection == ConnectionState::Online;
                         d.child(
@@ -2080,13 +2374,17 @@ pub(crate) fn menu_entry_style(enabled: bool) -> MenuEntryStyle {
     }
 }
 
-/// A creation row of the menu (`widgets::button` always has the hover and the pointer, which a disabled row
-/// must not have). The caller adds the click handler to an enabled one only.
-fn menu_entry(id: &'static str, label: &'static str, enabled: bool) -> Stateful<Div> {
+/// A menu row with hover and pointer only when enabled. The caller adds the click handler.
+fn menu_entry(
+    id: impl Into<SharedString>,
+    label: impl IntoElement,
+    enabled: bool,
+) -> Stateful<Div> {
     let style = menu_entry_style(enabled);
+    let id = id.into();
     div()
-        .id(id)
-        .debug_selector(|| id.into())
+        .id(id.clone())
+        .debug_selector(move || id.to_string())
         .px(px(14.))
         .py(px(8.))
         .rounded(px(8.))

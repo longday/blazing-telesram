@@ -361,6 +361,32 @@ fn status_set_is_refused_whatever_the_limit_names() {
 }
 
 #[test]
+fn saved_status_set_requires_confirmation_and_an_unset_guard_before_any_connection() {
+    if !sandbox_ready() {
+        return;
+    }
+    for mut args in [
+        vec!["saved-status-set", "add", "\u{2615}", "SENTINEL"],
+        vec!["saved-status-set", "remove", "17", "\u{2615}", "SENTINEL"],
+    ] {
+        let run = probe_with_limit(&args, None, false);
+        let stderr = run.stderr();
+        assert_eq!(run.output.status.code(), Some(2));
+        assert!(stderr.contains("--confirm-bucket") && stderr.contains("nothing was sent"));
+        assert!(!stderr.contains("usage:") && !stderr.contains("SENTINEL"));
+        assert!(!stderr.contains('\u{2615}'));
+        assert!(run.output.stdout.is_empty());
+        assert_eq!(run.connections, 0);
+        args.push("--confirm-bucket");
+        for limit in [OTHER_CHAT, own_chat().as_str()] {
+            let run = probe(&args, limit, true);
+            run.assert_refused(&args, "a status has no chat");
+            assert!(!run.stderr().contains("SENTINEL") && !run.stderr().contains('\u{2615}'));
+        }
+    }
+}
+
+#[test]
 fn status_set_without_the_flag_prints_the_plan_and_sends_nothing() {
     if !sandbox_ready() {
         return;
