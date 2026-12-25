@@ -1,5 +1,9 @@
 # Research: call entries
 
+## Gate
+
+Unit C merged as `17e1715`. macOS VM: formatting, workspace build (all targets), release desktop build and workspace tests passed (2,186 passed, none failed); Clippy reported nine existing warnings. The change passes strict validation. Workspace strict validation remains blocked by the pre-existing long requirement in `restructure-chat-info-panel` (33/34 pass).
+
 ## App check
 
 2026-12-25, release build in `bt-vm`, `BT_WRITE_ONLY_CHAT` set to a nonexistent chat. The rendered history showed distinct named group starts and group ends and completed personal calls. Completed-call previews appeared in the sidebar. No unsupported placeholder was observed for those calls. The refreshed cache held 14 completed personal calls; canceled, missing-reason, declined, missed, video, EMPTY and ABANDONED were not individually confirmed on screen. The debug log had no outbound push or bucket write. No meeting was started or joined.
