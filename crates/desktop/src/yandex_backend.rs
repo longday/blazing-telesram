@@ -18,9 +18,9 @@ use yandex_proto::search::SearchItems;
 use yandex_proto::session::Session;
 use yandex_proto::wire::{
     PushEvent, ReactionAction, Relation, WireBody, WireCall, WireChat, WireChatKind, WireFile,
-    WireMember, WireMemberRole, WireMembers, WireMessage, WireOwnStatus, WireProfile, WireReactions,
-    WireReactorEntry, WireReactors, WireSender, WireUser, WireUserCard, refusal_reason,
-    without_refusal_reason,
+    WireMember, WireMemberRole, WireMembers, WireMessage, WireOwnStatus, WireProfile,
+    WireReactions, WireReactorEntry, WireReactors, WireSender, WireUser, WireUserCard,
+    refusal_reason, without_refusal_reason,
 };
 use yandex_proto::write::{self, Committed, ReactionChange, ReplyRef, WriteRequest};
 use yandex_proto::xiva::{SUBSCRIBE_REFRESH, XivaEvent, XivaEvents};
