@@ -173,6 +173,18 @@ pub struct WireVideo {
     pub duration_ms: u64,
 }
 
+/// History events only. Meeting identifiers are not needed to display a call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WireCall {
+    Personal {
+        reason: Option<i64>,
+        duration_secs: Option<u64>,
+        video: bool,
+    },
+    GroupStarted,
+    GroupEnded,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WireBody {
     Text(String),
@@ -200,6 +212,7 @@ pub enum WireBody {
     Poll {
         title: String,
     },
+    Call(WireCall),
     /// Chat event; `kind` is the variant key (`ChatCreatedInfo`, `ParticipantsChangedDiffV2`, ...).
     System {
         kind: String,
@@ -668,6 +681,23 @@ fn plain_body(plain: &Json) -> WireBody {
         .map_or(WireBody::Empty, |key| WireBody::Other(key.clone()))
 }
 
+// A sibling such as IncrementUnreadCounter can precede the body key.
+fn call_body(system: &Json) -> Option<WireCall> {
+    if let Some(call) = system.get("PersonalMeetingEndedMessage") {
+        return Some(WireCall::Personal {
+            reason: call.get("Reason").and_then(Json::as_i64),
+            duration_secs: call.get("DurationSeconds").and_then(Json::as_u64),
+            video: call.get("CallType").is_none_or(|v| v.as_f64() == Some(0.0)),
+        });
+    }
+    if system.get("MeetingStartedMessage").is_some() {
+        return Some(WireCall::GroupStarted);
+    }
+    system
+        .get("MeetingEndedMessage")
+        .map(|_| WireCall::GroupEnded)
+}
+
 fn system_body(system: &Json) -> WireBody {
     let kind = system
         .as_object()
@@ -797,7 +827,8 @@ pub fn parse_server_message(raw: &Json, chat_hint: Option<&str>) -> Result<WireM
         let own = !matches!(body, WireBody::Empty);
         (body, relation(Some(plain), originals, own))
     } else if let Some(system) = system {
-        (system_body(system), Relation::None)
+        let body = call_body(system).map_or_else(|| system_body(system), WireBody::Call);
+        (body, Relation::None)
     } else {
         let kind = client
             .and_then(|c| c.as_object()?.keys().next().cloned())

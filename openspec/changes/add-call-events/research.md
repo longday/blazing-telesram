@@ -1,5 +1,9 @@
 # Research: call entries
 
+## App check
+
+2026-12-25, release build in `bt-vm`, `BT_WRITE_ONLY_CHAT` set to a nonexistent chat. The rendered history showed distinct named group starts and group ends and completed personal calls. Completed-call previews appeared in the sidebar. No unsupported placeholder was observed for those calls. The refreshed cache held 14 completed personal calls; canceled, missing-reason, declined, missed, video, EMPTY and ABANDONED were not individually confirmed on screen. The debug log had no outbound push or bucket write. No meeting was started or joined.
+
 ## R1. Keys, enums and the web client's texts (static, done 2026-12-01)
 
 Source: the public web client bundle, build 3.7.5, root `https://yastatic.net/s3/chat-static/telemessenger/_/3.7.5/` (cookie-less GET, found from the anonymous `GET https://yandex.ru/chat/`); no account was read. The keys and enums are in `add-user-card-actions/research-calls.md` R-signalling §5 (`SystemMessage` bodies `CallInfo`, `MeetingStartedMessage`, `MeetingEndedMessage`, `PersonalMeetingEndedMessage`; enums `CallInfoStatus`, `MeetingEndedReason`, `CallType`); this note adds the texts.
