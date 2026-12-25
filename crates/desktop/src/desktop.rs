@@ -27,7 +27,7 @@ use crate::viewer::{self, Viewer};
 use crate::widgets::{Ellipsis, avatar, button};
 use bt_chat_core::model::{
     ChatId, ChatKind, ChatSummary, ConnectionState, Delivery, GalleryItem, MessageBody,
-    MessagePreview, MessageTs, UserId,
+    MessagePreview, MessageTs, SearchFailure, UserId,
 };
 use composer::{Compose, MessageMenu, Toast};
 use gpui::{prelude::*, *};
@@ -95,7 +95,14 @@ struct LogView {
     _poll: Task<()>,
 }
 
+#[derive(Clone, Copy)]
+enum SearchScope {
+    Global,
+    Chat,
+}
+
 /// The search field as the server search sees it: which text was last looked at and the debounce state.
+#[derive(Default)]
 struct SearchInput {
     /// The field content the generation counts changes of.
     seen: SharedString,
@@ -121,6 +128,8 @@ pub struct Desktop {
     clock: Clock,
     pub(crate) search: Entity<TextInput>,
     search_input: SearchInput,
+    pub(crate) chat_search: Entity<TextInput>,
+    chat_search_input: SearchInput,
     pub(crate) filter: ChatFilter,
     open: Option<OpenTimeline>,
     /// The chat whose info panel is open; always the open chat, or `None`.
@@ -168,13 +177,18 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) -> Self {
         let search = cx.new(|cx| TextInput::single_line("Поиск", cx));
+        let chat_search = cx.new(|cx| TextInput::single_line("Поиск", cx));
         let compose = Compose::new(cx);
         let player = cx.new(|cx| Player::new(store.clone(), cx));
         let native = native_window(window);
         let alerts = cx.new(|cx| Alerts::new(store.clone(), native, cx));
         let subscriptions = vec![
             cx.observe(&search, |this, _, cx| {
-                this.search_changed(cx);
+                this.search_changed(SearchScope::Global, cx);
+                cx.notify();
+            }),
+            cx.observe(&chat_search, |this, _, cx| {
+                this.search_changed(SearchScope::Chat, cx);
                 cx.notify();
             }),
             cx.observe(&compose.input, |_, _, cx| cx.notify()),
@@ -196,7 +210,7 @@ impl Desktop {
                     this.texts.borrow_mut().clear();
                 }
                 this.sync_viewer(cx);
-                this.sync_info();
+                this.sync_info(cx);
                 this.sync_profile(cx);
                 this.sync_user_card(cx);
                 this.sync_new_chat(cx);
@@ -256,12 +270,9 @@ impl Desktop {
             store,
             clock,
             search,
-            search_input: SearchInput {
-                seen: SharedString::default(),
-                generation: 0,
-                settled: 0,
-                timer: None,
-            },
+            search_input: SearchInput::default(),
+            chat_search,
+            chat_search_input: SearchInput::default(),
             filter: ChatFilter::All,
             open: None,
             info: None,
@@ -307,12 +318,9 @@ impl Desktop {
             || self.store.read(cx).session() != SessionState::Active
     }
 
-    /// Moves keyboard focus out of the composer when an overlay opens and back when it closes.
+    /// Move focus out of a hidden search field or composer.
     fn place_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let covered = self.blocked(cx);
-        if covered == self.covered {
-            return;
-        }
         self.covered = covered;
         if !covered && self.open.is_some() && !self.in_mode(cx) {
             window.focus(&self.compose.input.focus_handle(cx));
@@ -322,6 +330,21 @@ impl Desktop {
             window.focus(&self.focus);
         }
         cx.notify();
+    }
+
+    /// Restore focus in the window event that leaves search. Mouse-down can already have
+    /// moved focus away from the field; Escape can instead dismiss an overlay above it.
+    pub(crate) fn info_action(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        action: impl FnOnce(&mut Self, &mut Context<Self>),
+    ) {
+        let before = self.info_view;
+        action(self, cx);
+        if before == InfoView::Search && self.info_view != InfoView::Search {
+            self.place_focus(window, cx);
+        }
     }
 
     /// Opens the chat info panel for the open chat (it asks for the member list) or closes it. Opening is
@@ -346,26 +369,21 @@ impl Desktop {
 
     pub(crate) fn close_info(&mut self, cx: &mut Context<Self>) {
         if self.info.take().is_some() {
-            self.info_view = InfoView::Root;
-            cx.notify();
+            self.set_info_view(InfoView::Root, cx);
         }
     }
 
-    /// The first view's row «Участники»: shows the list of people in the panel.
-    pub(crate) fn show_info_members(&mut self, cx: &mut Context<Self>) {
-        self.set_info_view(InfoView::Members, cx);
-    }
-
-    /// The list view's back control: shows the first view again; the list state is the store's and stays.
-    pub(crate) fn show_info_root(&mut self, cx: &mut Context<Self>) {
-        self.set_info_view(InfoView::Root, cx);
-    }
-
-    fn set_info_view(&mut self, view: InfoView, cx: &mut Context<Self>) {
-        if self.info_chat().is_some() && self.info_view != view {
-            self.info_view = view;
-            cx.notify();
+    pub(crate) fn set_info_view(&mut self, view: InfoView, cx: &mut Context<Self>) {
+        if self.info_view == InfoView::Search && view != InfoView::Search {
+            // Dropping the task cancels the debounce even if the view is reopened immediately.
+            self.chat_search_input = SearchInput::default();
+            self.chat_search
+                .update(cx, |field, cx| field.set_text("", cx));
+            self.store
+                .update(cx, |store, cx| store.close_in_chat_search(cx));
         }
+        self.info_view = view;
+        cx.notify();
     }
 
     /// The retry of a failed member load; the store ignores it while a load is running.
@@ -383,10 +401,9 @@ impl Desktop {
     }
 
     /// The panel belongs to one chat: it closes when another chat (or none) is open.
-    fn sync_info(&mut self) {
+    fn sync_info(&mut self, cx: &mut Context<Self>) {
         if self.info_chat().is_none() {
-            self.info = None;
-            self.info_view = InfoView::Root;
+            self.close_info(cx);
         }
     }
 
@@ -903,33 +920,72 @@ impl Desktop {
 
     /// Reacts to a change of the search field: a short or empty query cancels the server search at once,
     /// a longer one is sent after `SEARCH_DEBOUNCE` without further changes.
-    fn search_changed(&mut self, cx: &mut Context<Self>) {
-        let content = self.search.read(cx).content.clone();
-        if content == self.search_input.seen {
+    fn search_changed(&mut self, scope: SearchScope, cx: &mut Context<Self>) {
+        let (field, input) = match scope {
+            SearchScope::Global => (&self.search, &mut self.search_input),
+            SearchScope::Chat => (&self.chat_search, &mut self.chat_search_input),
+        };
+        let content = &field.read(cx).content;
+        if *content == input.seen {
             return;
         }
-        self.search_input.seen = content;
-        self.search_input.generation += 1;
-        let generation = self.search_input.generation;
-        let Some(query) = search_query(&self.search_input.seen) else {
-            self.search_input.settled = generation;
-            self.search_input.timer = None;
-            self.store.update(cx, |store, cx| store.cancel_search(cx));
+        input.seen = content.clone();
+        input.generation += 1;
+        let generation = input.generation;
+        let Some(query) = search_query(&input.seen) else {
+            input.settled = generation;
+            input.timer = None;
+            self.store.update(cx, |store, cx| match scope {
+                SearchScope::Global => store.cancel_search(cx),
+                SearchScope::Chat => store.close_in_chat_search(cx),
+            });
             return;
         };
         // A reply still on its way answers the old text: it must not show up before the new request is sent.
-        self.store
-            .update(cx, |store, _| store.supersede_search(query));
-        self.search_input.timer = Some(cx.spawn(async move |this, cx| {
+        self.store.update(cx, |store, _| match scope {
+            SearchScope::Global => store.supersede_search(query),
+            SearchScope::Chat => store.supersede_in_chat_search(query),
+        });
+        input.timer = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SEARCH_DEBOUNCE).await;
             this.update(cx, |this, cx| {
-                if this.search_input.generation == generation {
-                    this.search_input.settled = generation;
-                    this.run_search(cx);
+                let input = match scope {
+                    SearchScope::Global => &mut this.search_input,
+                    SearchScope::Chat => &mut this.chat_search_input,
+                };
+                if input.generation == generation {
+                    input.settled = generation;
+                    match scope {
+                        SearchScope::Global => this.run_search(cx),
+                        SearchScope::Chat => this.run_chat_search(cx),
+                    }
                 }
             })
             .ok();
         }));
+    }
+
+    /// Also used by the retry control. A pending edit owns its debounce, even across reconnects.
+    pub(crate) fn run_chat_search(&mut self, cx: &mut Context<Self>) {
+        let input = &self.chat_search_input;
+        if self.info_view != InfoView::Search || input.settled != input.generation {
+            return;
+        }
+        let Some(query) = search_query(&input.seen) else {
+            return;
+        };
+        let Some(chat) = self.info_chat() else { return };
+        if self.store.read(cx).in_chat_search_state().is_some_and(|s| {
+            s.chat == chat
+                && !s.important
+                && s.query == query
+                && !matches!(s.status, SearchStatus::Failed(_))
+        }) {
+            return;
+        }
+        self.store.update(cx, |store, cx| {
+            store.search_in_chat(chat, query.to_owned(), false, cx)
+        });
     }
 
     /// Sends the current field text to the server unless it is too short, the connection is down or that
@@ -981,6 +1037,12 @@ impl Desktop {
                         | UserCardState::Failed { offline: true, .. }
                 )
             );
+        if store
+            .in_chat_search_state()
+            .is_some_and(|state| state.status == SearchStatus::Failed(SearchFailure::Offline))
+        {
+            self.run_chat_search(cx);
+        }
         if let Some(chat) = members {
             self.store
                 .update(cx, |store, cx| store.load_members(chat, cx));
@@ -1986,7 +2048,9 @@ impl Desktop {
                     .id("chat-header")
                     .debug_selector(|| "chat-header".into())
                     .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_info(cx)))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.info_action(window, cx, Desktop::toggle_info)
+                    }))
                     .h(px(56.))
                     .flex_none()
                     .px(px(16.))
@@ -2205,13 +2269,24 @@ impl Render for Desktop {
             self.validate_selection(cx);
         }
         if self.blocked(cx) != self.covered {
-            cx.defer_in(window, |this, window, cx| this.place_focus(window, cx));
+            cx.defer_in(window, |this, window, cx| {
+                if this.blocked(cx) != this.covered {
+                    this.place_focus(window, cx);
+                }
+            });
         }
         let sidebar = self.sidebar(cx);
         let pane = self.chat_pane(cx);
-        let info = self
-            .info_chat()
-            .map(|chat| info_panel::render(&chat, self.info_view, &self.store, cx));
+        let info = self.info_chat().map(|chat| {
+            info_panel::render(
+                &chat,
+                self.info_view,
+                &self.store,
+                &self.chat_search,
+                self.clock,
+                cx,
+            )
+        });
         let profile = self.profile.then(|| profile::render(&self.store, cx));
         let user_card = self.user_card.then(|| user_card::render(&self.store, cx));
         let new_chat = self
@@ -2240,7 +2315,9 @@ impl Render for Desktop {
                 }
             }))
             .on_action(cx.listener(|this, _: &ToggleLog, _, cx| this.toggle_log(cx)))
-            .on_action(cx.listener(|this, _: &Dismiss, _, cx| this.dismiss(cx)))
+            .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
+                this.info_action(window, cx, Desktop::dismiss)
+            }))
             .on_action(cx.listener(|this, _: &ViewerPrev, _, cx| this.step_viewer(-1, cx)))
             .on_action(cx.listener(|this, _: &ViewerNext, _, cx| this.step_viewer(1, cx)))
             .on_action(cx.listener(|this, _: &CopySelection, _, cx| this.copy_selection(cx)))

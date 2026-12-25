@@ -447,6 +447,17 @@ pub struct SearchHits {
     pub messages: Vec<MessageHit>,
 }
 
+/// Maximum number of messages requested in a chat, including the important list.
+pub const IN_CHAT_SEARCH_LIMIT: u32 = 100;
+
+/// A single page of message results scoped to one chat.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InChatHits {
+    pub hits: Vec<MessageHit>,
+    /// The server returned exactly the requested limit, before filtering invalid hits.
+    pub full: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SearchFailure {
     /// No connection; the request was not made.
@@ -554,6 +565,17 @@ pub enum ClientEvent {
     /// The search `id` asked for produced no results.
     SearchFailed {
         id: SearchId,
+        reason: SearchFailure,
+    },
+    InChatSearchResults {
+        id: SearchId,
+        chat: ChatId,
+        hits: Vec<MessageHit>,
+        full: bool,
+    },
+    InChatSearchFailed {
+        id: SearchId,
+        chat: ChatId,
         reason: SearchFailure,
     },
     /// The people of `ChatMembers.chat`, as loaded for a `LoadMembers`. Never cached.
@@ -691,8 +713,15 @@ pub enum Command {
         id: SearchId,
         query: String,
     },
-    /// The user no longer waits for a search: its reply is dropped.
+    /// Drop the pending global search reply, leaving in-chat searches alone.
     CancelSearch,
+    /// Read one page of messages. An empty query with `important_only` lists marked messages.
+    SearchInChat {
+        id: SearchId,
+        chat: ChatId,
+        query: String,
+        important_only: bool,
+    },
     /// Read the people of `chat` (read-only). The reply is `Members` or `MembersFailed`; a
     /// second request for a chat whose load is still running is dropped.
     LoadMembers(ChatId),

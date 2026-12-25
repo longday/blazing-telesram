@@ -18003,17 +18003,28 @@ fn the_first_view_has_the_members_row_for_groups_and_channels_and_none_for_a_pri
     use crate::info_panel::{RootRow, root_rows};
     let ready = layout_members(2, false);
     for kind in [ChatKind::Group, ChatKind::Channel] {
+        let search = || RootRow::Search {
+            channel: kind == ChatKind::Channel,
+        };
         assert_eq!(
             root_rows(kind, Some(&ready), ConnectionState::Online),
-            [RootRow::Members {
-                count: Some("2".into())
-            }]
+            [
+                RootRow::Members {
+                    count: Some("2".into())
+                },
+                search()
+            ]
         );
         assert_eq!(
             root_rows(kind, None, ConnectionState::Offline),
-            [RootRow::Members { count: None }],
+            [RootRow::Members { count: None }, search()],
             "the row is there in every state"
         );
     }
-    assert!(root_rows(ChatKind::Private, Some(&ready), ConnectionState::Online).is_empty());
+    assert_eq!(
+        root_rows(ChatKind::Private, Some(&ready), ConnectionState::Online),
+        [RootRow::Search { channel: false }]
+    );
 }
+
+mod chat_search;

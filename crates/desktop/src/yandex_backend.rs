@@ -226,6 +226,41 @@ impl YandexBackend {
         Ok((connection.client.clone(), connection.me.clone()))
     }
 
+    async fn map_search(
+        &self,
+        client: &Client,
+        me: &str,
+        items: &SearchItems,
+        limit: usize,
+    ) -> Result<SearchHits, BackendError> {
+        // Search items carry names only sometimes; the user cache fills the rest.
+        let nameless = items
+            .users
+            .iter()
+            .filter(|u| u.display_name.is_none())
+            .map(|u| u.guid.clone());
+        let anonymous = items.messages.iter().filter_map(|m| {
+            let from = m.from.as_ref()?;
+            from.guid
+                .as_ref()
+                .filter(|_| from.display_name.is_none())
+                .cloned()
+        });
+        Users {
+            client,
+            cache: &self.users,
+        }
+        .load(nameless.chain(anonymous).collect())
+        .await?;
+        Ok(search_hits(
+            items,
+            me,
+            &self.users.lock().unwrap(),
+            &self.known.lock().unwrap(),
+            limit,
+        ))
+    }
+
     /// Every write goes through here: the guard, then one log line without content.
     async fn push(&self, chat: &ChatId, request: WriteRequest) -> Result<Committed, BackendError> {
         let kind = request.kind();
@@ -542,29 +577,7 @@ impl Backend for YandexBackend {
         let (client, me) = self.client()?;
         let reply = client.search(query).await.map_err(backend_error)?;
         let items = reply.decoded;
-        // Search items carry names only sometimes; the user cache fills the rest.
-        let nameless = items
-            .users
-            .iter()
-            .filter(|u| u.display_name.is_none())
-            .map(|u| u.guid.clone());
-        let anonymous = items.messages.iter().filter_map(|m| {
-            let from = m.from.as_ref()?;
-            from.guid.clone().filter(|_| from.display_name.is_none())
-        });
-        Users {
-            client: &client,
-            cache: &self.users,
-        }
-        .load(nameless.chain(anonymous).collect())
-        .await?;
-        let hits = search_hits(
-            &items,
-            &me,
-            &self.users.lock().unwrap(),
-            &self.known.lock().unwrap(),
-            limit,
-        );
+        let hits = self.map_search(&client, &me, &items, limit).await?;
         // Counts only: the query and the hits' text stay out of the log above `trace`.
         tracing::debug!(
             chats = hits.chats.len(),
@@ -574,6 +587,33 @@ impl Backend for YandexBackend {
             "search mapped"
         );
         Ok(hits)
+    }
+
+    async fn search_in_chat(
+        &self,
+        chat: &ChatId,
+        query: &str,
+        limit: u32,
+        important_only: bool,
+    ) -> Result<InChatHits, BackendError> {
+        let (client, me) = self.client()?;
+        let reply = client
+            .search_in_chat(&chat.0, query, limit, important_only)
+            .await
+            .map_err(backend_error)?;
+        // The wire page can be full even if the parser dropped foreign or malformed rows.
+        let full = reply.set.items.len() == limit as usize;
+        let items = SearchItems {
+            messages: reply.hits,
+            ..SearchItems::default()
+        };
+        let hits = self
+            .map_search(&client, &me, &items, limit as usize)
+            .await?;
+        Ok(InChatHits {
+            hits: hits.messages,
+            full,
+        })
     }
 
     async fn members(&self, chat: &ChatSummary) -> Result<ChatMembers, BackendError> {
@@ -2899,6 +2939,76 @@ mod tests {
             let preview = summary(&chat, "me", &HashMap::new()).last_message.unwrap();
             assert_eq!(preview.text, expected, "{wire_body:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn in_chat_search_filters_only_on_request_and_counts_before_filtering() {
+        use serde_json::json;
+
+        assert_eq!(
+            IN_CHAT_SEARCH_LIMIT,
+            yandex_proto::request::IN_CHAT_SEARCH_LIMIT
+        );
+        let chat = ChatId("0/1/g".into());
+        let mut items: Vec<_> = (1..=99)
+            .map(|ts| {
+                let row = server_row(
+                    &chat.0,
+                    ts,
+                    "u1",
+                    false,
+                    json!({ "Text": { "MessageText": "hello" } }),
+                );
+                json!({ "data": row })
+            })
+            .collect();
+        items[1] = json!({ "data": server_row(&chat.0, 2, "me", false, json!({
+            "Image": { "FileInfo": { "Id2": "f1" }, "Width": 4, "Height": 3 }
+        })) });
+        let reply = |items: &[serde_json::Value]| {
+            json!({ "status": "ok", "data": { "messages": {
+                "items": items, "total": 100, "limit": 100, "page": 1, "pages": 1
+            }}})
+            .to_string()
+        };
+        let short = reply(&items);
+        items.push(json!({ "data": server_row(
+            "0/1/other", 100, "u1", false, json!({ "Text": { "MessageText": "foreign" } })
+        ) }));
+        let (config, seen) = registry_stub(vec![("200 OK", short), ("200 OK", reply(&items))]);
+        let (backend, _) = backend_with_config(
+            config,
+            None,
+            vec![],
+            HashMap::from([user("u1", "Cached"), user("me", "My name")]),
+        )
+        .await;
+        let plain = backend
+            .search_in_chat(&chat, "hello", IN_CHAT_SEARCH_LIMIT, false)
+            .await
+            .unwrap();
+        assert!(!plain.full);
+        assert_eq!(plain.hits.len(), 99);
+        assert_eq!(plain.hits[0].author_name.as_deref(), Some("Cached"));
+        assert_eq!(plain.hits[0].text, "hello");
+        assert_eq!(plain.hits[1].author_name.as_deref(), Some("Вы"));
+        assert_eq!(plain.hits[1].text, "Фото");
+        let important = backend
+            .search_in_chat(&chat, "", IN_CHAT_SEARCH_LIMIT, true)
+            .await
+            .unwrap();
+        assert!(important.full);
+        assert_eq!(important.hits, plain.hits);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        for request in seen.iter() {
+            assert!(request.contains(r#""chat_id":"0/1/g""#));
+            assert!(request.contains(r#""limit":100"#));
+        }
+        assert!(seen[0].contains(r#""query":"hello""#));
+        assert!(!seen[0].contains("messages_filter"));
+        assert!(seen[1].contains(r#""query":"""#));
+        assert!(seen[1].contains(r#""messages_filter":{"is_important":true}"#));
     }
 
     #[test]

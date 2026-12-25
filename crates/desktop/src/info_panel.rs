@@ -1,15 +1,18 @@
-//! Chat info panel: the people of the open chat, read-only, in a column right of the chat pane.
+//! Chat info panel: the people and message search of the open chat, right of the chat pane.
 //!
-//! What it shows is a pure function of the store's `MembersState` (`body`); the rows are built on demand
+//! The members view follows the store's `MembersState` (`body`); the rows are built on demand
 //! for the visible range, because a list may hold a thousand people. Only users are listed: the server's
 //! `groups` and `departments` entries have no modelled shape (design D6) and the panel never invents them.
 
 use crate::desktop::Desktop;
+use crate::format::Clock;
+use crate::input::TextInput;
 use crate::new_chat::{Candidate, Mode};
-use crate::store::{ChatStore, MembersState, UserCardSeed};
+use crate::search_results::{self, StatusLine};
+use crate::store::{ChatStore, MembersState, SearchStatus, UserCardSeed};
 use crate::theme::*;
 use crate::widgets::{Ellipsis, avatar, button};
-use bt_chat_core::model::{ChatId, ChatKind, ConnectionState, Member, MemberRole};
+use bt_chat_core::model::{ChatId, ChatKind, ConnectionState, Member, MemberRole, SearchFailure};
 use gpui::{prelude::*, *};
 use std::ops::Range;
 
@@ -57,20 +60,25 @@ pub fn count_text(shown: usize, partial: bool) -> String {
     }
 }
 
-/// Which view of the panel is open: the first view (`Root`), or the list of people (`Members`). The panel
-/// of a chat that has no first view shows its list whatever this says.
+/// Which view of the panel is open, below its shared header.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum InfoView {
     #[default]
     Root,
     Members,
+    Search,
 }
 
-/// One row of the first view. The rows of `add-chat-content-lists` join this enum.
+/// One navigation row of the first view.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RootRow {
     /// «Участники»; `count` is the number to show beside it, when there is one.
-    Members { count: Option<String> },
+    Members {
+        count: Option<String>,
+    },
+    Search {
+        channel: bool,
+    },
 }
 
 /// The number beside the row «Участники»: the people of a loaded list while the client is online, followed
@@ -88,18 +96,24 @@ pub fn members_count_text(
     }
 }
 
-/// The rows of the first view of a `kind` chat; none for a private chat, whose panel is its partner row.
+/// Navigation follows the partner row in a private chat.
 /// A row is shown in every state of the list, because it is how the user reaches that state.
 pub fn root_rows(
     kind: ChatKind,
     state: Option<&MembersState>,
     connection: ConnectionState,
 ) -> Vec<RootRow> {
+    let search = RootRow::Search {
+        channel: kind == ChatKind::Channel,
+    };
     match kind {
-        ChatKind::Private => Vec::new(),
-        ChatKind::Group | ChatKind::Channel => vec![RootRow::Members {
-            count: members_count_text(state, connection),
-        }],
+        ChatKind::Private => vec![search],
+        ChatKind::Group | ChatKind::Channel => vec![
+            RootRow::Members {
+                count: members_count_text(state, connection),
+            },
+            search,
+        ],
     }
 }
 
@@ -295,32 +309,125 @@ fn list(chat: &ChatId, body: Body, cx: &mut Context<Desktop>) -> AnyElement {
 }
 
 /// One line of the first view: the label at the left, the count (when there is one) and «›» at the right.
-/// Debug selectors: `info-row-members`, `info-row-members-count`.
 fn root_row(row: RootRow, cx: &mut Context<Desktop>) -> Stateful<Div> {
-    match row {
-        RootRow::Members { count } => div()
-            .id("info-row-members")
-            .debug_selector(|| "info-row-members".into())
-            .h(px(ROW_HEIGHT))
-            .flex_none()
-            .px(px(16.))
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .cursor_pointer()
-            .hover(|s| s.bg(rgb(ROW_HOVER)))
-            .child(div().flex_1().child("Участники"))
-            .when_some(count, |d, count| {
-                d.child(
-                    div()
-                        .debug_selector(|| "info-row-members-count".into())
-                        .text_color(rgb(MUTED))
-                        .child(count),
-                )
+    let (id, label, count, view) = match row {
+        RootRow::Members { count } => ("info-row-members", "Участники", count, InfoView::Members),
+        RootRow::Search { channel } => (
+            "info-row-search",
+            if channel {
+                "Поиск в канале"
+            } else {
+                "Поиск в чате"
+            },
+            None,
+            InfoView::Search,
+        ),
+    };
+    div()
+        .id(id)
+        .debug_selector(move || id.into())
+        .h(px(ROW_HEIGHT))
+        .flex_none()
+        .px(px(16.))
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(ROW_HOVER)))
+        .child(div().flex_1().child(label))
+        .when_some(count, |d, count| {
+            d.child(
+                div()
+                    .debug_selector(|| "info-row-members-count".into())
+                    .text_color(rgb(MUTED))
+                    .child(count),
+            )
+        })
+        .child(div().text_color(rgb(MUTED)).child("›"))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.set_info_view(view, cx);
+            if view == InfoView::Search {
+                window.focus(&this.chat_search.focus_handle(cx));
+            }
+        }))
+}
+
+fn search(
+    store: &Entity<ChatStore>,
+    field: &Entity<TextInput>,
+    clock: Clock,
+    cx: &mut Context<Desktop>,
+) -> Div {
+    let store = store.read(cx);
+    let state = store.in_chat_search_state();
+    let status = if store.connection() != ConnectionState::Online {
+        Some(SearchStatus::Failed(SearchFailure::Offline))
+    } else {
+        state.map(|s| s.status)
+    };
+    let message = match status {
+        Some(SearchStatus::Failed(SearchFailure::Offline)) => {
+            Some(notice("chat-search-offline", "Нет соединения"))
+        }
+        Some(SearchStatus::Failed(SearchFailure::Failed)) => Some(
+            div()
+                .flex()
+                .flex_col()
+                .items_start()
+                .child(notice("chat-search-error", StatusLine::Failed.text()))
+                .child(
+                    div().px(px(16.)).child(
+                        button("chat-search-retry", "Повторить")
+                            .debug_selector(|| "chat-search-retry".into())
+                            .on_click(cx.listener(|this, _, _, cx| this.run_chat_search(cx))),
+                    ),
+                ),
+        ),
+        Some(SearchStatus::Loading) => {
+            Some(notice("chat-search-loading", StatusLine::Loading.text()))
+        }
+        Some(SearchStatus::Ready) if state.is_some_and(|s| s.hits.is_empty()) => {
+            Some(notice("chat-search-empty", "Ничего не найдено"))
+        }
+        _ => None,
+    };
+    div()
+        .debug_selector(|| "chat-search".into())
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .debug_selector(|| "chat-search-field".into())
+                .flex_none()
+                .m(px(12.))
+                .px(px(12.))
+                .py(px(7.))
+                .rounded(px(20.))
+                .bg(rgb(FIELD))
+                .key_context("Search")
+                .child(field.clone()),
+        )
+        .children(message)
+        .when_some(state, |d, state| {
+            d.when(state.full, |d| {
+                d.child(notice("chat-search-more", "Показаны первые 100").flex_none())
             })
-            .child(div().text_color(rgb(MUTED)).child("›"))
-            .on_click(cx.listener(|this, _, _, cx| this.show_info_members(cx))),
-    }
+            .child(
+                div()
+                    .id("chat-search-results")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .children(
+                        state
+                            .hits
+                            .iter()
+                            .map(|hit| search_results::chat_hit(hit, clock)),
+                    ),
+            )
+        })
 }
 
 /// A round header control with a text glyph: `id` is also its debug selector.
@@ -340,8 +447,7 @@ fn header_control(id: &'static str, glyph: &'static str) -> Stateful<Div> {
         .child(glyph)
 }
 
-/// The panel of `chat` in `view`. A group or a channel opens on its first view (`root_rows`), the list of
-/// people is one row away; a chat with no rows (a private chat) shows its list at once and ignores `view`.
+/// The panel of `chat` in `view`. A private chat shows its partner above the navigation rows.
 /// Debug selectors: `info-panel`, `info-avatar` (with `-image` or `-initials`), `info-title`, `info-back`,
 /// `info-close`, `info-row-members`, `info-row-members-count`, `info-loading`, `info-offline`,
 /// `info-error`, `info-error-reason`, `info-retry`, `info-count`, `info-partial`, `info-empty`, `info-members`.
@@ -349,9 +455,11 @@ pub fn render(
     chat: &ChatId,
     view: InfoView,
     store: &Entity<ChatStore>,
+    field: &Entity<TextInput>,
+    clock: Clock,
     cx: &mut Context<Desktop>,
 ) -> Div {
-    let (header_avatar, title, kind, rows) = {
+    let (header_avatar, title, kind, chat_kind) = {
         let state = store.read(cx);
         let summary = state.chat(chat);
         let title = summary.map_or_else(|| "Чат".to_string(), |c| c.title.clone());
@@ -368,27 +476,47 @@ pub fn render(
             56.,
             "info-avatar".into(),
         );
-        let rows = summary.map_or_else(Vec::new, |c| {
-            root_rows(c.kind, state.members_state(chat), state.connection())
-        });
-        (header_avatar, title, kind, rows)
+        (header_avatar, title, kind, summary.map(|c| c.kind))
     };
-    let has_first_view = !rows.is_empty();
-    let content = if has_first_view && view == InfoView::Root {
-        div()
-            .flex_none()
-            .flex()
-            .flex_col()
-            .children(rows.into_iter().map(|row| root_row(row, cx)))
-            .into_any_element()
-    } else {
-        let body = {
+    let content = match (view, chat_kind) {
+        (InfoView::Search, _) => search(store, field, clock, cx).into_any_element(),
+        (InfoView::Root, Some(kind)) => {
             let state = store.read(cx);
-            body(state.members_state(chat), state.connection())
-        };
-        list(chat, body, cx)
+            let members = state.members_state(chat);
+            let navigation = root_rows(kind, members, state.connection());
+            let partner = if kind == ChatKind::Private {
+                Some(match body(members, state.connection()) {
+                    Body::Ready { shown: 0, .. } => {
+                        notice("info-empty", "Нет данных об участниках").into_any_element()
+                    }
+                    Body::Ready { shown, .. } => div()
+                        .debug_selector(|| "info-members".into())
+                        .children(rows(state, chat, 0..shown, cx))
+                        .into_any_element(),
+                    other => list(chat, other, cx),
+                })
+            } else {
+                None
+            };
+            div()
+                .id("info-root")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .children(partner)
+                .children(navigation.into_iter().map(|row| root_row(row, cx)))
+                .into_any_element()
+        }
+        _ => {
+            let state = store.read(cx);
+            list(
+                chat,
+                body(state.members_state(chat), state.connection()),
+                cx,
+            )
+        }
     };
-    let show_back = has_first_view && view == InfoView::Members;
+    let show_back = view != InfoView::Root;
     div()
         .debug_selector(|| "info-panel".into())
         .w(px(WIDTH))
@@ -410,8 +538,11 @@ pub fn render(
                 .border_b_1()
                 .border_color(rgb(DIVIDER))
                 .children(show_back.then(|| {
-                    header_control("info-back", "‹")
-                        .on_click(cx.listener(|this, _, _, cx| this.show_info_root(cx)))
+                    header_control("info-back", "‹").on_click(cx.listener(|this, _, window, cx| {
+                        this.info_action(window, cx, |this, cx| {
+                            this.set_info_view(InfoView::Root, cx)
+                        })
+                    }))
                 }))
                 .child(header_avatar)
                 .child(
@@ -428,10 +559,9 @@ pub fn render(
                         )
                         .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child(kind)),
                 )
-                .child(
-                    header_control("info-close", "✕")
-                        .on_click(cx.listener(|this, _, _, cx| this.close_info(cx))),
-                ),
+                .child(header_control("info-close", "✕").on_click(cx.listener(
+                    |this, _, window, cx| this.info_action(window, cx, Desktop::close_info),
+                ))),
         )
         .child(content)
 }

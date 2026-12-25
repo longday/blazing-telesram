@@ -253,6 +253,11 @@ enum Input {
         id: SearchId,
         result: Result<SearchHits, BackendError>,
     },
+    InChatSearch {
+        id: SearchId,
+        chat: ChatId,
+        result: Result<InChatHits, BackendError>,
+    },
     /// The answer to a `LoadMembers` for `chat`.
     Members {
         chat: ChatId,
@@ -1002,6 +1007,9 @@ impl<B: Backend> Engine<B> {
                 result,
             } => self.handle_action(chat, action, result),
             Input::Search { id, result } => self.handle_search(id, result),
+            Input::InChatSearch { id, chat, result } => {
+                self.handle_in_chat_search(id, chat, result)
+            }
             Input::Members { chat, result } => self.handle_members(chat, result),
             Input::Reactors {
                 chat,
@@ -1099,6 +1107,12 @@ impl<B: Backend> Engine<B> {
             Command::SaveDraft(draft) => self.save_draft(draft),
             Command::Search { id, query } => self.search(id, query),
             Command::CancelSearch => self.search_latest = None,
+            Command::SearchInChat {
+                id,
+                chat,
+                query,
+                important_only,
+            } => self.search_in_chat(id, chat, query, important_only),
             Command::LoadMembers(chat) => self.load_members(chat),
             Command::LoadReactors {
                 chat,
@@ -2358,6 +2372,54 @@ impl<B: Backend> Engine<B> {
         }
     }
 
+    /// Independent of the global search. The store owns the panel's lifetime and
+    /// decides whether the reply still belongs to its open chat and current query.
+    fn search_in_chat(&self, id: SearchId, chat: ChatId, query: String, important_only: bool) {
+        if !self.is_online() {
+            return self.emit(ClientEvent::InChatSearchFailed {
+                id,
+                chat,
+                reason: SearchFailure::Offline,
+            });
+        }
+        let (backend, inputs) = (self.backend.clone(), self.inputs.clone());
+        tokio::spawn(async move {
+            let mut result = backend
+                .search_in_chat(&chat, &query, IN_CHAT_SEARCH_LIMIT, important_only)
+                .await;
+            if important_only && let Ok(page) = &mut result {
+                page.hits
+                    .sort_by_key(|hit| std::cmp::Reverse(hit.timestamp));
+            }
+            post(&inputs, Input::InChatSearch { id, chat, result });
+        });
+    }
+
+    fn handle_in_chat_search(
+        &mut self,
+        id: SearchId,
+        chat: ChatId,
+        result: Result<InChatHits, BackendError>,
+    ) {
+        match result {
+            Ok(InChatHits { hits, full }) => self.emit(ClientEvent::InChatSearchResults {
+                id,
+                chat,
+                hits,
+                full,
+            }),
+            Err(BackendError::SessionExpired) => self.expire(),
+            Err(error) => {
+                tracing::warn!(kind = error_kind(&error), "in-chat search failed");
+                self.emit(ClientEvent::InChatSearchFailed {
+                    id,
+                    chat,
+                    reason: SearchFailure::Failed,
+                });
+            }
+        }
+    }
+
     // -- members and profile --------------------------------------------------------------
 
     /// Reads the people of `chat`. Plain read: never queued, never cached. Offline answers at once
@@ -3456,6 +3518,9 @@ mod tests {
         search_gate: Option<Arc<tokio::sync::Notify>>,
         /// Searches answered so far (after the gate).
         search_done: usize,
+        in_chat_result: Option<Result<InChatHits, BackendError>>,
+        in_chat_calls: Vec<(ChatId, String, u32, bool)>,
+        in_chat_gate: Option<Arc<tokio::sync::Notify>>,
         /// When set, `react` records its call, then waits here before answering.
         react_gate: Option<Arc<tokio::sync::Notify>>,
         /// Answer of `members`; no users when unset.
@@ -3751,6 +3816,27 @@ mod tests {
                 gate.notified().await;
             }
             self.state().search_done += 1;
+            result
+        }
+        async fn search_in_chat(
+            &self,
+            chat: &ChatId,
+            query: &str,
+            limit: u32,
+            important_only: bool,
+        ) -> Result<InChatHits, BackendError> {
+            let (result, gate) = {
+                let mut s = self.state();
+                s.in_chat_calls
+                    .push((chat.clone(), query.into(), limit, important_only));
+                (
+                    s.in_chat_result.take().expect("in-chat search response"),
+                    s.in_chat_gate.clone(),
+                )
+            };
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
             result
         }
         async fn members(&self, chat: &ChatSummary) -> Result<ChatMembers, BackendError> {
@@ -10987,6 +11073,7 @@ mod tests {
         }
     }
 
+    mod in_chat_search;
     mod incoming;
     mod pins;
     mod reaction_model;
