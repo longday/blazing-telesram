@@ -4,9 +4,9 @@
 //! a chat and setting the account's status.
 
 use crate::model::{
-    ChatId, ChatMembers, ChatSummary, HistoryChunk, MediaRef, Message, MessagePreview, MessageTs,
-    OwnStatus, OwnStatusRead, PayloadId, Profile, ReactorsPage, ReplyTarget, SavedStatus,
-    SearchHits, StatusChange, UserCard, UserId,
+    ChatId, ChatMembers, ChatSummary, HistoryChunk, InChatHits, MediaRef, Message, MessagePreview,
+    MessageTs, OwnStatus, OwnStatusRead, PayloadId, Profile, ReactorsPage, ReplyTarget,
+    SavedStatus, SearchHits, StatusChange, UserCard, UserId,
 };
 use crate::reactions::{ReactionCode, ReactionsUpdate};
 use std::io::Write;
@@ -216,6 +216,16 @@ pub trait Backend: Send + Sync + 'static {
         query: &str,
         limit: usize,
     ) -> impl Future<Output = Result<SearchHits, BackendError>> + Send;
+
+    /// One read-only page in server order. Count the page before dropping hits of
+    /// other chats. As for `search`, never log typed text above `trace`.
+    fn search_in_chat(
+        &self,
+        chat: &ChatId,
+        query: &str,
+        limit: u32,
+        important_only: bool,
+    ) -> impl Future<Output = Result<InChatHits, BackendError>> + Send;
 
     /// The people of `chat`. A group or channel is read from the server (paged, bounded; the
     /// server refusing the list is `Rejected`, `permanent`); a private chat is answered from

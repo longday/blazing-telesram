@@ -7,7 +7,9 @@ use crate::format::{Clock, chat_time, one_line};
 use crate::store::{ChatStore, SearchState, SearchStatus};
 use crate::theme::*;
 use crate::widgets::{Ellipsis, avatar};
-use bt_chat_core::model::{ChatId, ChatKind, MediaRef, MessageTs, SearchFailure, UserId};
+use bt_chat_core::model::{
+    ChatId, ChatKind, MediaRef, MessageHit, MessageTs, SearchFailure, UserId,
+};
 use gpui::{prelude::*, *};
 
 const ROW_HEIGHT: f32 = 64.;
@@ -180,12 +182,12 @@ pub fn render(view: &SearchView, store: &Entity<ChatStore>, cx: &App) -> Div {
                 )
                 .children(section.rows.iter().map(|row| {
                     let open = row.open();
-                    row_view(row, store, state, open.is_some() && selected == open)
+                    global_row(row, store, state, open.is_some() && selected == open)
                 }))
         }))
 }
 
-fn row_view(
+fn global_row(
     row: &Row,
     store: &Entity<ChatStore>,
     state: &ChatStore,
@@ -262,16 +264,9 @@ fn row_view(
     let open = row.open().cloned();
     let clickable = open.is_some();
     let store = store.clone();
-    div()
+    row_view(Some(lead), title, subtitle, time)
         .id(SharedString::from(tag.clone()))
         .debug_selector(move || format!("{tag}-row"))
-        .min_h(px(ROW_HEIGHT))
-        .w_full()
-        .px(px(10.))
-        .py(px(8.))
-        .flex()
-        .items_center()
-        .gap(px(12.))
         .bg(rgb(if selected { ROW_SELECTED } else { PANEL }))
         .when(clickable, |d| {
             d.cursor_pointer()
@@ -280,7 +275,37 @@ fn row_view(
         .when_some(open, |d, chat| {
             d.on_click(move |_, _, cx| store.update(cx, |store, cx| store.select(chat.clone(), cx)))
         })
-        .child(lead)
+}
+
+/// In the panel the chat is already in the header. The sender takes the title line instead,
+/// and the row has neither a chat avatar nor the sidebar's open-chat action.
+pub(crate) fn chat_hit(hit: &MessageHit, clock: Clock) -> Div {
+    row_view(
+        None,
+        hit.author_name
+            .clone()
+            .unwrap_or_else(|| "Без имени".into()),
+        [Line::text(one_line(&hit.text))],
+        Some(chat_time(hit.timestamp, clock)),
+    )
+    .debug_selector(|| "chat-search-hit".into())
+}
+
+fn row_view(
+    lead: Option<Div>,
+    title: String,
+    subtitle: impl IntoIterator<Item = Line>,
+    time: Option<String>,
+) -> Div {
+    div()
+        .min_h(px(ROW_HEIGHT))
+        .w_full()
+        .px(px(10.))
+        .py(px(8.))
+        .flex()
+        .items_center()
+        .gap(px(12.))
+        .children(lead)
         .child(
             div()
                 .flex_1()

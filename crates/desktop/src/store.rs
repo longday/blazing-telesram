@@ -6,9 +6,9 @@ use bt_chat_core::client::REACTORS_PAGE;
 use bt_chat_core::model::{
     Availability, ChatId, ChatKind, ChatMembers, ChatSummary, ClientEvent, Command,
     ConnectionState, Delivery, DownloadFailure, Draft, HistoryChunk, MediaKind, MediaRef, Message,
-    MessageBody, MessagePreview, MessageTs, Notifications, OwnStatus, PayloadId, PinnedMessage,
-    Profile, Reactor, ReactorsPage, ReplyTarget, SavedStatus, SearchFailure, SearchHits, SearchId,
-    StatusChange, UserCard, UserId,
+    MessageBody, MessageHit, MessagePreview, MessageTs, Notifications, OwnStatus, PayloadId,
+    PinnedMessage, Profile, Reactor, ReactorsPage, ReplyTarget, SavedStatus, SearchFailure,
+    SearchHits, SearchId, StatusChange, UserCard, UserId,
 };
 use bt_chat_core::reactions::{ReactionCode, Reactions};
 use gpui::{Context, EventEmitter, Task};
@@ -113,6 +113,18 @@ pub struct SearchState {
     pub query: String,
     pub status: SearchStatus,
     pub hits: SearchHits,
+}
+
+/// Search and the important list share the panel, never the sidebar's results.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InChatSearchState {
+    pub chat: ChatId,
+    pub important: bool,
+    pub id: SearchId,
+    pub query: String,
+    pub status: SearchStatus,
+    pub hits: Vec<MessageHit>,
+    pub full: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -512,7 +524,8 @@ pub struct ChatStore {
     drafts: HashMap<ChatId, Draft>,
     typing: HashMap<ChatId, Vec<Typist>>,
     search: Option<SearchState>,
-    /// The id of the last issued search; never reused, also after `cancel_search`.
+    in_chat_search: Option<InChatSearchState>,
+    /// Shared across scopes and never reset, even on an account switch.
     last_search: SearchId,
     /// Member lists by chat, held in memory only.
     members: HashMap<ChatId, MembersState>,
@@ -572,6 +585,7 @@ impl ChatStore {
             drafts: HashMap::new(),
             typing: HashMap::new(),
             search: None,
+            in_chat_search: None,
             last_search: SearchId(0),
             members: HashMap::new(),
             members_stale: HashSet::new(),
@@ -600,6 +614,7 @@ impl ChatStore {
         self.media_requested.clear();
         self.downloads.clear();
         self.search = None;
+        self.in_chat_search = None;
         self.members.clear();
         self.members_stale.clear();
         self.profile = None;
@@ -629,6 +644,7 @@ impl ChatStore {
                     .is_some_and(|id| !self.chats.contains_key(id))
                 {
                     self.selected = None;
+                    self.in_chat_search = None;
                 }
                 cx.emit(StoreEvent::Chats);
                 self.open_pending(cx);
@@ -748,6 +764,25 @@ impl ChatStore {
             }
             ClientEvent::SearchFailed { id, reason } => {
                 self.finish_search(id, None, SearchStatus::Failed(reason), cx);
+            }
+            ClientEvent::InChatSearchResults {
+                id,
+                chat,
+                hits,
+                full,
+            } => {
+                let Some(state) = self.pending_in_chat_search(id, &chat) else {
+                    return;
+                };
+                state.status = SearchStatus::Ready;
+                state.hits = hits;
+                state.full = full;
+            }
+            ClientEvent::InChatSearchFailed { id, chat, reason } => {
+                let Some(state) = self.pending_in_chat_search(id, &chat) else {
+                    return;
+                };
+                state.status = SearchStatus::Failed(reason);
             }
             ClientEvent::Members(members) => {
                 self.finish_members(members.chat.clone(), MembersState::Ready(members), cx)
@@ -905,6 +940,7 @@ impl ChatStore {
         if let Some(timeline) = self.timelines.get_mut(&chat) {
             timeline.loading_older = false;
         }
+        self.in_chat_search = None;
         self.selected = Some(chat.clone());
         self.send(Command::OpenChat(chat));
         cx.notify();
@@ -1186,11 +1222,84 @@ impl ChatStore {
         cx.emit(StoreEvent::Reveal(path.clone()));
     }
 
+    fn next_search_id(&mut self) -> SearchId {
+        self.last_search = SearchId(self.last_search.0 + 1);
+        self.last_search
+    }
+
+    pub fn in_chat_search_state(&self) -> Option<&InChatSearchState> {
+        self.in_chat_search.as_ref()
+    }
+
+    pub fn search_in_chat(
+        &mut self,
+        chat: ChatId,
+        query: String,
+        important_only: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let (hits, full) = self
+            .in_chat_search
+            .take()
+            .filter(|s| s.chat == chat && s.important == important_only)
+            .map(|s| (s.hits, s.full))
+            .unwrap_or_default();
+        let (id, status) = if self.connection == ConnectionState::Online {
+            let id = self.next_search_id();
+            self.send(Command::SearchInChat {
+                id,
+                chat: chat.clone(),
+                query: query.clone(),
+                important_only,
+            });
+            (id, SearchStatus::Loading)
+        } else {
+            (SearchId(0), SearchStatus::Failed(SearchFailure::Offline))
+        };
+        self.in_chat_search = Some(InChatSearchState {
+            chat,
+            important: important_only,
+            id,
+            query,
+            status,
+            hits,
+            full,
+        });
+        cx.notify();
+    }
+
+    /// Invalidate an outstanding answer during the debounce, but keep the displayed page.
+    pub fn supersede_in_chat_search(&mut self, next: &str) {
+        if let Some(state) = self
+            .in_chat_search
+            .as_mut()
+            .filter(|s| !s.important && s.status == SearchStatus::Loading && s.query != next)
+        {
+            state.id = SearchId(0);
+            state.query.clear();
+        }
+    }
+
+    pub fn close_in_chat_search(&mut self, cx: &mut Context<Self>) {
+        if self.in_chat_search.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn pending_in_chat_search(
+        &mut self,
+        id: SearchId,
+        chat: &ChatId,
+    ) -> Option<&mut InChatSearchState> {
+        self.in_chat_search
+            .as_mut()
+            .filter(|s| s.id == id && &s.chat == chat && s.status == SearchStatus::Loading)
+    }
+
     /// Asks the server for `query`: the previous hits stay while the state is `Loading`. The UI applies the
     /// debounce, the minimum length and the offline rule before calling this.
     pub fn search(&mut self, query: String, cx: &mut Context<Self>) {
-        self.last_search = SearchId(self.last_search.0 + 1);
-        let id = self.last_search;
+        let id = self.next_search_id();
         let hits = self.search.take().map(|s| s.hits).unwrap_or_default();
         self.search = Some(SearchState {
             id,
@@ -3098,6 +3207,174 @@ mod tests {
             rig.apply(cx, results(1, "ab"));
             rig.apply(cx, ClientEvent::SignedOut);
             assert_eq!(rig.state(cx), None);
+        }
+
+        impl Rig {
+            fn in_chat(&self, cx: &mut TestAppContext, query: &str, important: bool) {
+                self.store.update(cx, |s, cx| {
+                    s.search_in_chat(ChatId("room".into()), query.into(), important, cx)
+                });
+            }
+
+            fn scoped(&self, cx: &mut TestAppContext) -> Option<InChatSearchState> {
+                self.store
+                    .read_with(cx, |s, _| s.in_chat_search_state().cloned())
+            }
+        }
+
+        fn scoped_results(id: u64, chat: &str, text: &str, full: bool) -> ClientEvent {
+            ClientEvent::InChatSearchResults {
+                id: SearchId(id),
+                chat: ChatId(chat.into()),
+                hits: vec![MessageHit {
+                    chat: ChatId(chat.into()),
+                    chat_title: "Room".into(),
+                    timestamp: 7,
+                    author_name: None,
+                    text: text.into(),
+                }],
+                full,
+            }
+        }
+
+        #[gpui::test]
+        fn in_chat_edits_discard_stale_answers_before_and_after_dispatch(cx: &mut TestAppContext) {
+            let rig = Rig::new(cx);
+            rig.apply(cx, ClientEvent::Connection(ConnectionState::Online));
+            rig.in_chat(cx, "old", false);
+            rig.apply(cx, scoped_results(1, "room", "old", true));
+            rig.in_chat(cx, "aa", false);
+            let edit = |cx: &mut TestAppContext, text| {
+                rig.store
+                    .update(cx, |s, _| s.supersede_in_chat_search(text))
+            };
+            edit(cx, "aa");
+            let state = rig.scoped(cx).unwrap();
+            assert_eq!(state.id, SearchId(2));
+            assert_eq!(state.status, SearchStatus::Loading);
+            assert_eq!(state.hits[0].text, "old");
+            assert!(state.full);
+
+            edit(cx, "bb");
+            rig.apply(cx, scoped_results(2, "room", "aa", false));
+            let pending = rig.scoped(cx).unwrap();
+            assert_eq!(pending.id, SearchId(0));
+            assert!(pending.query.is_empty());
+            assert_eq!(pending.hits, state.hits);
+
+            rig.in_chat(cx, "bb", false);
+            rig.apply(cx, scoped_results(2, "room", "aa", false));
+            rig.apply(cx, scoped_results(3, "other", "wrong", false));
+            for (id, chat) in [(2, "room"), (3, "other")] {
+                rig.apply(
+                    cx,
+                    ClientEvent::InChatSearchFailed {
+                        id: SearchId(id),
+                        chat: ChatId(chat.into()),
+                        reason: SearchFailure::Failed,
+                    },
+                );
+            }
+            let loading = rig.scoped(cx).unwrap();
+            assert_eq!(loading.status, SearchStatus::Loading);
+            assert_eq!(loading.hits, state.hits);
+            rig.apply(cx, scoped_results(3, "room", "bb", false));
+            let ready = rig.scoped(cx).unwrap();
+            assert_eq!(ready.status, SearchStatus::Ready);
+            assert_eq!(ready.hits[0].text, "bb");
+            assert!(!ready.full);
+        }
+
+        #[gpui::test]
+        fn in_chat_search_is_independent_and_important_replaces_plain(cx: &mut TestAppContext) {
+            let rig = Rig::new(cx);
+            rig.apply(cx, ClientEvent::Connection(ConnectionState::Online));
+            rig.search(cx, "all");
+            rig.in_chat(cx, "plain", false);
+            rig.apply(cx, results(1, "all"));
+            rig.apply(cx, scoped_results(2, "room", "plain", false));
+            assert!(matches!(
+                rig.commands().as_slice(),
+                [Command::Search { .. }, Command::SearchInChat { .. }]
+            ));
+            rig.in_chat(cx, "", true);
+            assert_eq!(
+                rig.commands(),
+                [Command::SearchInChat {
+                    chat: ChatId("room".into()),
+                    id: SearchId(3),
+                    query: String::new(),
+                    important_only: true,
+                }]
+            );
+            let state = rig.scoped(cx).unwrap();
+            assert!(state.important && state.hits.is_empty());
+            rig.apply(cx, scoped_results(3, "room", "star", true));
+            assert_eq!(rig.scoped(cx).unwrap().hits[0].text, "star");
+            rig.in_chat(cx, "plain", false);
+            assert!(rig.scoped(cx).unwrap().hits.is_empty());
+            rig.store.update(cx, |s, cx| s.close_in_chat_search(cx));
+            rig.apply(cx, scoped_results(4, "room", "late", false));
+            assert_eq!(rig.scoped(cx), None);
+            assert_eq!(rig.state(cx).unwrap().hits, hits("all"));
+            assert!(matches!(
+                rig.commands().as_slice(),
+                [Command::SearchInChat { .. }]
+            ));
+        }
+
+        #[gpui::test]
+        fn offline_in_chat_search_and_failures_keep_only_the_same_rooms_hits(
+            cx: &mut TestAppContext,
+        ) {
+            let rig = Rig::new(cx);
+            rig.in_chat(cx, "ab", false);
+            assert!(rig.commands().is_empty());
+            assert_eq!(
+                rig.scoped(cx).unwrap().status,
+                SearchStatus::Failed(SearchFailure::Offline)
+            );
+            rig.apply(cx, ClientEvent::Connection(ConnectionState::Online));
+            rig.in_chat(cx, "ab", false);
+            let id = rig.scoped(cx).unwrap().id;
+            rig.apply(cx, scoped_results(id.0, "room", "ab", true));
+            rig.in_chat(cx, "cd", false);
+            let id = rig.scoped(cx).unwrap().id;
+            rig.apply(
+                cx,
+                ClientEvent::InChatSearchFailed {
+                    id,
+                    chat: ChatId("room".into()),
+                    reason: SearchFailure::Failed,
+                },
+            );
+            let failed = rig.scoped(cx).unwrap();
+            assert_eq!(failed.status, SearchStatus::Failed(SearchFailure::Failed));
+            assert_eq!(failed.hits[0].text, "ab");
+            rig.store.update(cx, |s, cx| {
+                s.search_in_chat(ChatId("other".into()), "cd".into(), false, cx)
+            });
+            let state = rig.scoped(cx).unwrap();
+            assert!(state.hits.is_empty() && !state.full);
+        }
+
+        #[gpui::test]
+        fn in_chat_search_drops_on_chat_and_account_changes(cx: &mut TestAppContext) {
+            let rig = Rig::new(cx);
+            rig.apply(cx, ClientEvent::Connection(ConnectionState::Online));
+            rig.in_chat(cx, "ab", false);
+            rig.store
+                .update(cx, |s, cx| s.select(ChatId("other".into()), cx));
+            assert_eq!(rig.scoped(cx), None);
+            for event in [ClientEvent::AccountSwitched, ClientEvent::SignedOut] {
+                rig.in_chat(cx, "ab", false);
+                let id = rig.scoped(cx).unwrap().id;
+                rig.apply(cx, event);
+                assert_eq!(rig.scoped(cx), None);
+                rig.in_chat(cx, "ab", false);
+                rig.apply(cx, scoped_results(id.0, "room", "late", false));
+                assert!(rig.scoped(cx).unwrap().hits.is_empty());
+            }
         }
     }
 

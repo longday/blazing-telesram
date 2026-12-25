@@ -63,6 +63,16 @@ pub fn id(chat: &str) -> ChatId {
     ChatId(chat.into())
 }
 
+pub fn message_hit(chat: &str, timestamp: MessageTs, text: &str) -> MessageHit {
+    MessageHit {
+        chat: id(chat),
+        chat_title: format!("chat {chat}"),
+        timestamp,
+        author_name: Some("Sender".into()),
+        text: text.into(),
+    }
+}
+
 pub fn reactor(guid: &str, code: i64, at: Option<MessageTs>) -> Reactor {
     Reactor {
         user: UserId(guid.into()),
