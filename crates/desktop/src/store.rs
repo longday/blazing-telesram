@@ -7,8 +7,8 @@ use bt_chat_core::model::{
     Availability, ChatId, ChatKind, ChatMembers, ChatSummary, ClientEvent, Command,
     ConnectionState, Delivery, DownloadFailure, Draft, HistoryChunk, MediaKind, MediaRef, Message,
     MessageBody, MessageHit, MessagePreview, MessageTs, Notifications, OwnStatus, PayloadId,
-    PinnedMessage, Profile, Reactor, ReactorsPage, ReplyTarget, SearchFailure, SearchHits,
-    SearchId, StatusChange, UserCard, UserId,
+    PinnedMessage, Profile, Reactor, ReactorsPage, ReplyTarget, SavedStatus, SearchFailure,
+    SearchHits, SearchId, StatusChange, UserCard, UserId,
 };
 use bt_chat_core::reactions::{ReactionCode, Reactions};
 use gpui::{Context, EventEmitter, Task};
@@ -388,6 +388,7 @@ impl StatusState {
 
 struct StatusControl {
     state: StatusState,
+    saved: Vec<SavedStatus>,
     error: Option<String>,
     clock: Clock,
     server_offset_ms: i64,
@@ -398,6 +399,7 @@ impl Default for StatusControl {
     fn default() -> Self {
         Self {
             state: StatusState::Unknown,
+            saved: Vec::new(),
             error: None,
             clock: Clock::system(),
             server_offset_ms: 0,
@@ -703,6 +705,7 @@ impl ChatStore {
                     // connection's status, but leave the reason visible to the user.
                     self.status.state = StatusState::Unknown;
                     self.status.server_offset_ms = 0;
+                    self.status.saved.clear();
                     self.status.expiry = None;
                 }
                 self.connection = state;
@@ -813,6 +816,13 @@ impl ChatStore {
                     self.status.expiry = None;
                 }
             }
+            ClientEvent::SavedStatuses(saved) => {
+                if self.connection == ConnectionState::Online
+                    && self.session == SessionState::Active
+                {
+                    self.status.saved = saved;
+                }
+            }
             ClientEvent::StatusSent(sent) => {
                 let StatusState::Sending { held, .. } = &mut self.status.state else {
                     return;
@@ -873,6 +883,10 @@ impl ChatStore {
 
     pub fn status_view(&self) -> StatusView<'_> {
         status_view(&self.status.state, self.status.server_now_ms())
+    }
+
+    pub fn saved_statuses(&self) -> &[SavedStatus] {
+        &self.status.saved
     }
 
     pub fn status_error(&self) -> Option<&str> {
@@ -2354,6 +2368,36 @@ mod tests {
                 s.status.clock = Clock::fixed(0, 0);
             });
             (store, commands)
+        }
+
+        #[gpui::test]
+        fn saved_statuses_belong_only_to_the_active_connection(cx: &mut TestAppContext) {
+            let (store, commands) = store(cx);
+            let saved = SavedStatus {
+                availability: Availability::Away,
+                notifications: Notifications::Disabled,
+                custom: CustomStatus {
+                    text: "SENTINEL-TEXT".into(),
+                    emoji: "SENTINEL-EMOJI".into(),
+                },
+            };
+            store.update(cx, |s, cx| {
+                let received = || ClientEvent::SavedStatuses(vec![saved.clone()]);
+                for state in [ConnectionState::Connecting, ConnectionState::Offline] {
+                    s.apply(received(), cx);
+                    assert_eq!(s.saved_statuses(), std::slice::from_ref(&saved));
+                    s.apply(ClientEvent::Connection(state), cx);
+                    s.apply(received(), cx);
+                    assert!(s.saved_statuses().is_empty());
+                    s.apply(ClientEvent::Connection(ConnectionState::Online), cx);
+                    assert!(s.saved_statuses().is_empty());
+                }
+                s.apply(received(), cx);
+                s.apply(ClientEvent::SessionExpired, cx);
+                s.apply(received(), cx);
+                assert!(s.saved_statuses().is_empty());
+                assert!(commands.is_empty());
+            });
         }
 
         #[test]

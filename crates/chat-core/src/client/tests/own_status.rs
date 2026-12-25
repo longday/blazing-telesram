@@ -1,5 +1,5 @@
 use super::*;
-use crate::fixtures::own_status;
+use crate::fixtures::{own_status, saved_status};
 use std::num::NonZeroU32;
 
 fn next_status(h: &Harness) -> ClientEvent {
@@ -15,6 +15,133 @@ fn next_status(h: &Harness) -> ClientEvent {
 
 fn away() -> StatusChange {
     StatusChange::builtin(Availability::Away, NonZeroU32::new(1800))
+}
+
+fn next_saved(h: &Harness) -> Vec<SavedStatus> {
+    let ClientEvent::SavedStatuses(saved) = h.next("saved statuses", |e| {
+        matches!(e, ClientEvent::SavedStatuses(_))
+    }) else {
+        unreachable!()
+    };
+    saved
+}
+
+#[test]
+fn saved_statuses_read_independently_once_per_connection_and_apply_as_one_write() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let h = start(
+        |s, _| {
+            s.saved_gate = Some(gate.clone());
+            s.saved_result = Some(Err(BackendError::Network("down".into())));
+        },
+        50,
+    );
+    h.online();
+    assert!(matches!(
+        next_status(&h),
+        ClientEvent::OwnStatus {
+            status: Some(_),
+            ..
+        }
+    ));
+    // An own-status refresh must neither restart nor invalidate the pending bucket read.
+    h.client.send(Command::LoadOwnStatus);
+    next_status(&h);
+    gate.notify_one();
+    assert!(next_saved(&h).is_empty());
+    h.quiet();
+    assert_eq!(h.fake.state().saved_reads, 1);
+
+    h.fake.push(LiveEvent::Disconnected);
+    h.fake.state().saved_result = Some(Ok(vec![saved_status()]));
+    h.fake.state().status_result = Some(Err(BackendError::Network("down".into())));
+    h.fake.push(LiveEvent::Reconnected);
+    h.online();
+    let saved = next_saved(&h);
+    assert_eq!(saved, [saved_status()]);
+    let entry = saved.into_iter().next().unwrap();
+    let change = StatusChange {
+        availability: entry.availability,
+        notifications: entry.notifications,
+        custom: Some(entry.custom),
+        duration: NonZeroU32::new(3600),
+    };
+    h.client.send(Command::SetStatus(change.clone()));
+    h.next("ack", |e| matches!(e, ClientEvent::StatusSent(_)));
+    let s = h.fake.state();
+    assert_eq!(s.saved_reads, 2);
+    assert_eq!(s.status_writes, [change]);
+}
+
+#[test]
+fn saved_statuses_do_not_write_to_the_offline_cache() {
+    let mut h = Bare::new();
+    h.engine.cache = Cache::open(h.dir.path(), &account()).unwrap();
+    let path = crate::paths::cache_path(h.dir.path(), &account());
+    let observer = rusqlite::Connection::open(path).unwrap();
+    let version = || {
+        observer
+            .query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+            .unwrap()
+    };
+    let before = version();
+    h.engine.handle(Input::SavedStatuses {
+        token: h.engine.saved_read,
+        result: Ok(vec![saved_status()]),
+    });
+    assert_eq!(
+        h.drain(),
+        [ClientEvent::SavedStatuses(vec![saved_status()])]
+    );
+    assert_eq!(version(), before);
+}
+
+#[test]
+fn saved_statuses_ignore_disconnected_and_superseded_reads() {
+    let mut h = Bare::new();
+    let _guard = h.rt.enter();
+    h.engine.become_online(false);
+    let token = h.engine.saved_read;
+    h.engine.handle_live(LiveEvent::Disconnected);
+    h.drain();
+    h.engine.handle(Input::SavedStatuses {
+        token,
+        result: Ok(vec![saved_status()]),
+    });
+    assert!(h.drain().is_empty());
+    h.engine.handle_live(LiveEvent::Reconnected);
+    h.drain();
+    h.engine.handle(Input::SavedStatuses {
+        token: h.engine.saved_read,
+        result: Ok(vec![saved_status()]),
+    });
+    h.engine.handle(Input::SavedStatuses {
+        token,
+        result: Ok(Vec::new()),
+    });
+    assert_eq!(
+        h.drain(),
+        [ClientEvent::SavedStatuses(vec![saved_status()])]
+    );
+}
+
+#[test]
+fn only_the_current_saved_statuses_read_can_expire_the_session() {
+    let mut h = Bare::new();
+    let _guard = h.rt.enter();
+    let expired = |token| Input::SavedStatuses {
+        token,
+        result: Err(BackendError::SessionExpired),
+    };
+    h.engine.become_online(false);
+    let previous = h.engine.saved_read;
+    h.engine.handle_live(LiveEvent::Disconnected);
+    h.engine.handle_live(LiveEvent::Reconnected);
+    h.drain();
+    h.engine.handle(expired(previous));
+    assert!(h.drain().is_empty());
+    h.engine.handle(expired(h.engine.saved_read));
+    assert_eq!(h.drain(), [ClientEvent::SessionExpired]);
 }
 
 #[test]

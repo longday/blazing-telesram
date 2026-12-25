@@ -275,6 +275,10 @@ enum Input {
         known_at: Option<i64>,
         result: Result<OwnStatusRead, BackendError>,
     },
+    SavedStatuses {
+        token: u64,
+        result: Result<Vec<SavedStatus>, BackendError>,
+    },
     StatusSet {
         token: u64,
         result: Result<OwnStatus, StatusError>,
@@ -422,6 +426,8 @@ struct Engine<B> {
     /// `epoch` does not change. Writes remember the read generation in which they began.
     status_read: u64,
     status_sending: Option<u64>,
+    /// Advances on every Online, not on an own-status reread after an uncertain write.
+    saved_read: u64,
     /// A push can overtake a snapshot. In that case only the snapshot's clock is new.
     current_status: Option<OwnStatus>,
     /// A profile read is running.
@@ -918,6 +924,7 @@ impl<B: Backend> Engine<B> {
             reaction_inflight: HashMap::new(),
             members_inflight: HashSet::new(),
             status_read: 0,
+            saved_read: 0,
             status_sending: None,
             current_status: None,
             profile_inflight: false,
@@ -1040,6 +1047,14 @@ impl<B: Backend> Engine<B> {
                 known_at,
                 result,
             } => self.handle_own_status(token, known_at, result),
+            Input::SavedStatuses { token, result } => {
+                if self.is_online() && token == self.saved_read {
+                    match result {
+                        Err(BackendError::SessionExpired) => self.expire(),
+                        other => self.emit(ClientEvent::SavedStatuses(other.unwrap_or_default())),
+                    }
+                }
+            }
             Input::StatusSet { token, result } => self.handle_status_set(token, result),
             Input::Profile(result) => self.handle_profile(result),
             Input::UserCard {
@@ -1220,6 +1235,7 @@ impl<B: Backend> Engine<B> {
         self.backend.watch(self.open_chat.as_ref());
         self.set_connection(ConnectionState::Online);
         self.handle_command(Command::LoadOwnStatus);
+        self.load_saved_statuses();
         // An edit or deletion made while we were away is not in the cached preview.
         if let Some(chat) = self.open_chat.clone() {
             self.resolve_pin_preview(&chat, true);
@@ -2615,6 +2631,16 @@ impl<B: Backend> Engine<B> {
         }
     }
 
+    fn load_saved_statuses(&mut self) {
+        self.saved_read += 1;
+        let token = self.saved_read;
+        let (backend, inputs) = (self.backend.clone(), self.inputs.clone());
+        tokio::spawn(async move {
+            let result = backend.saved_statuses().await;
+            post(&inputs, Input::SavedStatuses { token, result });
+        });
+    }
+
     fn load_own_status(&mut self) {
         if !self.is_online() {
             return;
@@ -3653,6 +3679,9 @@ mod tests {
     struct FakeState {
         account: String,
         status_reads: usize,
+        saved_reads: usize,
+        saved_result: Option<Result<Vec<SavedStatus>, BackendError>>,
+        saved_gate: Option<Arc<tokio::sync::Notify>>,
         status_result: Option<Result<OwnStatusRead, BackendError>>,
         status_writes: Vec<StatusChange>,
         status_error: Option<StatusError>,
@@ -4067,6 +4096,18 @@ mod tests {
             })
         }
 
+        async fn saved_statuses(&self) -> Result<Vec<SavedStatus>, BackendError> {
+            let (result, gate) = {
+                let mut s = self.state();
+                s.saved_reads += 1;
+                (s.saved_result.take(), s.saved_gate.take())
+            };
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
+            result.unwrap_or_else(|| Ok(Vec::new()))
+        }
+
         async fn set_status(&self, change: StatusChange) -> Result<OwnStatus, StatusError> {
             let (error, gate) = {
                 let mut s = self.state();
@@ -4258,6 +4299,19 @@ mod tests {
             self.next("online", |e| {
                 *e == ClientEvent::Connection(ConnectionState::Online)
             });
+        }
+
+        /// Establish a quiet starting point for tests that assert the entire event stream.
+        /// The two snapshots run independently, so either can arrive first.
+        fn online_with_statuses(&self) {
+            self.online();
+            let first = self.next("first status snapshot", |_| true);
+            let second = self.next("second status snapshot", |_| true);
+            assert!(matches!(
+                (first, second),
+                (ClientEvent::OwnStatus { .. }, ClientEvent::SavedStatuses(_))
+                    | (ClientEvent::SavedStatuses(_), ClientEvent::OwnStatus { .. })
+            ));
         }
 
         fn history(&self, what: &str) -> HistoryChunk {
@@ -5803,8 +5857,9 @@ mod tests {
             h.fake
                 .push(LiveEvent::MessageUpserted(msg("a", ts, "later")));
         }
-        if later > 0 {
-            h.until("the last live message", is_upsert_at(999 + later));
+        // Bound the wait for progress, not the total time for hundreds of SQLite commits.
+        for ts in 1000..1000 + later {
+            h.next("live message", is_upsert_at(ts));
         }
         gate.notify_one();
         let chunk = h.history("first history");
@@ -7407,7 +7462,7 @@ mod tests {
     #[test]
     fn own_typing_from_another_client_is_not_forwarded() {
         let h = start(|s, _| s.chats = vec![chat("a", Some(5), None)], 50);
-        h.online();
+        h.online_with_statuses();
         let typing = |user: &str| LiveEvent::Typing {
             chat: id("a"),
             user: UserId(user.into()),

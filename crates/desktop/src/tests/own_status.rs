@@ -1,4 +1,5 @@
 use super::*;
+use crate::widgets::painted::{self, Entry};
 use std::num::NonZeroU32;
 
 const ENTRIES: [&str; 4] = [
@@ -180,6 +181,174 @@ fn only_a_duration_commits_and_only_do_not_disturb_mutes(cx: &mut TestAppContext
             );
         }
     }
+}
+
+fn saved(emoji: &str, text: &str, availability: Availability) -> SavedStatus {
+    SavedStatus {
+        availability,
+        notifications: Notifications::Disabled,
+        custom: CustomStatus {
+            emoji: emoji.into(),
+            text: text.into(),
+        },
+    }
+}
+
+#[gpui::test]
+fn saved_statuses_follow_the_separator_in_server_order_only_when_present(cx: &mut TestAppContext) {
+    let (h, cx) = with_connection(cx, ConnectionState::Online);
+    click(cx, "status-pill");
+    assert!(ENTRIES.iter().all(|id| shown(cx, id)));
+    assert!(!shown(cx, "status-menu-separator"));
+    assert!(!shown(cx, "status-menu-saved-0"));
+
+    painted::clear();
+    h.feed(
+        cx,
+        [ClientEvent::SavedStatuses(vec![
+            saved("\u{2615}", "Перерыв", Availability::Away),
+            saved("\u{2708}", "В пути", Availability::Default),
+        ])],
+    );
+    let divider = bounds(cx, "status-menu-separator").unwrap();
+    let first = bounds(cx, "status-menu-saved-0").unwrap();
+    let second = bounds(cx, "status-menu-saved-1").unwrap();
+    assert!(bounds(cx, "status-menu-dnd").unwrap().bottom() <= divider.top());
+    assert!(divider.bottom() <= first.top() && first.bottom() <= second.top());
+    assert!(!shown(cx, "status-menu-saved-2"));
+    let labels = painted::take();
+    for (row, label) in [(first, "\u{2615} Перерыв"), (second, "\u{2708} В пути")] {
+        assert!(labels.iter().any(|entry| matches!(
+            entry,
+            Entry::Painted { bounds, kept, .. }
+                if kept == label && bounds.top() >= row.top() && bounds.bottom() <= row.bottom()
+        )));
+    }
+    assert!(h.commands().is_empty());
+}
+
+#[gpui::test]
+fn saved_status_duration_sends_only_the_selected_status_with_its_own_mode(cx: &mut TestAppContext) {
+    let (h, cx) = with_connection(cx, ConnectionState::Online);
+    let choice = saved("\u{2615}", "Перерыв", Availability::Away);
+    h.feed(
+        cx,
+        [ClientEvent::SavedStatuses(vec![
+            saved("\u{2708}", "В пути", Availability::Away),
+            choice.clone(),
+        ])],
+    );
+    click(cx, "status-pill");
+    click(cx, "status-menu-saved-1");
+    let row = bounds(cx, "status-menu-saved-1").unwrap();
+    let duration = bounds(cx, "status-duration-1h").unwrap();
+    assert!(duration.left() >= row.right());
+    assert_eq!(bounds(cx, "status-duration-30m").unwrap().top(), row.top());
+    assert!(h.commands().is_empty());
+    click(cx, "status-duration-1h");
+    let change = sent(&h);
+    assert_eq!(
+        change,
+        StatusChange {
+            availability: Availability::Away,
+            notifications: Notifications::Disabled,
+            custom: Some(choice.custom),
+            duration: NonZeroU32::new(3600),
+        }
+    );
+    assert_eq!(account_menu(&h, cx), AccountMenu::Closed);
+    h.feed(
+        cx,
+        [ClientEvent::StatusSent(OwnStatus {
+            change,
+            set_at: None,
+        })],
+    );
+    assert!(shown(cx, "status-muted"));
+    assert!(h.commands().is_empty());
+}
+
+#[gpui::test]
+fn saved_status_clips_only_the_label_and_default_still_requires_duration(cx: &mut TestAppContext) {
+    let (h, cx) = with_connection(cx, ConnectionState::Online);
+    let choice = saved(
+        "\u{2708}",
+        &"Долгая поездка ".repeat(5),
+        Availability::Default,
+    );
+    h.feed(cx, [ClientEvent::SavedStatuses(vec![choice.clone()])]);
+    painted::clear();
+    click(cx, "status-pill");
+    let label = format!("\u{2708} {}", choice.custom.text);
+    assert!(painted::take().iter().any(|entry| matches!(
+        entry,
+        Entry::Painted { of, kept, .. }
+            if of == &label && kept != of && painted::is_cut_of(kept, of)
+    )));
+    click(cx, "status-menu-saved-0");
+    assert!(h.commands().is_empty());
+    click(cx, "status-duration-none");
+    let change = sent(&h);
+    assert_eq!(change.custom, Some(choice.custom));
+    assert_eq!(change.duration, None);
+}
+
+#[gpui::test]
+fn saved_status_cannot_be_applied_across_a_disconnect(cx: &mut TestAppContext) {
+    let (h, cx) = with_connection(cx, ConnectionState::Online);
+    h.feed(
+        cx,
+        [ClientEvent::SavedStatuses(vec![saved(
+            "\u{2615}",
+            "Перерыв",
+            Availability::Away,
+        )])],
+    );
+    click(cx, "status-pill");
+    click(cx, "status-menu-saved-0");
+    let duration = bounds(cx, "status-duration-1h").unwrap().center();
+    painted::clear();
+    h.feed(cx, [ClientEvent::Connection(ConnectionState::Offline)]);
+    h.store.read_with(cx, |s, _| {
+        assert_eq!(s.connection(), ConnectionState::Offline);
+        assert!(s.saved_statuses().is_empty());
+    });
+    assert_eq!(account_menu(&h, cx), AccountMenu::Status(None));
+    // debug_bounds retains earlier frames; inspect the newly painted labels instead.
+    assert!(
+        !painted::take()
+            .iter()
+            .any(|line| line.of().contains("Перерыв"))
+    );
+    // The former duration now lies over the chat list, which may request history.
+    cx.simulate_click(duration, Modifiers::none());
+    assert!(
+        !h.commands()
+            .iter()
+            .any(|c| matches!(c, Command::SetStatus(_)))
+    );
+    if account_menu(&h, cx) == AccountMenu::Closed {
+        click(cx, "status-pill");
+    }
+    painted::clear();
+    h.feed(
+        cx,
+        [
+            ClientEvent::Connection(ConnectionState::Online),
+            ClientEvent::SavedStatuses(vec![saved("\u{2708}", "В пути", Availability::Busy)]),
+        ],
+    );
+    assert!(
+        painted::take()
+            .iter()
+            .any(|line| line.of().contains("В пути"))
+    );
+    assert_eq!(account_menu(&h, cx), AccountMenu::Status(None));
+    assert!(
+        !h.commands()
+            .iter()
+            .any(|c| matches!(c, Command::SetStatus(_)))
+    );
 }
 
 #[gpui::test]

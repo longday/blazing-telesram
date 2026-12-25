@@ -20,7 +20,7 @@ use yandex_proto::wire::{
     PushEvent, ReactionAction, Relation, WireBody, WireCall, WireChat, WireChatKind, WireFile,
     WireMember, WireMemberRole, WireMembers, WireMessage, WireOwnStatus, WireProfile,
     WireReactions, WireReactorEntry, WireReactors, WireSender, WireUser, WireUserCard,
-    refusal_reason, without_refusal_reason,
+    parse_saved_statuses, refusal_reason, without_refusal_reason,
 };
 use yandex_proto::write::{self, Committed, ReactionChange, ReplyRef, WriteRequest};
 use yandex_proto::xiva::{SUBSCRIBE_REFRESH, XivaEvent, XivaEvents};
@@ -205,24 +205,36 @@ fn status_request(change: &StatusChange) -> WriteRequest {
     })
 }
 
+fn availability_of(availability: write::Availability) -> Availability {
+    match availability {
+        write::Availability::Default => Availability::Default,
+        write::Availability::Away => Availability::Away,
+        write::Availability::Busy => Availability::Busy,
+        write::Availability::DoNotDisturb => Availability::DoNotDisturb,
+    }
+}
+
+fn notifications_of(notifications: write::Notifications) -> Notifications {
+    match notifications {
+        write::Notifications::Enabled => Notifications::Enabled,
+        write::Notifications::Disabled => Notifications::Disabled,
+    }
+}
+
+fn custom_status_of(custom: write::CustomStatus) -> CustomStatus {
+    CustomStatus {
+        text: custom.text,
+        emoji: custom.emoji,
+    }
+}
+
 fn status_of(wire: WireOwnStatus) -> OwnStatus {
     OwnStatus {
         change: StatusChange {
-            availability: match wire.availability {
-                write::Availability::Default => Availability::Default,
-                write::Availability::Away => Availability::Away,
-                write::Availability::Busy => Availability::Busy,
-                write::Availability::DoNotDisturb => Availability::DoNotDisturb,
-            },
-            notifications: match wire.notifications {
-                write::Notifications::Enabled => Notifications::Enabled,
-                write::Notifications::Disabled => Notifications::Disabled,
-            },
+            availability: availability_of(wire.availability),
+            notifications: notifications_of(wire.notifications),
             duration: wire.duration_secs,
-            custom: wire.custom.map(|custom| CustomStatus {
-                text: custom.text,
-                emoji: custom.emoji,
-            }),
+            custom: wire.custom.map(custom_status_of),
         },
         set_at: wire.set_at_micros,
     }
@@ -388,6 +400,34 @@ impl Backend for YandexBackend {
             server_time_micros: wire.server_time_micros,
             status: status_of(wire),
         })
+    }
+
+    async fn saved_statuses(&self) -> Result<Vec<SavedStatus>, BackendError> {
+        let (client, _) = self.client()?;
+        let result = client
+            .buckets_raw(0)
+            .await
+            .and_then(|data| parse_saved_statuses(&data));
+        let (count, skipped) = result
+            .as_ref()
+            .map_or((0, 0), |read| (read.statuses.len(), read.skipped));
+        tracing::debug!(
+            kind = "saved_statuses",
+            ok = result.is_ok(),
+            count,
+            skipped,
+            "status read"
+        );
+        Ok(result
+            .map_err(backend_error)?
+            .statuses
+            .into_iter()
+            .map(|wire| SavedStatus {
+                availability: availability_of(wire.availability),
+                notifications: notifications_of(wire.notifications),
+                custom: custom_status_of(wire.custom),
+            })
+            .collect())
     }
 
     async fn set_status(&self, change: StatusChange) -> Result<OwnStatus, StatusError> {
@@ -4824,6 +4864,56 @@ mod tests {
                 emoji: "SENTINEL-EMOJI".into(),
             }),
         }
+    }
+
+    #[tokio::test]
+    async fn saved_statuses_keep_server_order_and_mode_and_log_only_counts() {
+        let (sink, _guards) = capture_debug_log();
+        let reply = json!({"status": "ok", "data": {"buckets": [{
+            "bucket_name": "custom_user_statuses",
+            "bucket_value": {"statuses": [
+                {"availability": 1, "notification_mode": 1,
+                 "text": "SENTINEL-TEXT", "emoji": "SENTINEL-EMOJI"},
+                {"availability": 8, "notification_mode": 0,
+                 "text": "SENTINEL-BAD", "emoji": "x"},
+                {"availability": 3, "notification_mode": 0,
+                 "text": "SENTINEL-SECOND", "emoji": "y"}
+            ]}
+        }]}});
+        let (config, seen) = registry_stub(vec![("200 OK", reply.to_string())]);
+        let (backend, sent) = backend_with_config(config, None, Vec::new(), HashMap::new()).await;
+        let saved = backend.saved_statuses().await.unwrap();
+        assert_eq!(
+            saved,
+            [
+                SavedStatus {
+                    availability: Availability::Away,
+                    notifications: Notifications::Disabled,
+                    custom: custom_change().custom.unwrap(),
+                },
+                SavedStatus {
+                    availability: Availability::DoNotDisturb,
+                    notifications: Notifications::Enabled,
+                    custom: CustomStatus {
+                        text: "SENTINEL-SECOND".into(),
+                        emoji: "y".into(),
+                    },
+                },
+            ]
+        );
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].contains("get_buckets"));
+        assert!(sent.lock().unwrap().is_empty());
+        let log = sink.text();
+        assert!(
+            log.contains("saved_statuses") && log.contains("count=2"),
+            "{log}"
+        );
+        assert!(
+            log.contains("skipped=1") && !log.contains("SENTINEL"),
+            "{log}"
+        );
     }
 
     #[tokio::test(start_paused = true)]

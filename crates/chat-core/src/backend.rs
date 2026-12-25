@@ -5,8 +5,8 @@
 
 use crate::model::{
     ChatId, ChatMembers, ChatSummary, HistoryChunk, InChatHits, MediaRef, Message, MessagePreview,
-    MessageTs, OwnStatus, OwnStatusRead, PayloadId, Profile, ReactorsPage, ReplyTarget, SearchHits,
-    StatusChange, UserCard, UserId,
+    MessageTs, OwnStatus, OwnStatusRead, PayloadId, Profile, ReactorsPage, ReplyTarget, SavedStatus,
+    SearchHits, StatusChange, UserCard, UserId,
 };
 use crate::reactions::{ReactionCode, ReactionsUpdate};
 use std::io::Write;
@@ -111,6 +111,10 @@ pub trait Backend: Send + Sync + 'static {
 
     /// The current account's status and the server clock of this read.
     fn own_status(&self) -> impl Future<Output = Result<OwnStatusRead, BackendError>> + Send;
+
+    /// The account's saved choices in server order, independent of the current status.
+    fn saved_statuses(&self)
+    -> impl Future<Output = Result<Vec<SavedStatus>, BackendError>> + Send;
 
     /// One user choice. Success carries that choice with the acknowledged server timestamp.
     fn set_status(
