@@ -74,7 +74,13 @@ pub enum AccountMenu {
     Open,
     ConfirmSignOut,
     /// The status menu, optionally with the duration panel for the chosen row.
-    Status(Option<Availability>),
+    Status(Option<StatusChoice>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusChoice {
+    Builtin(Availability),
+    Saved(usize),
 }
 
 #[derive(Clone, Copy)]
@@ -237,6 +243,12 @@ impl Desktop {
                         this.clear_selection(cx);
                     }
                     StoreEvent::Connection => {
+                        // A saved row index belongs only to the current connection's list.
+                        if matches!(this.menu, AccountMenu::Status(Some(StatusChoice::Saved(_))))
+                            && this.store.read(cx).saved_statuses().is_empty()
+                        {
+                            this.menu = AccountMenu::Status(None);
+                        }
                         this.resume_search(cx);
                         this.resume_reads(cx);
                     }
@@ -1440,11 +1452,25 @@ impl Desktop {
 
     fn choose_status(
         &mut self,
-        availability: Availability,
+        choice: StatusChoice,
         duration: StatusDuration,
         cx: &mut Context<Self>,
     ) {
-        let change = StatusChange::builtin(availability, duration.seconds(self.clock));
+        let duration = duration.seconds(self.clock);
+        let change = match choice {
+            StatusChoice::Builtin(availability) => StatusChange::builtin(availability, duration),
+            StatusChoice::Saved(index) => {
+                let Some(saved) = self.store.read(cx).saved_statuses().get(index) else {
+                    return;
+                };
+                StatusChange {
+                    availability: saved.availability,
+                    notifications: saved.notifications,
+                    custom: Some(saved.custom.clone()),
+                    duration,
+                }
+            }
+        };
         if self.store.update(cx, |s, cx| s.set_status(change, cx)) {
             self.menu = AccountMenu::Closed;
             cx.notify();
@@ -1469,25 +1495,20 @@ impl Desktop {
             .rounded(px(10.))
             .bg(rgb(FIELD))
             .p(px(6.));
-        for (id, availability) in [
-            ("status-menu-default", Availability::Default),
-            ("status-menu-away", Availability::Away),
-            ("status-menu-busy", Availability::Busy),
-            ("status-menu-dnd", Availability::DoNotDisturb),
-        ] {
-            let immediate = availability == Availability::Default;
-            let entry = menu_entry(id, status_title(availability), enabled)
+        let status_entry = |id: SharedString, choice: StatusChoice, label: Div| {
+            let immediate = choice == StatusChoice::Builtin(Availability::Default);
+            let entry = menu_entry(id.clone(), label, enabled)
                 .flex()
                 .items_center()
                 .justify_between()
                 .when(!immediate, |d| d.child("›"))
-                .when(selected == Some(availability), |d| d.bg(rgb(ROW_SELECTED)))
+                .when(selected == Some(choice), |d| d.bg(rgb(ROW_SELECTED)))
                 .when(enabled, |d| {
                     d.on_click(cx.listener(move |this, _, _, cx| {
                         if immediate {
-                            this.choose_status(availability, StatusDuration::Indefinite, cx);
+                            this.choose_status(choice, StatusDuration::Indefinite, cx);
                         } else if this.store.read(cx).connection() == ConnectionState::Online {
-                            this.menu = AccountMenu::Status(Some(availability));
+                            this.menu = AccountMenu::Status(Some(choice));
                             cx.notify();
                         }
                     }))
@@ -1498,20 +1519,45 @@ impl Desktop {
                     d.debug_selector(move || format!("{id}-disabled"))
                 })
                 .child(entry);
-            if selected == Some(availability) {
-                row = row.child(self.status_durations(availability, enabled, cx));
+            if selected == Some(choice) {
+                row = row.child(self.status_durations(choice, enabled, cx));
             }
-            panel = panel.child(row);
+            row
+        };
+        for (id, availability) in [
+            ("status-menu-default", Availability::Default),
+            ("status-menu-away", Availability::Away),
+            ("status-menu-busy", Availability::Busy),
+            ("status-menu-dnd", Availability::DoNotDisturb),
+        ] {
+            panel = panel.child(status_entry(
+                id.into(),
+                StatusChoice::Builtin(availability),
+                div().child(status_title(availability)),
+            ));
+        }
+        if !store.saved_statuses().is_empty() {
+            panel = panel.child(
+                div()
+                    .debug_selector(|| "status-menu-separator".into())
+                    .h(px(1.))
+                    .mx(px(8.))
+                    .my(px(6.))
+                    .bg(rgb(DIVIDER)),
+            );
+        }
+        for (index, saved) in store.saved_statuses().iter().enumerate() {
+            let label = format!("{} {}", saved.custom.emoji, saved.custom.text);
+            panel = panel.child(status_entry(
+                format!("status-menu-saved-{index}").into(),
+                StatusChoice::Saved(index),
+                div().min_w_0().flex_1().ellipsis(label),
+            ));
         }
         Some(panel)
     }
 
-    fn status_durations(
-        &self,
-        availability: Availability,
-        enabled: bool,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    fn status_durations(&self, choice: StatusChoice, enabled: bool, cx: &Context<Self>) -> Div {
         let mut panel = div()
             .absolute()
             .left(px(174.))
@@ -1550,7 +1596,7 @@ impl Desktop {
         ] {
             panel = panel.child(menu_entry(id, label, enabled).when(enabled, |d| {
                 d.on_click(cx.listener(move |this, _, _, cx| {
-                    this.choose_status(availability, duration, cx);
+                    this.choose_status(choice, duration, cx);
                 }))
             }));
         }
@@ -2323,13 +2369,17 @@ pub(crate) fn menu_entry_style(enabled: bool) -> MenuEntryStyle {
     }
 }
 
-/// A creation row of the menu (`widgets::button` always has the hover and the pointer, which a disabled row
-/// must not have). The caller adds the click handler to an enabled one only.
-fn menu_entry(id: &'static str, label: &'static str, enabled: bool) -> Stateful<Div> {
+/// A menu row with hover and pointer only when enabled. The caller adds the click handler.
+fn menu_entry(
+    id: impl Into<SharedString>,
+    label: impl IntoElement,
+    enabled: bool,
+) -> Stateful<Div> {
     let style = menu_entry_style(enabled);
+    let id = id.into();
     div()
-        .id(id)
-        .debug_selector(|| id.into())
+        .id(id.clone())
+        .debug_selector(move || id.to_string())
         .px(px(14.))
         .py(px(8.))
         .rounded(px(8.))

@@ -41,6 +41,17 @@ pub fn msg(chat: &str, ts: MessageTs, text: &str) -> Message {
     }
 }
 
+pub fn saved_status() -> SavedStatus {
+    SavedStatus {
+        availability: Availability::Away,
+        notifications: Notifications::Disabled,
+        custom: CustomStatus {
+            text: "SENTINEL-TEXT".into(),
+            emoji: "SENTINEL-EMOJI".into(),
+        },
+    }
+}
+
 pub fn own_status(availability: Availability, set_at: i64) -> OwnStatus {
     OwnStatus {
         change: StatusChange::builtin(availability, None),

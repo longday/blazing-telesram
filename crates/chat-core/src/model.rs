@@ -528,6 +528,14 @@ impl std::fmt::Debug for CustomStatus {
     }
 }
 
+/// A saved choice has its own notification mode; duration is chosen when applying it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedStatus {
+    pub availability: Availability,
+    pub notifications: Notifications,
+    pub custom: CustomStatus,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StatusChange {
     pub availability: Availability,
@@ -573,6 +581,8 @@ pub enum ClientEvent {
         status: Option<OwnStatus>,
         server_time_micros: Option<i64>,
     },
+    /// In server order, empty when the read failed or nothing was saved.
+    SavedStatuses(Vec<SavedStatus>),
     StatusSent(OwnStatus),
     StatusFailed {
         reason: String,
