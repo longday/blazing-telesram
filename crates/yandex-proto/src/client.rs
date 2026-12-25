@@ -6,7 +6,9 @@ use std::io::Write;
 use serde_json::Value as Json;
 
 use crate::bootstrap::RegistryEndpoints;
-use crate::bucket::{ChatMutings, parse_chat_mutings};
+use crate::bucket::{
+    BucketWrite, ChatMutings, CustomStatuses, SavedStatusError, parse_chat_mutings,
+};
 use crate::error::ProtoError;
 use crate::manage::{CreatedChat, ManageError, ManageRequest, created_chat_id, parse_created_chat};
 use crate::media::{MediaClient, MediaConfig, MediaTarget};
@@ -328,13 +330,24 @@ impl Client {
 
     /// The unparsed `data` object of the registry's `get_buckets` for the highest bucket
     /// `version` the caller knows (0 for every bucket), for the probe's shape research
-    /// (`bt-probe buckets`). A read: nothing is written (the only bucket write is
-    /// [`Client::set_chat_muted`]'s). The reply holds the account's settings, so it is never
-    /// logged above `trace`.
+    /// (`bt-probe buckets`). A read: nothing is written. The reply holds the account's settings,
+    /// so it is never logged above `trace`.
     pub async fn buckets_raw(&self, version: u64) -> Result<Json, ProtoError> {
         self.registry
             .execute(&ReadRequest::GetBuckets { version })
             .await
+    }
+
+    /// One conditional replacement of the saved list. Never retry, even on a version conflict.
+    pub async fn set_saved_statuses(
+        &self,
+        statuses: CustomStatuses,
+        version: u64,
+    ) -> Result<Json, SavedStatusError> {
+        self.registry
+            .write_bucket(&BucketWrite::CustomStatuses { statuses, version })
+            .await
+            .map_err(SavedStatusError::from)
     }
 
     /// The account's chat mutings: the `chat_mutings` record of one `get_buckets` read, the other
@@ -834,6 +847,28 @@ mod tests {
             assert!(write.contains(part), "{part}: {write}");
         }
         assert!(!write.contains("0/0/other") && !write.contains("sentinel"));
+    }
+
+    #[tokio::test]
+    async fn a_saved_status_conflict_never_resends_or_merges_the_edit() {
+        use crate::registry::stub::{json_response, serve};
+        let (base, seen) = serve(vec![
+            csrf_ok(),
+            json_response(
+                "200 OK",
+                r#"{"status":"error","data":{"code":"object_version_is_mismatch"}}"#,
+            ),
+        ]);
+        let client = client_with_registry(&base).await;
+        let statuses = CustomStatuses::try_from(vec![]).unwrap();
+        assert!(matches!(
+            client.set_saved_statuses(statuses, 17).await,
+            Err(SavedStatusError::ListChanged)
+        ));
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[1].contains("custom_user_statuses"));
+        assert!(seen[1].contains(r#""version":17"#));
     }
 
     /// A refusal (a scripted version mismatch) is returned as it is: no second write and no
