@@ -243,7 +243,8 @@ fn saved_status_duration_sends_only_the_selected_status_with_its_own_mode(cx: &m
     let row = bounds(cx, "status-menu-saved-1").unwrap();
     let duration = bounds(cx, "status-duration-1h").unwrap();
     assert!(duration.left() >= row.right());
-    assert_eq!(bounds(cx, "status-duration-30m").unwrap().top(), row.top());
+    let bottom = bounds(cx, "status-duration-none").unwrap().bottom();
+    assert!((bottom - row.bottom()).abs() <= px(1.));
     assert!(h.commands().is_empty());
     click(cx, "status-duration-1h");
     let change = sent(&h);
@@ -290,6 +291,24 @@ fn saved_status_clips_only_the_label_and_default_still_requires_duration(cx: &mu
     click(cx, "status-duration-none");
     let change = sent(&h);
     assert_eq!(change.custom, Some(choice.custom));
+    assert_eq!(change.duration, None);
+}
+
+#[gpui::test]
+fn last_saved_status_has_all_durations_in_the_smallest_window(cx: &mut TestAppContext) {
+    let (h, cx) = with_connection(cx, ConnectionState::Online);
+    cx.simulate_resize(size(px(850.), px(560.)));
+    let choices = (1..=5)
+        .map(|i| saved("\u{2615}", &format!("Перерыв {i}"), Availability::Away))
+        .collect();
+    h.feed(cx, [ClientEvent::SavedStatuses(choices)]);
+    click(cx, "status-pill");
+    click(cx, "status-menu-saved-4");
+    assert!(bounds(cx, "status-duration-30m").unwrap().top() >= px(0.));
+    assert!(bounds(cx, "status-duration-none").unwrap().bottom() <= px(560.));
+    click(cx, "status-duration-none");
+    let change = sent(&h);
+    assert_eq!(change.custom.unwrap().text, "Перерыв 5");
     assert_eq!(change.duration, None);
 }
 

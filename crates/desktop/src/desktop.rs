@@ -1637,7 +1637,12 @@ impl Desktop {
         let mut panel = div()
             .absolute()
             .left(px(174.))
-            .top(px(-6.))
+            // Saved choices follow all four built-ins. Open upwards to fit a short window.
+            .when_else(
+                matches!(choice, StatusChoice::Saved(_)),
+                |d| d.bottom(px(-6.)),
+                |d| d.top(px(-6.)),
+            )
             .w(px(144.))
             .occlude()
             .rounded(px(10.))
