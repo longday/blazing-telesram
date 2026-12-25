@@ -1,5 +1,13 @@
 # Live research (add-own-status)
 
+## App check S
+
+2026-12-25, guarded release app in `bt-vm`. Own status read and subscription: yes. The pill matched the current availability after loading; unknown before the first reply was checked in the window tests, not captured live. Four choices visible: yes. Away for one hour: refused locally, previous availability retained, one guard rejection and zero outgoing push requests. Profile opened without a status control. External change from the web client: not run.
+
+## App check P
+
+2026-12-25, same guard. Four saved entries read, four rows visible after the four built-ins. Zero applied, zero outgoing push requests. Screenshot inspected and deleted.
+
 Notes of the live tasks, in the order of the live slot: 0.3 (R7), then 0.4 (R8), 1.8, 2.5, 3.2, 3.6. Reads only here unless a section says otherwise. Only key names, value kinds, booleans and counts are recorded: no name, id, text or emoji (the repository is public).
 
 ## R7. The buckets reply and the own status shape (task 0.3, reads only)
