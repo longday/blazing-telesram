@@ -5,8 +5,8 @@
 
 use crate::model::{
     ChatId, ChatMembers, ChatSummary, HistoryChunk, InChatHits, MediaRef, Message, MessagePreview,
-    MessageTs, OwnStatus, OwnStatusRead, PayloadId, Profile, ReactorsPage, ReplyTarget, SavedStatus,
-    SearchHits, StatusChange, UserCard, UserId,
+    MessageTs, OwnStatus, OwnStatusRead, PayloadId, Profile, ReactorsPage, ReplyTarget,
+    SavedStatus, SearchHits, StatusChange, UserCard, UserId,
 };
 use crate::reactions::{ReactionCode, ReactionsUpdate};
 use std::io::Write;
