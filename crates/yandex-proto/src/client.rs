@@ -260,7 +260,7 @@ impl Client {
     /// Subscribes to the statuses of `guids` (socket `subscribe`, body type `USER_STATUS`) and
     /// returns each user's last status. The subscription lives one `TtlMcs` (60 s); the caller
     /// that keeps watching subscribes again. An empty list is refused before anything is sent.
-    /// Pushes that follow are not decoded into events: they stay `PushEvent::Ignored`.
+    /// Subsequent updates arrive separately as `PushEvent::UserStatus`.
     pub async fn subscribe_user_statuses(
         &self,
         guids: &[String],

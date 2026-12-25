@@ -28,6 +28,8 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::time::Duration;
 
+mod own_status;
+
 const PNG_1X1: &[u8] = &[
     0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
     0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
@@ -1252,6 +1254,119 @@ fn short_history_asks_for_more_until_the_start(cx: &mut TestAppContext) {
     h.feed(cx, [history("g", Vec::new(), false)]);
     assert!(h.commands().is_empty());
     assert!(!shown(cx, "timeline-loading"));
+}
+
+// ---- call events (CALL 2.5) ----
+#[gpui::test]
+fn calls_are_inert_lines_between_bubbles(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    let personal = |outcome| CallEntry::Personal {
+        video: outcome == CallOutcome::Missed,
+        outcome,
+        duration_secs: Some(312),
+    };
+    let mut messages = vec![text("g", 1)];
+    for (i, entry) in [
+        personal(CallOutcome::Completed),
+        personal(CallOutcome::Missed),
+        personal(CallOutcome::Declined),
+        CallEntry::Group(GroupCall::Started),
+        CallEntry::Group(GroupCall::Ended),
+        personal(CallOutcome::Unknown),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        messages.push(message(
+            "g",
+            i as i64 + 2,
+            "alice",
+            false,
+            MessageBody::Call(entry),
+        ));
+    }
+    messages[1].outgoing = true;
+    messages[1].reactions = reactions_of(&[(100101, 1)], Some(100101));
+    messages.push(text("g", 8));
+    open_group(&h, cx);
+    crate::widgets::painted::clear();
+    h.feed(cx, [history("g", messages, true)]);
+    let lines = crate::widgets::painted::take();
+    for expected in [
+        "Звонок завершён · 5 мин 12 с",
+        "Пропущенный видеозвонок",
+        "Звонок отклонён",
+        "ALICE начал(а) групповой звонок",
+        "Групповой звонок завершился",
+        "Звонок",
+    ] {
+        assert!(lines.iter().any(|line| matches!(line, crate::widgets::painted::Entry::Painted { kept, .. } if kept == expected)), "{expected}");
+    }
+    assert!(shown(cx, msg!(1, "avatar")));
+    assert!(shown(cx, msg!(8, "author")));
+    for selector in [
+        msg!(2, "call"),
+        msg!(3, "call"),
+        msg!(4, "call"),
+        msg!(5, "call"),
+        msg!(6, "call"),
+        msg!(7, "call"),
+    ] {
+        let line = bounds(cx, selector).expect("call line");
+        assert_eq!(line.size.height, px(20.));
+        assert!((line.center().x - bounds(cx, "timeline").unwrap().center().x).abs() <= px(1.));
+    }
+    assert_eq!(y(cx, msg!(3, "call")) - y(cx, msg!(2, "call")), 26.);
+    for selector in [
+        msg!(2),
+        msg!(2, "avatar"),
+        msg!(2, "author"),
+        msg!(2, "unsupported"),
+        msg!(2, "sent"),
+        msg!(2, "reaction-100101"),
+    ] {
+        assert!(!shown(cx, selector));
+    }
+    right_click(cx, msg!(2, "call"));
+    assert!(!menu_is_open(&h, cx));
+    assert!(h.commands().is_empty());
+}
+
+#[gpui::test]
+fn calls_are_skipped_by_both_kinds_of_selection(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    let call = message(
+        "g",
+        2,
+        "alice",
+        false,
+        MessageBody::Call(CallEntry::Group(GroupCall::Ended)),
+    );
+    open_with(&h, cx, vec![plain(1, "before"), call, plain(3, "after")]);
+    let at = glyph_at(cx, msg!(1, "text"), 3., 0);
+    press(cx, at, 1, Modifiers::none());
+    release(cx, at);
+    cx.simulate_keystrokes("secondary-a secondary-c");
+    assert_eq!(
+        clipboard(cx),
+        Some(format!("{}\nbefore\n\n{}\nafter", header(1), header(3)))
+    );
+    primary_click(cx, msg!(1));
+    cx.simulate_keystrokes("secondary-a");
+    assert_eq!(marked(&h, cx), Some(vec![1, 3]));
+}
+
+#[gpui::test]
+fn call_notification_uses_the_preview_without_duration(cx: &mut TestAppContext) {
+    let (h, cx) = notify_rig(cx);
+    let body = MessageBody::Call(CallEntry::Personal {
+        video: false,
+        outcome: CallOutcome::Completed,
+        duration_secs: Some(312),
+    });
+    cx.deactivate_window();
+    arrive(&h, cx, private_p(1), None, &body.preview_text(), 5);
+    assert_eq!(notes(&h)[0].body, "Звонок завершён");
 }
 
 #[gpui::test]

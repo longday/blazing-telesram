@@ -6,10 +6,11 @@ use yandex_proto::presence::{WirePresence, parse_presence};
 use yandex_proto::request::{MediaKind, SearchEntity};
 use yandex_proto::search::{parse_in_chat, parse_search};
 use yandex_proto::wire::{
-    DEFAULT_EXCLUDED_NAMESPACES, PushEvent, ReactionAction, Relation, WireBody, WireChatKind,
-    WireMemberRole, WireOwnStatus, WireReactionCount, WireReactions, WireReactor, decode_push,
-    namespace_of, parse_chat_list, parse_history, parse_members, parse_own_status, parse_profile,
-    parse_reactors, parse_status_subscription, parse_user_card, parse_users,
+    DEFAULT_EXCLUDED_NAMESPACES, PushEvent, ReactionAction, Relation, WireBody, WireCall,
+    WireChatKind, WireMemberRole, WireOwnStatus, WireReactionCount, WireReactions, WireReactor,
+    decode_push, namespace_of, parse_chat_list, parse_history, parse_members, parse_own_status,
+    parse_profile, parse_reactors, parse_server_message, parse_status_subscription,
+    parse_user_card, parse_users,
 };
 use yandex_proto::write::{Availability, Notifications};
 
@@ -52,6 +53,7 @@ fn fixtures_hold_no_credentials() {
     ]
     .map(|n| format!("live-{n}"));
     let synthetic = [
+        "history-calls",
         "own-status-whoami",
         "status-subscribe-reply",
         "presence-subscribe-reply",
@@ -268,6 +270,130 @@ fn history_fixture_covers_every_message_type() {
             .unwrap()
             .reached_start
     );
+}
+
+#[test]
+fn synthetic_history_decodes_personal_and_group_calls() {
+    let raw = fixture("synthetic-history-calls.json");
+    let page = |index: usize| {
+        let chat = raw["Chats"][index]["ChatId"].as_str().unwrap();
+        parse_history(&raw, chat, 50).unwrap()
+    };
+    let personal = page(0);
+    assert_eq!((personal.messages.len(), personal.skipped), (3, 0));
+    let audio = |reason, duration_secs| {
+        WireBody::Call(WireCall::Personal {
+            reason,
+            duration_secs,
+            video: false,
+        })
+    };
+    assert_eq!(personal.messages[0].body, audio(Some(2), Some(312)));
+    // IncrementUnreadCounter beside the second body is not the message kind.
+    assert_eq!(personal.messages[1].body, audio(Some(1), None));
+    assert_eq!(personal.messages[2].body, audio(None, None));
+
+    let group = page(1);
+    assert_eq!((group.messages.len(), group.skipped), (3, 0));
+    assert_eq!(
+        group.messages[0].body,
+        WireBody::Call(WireCall::GroupStarted)
+    );
+    assert_eq!(group.messages[1].body, WireBody::Call(WireCall::GroupEnded));
+    assert_eq!(group.messages[2].body, WireBody::Call(WireCall::GroupEnded));
+}
+
+fn decode_system(system: Value) -> WireBody {
+    let raw = serde_json::json!({
+        "ClientMessage": {"SystemMessage": system},
+        "ServerMessageInfo": {"Timestamp": 1}
+    });
+    parse_server_message(&raw, Some("chat")).unwrap().body
+}
+
+#[test]
+fn personal_call_fields_distinguish_missing_from_invalid_values() {
+    use serde_json::json;
+
+    for (fields, reason, duration_secs, video) in [
+        (json!({}), None, None, true),
+        (json!(null), None, None, true),
+        (
+            json!({"CallType": 0, "Reason": 0, "DurationSeconds": 0}),
+            Some(0),
+            Some(0),
+            true,
+        ),
+        (
+            json!({"CallType": 9, "Reason": -1, "DurationSeconds": -1}),
+            Some(-1),
+            None,
+            false,
+        ),
+        (
+            json!({"CallType": "VIDEO", "Reason": "TIMEOUT", "DurationSeconds": "42"}),
+            None,
+            None,
+            false,
+        ),
+        (
+            json!({"CallType": null, "Reason": 1.5, "DurationSeconds": 0.5}),
+            None,
+            None,
+            false,
+        ),
+        (
+            json!({"CallType": "0", "Reason": "2", "DurationSeconds": u64::MAX}),
+            None,
+            Some(u64::MAX),
+            false,
+        ),
+    ] {
+        assert_eq!(
+            decode_system(json!({"PersonalMeetingEndedMessage": fields})),
+            WireBody::Call(WireCall::Personal {
+                reason,
+                duration_secs,
+                video,
+            }),
+            "{fields}"
+        );
+    }
+}
+
+#[test]
+fn call_keys_take_priority_without_changing_other_system_events() {
+    use serde_json::json;
+
+    assert_eq!(
+        decode_system(json!({"MeetingEndedMessage": {}})),
+        WireBody::Call(WireCall::GroupEnded)
+    );
+    assert_eq!(
+        decode_system(json!({"MeetingStartedMessage": {}, "MeetingEndedMessage": {}})),
+        WireBody::Call(WireCall::GroupStarted)
+    );
+    assert_eq!(
+        decode_system(json!({
+            "MeetingStartedMessage": {},
+            "MeetingEndedMessage": {},
+            "PersonalMeetingEndedMessage": {}
+        })),
+        WireBody::Call(WireCall::Personal {
+            reason: None,
+            duration_secs: None,
+            video: true,
+        })
+    );
+    for kind in ["CallInfo", "ParticipantsChangedDiffV2"] {
+        assert_eq!(
+            decode_system(json!({(kind): {}})),
+            WireBody::System {
+                kind: kind.into(),
+                text: None,
+            }
+        );
+    }
 }
 
 /// A live history frame (2026-11-28, `research-history-voice.json`) holding one voice message the
@@ -1082,9 +1208,7 @@ fn live_whoami_fixture() {
 }
 
 /// Synthetic captures of the status shapes (the live ones are task 0.4's): a `whoami` with a
-/// populated `UserStatus`, a `subscribe` reply with `LastMessages[]`, and the status push. The
-/// push stays `Ignored` until task 1.4 gives the decoder its variant, so the transport drops it
-/// and the probe sees it only in the log.
+/// populated `UserStatus`, a `subscribe` reply with `LastMessages[]`, and a custom status push.
 #[test]
 fn synthetic_own_status_fixtures() {
     let status = parse_own_status(&fixture("synthetic-own-status-whoami.json")).unwrap();
@@ -1132,8 +1256,26 @@ fn synthetic_own_status_fixtures() {
     assert_eq!(entries[1].guid, "00000000-0000-4000-8000-000000000002");
     assert_eq!(entries[1].status.availability, Availability::Default);
 
+    let mut body = fixture("synthetic-push-user-status.json");
+    let push = decode_push(&body).unwrap();
+    let debug = format!("{push:?}");
+    let PushEvent::UserStatus { guid, at, status } = push else {
+        panic!("expected a user status");
+    };
+    assert_eq!(guid, entries[0].guid);
+    assert_eq!(at, Some(1_700_000_700_000_000));
+    assert_eq!(status.set_at_micros, at);
+    assert_eq!(status.server_time_micros, None);
+    assert_eq!(status.availability, Availability::DoNotDisturb);
+    assert_eq!(status.notifications, Notifications::Disabled);
+    assert_eq!(status.duration_secs, std::num::NonZeroU32::new(900));
+    assert_eq!(status.custom, Some(custom));
+    assert!(!debug.contains("synthetic status text"));
+    assert!(!debug.contains("<emoji>"));
+
+    body["ServerMessageInfo"]["From"] = Value::Null;
     assert_eq!(
-        decode_push(&fixture("synthetic-push-user-status.json")),
+        decode_push(&body),
         Ok(PushEvent::Ignored {
             kind: "UserStatus".into()
         })
@@ -1283,6 +1425,20 @@ fn live_own_status_fixture() {
         assert_eq!(
             entries[0].status.set_at_micros, away.set_at_micros,
             "{clock:?}"
+        );
+    }
+
+    for (push, expected) in [("set_push", away), ("reset_push", reset)] {
+        assert_eq!(
+            decode_push(&capture[push]),
+            Ok(PushEvent::UserStatus {
+                guid: guid.into(),
+                at: expected.set_at_micros,
+                status: WireOwnStatus {
+                    server_time_micros: None,
+                    ..expected
+                },
+            })
         );
     }
 }

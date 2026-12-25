@@ -1,12 +1,14 @@
 //! UI-side state: the single place where `ClientEvent`s land and `Command`s leave.
 
+use crate::format::{Clock, day_key};
 use async_channel::{Receiver, Sender};
 use bt_chat_core::client::REACTORS_PAGE;
 use bt_chat_core::model::{
-    ChatId, ChatKind, ChatMembers, ChatSummary, ClientEvent, Command, ConnectionState, Delivery,
-    DownloadFailure, Draft, HistoryChunk, MediaKind, MediaRef, Message, MessageBody,
-    MessagePreview, MessageTs, PayloadId, PinnedMessage, Profile, Reactor, ReactorsPage,
-    ReplyTarget, SearchFailure, SearchHits, SearchId, UserCard, UserId,
+    Availability, ChatId, ChatKind, ChatMembers, ChatSummary, ClientEvent, Command,
+    ConnectionState, Delivery, DownloadFailure, Draft, HistoryChunk, MediaKind, MediaRef, Message,
+    MessageBody, MessagePreview, MessageTs, Notifications, OwnStatus, PayloadId, PinnedMessage,
+    Profile, Reactor, ReactorsPage, ReplyTarget, SearchFailure, SearchHits, SearchId, StatusChange,
+    UserCard, UserId,
 };
 use bt_chat_core::reactions::{ReactionCode, Reactions};
 use gpui::{Context, EventEmitter, Task};
@@ -337,6 +339,163 @@ pub fn badge_total(chats: &HashMap<ChatId, ChatSummary>) -> u32 {
         .fold(0, |sum, chat| sum.saturating_add(chat.unread))
 }
 
+#[derive(Debug, Default)]
+enum StatusState {
+    #[default]
+    Unknown,
+    Loading,
+    Known(OwnStatus),
+    Sending {
+        previous: Option<OwnStatus>,
+        held: Option<OwnStatus>,
+    },
+}
+
+impl StatusState {
+    fn shown(&self) -> Option<&OwnStatus> {
+        match self {
+            Self::Known(status) => Some(status),
+            Self::Sending { previous, .. } => previous.as_ref(),
+            Self::Unknown | Self::Loading => None,
+        }
+    }
+
+    fn receive(&mut self, incoming: OwnStatus) {
+        // The engine resolves read/push races, including resets with no timestamp.
+        // Only a pending write needs a separate observation to compare with its reply.
+        if let Self::Sending { previous, held } = self {
+            let latest = held.as_ref().or(previous.as_ref());
+            if latest.is_none_or(|status| incoming.set_at > status.set_at) {
+                *held = Some(incoming);
+            }
+        } else {
+            *self = Self::Known(incoming);
+        }
+    }
+}
+
+struct StatusControl {
+    state: StatusState,
+    error: Option<String>,
+    clock: Clock,
+    server_offset_ms: i64,
+    expiry: Option<Task<()>>,
+}
+
+impl Default for StatusControl {
+    fn default() -> Self {
+        Self {
+            state: StatusState::Unknown,
+            error: None,
+            clock: Clock::system(),
+            server_offset_ms: 0,
+            expiry: None,
+        }
+    }
+}
+
+impl StatusControl {
+    fn server_now_ms(&self) -> i64 {
+        self.clock.now_us() / 1000 + self.server_offset_ms
+    }
+
+    fn schedule_expiry(&mut self, cx: &mut Context<ChatStore>) {
+        self.expiry = None;
+        let Some(end) = self.state.shown().and_then(status_end_ms) else {
+            return;
+        };
+        let remaining = end - self.server_now_ms();
+        if remaining > 0 {
+            let timer = cx
+                .background_executor()
+                .timer(Duration::from_millis(remaining as u64));
+            self.expiry = Some(cx.spawn(async move |this, cx| {
+                timer.await;
+                // Expiry is presentation only. Keep the original timestamp for ordering.
+                this.update(cx, |_, cx| cx.notify()).ok();
+            }));
+        }
+    }
+}
+
+fn status_end_ms(status: &OwnStatus) -> Option<i64> {
+    Some(status.set_at? / 1000 + i64::from(status.change.duration?.get()) * 1000)
+}
+
+/// Borrow the server value rather than copying a custom status on every redraw.
+fn effective(status: &OwnStatus, now_server_ms: i64) -> &OwnStatus {
+    static EXPIRED: OwnStatus = OwnStatus {
+        change: StatusChange {
+            availability: Availability::Default,
+            notifications: Notifications::Enabled,
+            duration: None,
+            custom: None,
+        },
+        set_at: None,
+    };
+    if status_end_ms(status).is_some_and(|end| now_server_ms >= end) {
+        &EXPIRED
+    } else {
+        status
+    }
+}
+
+pub struct StatusView<'a> {
+    pub dot: Option<Availability>,
+    pub title: &'static str,
+    pub emoji: Option<&'a str>,
+    pub text: Option<&'a str>,
+    pub notifications_off: bool,
+    pub pending: bool,
+}
+
+pub fn status_title(availability: Availability) -> &'static str {
+    match availability {
+        Availability::Default => "В сети",
+        Availability::Away => "Нет на месте",
+        Availability::Busy => "Отвечу позже",
+        Availability::DoNotDisturb => "Не беспокоить",
+    }
+}
+
+fn status_view(state: &StatusState, now_server_ms: i64) -> StatusView<'_> {
+    let change = state.shown().map(|s| &effective(s, now_server_ms).change);
+    let dot = change.map(|c| c.availability);
+    let custom = change.and_then(|c| c.custom.as_ref());
+    StatusView {
+        dot,
+        title: dot.map_or("Статус неизвестен", status_title),
+        emoji: custom.map(|c| c.emoji.as_str()).filter(|s| !s.is_empty()),
+        text: custom.map(|c| c.text.as_str()).filter(|s| !s.is_empty()),
+        notifications_off: dot == Some(Availability::DoNotDisturb)
+            || change.is_some_and(|c| c.notifications == Notifications::Disabled),
+        pending: matches!(state, StatusState::Sending { .. }),
+    }
+}
+
+/// Find the first whole second on the next local day, not 24 hours from today's
+/// midnight: a clock change may shorten or lengthen the day. Starting at the
+/// floored second rounds the duration up even in the last fraction of a second.
+pub fn next_local_midnight_secs(now: Clock) -> u32 {
+    seconds_to_next_day(now.now_us().div_euclid(1_000_000), |seconds| {
+        day_key(seconds * 1_000_000, now)
+    })
+}
+
+fn seconds_to_next_day(now: i64, day: impl Fn(i64) -> i64) -> u32 {
+    let today = day(now);
+    let (mut low, mut high) = (1, 2 * 86_400);
+    while low < high {
+        let mid = (low + high) / 2;
+        if day(now + mid) <= today {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    low as u32
+}
+
 pub struct ChatStore {
     commands: Sender<Command>,
     chats: HashMap<ChatId, ChatSummary>,
@@ -361,6 +520,7 @@ pub struct ChatStore {
     profile: Option<ProfileState>,
     /// The same for the profile read.
     profile_stale: bool,
+    status: StatusControl,
     creation: Option<CreationState>,
     /// The person of the creation in flight.
     creating: Option<UserId>,
@@ -415,6 +575,7 @@ impl ChatStore {
             members_stale: HashSet::new(),
             profile: None,
             profile_stale: false,
+            status: StatusControl::default(),
             creation: None,
             creating: None,
             pending_open: None,
@@ -441,6 +602,7 @@ impl ChatStore {
         self.members_stale.clear();
         self.profile = None;
         self.profile_stale = false;
+        self.status = StatusControl::default();
         self.reactors = None;
         self.user_card = None;
         self.cancel_refresh();
@@ -519,11 +681,19 @@ impl ChatStore {
                             .map(|(chat, _)| chat.clone()),
                     );
                     self.profile_stale = self.profile == Some(ProfileState::Loading);
+                    self.status.state = StatusState::Loading;
+                } else if state != ConnectionState::Online {
+                    // A dropped write is reported just before the disconnect. Lose the
+                    // connection's status, but leave the reason visible to the user.
+                    self.status.state = StatusState::Unknown;
+                    self.status.server_offset_ms = 0;
+                    self.status.expiry = None;
                 }
                 self.connection = state;
                 cx.emit(StoreEvent::Connection);
             }
             ClientEvent::SessionExpired => {
+                self.status = StatusControl::default();
                 self.session = SessionState::Expired;
                 self.creation = None;
                 self.creating = None;
@@ -586,6 +756,46 @@ impl ChatStore {
             } => {
                 self.finish_members(chat, MembersState::Failed { reason, offline }, cx);
             }
+            ClientEvent::OwnStatus {
+                status,
+                server_time_micros,
+            } => {
+                if self.connection != ConnectionState::Online
+                    || self.session != SessionState::Active
+                {
+                    return;
+                }
+                if let Some(status) = status {
+                    // A push has no clock; it must not erase the last read's correction.
+                    if let Some(server) = server_time_micros {
+                        self.status.server_offset_ms =
+                            server / 1000 - self.status.clock.now_us() / 1000;
+                    }
+                    self.status.state.receive(status);
+                    self.status.schedule_expiry(cx);
+                } else if !matches!(self.status.state, StatusState::Sending { .. }) {
+                    self.status.state = StatusState::Unknown;
+                    self.status.expiry = None;
+                }
+            }
+            ClientEvent::StatusSent(sent) => {
+                let StatusState::Sending { held, .. } = &mut self.status.state else {
+                    return;
+                };
+                let newer = held.take().filter(|status| status.set_at > sent.set_at);
+                self.status.state = StatusState::Known(newer.unwrap_or(sent));
+                self.status.schedule_expiry(cx);
+            }
+            ClientEvent::StatusFailed { reason, .. } => {
+                self.status.error = Some(reason);
+                if let StatusState::Sending { previous, held } = &mut self.status.state {
+                    self.status.state = held
+                        .take()
+                        .or_else(|| previous.take())
+                        .map_or(StatusState::Unknown, StatusState::Known);
+                    self.status.schedule_expiry(cx);
+                }
+            }
             ClientEvent::Profile(profile) => self.finish_profile(ProfileState::Ready(profile), cx),
             ClientEvent::ProfileFailed { reason, offline } => {
                 self.finish_profile(ProfileState::Failed { reason, offline }, cx);
@@ -624,6 +834,37 @@ impl ChatStore {
             }
         }
         cx.notify();
+    }
+
+    pub fn status_view(&self) -> StatusView<'_> {
+        status_view(&self.status.state, self.status.server_now_ms())
+    }
+
+    pub fn status_error(&self) -> Option<&str> {
+        self.status.error.as_deref()
+    }
+
+    pub fn set_status(&mut self, change: StatusChange, cx: &mut Context<Self>) -> bool {
+        if self.connection != ConnectionState::Online
+            || self.session != SessionState::Active
+            || matches!(self.status.state, StatusState::Sending { .. })
+        {
+            return false;
+        }
+        if self.commands.try_send(Command::SetStatus(change)).is_err() {
+            return false;
+        }
+        let previous = match std::mem::take(&mut self.status.state) {
+            StatusState::Known(status) => Some(status),
+            _ => None,
+        };
+        self.status.state = StatusState::Sending {
+            previous,
+            held: None,
+        };
+        self.status.error = None;
+        cx.notify();
+        true
     }
 
     /// Stores the pin of a listed chat. Returns whether the open chat's bar has to be drawn
@@ -1973,6 +2214,293 @@ mod tests {
         assert_eq!(out[1].body, MessageBody::Text("b".into()));
     }
 
+    mod own_status {
+        use super::*;
+        use bt_chat_core::model::CustomStatus;
+        use gpui::{AppContext, Entity, TestAppContext};
+        use std::cell::Cell;
+        use std::num::NonZeroU32;
+        use std::rc::Rc;
+
+        fn status(availability: Availability, micros: i64) -> OwnStatus {
+            OwnStatus {
+                change: StatusChange::builtin(availability, None),
+                set_at: Some(micros),
+            }
+        }
+
+        fn feed(status: OwnStatus) -> ClientEvent {
+            ClientEvent::OwnStatus {
+                status: Some(status),
+                server_time_micros: None,
+            }
+        }
+
+        fn store(cx: &mut TestAppContext) -> (Entity<ChatStore>, Receiver<Command>) {
+            let (_, events) = async_channel::unbounded();
+            let (tx, commands) = async_channel::unbounded();
+            let store = cx.new(|cx| ChatStore::new(events, tx, cx));
+            store.update(cx, |s, cx| {
+                s.apply(ClientEvent::Connection(ConnectionState::Online), cx);
+                s.status.clock = Clock::fixed(0, 0);
+            });
+            (store, commands)
+        }
+
+        #[test]
+        fn custom_status_is_visible_but_not_logged_and_mute_is_independent() {
+            let mut away = status(Availability::Away, 0);
+            away.change.custom = Some(CustomStatus {
+                text: "sentinel-text".into(),
+                emoji: "sentinel-icon".into(),
+            });
+            away.change.notifications = Notifications::Disabled;
+            let state = StatusState::Known(away);
+            let view = status_view(&state, 0);
+            assert_eq!(view.title, "Нет на месте");
+            assert_eq!(view.text, Some("sentinel-text"));
+            assert_eq!(view.emoji, Some("sentinel-icon"));
+            assert!(view.notifications_off);
+            assert!(!format!("{state:?}").contains("sentinel"));
+
+            let mut dnd = status(Availability::DoNotDisturb, 0);
+            dnd.change.notifications = Notifications::Enabled;
+            assert!(status_view(&StatusState::Known(dnd), 0).notifications_off);
+        }
+
+        #[test]
+        fn expiry_is_inclusive_and_only_with_a_known_end() {
+            let mut away = status(Availability::Away, 1_000_000);
+            assert_eq!(effective(&away, i64::MAX), &away);
+            away.change.duration = NonZeroU32::new(1800);
+            assert_eq!(effective(&away, 1_800_999), &away);
+            assert_eq!(
+                effective(&away, 1_801_000).change,
+                StatusChange::builtin(Availability::Default, None)
+            );
+            away.set_at = None;
+            assert_eq!(effective(&away, i64::MAX), &away);
+        }
+
+        #[test]
+        fn midnight_rounds_up_and_uses_the_day_at_the_end_of_the_interval() {
+            for (now, seconds) in [
+                (15 * 3_600_000_000, 9 * 3600),
+                (86_399_000_000, 1),
+                (86_399_500_000, 1),
+                (0, 86_400),
+            ] {
+                assert_eq!(next_local_midnight_secs(Clock::fixed(now, 0)), seconds);
+            }
+            assert_eq!(next_local_midnight_secs(Clock::fixed(0, 3600)), 23 * 3600);
+            for shift in [-3600, 3600] {
+                let duration = seconds_to_next_day(0, |sec| {
+                    let offset = if sec < 7200 { 0 } else { shift };
+                    (sec + offset).div_euclid(86_400)
+                });
+                assert_eq!(i64::from(duration), 86_400 - shift);
+            }
+        }
+
+        #[gpui::test]
+        fn loading_failure_and_disconnect_never_imply_available(cx: &mut TestAppContext) {
+            let (store, commands) = store(cx);
+            store.update(cx, |s, cx| {
+                assert!(matches!(s.status.state, StatusState::Loading));
+                assert_eq!(s.status_view().dot, None);
+                assert_ne!(s.status_view().title, "В сети");
+                s.apply(
+                    ClientEvent::OwnStatus {
+                        status: None,
+                        server_time_micros: None,
+                    },
+                    cx,
+                );
+                assert_eq!(s.status_view().dot, None);
+                assert_ne!(s.status_view().title, "В сети");
+                let mut away = status(Availability::Away, 0);
+                away.change.duration = NonZeroU32::new(1800);
+                s.apply(feed(away.clone()), cx);
+                s.status.clock = Clock::fixed(1_200_000_000, 0);
+                assert_eq!(s.status_view().title, "Нет на месте");
+                s.apply(ClientEvent::Connection(ConnectionState::Offline), cx);
+                s.apply(feed(away), cx);
+                assert_eq!(s.status_view().dot, None);
+                assert!(!s.set_status(StatusChange::builtin(Availability::Busy, None), cx));
+            });
+            assert!(commands.is_empty());
+        }
+
+        #[gpui::test]
+        fn authoritative_reread_can_reset_or_invalidate_a_known_status(cx: &mut TestAppContext) {
+            let (store, _commands) = store(cx);
+            store.update(cx, |s, cx| {
+                let mut reset = status(Availability::Default, 0);
+                reset.set_at = None;
+                for answer in [Some(reset), None] {
+                    s.apply(feed(status(Availability::Away, 1)), cx);
+                    assert!(s.set_status(StatusChange::builtin(Availability::Busy, None), cx));
+                    s.apply(
+                        ClientEvent::StatusFailed {
+                            reason: "unknown".into(),
+                            offline: false,
+                        },
+                        cx,
+                    );
+                    assert_eq!(s.status_view().dot, Some(Availability::Away));
+                    let expected = answer.as_ref().map(|_| Availability::Default);
+                    s.apply(
+                        ClientEvent::OwnStatus {
+                            status: answer,
+                            server_time_micros: None,
+                        },
+                        cx,
+                    );
+                    assert_eq!(s.status_view().dot, expected);
+                    assert_eq!(s.status_error(), Some("unknown"));
+                }
+            });
+        }
+
+        #[gpui::test]
+        fn disconnect_keeps_the_write_failure_but_not_the_status(cx: &mut TestAppContext) {
+            let (store, _commands) = store(cx);
+            store.update(cx, |s, cx| {
+                s.apply(feed(status(Availability::Away, 1)), cx);
+                assert!(s.set_status(StatusChange::builtin(Availability::Busy, None), cx));
+                s.apply(
+                    ClientEvent::StatusFailed {
+                        reason: "lost connection".into(),
+                        offline: false,
+                    },
+                    cx,
+                );
+                s.apply(ClientEvent::Connection(ConnectionState::Offline), cx);
+                assert_eq!(s.status_view().dot, None);
+                assert_eq!(s.status_error(), Some("lost connection"));
+                s.apply(ClientEvent::AccountSwitched, cx);
+                assert_eq!(s.status_error(), None);
+            });
+        }
+
+        #[gpui::test]
+        fn a_refusal_after_disconnect_shows_the_reason_without_restoring_status(
+            cx: &mut TestAppContext,
+        ) {
+            let (store, _commands) = store(cx);
+            store.update(cx, |s, cx| {
+                s.apply(feed(status(Availability::Away, 1)), cx);
+                assert!(s.set_status(StatusChange::builtin(Availability::Busy, None), cx));
+                s.apply(ClientEvent::Connection(ConnectionState::Connecting), cx);
+                s.apply(
+                    ClientEvent::StatusFailed {
+                        reason: "offline".into(),
+                        offline: true,
+                    },
+                    cx,
+                );
+                assert_eq!(s.status_error(), Some("offline"));
+                assert_eq!(s.status_view().dot, None);
+            });
+        }
+
+        #[gpui::test]
+        fn server_clock_advances_expiry_and_wakes_only_the_view(cx: &mut TestAppContext) {
+            let (store, commands) = store(cx);
+            let mut away = status(Availability::Away, 0);
+            away.change.duration = NonZeroU32::new(1800);
+            store.update(cx, |s, cx| {
+                s.apply(
+                    ClientEvent::OwnStatus {
+                        status: Some(away.clone()),
+                        server_time_micros: Some(600_000_000),
+                    },
+                    cx,
+                );
+                s.status.clock = Clock::fixed(1_199_999_000, 0);
+                assert_eq!(s.status_view().title, "Нет на месте");
+            });
+            cx.run_until_parked();
+            let wakes = Rc::new(Cell::new(0));
+            let count = wakes.clone();
+            let _observer =
+                cx.update(|cx| cx.observe(&store, move |_, _| count.set(count.get() + 1)));
+            cx.executor().advance_clock(Duration::from_secs(1199));
+            cx.run_until_parked();
+            assert_eq!(wakes.get(), 0);
+            store.update(cx, |s, _| s.status.clock = Clock::fixed(1_200_000_000, 0));
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+            assert_eq!(wakes.get(), 1);
+            store.update(cx, |s, cx| {
+                assert_eq!(s.status_view().title, "В сети");
+                s.apply(ClientEvent::Connection(ConnectionState::Connecting), cx);
+                s.apply(ClientEvent::Connection(ConnectionState::Online), cx);
+                s.status.clock = Clock::fixed(1_200_000_000, 0);
+                s.apply(feed(away), cx);
+                assert_eq!(s.status_view().title, "Нет на месте");
+            });
+            assert!(commands.is_empty());
+        }
+
+        #[gpui::test]
+        fn only_a_newer_held_status_beats_the_ack(cx: &mut TestAppContext) {
+            for (at, expected) in [(9, "Отвечу позже"), (10, "Отвечу позже"), (11, "В сети")]
+            {
+                let (store, commands) = store(cx);
+                store.update(cx, |s, cx| {
+                    s.apply(feed(status(Availability::Away, 1)), cx);
+                    let sent = status(Availability::Busy, 10);
+                    assert!(s.set_status(sent.change.clone(), cx));
+                    assert!(!s.set_status(sent.change.clone(), cx));
+                    s.apply(feed(status(Availability::Default, at)), cx);
+                    assert!(s.status_view().pending);
+                    assert_eq!(s.status_view().title, "Нет на месте");
+                    assert_eq!(
+                        commands.try_recv(),
+                        Ok(Command::SetStatus(sent.change.clone()))
+                    );
+                    s.apply(ClientEvent::StatusSent(sent), cx);
+                    assert!(!s.status_view().pending);
+                    assert_eq!(s.status_view().title, expected);
+                });
+                assert!(commands.is_empty());
+            }
+        }
+
+        #[gpui::test]
+        fn refusal_keeps_previous_or_newest_held_and_reports_reason(cx: &mut TestAppContext) {
+            let (store, commands) = store(cx);
+            store.update(cx, |s, cx| {
+                s.apply(feed(status(Availability::Away, 1)), cx);
+                for held in [false, true] {
+                    assert!(s.set_status(StatusChange::builtin(Availability::Busy, None), cx));
+                    assert_eq!(s.status_error(), None);
+                    assert!(matches!(commands.try_recv(), Ok(Command::SetStatus(_))));
+                    if held {
+                        s.apply(feed(status(Availability::DoNotDisturb, 3)), cx);
+                        s.apply(feed(status(Availability::Default, 2)), cx);
+                    }
+                    s.apply(
+                        ClientEvent::StatusFailed {
+                            reason: "refused".into(),
+                            offline: false,
+                        },
+                        cx,
+                    );
+                    let title = if held {
+                        "Не беспокоить"
+                    } else {
+                        "Нет на месте"
+                    };
+                    assert_eq!(s.status_view().title, title);
+                    assert_eq!(s.status_error(), Some("refused"));
+                    assert!(!s.status_view().pending);
+                }
+            });
+            assert!(commands.is_empty());
+        }
+    }
     mod reactions {
         use super::*;
         use bt_chat_core::reactions::ReactionCount;

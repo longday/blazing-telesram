@@ -452,6 +452,7 @@ fn body_kind(body: &WireBody) -> &'static str {
         WireBody::Gallery { .. } => "gallery",
         WireBody::Sticker { .. } => "sticker",
         WireBody::Poll { .. } => "poll",
+        WireBody::Call(_) => "call",
         WireBody::System { .. } => "system",
         WireBody::Deleted => "deleted",
         WireBody::Empty => "empty",
