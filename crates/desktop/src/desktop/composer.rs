@@ -1255,6 +1255,18 @@ mod tests {
     }
 
     #[test]
+    fn calls_offer_no_actions_even_for_an_outgoing_entry() {
+        use bt_chat_core::model::{CallEntry, GroupCall};
+        let mut m = voice();
+        m.outgoing = true;
+        m.body = MessageBody::Call(CallEntry::Group(GroupCall::Started));
+        assert!(menu_actions(&m, true).is_empty());
+        assert!(!super::reactable(&m));
+        assert!(!super::eligible(&m));
+        assert_eq!(copy_text(&m), None);
+    }
+
+    #[test]
     fn a_voice_message_can_be_replied_to_and_quotes_its_preview_text() {
         let m = voice();
         assert_eq!(quote_text(&m), "Голосовое сообщение");
