@@ -3,7 +3,7 @@
 ## MODIFIED Requirements
 
 ### Requirement: Chat info panel
-The client SHALL show a chat info panel for the open chat, opened from the chat header (except by the avatar of a private chat with a named partner, which opens that partner's user card) and closed by the user. The panel's header SHALL show the chat's avatar (or initials) and title. For a group chat or a channel the panel SHALL open on a first view with a row «Участники» (requirement "Participants row"); choosing it SHALL open the list of the server's member list users inside the panel. Each user row SHALL show the avatar (or initials) and the name; clicking either SHALL open that person's user card.
+The chat header SHALL open a dismissible panel showing the chat avatar (or initials) and title. In private chats with a named partner, the header avatar SHALL open their user card instead. Groups and channels SHALL first show «Участники» (see «Participants row»); choosing it SHALL list the server's members in the panel. Each row SHALL show an avatar (or initials) and name, either opening that member's user card.
 
 #### Scenario: Open the panel of a group
 - **WHEN** the user opens the info panel of a group chat
