@@ -1,0 +1,29 @@
+{
+  "_note": "Live replies of a person-presence subscribe (body type 2, HEARTBEAT) sent by the app account's socket (research-presence.md, R-live, second run). Captured with a throwaway, uncommitted copy of the probe that sanitised the reply before printing it: the guid and the RequestId are placeholders, the heartbeat time is a fixed placeholder, and CurrentTime is that placeholder plus a round gap (10 s for the online case, 600 s for the last-seen case; the real gaps were under a minute and tens of minutes). Nothing else was changed: the key set, the nesting and the value kinds are the server's. No OnlineUntil in any live heartbeat. Case names say what the web client showed for that person at the time of the capture: online (the header read the online label), last_seen (a last-seen label), nothing_known (a bot: the web client read the plain offline label).",
+  "online": {
+    "CurrentTime": 1700000010000000,
+    "LastMessage": {
+      "ClientMessage": { "Heartbeat": { "Type": 2 } },
+      "ServerMessageInfo": {
+        "From": { "Guid": "00000001-0000-4000-8000-000000000001" },
+        "Timestamp": 1700000000000000
+      }
+    },
+    "RequestId": "00000000-0000-4000-8000-0000000000aa"
+  },
+  "last_seen": {
+    "CurrentTime": 1700000600000000,
+    "LastMessage": {
+      "ClientMessage": { "Heartbeat": { "Type": 2 } },
+      "ServerMessageInfo": {
+        "From": { "Guid": "00000001-0000-4000-8000-000000000001" },
+        "Timestamp": 1700000000000000
+      }
+    },
+    "RequestId": "00000000-0000-4000-8000-0000000000aa"
+  },
+  "nothing_known": {
+    "CurrentTime": 1700000030000000,
+    "RequestId": "00000000-0000-4000-8000-0000000000aa"
+  }
+}

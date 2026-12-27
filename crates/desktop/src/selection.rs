@@ -368,13 +368,16 @@ pub fn copy_text(m: &Message) -> Option<&str> {
             caption.as_deref()
         }
         MessageBody::File { name, .. } | MessageBody::Video { name, .. } => Some(name),
-        MessageBody::Voice { .. } | MessageBody::Deleted | MessageBody::Unsupported(_) => None,
+        MessageBody::Voice { .. }
+        | MessageBody::Deleted
+        | MessageBody::Unsupported(_)
+        | MessageBody::Call(_) => None,
     }
 }
 
 /// A message the user can act on (D11): sent, not pending or failed, and not a deleted placeholder.
 pub fn eligible(m: &Message) -> bool {
-    m.delivery == Delivery::Sent && !matches!(m.body, MessageBody::Deleted)
+    m.delivery == Delivery::Sent && !matches!(m.body, MessageBody::Deleted | MessageBody::Call(_))
 }
 
 /// Whether every one of `messages` is the user's own eligible message, which a batch delete needs.

@@ -2,14 +2,15 @@ use serde_json::Value;
 use yandex_proto::bucket::{BucketWrite, ChatMuting, parse_chat_mutings};
 use yandex_proto::manage::{created_chat_id, parse_created_chat};
 use yandex_proto::media_list::{MediaItem, parse_media_list};
+use yandex_proto::presence::{WirePresence, parse_presence};
 use yandex_proto::request::{MediaKind, SearchEntity};
 use yandex_proto::search::{parse_in_chat, parse_search};
 use yandex_proto::wire::{
     DEFAULT_EXCLUDED_NAMESPACES, PushEvent, ReactionAction, Relation, THREAD_LIST_LIMIT, WireBody,
-    WireChatKind, WireMemberRole, WireOwnStatus, WireReactionCount, WireReactions, WireReactor,
-    WireThreadState, decode_push, namespace_of, parse_chat_list, parse_history, parse_members,
-    parse_own_status, parse_profile, parse_reactors, parse_status_subscription, parse_threads,
-    parse_user_card, parse_users,
+    WireCall, WireChatKind, WireMemberRole, WireOwnStatus, WireReactionCount, WireReactions,
+    WireReactor, WireThreadState, decode_push, namespace_of, parse_chat_list, parse_history,
+    parse_members, parse_own_status, parse_profile, parse_reactors, parse_server_message,
+    parse_status_subscription, parse_threads, parse_user_card, parse_users,
 };
 use yandex_proto::write::{Availability, Notifications};
 
@@ -52,12 +53,15 @@ fn fixtures_hold_no_credentials() {
     ]
     .map(|n| format!("live-{n}"));
     let synthetic = [
+        "history-calls",
         "own-status-whoami",
         "status-subscribe-reply",
+        "presence-subscribe-reply",
         "push-user-status",
         "buckets-chat-mutings",
         "media-files",
         "media-links",
+        "buckets-saved-statuses",
     ]
     .map(|n| format!("synthetic-{n}"));
     for name in research
@@ -266,6 +270,130 @@ fn history_fixture_covers_every_message_type() {
             .unwrap()
             .reached_start
     );
+}
+
+#[test]
+fn synthetic_history_decodes_personal_and_group_calls() {
+    let raw = fixture("synthetic-history-calls.json");
+    let page = |index: usize| {
+        let chat = raw["Chats"][index]["ChatId"].as_str().unwrap();
+        parse_history(&raw, chat, 50).unwrap()
+    };
+    let personal = page(0);
+    assert_eq!((personal.messages.len(), personal.skipped), (3, 0));
+    let audio = |reason, duration_secs| {
+        WireBody::Call(WireCall::Personal {
+            reason,
+            duration_secs,
+            video: false,
+        })
+    };
+    assert_eq!(personal.messages[0].body, audio(Some(2), Some(312)));
+    // IncrementUnreadCounter beside the second body is not the message kind.
+    assert_eq!(personal.messages[1].body, audio(Some(1), None));
+    assert_eq!(personal.messages[2].body, audio(None, None));
+
+    let group = page(1);
+    assert_eq!((group.messages.len(), group.skipped), (3, 0));
+    assert_eq!(
+        group.messages[0].body,
+        WireBody::Call(WireCall::GroupStarted)
+    );
+    assert_eq!(group.messages[1].body, WireBody::Call(WireCall::GroupEnded));
+    assert_eq!(group.messages[2].body, WireBody::Call(WireCall::GroupEnded));
+}
+
+fn decode_system(system: Value) -> WireBody {
+    let raw = serde_json::json!({
+        "ClientMessage": {"SystemMessage": system},
+        "ServerMessageInfo": {"Timestamp": 1}
+    });
+    parse_server_message(&raw, Some("chat")).unwrap().body
+}
+
+#[test]
+fn personal_call_fields_distinguish_missing_from_invalid_values() {
+    use serde_json::json;
+
+    for (fields, reason, duration_secs, video) in [
+        (json!({}), None, None, true),
+        (json!(null), None, None, true),
+        (
+            json!({"CallType": 0, "Reason": 0, "DurationSeconds": 0}),
+            Some(0),
+            Some(0),
+            true,
+        ),
+        (
+            json!({"CallType": 9, "Reason": -1, "DurationSeconds": -1}),
+            Some(-1),
+            None,
+            false,
+        ),
+        (
+            json!({"CallType": "VIDEO", "Reason": "TIMEOUT", "DurationSeconds": "42"}),
+            None,
+            None,
+            false,
+        ),
+        (
+            json!({"CallType": null, "Reason": 1.5, "DurationSeconds": 0.5}),
+            None,
+            None,
+            false,
+        ),
+        (
+            json!({"CallType": "0", "Reason": "2", "DurationSeconds": u64::MAX}),
+            None,
+            Some(u64::MAX),
+            false,
+        ),
+    ] {
+        assert_eq!(
+            decode_system(json!({"PersonalMeetingEndedMessage": fields})),
+            WireBody::Call(WireCall::Personal {
+                reason,
+                duration_secs,
+                video,
+            }),
+            "{fields}"
+        );
+    }
+}
+
+#[test]
+fn call_keys_take_priority_without_changing_other_system_events() {
+    use serde_json::json;
+
+    assert_eq!(
+        decode_system(json!({"MeetingEndedMessage": {}})),
+        WireBody::Call(WireCall::GroupEnded)
+    );
+    assert_eq!(
+        decode_system(json!({"MeetingStartedMessage": {}, "MeetingEndedMessage": {}})),
+        WireBody::Call(WireCall::GroupStarted)
+    );
+    assert_eq!(
+        decode_system(json!({
+            "MeetingStartedMessage": {},
+            "MeetingEndedMessage": {},
+            "PersonalMeetingEndedMessage": {}
+        })),
+        WireBody::Call(WireCall::Personal {
+            reason: None,
+            duration_secs: None,
+            video: true,
+        })
+    );
+    for kind in ["CallInfo", "ParticipantsChangedDiffV2"] {
+        assert_eq!(
+            decode_system(json!({(kind): {}})),
+            WireBody::System {
+                kind: kind.into(),
+                text: None,
+            }
+        );
+    }
 }
 
 /// A live history frame (2026-11-28, `research-history-voice.json`) holding one voice message the
@@ -1080,9 +1208,7 @@ fn live_whoami_fixture() {
 }
 
 /// Synthetic captures of the status shapes (the live ones are task 0.4's): a `whoami` with a
-/// populated `UserStatus`, a `subscribe` reply with `LastMessages[]`, and the status push. The
-/// push stays `Ignored` until task 1.4 gives the decoder its variant, so the transport drops it
-/// and the probe sees it only in the log.
+/// populated `UserStatus`, a `subscribe` reply with `LastMessages[]`, and a custom status push.
 #[test]
 fn synthetic_own_status_fixtures() {
     let status = parse_own_status(&fixture("synthetic-own-status-whoami.json")).unwrap();
@@ -1130,8 +1256,26 @@ fn synthetic_own_status_fixtures() {
     assert_eq!(entries[1].guid, "00000000-0000-4000-8000-000000000002");
     assert_eq!(entries[1].status.availability, Availability::Default);
 
+    let mut body = fixture("synthetic-push-user-status.json");
+    let push = decode_push(&body).unwrap();
+    let debug = format!("{push:?}");
+    let PushEvent::UserStatus { guid, at, status } = push else {
+        panic!("expected a user status");
+    };
+    assert_eq!(guid, entries[0].guid);
+    assert_eq!(at, Some(1_700_000_700_000_000));
+    assert_eq!(status.set_at_micros, at);
+    assert_eq!(status.server_time_micros, None);
+    assert_eq!(status.availability, Availability::DoNotDisturb);
+    assert_eq!(status.notifications, Notifications::Disabled);
+    assert_eq!(status.duration_secs, std::num::NonZeroU32::new(900));
+    assert_eq!(status.custom, Some(custom));
+    assert!(!debug.contains("synthetic status text"));
+    assert!(!debug.contains("<emoji>"));
+
+    body["ServerMessageInfo"]["From"] = Value::Null;
     assert_eq!(
-        decode_push(&fixture("synthetic-push-user-status.json")),
+        decode_push(&body),
         Ok(PushEvent::Ignored {
             kind: "UserStatus".into()
         })
@@ -1287,6 +1431,51 @@ fn a_push_for_a_thread_id_is_a_message_upsert_of_that_chat() {
     assert!(matches!(&message.body, WireBody::Text(t) if t == "live sample text"));
 }
 
+/// The person-presence reply (synthetic: the live shape is confirmed by the change's live probe
+/// task) and the live heartbeat entry of the status subscribe. A heartbeat is a read of the
+/// person's presence, never an event: the push still decodes as `Ignored`.
+#[test]
+fn synthetic_presence_fixtures() {
+    const ASKED: &str = "00000000-0000-4000-8000-000000000001";
+    let replies = fixture("synthetic-presence-subscribe-reply.json");
+    let read = |case: &str| parse_presence(&replies[case], ASKED, 0);
+    assert_eq!(read("online_single"), Ok(WirePresence::Online));
+    assert_eq!(
+        read("stale_list"),
+        Ok(WirePresence::LastSeen(1_700_000_100_000_000)),
+        "the newest heartbeat of the asked person, not the other person's newer one"
+    );
+    assert_eq!(read("window_still_open"), Ok(WirePresence::Online));
+    assert_eq!(
+        read("window_lapsed"),
+        Ok(WirePresence::LastSeen(1_700_000_000_000_000))
+    );
+    assert_eq!(read("other_person_only"), Ok(WirePresence::Unknown));
+    assert_eq!(read("no_heartbeat"), Ok(WirePresence::Unknown));
+    assert_eq!(read("nothing_known"), Ok(WirePresence::Unknown));
+    assert!(read("refused").is_err());
+
+    // The status subscribe's reply carries the third person's heartbeat entry (no `OnlineUntil`):
+    // 300 s before the reply's clock is past the default window.
+    let status_reply = fixture("synthetic-status-subscribe-reply.json");
+    assert_eq!(
+        parse_presence(&status_reply, "00000000-0000-4000-8000-000000000003", 0),
+        Ok(WirePresence::LastSeen(1_700_000_300_000_000))
+    );
+    assert_eq!(
+        parse_presence(&status_reply, "00000000-0000-4000-8000-000000000001", 0),
+        Ok(WirePresence::Unknown),
+        "a status entry is not a heartbeat"
+    );
+
+    assert_eq!(
+        decode_push(&fixture("live-push-heartbeat.json")),
+        Ok(PushEvent::Ignored {
+            kind: "Heartbeat".into()
+        })
+    );
+}
+
 /// The live capture of the own status (task 0.4, R8): one write of «Нет на месте» for 30
 /// minutes and the reset. The server echoes neither `NotificationMode` 0 nor a custom text that
 /// was not sent, and one `Timestamp` (the reply's `TimestampMcs`) is the `set_at` of every
@@ -1387,6 +1576,20 @@ fn live_own_status_fixture() {
             "{clock:?}"
         );
     }
+
+    for (push, expected) in [("set_push", away), ("reset_push", reset)] {
+        assert_eq!(
+            decode_push(&capture[push]),
+            Ok(PushEvent::UserStatus {
+                guid: guid.into(),
+                at: expected.set_at_micros,
+                status: WireOwnStatus {
+                    server_time_micros: None,
+                    ..expected
+                },
+            })
+        );
+    }
 }
 
 /// A synthetic `get_buckets` reply (the live record of `chat_mutings` was never read: the probe
@@ -1427,6 +1630,174 @@ fn synthetic_buckets_fixture_yields_the_muting_record_and_nothing_else() {
     let mut without = data.clone();
     without["buckets"].as_array_mut().unwrap().remove(1);
     assert!(parse_chat_mutings(&without).is_err());
+}
+
+/// A synthetic `get_buckets` reply in the shape R7 observed (`bucket_value.statuses[]`, the enums
+/// numbers): the saved statuses are exactly the two entries of the record found by name, in the
+/// server's order, and nothing of the other buckets reaches the result or its `Debug`.
+#[test]
+fn synthetic_saved_statuses_fixture_yields_the_two_entries_and_nothing_else() {
+    use yandex_proto::wire::parse_saved_statuses;
+    let saved = parse_saved_statuses(&fixture("synthetic-buckets-saved-statuses.json")).unwrap();
+    assert_eq!(saved.skipped, 0);
+    let shown: Vec<_> = saved
+        .statuses
+        .iter()
+        .map(|s| {
+            (
+                s.custom.text.as_str(),
+                s.custom.emoji.as_str(),
+                s.availability,
+                s.notifications,
+            )
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            (
+                "SENTINEL-SAVED-TEXT-1",
+                "SENTINEL-EMOJI-1",
+                Availability::Away,
+                Notifications::Enabled
+            ),
+            (
+                "SENTINEL-SAVED-TEXT-2",
+                "SENTINEL-EMOJI-2",
+                Availability::DoNotDisturb,
+                Notifications::Disabled
+            ),
+        ]
+    );
+    // The text and the emoji are the user's own words: `Debug` names neither.
+    let debug = format!("{saved:?}");
+    assert!(!debug.contains("SENTINEL"), "{debug}");
+}
+
+/// An entry the reader cannot use whole is dropped and counted, never shown half-parsed: a blank
+/// text, a missing or empty emoji, an availability outside 0-3 or not an integer (a string, a
+/// float), a notification mode outside 0-1, missing or not an integer. Only the first five
+/// entries of the server's list are read: the web client's limit.
+#[test]
+fn saved_statuses_drop_and_count_what_they_cannot_use() {
+    use serde_json::json;
+    use yandex_proto::wire::{SAVED_STATUS_LIMIT, parse_saved_statuses};
+    let entry = |text: &str| json!({"text": text, "emoji": "SENTINEL-EMOJI", "availability": 2, "notification_mode": 0});
+    let reply = |entries: Vec<Value>| {
+        json!({"buckets": [{"bucket_name": "custom_user_statuses", "version": 1,
+                            "bucket_value": {"statuses": entries}}]})
+    };
+    let broken = [
+        json!({"text": "  \t", "emoji": "e", "availability": 1, "notification_mode": 0}),
+        json!({"emoji": "e", "availability": 1, "notification_mode": 0}),
+        json!({"text": "t", "availability": 1, "notification_mode": 0}),
+        json!({"text": "t", "emoji": "", "availability": 1, "notification_mode": 0}),
+        json!({"text": "t", "emoji": "e", "notification_mode": 0}),
+        json!({"text": "t", "emoji": "e", "availability": 4, "notification_mode": 0}),
+        json!({"text": "t", "emoji": "e", "availability": -1, "notification_mode": 0}),
+        json!({"text": "t", "emoji": "e", "availability": "AWAY", "notification_mode": 0}),
+        json!({"text": "t", "emoji": "e", "availability": "1", "notification_mode": 0}),
+        json!({"text": "t", "emoji": "e", "availability": 1.5, "notification_mode": 0}),
+        json!({"text": "t", "emoji": "e", "availability": 1}),
+        json!({"text": "t", "emoji": "e", "availability": 1, "notification_mode": 2}),
+        json!({"text": "t", "emoji": "e", "availability": 1, "notification_mode": "DISABLED"}),
+        json!({"text": "t", "emoji": "e", "availability": 1, "notification_mode": null}),
+        json!("not an object"),
+    ];
+    for bad in broken {
+        let saved = parse_saved_statuses(&reply(vec![entry("kept"), bad.clone()])).unwrap();
+        assert_eq!(
+            (saved.statuses.len(), saved.skipped),
+            (1, 1),
+            "{bad} must be dropped and counted"
+        );
+        assert_eq!(saved.statuses[0].custom.text, "kept");
+    }
+
+    // A usable entry keeps its text as sent (no trimming) and each availability and mode.
+    let saved = parse_saved_statuses(&reply(vec![
+        json!({"text": " padded ", "emoji": "e", "availability": 0, "notification_mode": 1}),
+    ]))
+    .unwrap();
+    assert_eq!(saved.statuses[0].custom.text, " padded ");
+    assert_eq!(saved.statuses[0].availability, Availability::Default);
+    assert_eq!(saved.statuses[0].notifications, Notifications::Disabled);
+
+    // A sixth entry is dropped and counted whatever it holds, so is every one after it; a
+    // dropped entry among the first five does not let a later one in.
+    assert_eq!(SAVED_STATUS_LIMIT, 5);
+    let names = ["a", "b", "c", "d", "e", "f", "g"].map(entry);
+    let saved = parse_saved_statuses(&reply(names.to_vec())).unwrap();
+    assert_eq!((saved.statuses.len(), saved.skipped), (5, 2));
+    assert_eq!(saved.statuses[4].custom.text, "e");
+    let mut with_blank = names.to_vec();
+    with_blank[1] = entry(" ");
+    let saved = parse_saved_statuses(&reply(with_blank)).unwrap();
+    let texts: Vec<_> = saved
+        .statuses
+        .iter()
+        .map(|s| s.custom.text.as_str())
+        .collect();
+    assert_eq!((texts, saved.skipped), (["a", "c", "d", "e"].to_vec(), 3));
+}
+
+/// No record, an empty list and a record with no list are an empty list, not an error: an account
+/// that never saved a status may not have the record. A reply that is not a bucket reply, or
+/// whose list has the wrong type, is a protocol error, so "none" is never guessed.
+#[test]
+fn a_reply_without_saved_statuses_is_an_empty_list_and_a_wrong_shape_is_an_error() {
+    use serde_json::json;
+    use yandex_proto::wire::parse_saved_statuses;
+    let record = |value: Value| {
+        json!({"buckets": [{"bucket_name": "custom_user_statuses", "version": 1,
+                            "bucket_value": value}]})
+    };
+    for empty in [
+        json!({"buckets": []}),
+        json!({"buckets": [{"bucket_name": "preferences", "version": 1,
+                            "bucket_value": {"telemost_auto_status": true}}]}),
+        record(json!({"statuses": []})),
+        record(json!({})),
+        // The record is found by name and read from `bucket_value` only (R7): another container
+        // key is not read.
+        json!({"buckets": [{"bucket_name": "custom_user_statuses", "version": 1,
+                            "data": {"statuses": [{"text": "t", "emoji": "e",
+                                                   "availability": 1, "notification_mode": 0}]}}]}),
+    ] {
+        let saved = parse_saved_statuses(&empty).unwrap();
+        assert_eq!((saved.statuses.len(), saved.skipped), (0, 0), "{empty}");
+    }
+    for wrong in [
+        json!({}),
+        json!({"buckets": {}}),
+        json!([]),
+        record(json!({"statuses": {"text": "t"}})),
+        record(json!({"statuses": "none"})),
+        record(json!("none")),
+    ] {
+        assert!(parse_saved_statuses(&wrong).is_err(), "{wrong}");
+    }
+}
+
+/// The record is found by `bucket_name`, wherever it stands, and no other bucket is read, even
+/// one that carries a `statuses` list of its own.
+#[test]
+fn saved_statuses_come_from_the_named_record_only() {
+    use serde_json::json;
+    use yandex_proto::wire::parse_saved_statuses;
+    let usable =
+        |text: &str| json!({"text": text, "emoji": "e", "availability": 1, "notification_mode": 0});
+    let reply = json!({"buckets": [
+        {"bucket_name": "preferences", "version": 1,
+         "bucket_value": {"statuses": [usable("SENTINEL-OTHER-BUCKET")]}},
+        {"bucket_name": "folders", "version": 1, "bucket_value": {"SENTINEL-FOLDER": []}},
+        {"bucket_name": "custom_user_statuses", "version": 1,
+         "bucket_value": {"statuses": [usable("mine")]}},
+    ]});
+    let saved = parse_saved_statuses(&reply).unwrap();
+    assert_eq!(saved.statuses.len(), 1);
+    assert_eq!(saved.statuses[0].custom.text, "mine");
+    assert_eq!(saved.skipped, 0);
 }
 
 const MEDIA_CHAT: &str = "0/0/00000000-0000-4000-8000-0000000000c1";

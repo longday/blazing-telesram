@@ -4,8 +4,11 @@
 //! [`ReadRequest`], its wire method comes from [`ReadRequest::method`], and
 //! [`ALLOWED_METHODS`] lists every name it can put on the wire. Writes (messages, edits,
 //! deletions, read markers, typing, reactions, the account's own status; all the socket method
-//! `push`) are a separate closed set in [`crate::write`]; presence heartbeats, pins and every
-//! other mutating variant are not representable at all. Reading who reacted is a read, not a
+//! `push`) are a separate closed set in [`crate::write`]; pins and every other mutating variant
+//! are not representable at all. A presence *subscription* ([`ReadRequest::SubscribePresence`]) is
+//! a read of the person's last heartbeat; the heartbeat itself, a message only the sender side of
+//! the web client sends, is not a request this client can express (`heartbeat` stays in
+//! [`MUTATING_MARKERS`]). Reading who reacted is a read, not a
 //! write: [`ReadRequest::ListReactions`] (socket `list_reactions`) only ever sends `Mode: 0`
 //! (reactions, no read markers) and has no invite hash.
 
@@ -61,6 +64,10 @@ pub(crate) const USER_AGENT: &str = "chats-web/3.22.0";
 /// The `MessageBodyTypes` value of a user-status subscription (the web client's `USER_STATUS`).
 pub(crate) const USER_STATUS_BODY_TYPE: u32 = 26;
 
+/// The `MessageBodyType` value of a person-presence subscription (the web client's `HEARTBEAT`).
+/// The subscription asks for the person's last heartbeat; the client never sends one itself.
+pub(crate) const PRESENCE_BODY_TYPE: u32 = 2;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReadRequest {
     /// Registry HTTP; needs a CSRF token.
@@ -82,6 +89,12 @@ pub enum ReadRequest {
     /// `USER_STATUS`). The reply carries each user's last status in `LastMessages`; the
     /// subscription lives `TtlMcs`, so a longer watch renews it. An empty list has no frame.
     SubscribeUserStatuses { guids: Vec<String> },
+    /// Socket `subscribe` to the presence of one person (`ToGuid`, body type `HEARTBEAT`): the web
+    /// client's `subscribeHeartbeat`. The reply carries the person's last heartbeat message
+    /// (`crate::presence` reads it); the subscription lives `TtlMcs`, so a longer watch renews
+    /// it, and it is one request per person. A read: the heartbeat as a *request* stays
+    /// unrepresentable (it is the sender side of the web client, a write).
+    SubscribePresence { guid: String },
     /// Registry `search`; works on the bare cookie. One result set per requested entity.
     Search {
         query: String,
@@ -248,7 +261,9 @@ impl ReadRequest {
             Self::ChatMembers { .. } => "get_chat_members",
             Self::ListReactions { .. } => "list_reactions",
             Self::MediaMessages { .. } => "get_media_messages",
-            Self::SubscribeChat { .. } | Self::SubscribeUserStatuses { .. } => "subscribe",
+            Self::SubscribeChat { .. }
+            | Self::SubscribeUserStatuses { .. }
+            | Self::SubscribePresence { .. } => "subscribe",
         }
     }
 
@@ -265,6 +280,7 @@ impl ReadRequest {
             | Self::History { .. }
             | Self::SubscribeChat { .. }
             | Self::SubscribeUserStatuses { .. }
+            | Self::SubscribePresence { .. }
             | Self::Whoami { .. }
             | Self::ListReactions { .. }
             | Self::ThreadList { .. }
@@ -416,21 +432,15 @@ impl ReadRequest {
                 "Limit": 0,
             }),
             Self::Whoami { guid } => json!({ "Guid": guid }),
-            Self::SubscribeChat { chat } => json!({
-                "ChatId": chat,
-                "TtlMcs": SUBSCRIPTION_TTL_MCS,
-                "ClientTransportId": { "XivaSubscriptionId": ctx.subscription_id? },
-                "UserAgent": USER_AGENT,
-                "ClientSupportedFeatures": 0,
-            }),
-            Self::SubscribeUserStatuses { guids } if !guids.is_empty() => json!({
-                "ToGuids": guids,
-                "TtlMcs": SUBSCRIPTION_TTL_MCS,
-                "MessageBodyTypes": [USER_STATUS_BODY_TYPE],
-                "ClientTransportId": { "XivaSubscriptionId": ctx.subscription_id? },
-                "UserAgent": USER_AGENT,
-                "ClientSupportedFeatures": 0,
-            }),
+            Self::SubscribeChat { chat } => subscription(ctx, json!({ "ChatId": chat }))?,
+            Self::SubscribeUserStatuses { guids } if !guids.is_empty() => subscription(
+                ctx,
+                json!({ "ToGuids": guids, "MessageBodyTypes": [USER_STATUS_BODY_TYPE] }),
+            )?,
+            Self::SubscribePresence { guid } => subscription(
+                ctx,
+                json!({ "ToGuid": guid, "MessageBodyType": PRESENCE_BODY_TYPE }),
+            )?,
             // No socket frame: registry requests, and a status subscription of no users.
             Self::SubscribeUserStatuses { .. }
             | Self::RequestUser
@@ -449,6 +459,17 @@ impl ReadRequest {
             body,
         })
     }
+}
+
+/// The body of a socket `subscribe`: the envelope every subscription form carries (its lifetime,
+/// the transport's subscription id, the client identity) around `target`, the form's own keys (what
+/// it subscribes to and the body type). `None` before the subscription id is known.
+fn subscription(ctx: &SocketContext<'_>, mut target: Value) -> Option<Value> {
+    target["TtlMcs"] = Value::from(SUBSCRIPTION_TTL_MCS);
+    target["ClientTransportId"] = json!({ "XivaSubscriptionId": ctx.subscription_id? });
+    target["UserAgent"] = Value::from(USER_AGENT);
+    target["ClientSupportedFeatures"] = Value::from(0);
+    Some(target)
 }
 
 #[cfg(test)]
@@ -479,6 +500,9 @@ mod tests {
             },
             ReadRequest::SubscribeUserStatuses {
                 guids: vec!["g-self".into(), "g-other".into()],
+            },
+            ReadRequest::SubscribePresence {
+                guid: "g-other".into(),
             },
             ReadRequest::Search {
                 query: "q".into(),
@@ -580,6 +604,7 @@ mod tests {
                 | ReadRequest::History { .. }
                 | ReadRequest::SubscribeChat { .. }
                 | ReadRequest::SubscribeUserStatuses { .. }
+                | ReadRequest::SubscribePresence { .. }
                 | ReadRequest::Search { .. }
                 | ReadRequest::SearchInChat { .. }
                 | ReadRequest::Whoami { .. }
@@ -894,6 +919,124 @@ mod tests {
         };
         assert!(one.socket_frame(&ctx(None)).is_none());
         assert!(one.socket_frame(&ctx(Some("sub"))).is_some());
+    }
+
+    /// The web client's `subscribeHeartbeat` (`research-presence.md` R-bundle, findings 1 and 3):
+    /// one person under `ToGuid` (never the list key `ToGuids`), the single body type `2`
+    /// (`HEARTBEAT`; the status form's list key `MessageBodyTypes` is not used) and the envelope
+    /// every subscription carries. Nothing in it is a message: the client sends no heartbeat.
+    #[test]
+    fn the_presence_subscription_is_a_socket_subscribe_of_one_person_with_the_heartbeat_type() {
+        let request = ReadRequest::SubscribePresence {
+            guid: "g-other".into(),
+        };
+        assert_eq!(request.method(), "subscribe");
+        assert_eq!(request.route(), Route::Socket);
+        assert!(request.registry_body().is_none());
+        let ctx = SocketContext {
+            req_id: 9,
+            request_id: "rid",
+            subscription_id: Some("sub"),
+        };
+        let frame = request.socket_frame(&ctx).unwrap();
+        assert_eq!(
+            (frame.service_index, frame.req_id, frame.method.as_str()),
+            (0, 9, "subscribe")
+        );
+        assert_eq!(
+            frame.body,
+            json!({
+                "ToGuid": "g-other",
+                "TtlMcs": 60_000_000,
+                "MessageBodyType": 2,
+                "ClientTransportId": { "XivaSubscriptionId": "sub" },
+                "UserAgent": USER_AGENT,
+                "ClientSupportedFeatures": 0,
+                "RequestId": "rid",
+            })
+        );
+        for absent in [
+            "ToGuids",
+            "MessageBodyTypes",
+            "ChatId",
+            "ClientMessage",
+            "Heartbeat",
+        ] {
+            assert!(frame.body.get(absent).is_none(), "{absent}");
+        }
+    }
+
+    #[test]
+    fn a_presence_subscription_has_no_frame_before_the_subscription_id() {
+        let request = ReadRequest::SubscribePresence { guid: "g".into() };
+        let ctx = |subscription_id| SocketContext {
+            req_id: 1,
+            request_id: "rid",
+            subscription_id,
+        };
+        assert!(request.socket_frame(&ctx(None)).is_none());
+        assert!(request.socket_frame(&ctx(Some("sub"))).is_some());
+    }
+
+    /// The three subscription forms share one envelope: they differ only in the target key and
+    /// the body-type key.
+    #[test]
+    fn the_subscription_forms_differ_only_in_target_and_body_type() {
+        let ctx = SocketContext {
+            req_id: 1,
+            request_id: "rid",
+            subscription_id: Some("sub"),
+        };
+        const FORM_KEYS: [&str; 5] = [
+            "ChatId",
+            "ToGuid",
+            "ToGuids",
+            "MessageBodyType",
+            "MessageBodyTypes",
+        ];
+        let envelope = |request: ReadRequest| {
+            let mut keys: Vec<String> = request
+                .socket_frame(&ctx)
+                .unwrap()
+                .body
+                .as_object()
+                .unwrap()
+                .keys()
+                .filter(|key| !FORM_KEYS.contains(&key.as_str()))
+                .cloned()
+                .collect();
+            keys.sort();
+            keys
+        };
+        let chat = envelope(ReadRequest::SubscribeChat { chat: "c".into() });
+        assert_eq!(
+            chat,
+            envelope(ReadRequest::SubscribePresence { guid: "g".into() })
+        );
+        assert_eq!(
+            chat,
+            envelope(ReadRequest::SubscribeUserStatuses {
+                guids: vec!["g".into()]
+            })
+        );
+    }
+
+    /// The heartbeat stays forbidden as a request: no allowlisted method name looks like it, no
+    /// request puts one on the wire, and the marker list that tells reads from writes still
+    /// flags it.
+    #[test]
+    fn heartbeat_is_still_not_a_request_the_client_can_express() {
+        assert!(looks_mutating("heartbeat"));
+        assert!(MUTATING_MARKERS.contains(&"heartbeat"));
+        assert!(!ALLOWED_METHODS.iter().any(|m| m.contains("heartbeat")));
+        for request in every_request() {
+            let (method, body) = encode(&request);
+            assert!(!method.contains("heartbeat"), "{method}");
+            assert!(
+                !body.to_string().to_lowercase().contains("heartbeat"),
+                "{request:?} puts a heartbeat on the wire"
+            );
+        }
     }
 
     #[test]

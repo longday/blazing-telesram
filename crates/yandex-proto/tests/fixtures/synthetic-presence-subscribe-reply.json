@@ -1,0 +1,137 @@
+{
+  "_note": "Synthetic replies of a person-presence subscribe (body type 2), written from the web client's behaviour (research-presence.md, findings 8 and 9) and from the heartbeat entry the live status subscribe returns. Not a live capture: the shape of the live reply is confirmed by the live probe task of the change. Placeholder guids and times only.",
+  "online_single": {
+    "CurrentTime": 1700000030000000,
+    "LastMessage": {
+      "ClientMessage": {
+        "Heartbeat": {
+          "Type": 2
+        }
+      },
+      "ServerMessageInfo": {
+        "From": {
+          "Guid": "00000000-0000-4000-8000-000000000001"
+        },
+        "Timestamp": 1700000000000000
+      }
+    }
+  },
+  "stale_list": {
+    "CurrentTime": 1700000600000000,
+    "LastMessages": [
+      {
+        "ClientMessage": {
+          "Heartbeat": {
+            "Type": 2
+          }
+        },
+        "ServerMessageInfo": {
+          "From": {
+            "Guid": "00000000-0000-4000-8000-000000000001"
+          },
+          "Timestamp": 1700000040000000
+        }
+      },
+      {
+        "ClientMessage": {
+          "Heartbeat": {
+            "Type": 2
+          }
+        },
+        "ServerMessageInfo": {
+          "From": {
+            "Guid": "00000000-0000-4000-8000-000000000001"
+          },
+          "Timestamp": 1700000100000000
+        }
+      },
+      {
+        "ClientMessage": {
+          "Heartbeat": {
+            "Type": 2
+          }
+        },
+        "ServerMessageInfo": {
+          "From": {
+            "Guid": "00000000-0000-4000-8000-000000000002"
+          },
+          "Timestamp": 1700000500000000
+        }
+      }
+    ]
+  },
+  "window_still_open": {
+    "CurrentTime": 1700000200000000,
+    "LastMessage": {
+      "ClientMessage": {
+        "Heartbeat": {
+          "Type": 2,
+          "OnlineUntil": 300
+        }
+      },
+      "ServerMessageInfo": {
+        "From": {
+          "Guid": "00000000-0000-4000-8000-000000000001"
+        },
+        "Timestamp": 1700000000000000
+      }
+    }
+  },
+  "window_lapsed": {
+    "CurrentTime": 1700000400000000,
+    "LastMessage": {
+      "ClientMessage": {
+        "Heartbeat": {
+          "Type": 2,
+          "OnlineUntil": 300
+        }
+      },
+      "ServerMessageInfo": {
+        "From": {
+          "Guid": "00000000-0000-4000-8000-000000000001"
+        },
+        "Timestamp": 1700000000000000
+      }
+    }
+  },
+  "other_person_only": {
+    "CurrentTime": 1700000030000000,
+    "LastMessage": {
+      "ClientMessage": {
+        "Heartbeat": {
+          "Type": 2
+        }
+      },
+      "ServerMessageInfo": {
+        "From": {
+          "Guid": "00000000-0000-4000-8000-000000000002"
+        },
+        "Timestamp": 1700000000000000
+      }
+    }
+  },
+  "no_heartbeat": {
+    "CurrentTime": 1700000030000000,
+    "LastMessages": [
+      {
+        "ClientMessage": {
+          "UserStatus": {
+            "Availability": 2
+          }
+        },
+        "ServerMessageInfo": {
+          "From": {
+            "Guid": "00000000-0000-4000-8000-000000000001"
+          },
+          "Timestamp": 1700000000000000
+        }
+      }
+    ]
+  },
+  "nothing_known": {
+    "CurrentTime": 1700000030000000
+  },
+  "refused": {
+    "Status": 4
+  }
+}

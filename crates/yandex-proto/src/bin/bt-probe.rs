@@ -32,9 +32,13 @@
 //! `meeting-info` is a read too (the chat list, so no write guard applies): it counts the chat
 //! entries that carry a `MeetingInfo` and prints key paths, value kinds, enum words and the shape
 //! of the meeting id (a class and a length) only, never an id, name, link, time or text.
+//! `presence` is a read too (a socket `subscribe` to the presence of one person, so no write guard
+//! applies; the client sends no heartbeat): it prints the person's presence as a word and the
+//! key paths and value kinds of the reply, never an id, name, time or text, and its log stops at
+//! `debug` like that of `search-chat`.
 //! Every command that sends a write (`send-self`, `send-reply`, `edit-self`, `delete-self`,
 //! `react-self`, `typing-self`, `seen`, `delete`, `typing`, `create-private`, `create-chat`,
-//! `create-channel`, `status-set`, `mute`) obeys
+//! `create-channel`, `status-set`, `saved-status-set`, `mute`) obeys
 //! `BT_WRITE_ONLY_CHAT` like the desktop app: set, it limits writes to the chat it names, and it
 //! refuses every creation. `send-reply` is stricter: it refuses unless the variable is set and
 //! names its `<chat>`; without `--quote` its reply carries no quote (a whole-message reply), and
@@ -54,7 +58,7 @@ use std::time::Duration;
 use sha2::{Digest, Sha256};
 use tracing::{Level, Metadata, Subscriber, error};
 use tracing_subscriber::EnvFilter;
-use tracing_subscriber::filter::filter_fn;
+use tracing_subscriber::filter::{Directive, filter_fn};
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -62,6 +66,7 @@ use tracing_subscriber::util::SubscriberInitExt;
 use yandex_proto::bootstrap::{RegistryEndpoints, bootstrap};
 use yandex_proto::media::{Exchange, MediaClient, MediaConfig, MediaTarget};
 use yandex_proto::media_list::{MediaItem, MediaPage, parse_media_list};
+use yandex_proto::presence::{WirePresence, parse_presence};
 use yandex_proto::request::{
     HISTORY_CHUNK, IN_CHAT_SEARCH_LIMIT, MEDIA_PAGE, MEMBERS_PAGE, MediaKind, REACTORS_PAGE,
     SEARCH_LIMIT, SearchEntity,
@@ -71,15 +76,16 @@ use yandex_proto::search::{InChatReply, SearchSet};
 use yandex_proto::session::Session;
 use yandex_proto::wire::{
     DEFAULT_EXCLUDED_NAMESPACES, Relation, WireBody, WireChat, WireChatKind, WireFile, WireMessage,
-    WireUserStatus, check_status, without_refusal_reason,
+    WireSavedStatus, WireUserStatus, check_status, parse_saved_statuses, without_refusal_reason,
 };
 use yandex_proto::write::{
-    Availability, Committed, Notifications, ReactionChange, ReplyRef, StatusChange, WriteRequest,
+    Availability, Committed, CustomStatus, Notifications, ReactionChange, ReplyRef, StatusChange,
+    WriteRequest,
 };
 use yandex_proto::xiva::{XivaEvent, XivaEvents, without_overload_details};
 use yandex_proto::{
-    ChatMutings, Client, ClientConfig, MAX_CHAT_TITLE, ManageError, MuteWritten, ProtoError,
-    parse_chat_mutings,
+    ChatMutings, Client, ClientConfig, CustomStatuses, MAX_CHAT_TITLE, ManageError, MuteWritten,
+    ProtoError, SavedStatusError, parse_chat_mutings, saved_status_snapshot,
 };
 
 const USAGE: &str = "usage: bt-probe me | chats [--keys] | history <chat> [--before <micros>] | listen [--watch <chat>]
@@ -107,10 +113,14 @@ const USAGE: &str = "usage: bt-probe me | chats [--keys] | history <chat> [--bef
        bt-probe create-channel <title> --confirm-create
        bt-probe mute <chat> on|off --confirm-write
        bt-probe status-set <availability> [--minutes <n> | --until-midnight] --confirm-status
+       bt-probe saved-status-set add <emoji> <text> --confirm-bucket
+       bt-probe saved-status-set remove <version> <emoji> <text> --confirm-bucket
        bt-probe status-watch [--seconds <n>]
+       bt-probe presence <guid> | --partner <private chat id> [--seconds <n>]
        bt-probe call-entries [--chats <n>]
        bt-probe meeting-info
 the *-self commands refuse any chat but the account's own self chat
+saved-status-set changes only the real account's saved list, never its current status. It appends a new entry with notifications on or removes that exact last entry at the version printed after add. It requires --confirm-bucket and an unset BT_WRITE_ONLY_CHAT before connecting. It sends one set_bucket, never retries, and checks the list by reading it back. No status text or emoji is printed or logged.
 seen reports the message with timestamp <micros> and its own sequence number <n> (both from one history row) as read: the server moves the chat's read position to it. A report without --seq is not accepted: a timestamp-only marker is answered DUPLICATE and moves nothing
 delete removes the message <micros> of <chat> (a write, guarded by BT_WRITE_ONLY_CHAT like seen; it exists to clean up disposable test messages). chat-counters is a read (BT_WRITE_ONLY_CHAT does not apply): it prints `unread` and the numeric and boolean top-level keys of the chat's list entry and of its ChatInfo / PrivateChatInfo object as `path<TAB>value`, then the 14 newest history rows as `msg<TAB>timestamp<TAB>seq<TAB>kind` (seq `-` when absent, kind the body's variant name); never a title, an id or a text
 BT_WRITE_ONLY_CHAT limits every write command to the chat it names: a write to another chat, a set but empty value, and create-private / create-chat / create-channel (a new chat is never the named one) are refused with exit code 2 before any connection or request
@@ -136,8 +146,9 @@ threads, thread-parents and thread-history are read-only (socket history reads, 
 threads --since-newest, threads --after-newest and thread-history --next-page / --to-end chain the values the live reads need and print none of them: --since-newest reads the list, then again with MinTimestamp set to the newest LastTsMcs of the first answer (--after-newest: that value plus one, the web client's resync cursor), and prints both key reports and `-- compare first=<n> second=<n> fewer=<true|false>`; thread-history --thread <n> reads the list and takes the thread at 0-based position <n> of the server's order (no id is typed or printed). Every page it reads is followed by `page order: messages=<n> descending=<true|false|unknown> ascending=<true|false|unknown>` (whether the rows run newest first or oldest first). --next-page reads a second page with the exclusive cursor set to the oldest message time of the first page and prints both key reports and `-- pages first=<n> second=<n> overlap=<true|false|unknown> second-older=<true|false|unknown|->` (a message count per page; overlap is whether a time appears on both pages; second-older is whether every time of the second page is older than every time of the first, `-` when a page is empty). --to-end (not with --before or --next-page) prints the first page's key report, then keeps reading with the cursor set to the oldest time of the previous page until a page comes back empty, and prints `-- paging pages=<n> messages=<n> end-reached=<yes|no> stopped=<empty-page|no-progress|no-time|page-cap> short-page-before-end=<bool> descending=<true|false|unknown> older-across-pages=<true|false|unknown> overlap=<true|false|unknown>` (no-progress: a page did not move the cursor; no-time: a page had a row without a time, so paging stops there; page-cap: 200 pages). A row without a time never makes a property true: the times that exist decide what they can (a contradiction is false, a shared time is an overlap) and what they cannot decide prints `unknown`. A history page whose chat entry carries a refusal status exits 1 with the refusal class (`refused status <n> <NAME>`, never the server's reason), whatever the envelope says. threads also prints `thread ids: shaped=<n> other=<n> parent-hidden=<yes|no>`: how many entry ids have the thread shape (a leading 1xx segment, a numeric namespace and a 16-digit tail), how many do not, and whether the parent of any thread lies in a namespace the chat list hides (5, 15, 95); counts and a word, never ids
 chats --keys also prints `thread ids: shaped=<n> other=<n> parent-hidden=<yes|no>` for the ids of the ordinary chat list (the same counts as above), after the key report
 thread-derived is read-only (a history read, BT_WRITE_ONLY_CHAT does not apply) and reads one thread id built inside the command, never typed or printed: `refused <n>` takes the thread at position <n> among the account's listed threads whose parent namespace has a digit other than 0 and 1 (the namespace the web client's radix-2 derivation refuses), checks that deriving the id again from its parent by radix 10 gives the same id (`derivation-matches=<true|false>`) and reads it; `no-thread <n>` takes the chat at position <n> among the chats whose newest message has a derivable thread id that the account's thread list does not name and whose message does not carry ThreadState.LastSeqNo above 0 (a message with replies has a thread even when the list does not name it). The candidates whose message says LastSeqNo is 0 come first, then those whose message says nothing usable about it; `thread-state: known=<n> unknown=<n>` counts the two. It derives the id by radix 10 and reads it only when the chosen candidate's message says LastSeqNo is 0; otherwise it prints `answer: unknown` and reads nothing. It prints `candidates=<n>` and `answer: <words>`, one of: `answers with data messages=<n>`, `answers without messages`, `refused status <n> <NAME>` (also when only the chat entry of the reply carries the status), `refused (other protocol error)`, `network error`, `other error`, `unknown` (the thread state of the chosen candidate is not known) or `unavailable` (no candidate at all, exit 0); the server's reason is never printed
-buckets is read-only (one registry get_buckets for every bucket, so BT_WRITE_ONLY_CHAT does not apply) and prints shapes, never values: `get_buckets buckets=<n>` (the number of buckets), `buckets: <names>` (the bucket names, sorted, each a plain word or <other>), for custom_user_statuses and preferences whether the bucket is present (and, for the saved statuses, how many entries it holds), then the key paths and value kinds of the reply's envelope and, for each of those two buckets, one `path<TAB>kinds` line per key path (kinds: string, number, bool, object, array[n], null; array elements merged under `path[]`; a map key that is not a plain field name prints as <key>). Any other bucket is named and nothing more: its keys may be ids. No text, emoji, name or id is printed; --keys is accepted and changes nothing
-status-watch is read-only (a socket subscribe to the statuses of the account's own guid, so BT_WRITE_ONLY_CHAT does not apply): it keeps the connection for --seconds <n> (1 to 3600, default 30), subscribing again every 50 s because a subscription lives 60 s, and prints per subscription `subscribe <k> entries=<n>` and one `status own=<bool> availability=<default|away|busy|dnd> notifications=<on|off> duration=<bool> custom=<bool> set-at=<bool>` line per entry: kinds and booleans only, never a guid, text, emoji or time, and no push (a status push is dropped by the transport; it is visible only in the log)
+buckets is read-only (one registry get_buckets for every bucket, so BT_WRITE_ONLY_CHAT does not apply) and prints shapes, never values: `get_buckets buckets=<n>` (the number of buckets), `buckets: <names>` (the bucket names, sorted, each a plain word or <other>), for custom_user_statuses and preferences whether the bucket is present (and, for the saved statuses, `statuses=<n>` how many entries it holds, `parsed=<n>` how many the app's reader returns and `skipped=<n>` how many it leaves out: an entry with a blank text, no emoji, an availability or notification mode that is not a known number, or past the fifth; `-` when the reply is not one the reader accepts), then the key paths and value kinds of the reply's envelope and, for each of those two buckets, one `path<TAB>kinds` line per key path (kinds: string, number, bool, object, array[n], null; array elements merged under `path[]`; a map key that is not a plain field name prints as <key>). Any other bucket is named and nothing more: its keys may be ids. No text, emoji, name or id is printed; --keys is accepted and changes nothing
+status-watch is read-only (a socket subscribe to the statuses of the account's own guid, so BT_WRITE_ONLY_CHAT does not apply): it keeps the connection for --seconds <n> (1 to 3600, default 30), subscribing again every 50 s because a subscription lives 60 s, and prints per subscription `subscribe <k> entries=<n>` and one `status own=<bool> availability=<default|away|busy|dnd> notifications=<on|off> duration=<bool> custom=<bool> set-at=<bool>` line per entry: kinds and booleans only, never a guid, text, emoji or time. The transport decodes status pushes, but this command prints only subscription replies.
+presence is read-only (a socket subscribe to the presence of one person, body type HEARTBEAT, so BT_WRITE_ONLY_CHAT does not apply; the heartbeat as a request does not exist and nothing is sent from the account): <guid> names the person, or --partner <private chat id> takes the partner of the private chat `<partner>_<own>` (the own part must be the signed-in account), so that no guid is typed or printed. It subscribes once and prints `subscribe <k> presence=<online|last-seen|unknown>` (no time) and one `path<TAB>kinds` line per key path of the reply (kinds: string, number, bool, object, array[n], null; a map key that is not a plain field name prints as <key>): which keys the answer has, whether a time and an OnlineUntil are given. A server refusal prints `subscribe <k> refused: <status>` and the run goes on. --seconds <n> (1 to 3600) keeps the connection that long and subscribes again every 50 s, because a subscription lives 60 s, so that the pushes that follow can be seen: a heartbeat push is not decoded into an event, the transport drops it and logs `push ignored` with its kind and the key paths of the push (names only, never a value) at debug, which this command turns on for the transport whatever BT_LOG says. Its log never goes to trace; no name, id, time or text reaches the output
 call-entries is read-only (socket history reads of the account's chats, so BT_WRITE_ONLY_CHAT does not apply) and prints shapes and counts, never a value: it reads the newest history page of the first <n> chats of the list (--chats <n>, at least 1; default every chat) and counts the call and meeting entries in them, the system bodies CallInfo, MeetingStartedMessage, MeetingEndedMessage and PersonalMeetingEndedMessage. The first line is `call-entries chats=<n> unreadable=<n> messages=<n>` (the pages asked for, the pages that could not be read, the history rows seen). Per body kind it prints `<kind> entries=<n> chats=<n>`; for a kind that occurs `<kind> author own=<n> other=<n> none=<n>` (whether the row's sender is the signed-in account, another person or absent: what decides a call's direction), one `<kind><TAB><path><TAB><k>/<n><TAB><kinds>` line per key path of the system message (present in k of the n entries; kinds: string, number, bool, object, array[n], null; a map key that is not a plain field name prints as <key>) and per enum field a line `<kind> Reason|Status|CallType: <word>=<n> ...`, a word being absent, number:<0 to 99> or string:<ENUM_NAME> (anything else <other>: whether the server writes the enums as numbers or as names). For MeetingStartedMessage the last line is `<kind> unmatched=<n> of <m> no-id=<k>`: the started entries whose MeetingId has no MeetingEndedMessage with the same MeetingId and a later time in the same page (the times are compared inside the command and never printed), and those without a MeetingId. No id, name, time or text is printed
 meeting-info is read-only (the chat list over the raw layer, so BT_WRITE_ONLY_CHAT does not apply, nothing is written) and prints shapes and counts, never an id, name, link, time or text: `meeting-info entries=<n> with-meeting=<m> infos=<k>` (the chat entries, those that carry a MeetingInfo key anywhere in them, and the MeetingInfo values found), `found at: <path>=<n> ...` (where the key sits in the entry), `kind with-meeting: Private=<n> Group=<n> Channel=<n>`, one `<path><TAB><k>/<infos><TAB><kinds>` line per key path of the MeetingInfo values (kinds: string, number, bool, object, array[n], null; a map key that is not a plain field name prints as <key>), `Status: <word>=<n> ...` (a word is absent, number:<0 to 99> or string:<ENUM_NAME>, anything else <other>), `Status/ParticipantsCount: <word>/<class>=<n> ...` (the class absent, zero, positive or <other>), `MeetingId shape: <class>/<length>=<n> ...` (the class absent, not-string:<kind>, empty, digits, word for letters, digits, _ and -, url-j-digits:<common|legal|other> for exactly https://<host>/j/<digits> with the host telemost.yandex.ru, telemost.360.yandex.ru or another, url-other or other; the length in characters, 999+ above 999) and `ChatId equals the entry's id: <n> of <infos>`; a histogram with nothing to count prints -
 create-channel creates a channel named <title> on the real account, once and never retried; the payload is the group's with channel true and no participants (description empty, is_public true: a public channel), the web client's own, not yet confirmed against the server. Without --confirm-create it prints the title and the payload values it would send and exits with code 2 without any request; the title must be non-blank and at most 250 characters, and nothing else may follow it except --confirm-create. With --confirm-create the BT_WRITE_ONLY_CHAT guard runs first: set to any value (even an id that matches no chat) it refuses the creation with exit code 2 and no request. Same exit codes as create-private; the channel stays on the account: the user removes or leaves it in the web client
@@ -150,7 +161,10 @@ type Failure = (u8, String);
 /// data. The registry logs a complete reply body (ids, times, texts) at `trace`, so these
 /// commands run under a log ceiling that `BT_LOG` cannot lift.
 fn counts_only(args: &[&str]) -> bool {
-    matches!(args, ["search-chat", ..] | ["media", ..])
+    matches!(
+        args,
+        ["search-chat", ..] | ["media", ..] | ["presence", ..] | ["saved-status-set", ..]
+    )
 }
 
 /// The subscriber of the probe: the `BT_LOG` filter, the dependency ceiling and, for a
@@ -181,13 +195,28 @@ where
 /// Installs the stderr logger; the error names `BT_LOG` when its value is not a filter.
 fn init_logging(args: &[&str]) -> Result<(), String> {
     logger(
-        yandex_proto::log::filter_from_env()?,
+        command_filter(args, yandex_proto::log::filter_from_env()?),
         counts_only(args),
         std::io::stderr,
         std::io::stderr().is_terminal(),
     )
     .try_init()
     .map_err(|e| format!("cannot install the logger: {e}"))
+}
+
+/// The `BT_LOG` filter with what a command needs on top of it. `presence` lists the key paths of
+/// the pushes the transport drops undecoded, and the transport logs them at `debug` only, so
+/// that command turns the transport's `debug` on whatever `BT_LOG` says (a filter for one target
+/// beats a broader one, so it also lowers a `trace` set for the transport).
+fn command_filter(args: &[&str], filter: EnvFilter) -> EnvFilter {
+    match args {
+        ["presence", ..] => filter.add_directive(
+            "yandex_proto::xiva=debug"
+                .parse::<Directive>()
+                .expect("a fixed directive"),
+        ),
+        _ => filter,
+    }
 }
 
 fn main() -> ExitCode {
@@ -354,6 +383,16 @@ fn main() -> ExitCode {
             }
             None => return usage(),
         },
+        ["saved-status-set", rest @ ..] => match saved_status_args(rest) {
+            Some(plan) if plan.confirmed => block_on(saved_status_set(plan)),
+            Some(_) => {
+                eprintln!(
+                    "saved-status-set would change the real account's saved list; nothing was sent. Repeat with --confirm-bucket to send it"
+                );
+                return ExitCode::from(2);
+            }
+            None => return usage(),
+        },
         ["status-set", rest @ ..] => match status_set_args(rest) {
             Some(plan) if plan.confirmed => block_on(status_set(plan)),
             Some(plan) => {
@@ -364,6 +403,10 @@ fn main() -> ExitCode {
         },
         ["status-watch", rest @ ..] => match status_watch_args(rest) {
             Some(seconds) => block_on(status_watch(seconds)),
+            None => return usage(),
+        },
+        ["presence", rest @ ..] => match presence_args(rest) {
+            Some(args) => block_on(presence(args)),
             None => return usage(),
         },
         ["call-entries", rest @ ..] => match call_entries_args(rest) {
@@ -409,6 +452,7 @@ fn body_kind(body: &WireBody) -> &'static str {
         WireBody::Gallery { .. } => "gallery",
         WireBody::Sticker { .. } => "sticker",
         WireBody::Poll { .. } => "poll",
+        WireBody::Call(_) => "call",
         WireBody::System { .. } => "system",
         WireBody::Deleted => "deleted",
         WireBody::Empty => "empty",
@@ -2840,17 +2884,14 @@ fn buckets_args(flags: &[&str]) -> bool {
 /// named and nothing more, because its keys may be ids (`chat_mutings` is keyed by chat id).
 const DETAIL_BUCKETS: [&str; 2] = ["custom_user_statuses", "preferences"];
 
-/// How many saved statuses a bucket record holds: the length of its `statuses` array, under
-/// `data` or `bucket_value` (the key that carries the value is one of the things the probe
-/// reports).
+/// How many saved statuses a bucket record holds: the length of its `bucket_value.statuses`
+/// array (the container key R7 observed).
 fn saved_statuses_count(record: &serde_json::Value) -> Option<usize> {
-    ["data", "bucket_value"].iter().find_map(|key| {
-        record
-            .get(key)?
-            .get("statuses")?
-            .as_array()
-            .map(|statuses| statuses.len())
-    })
+    record
+        .get("bucket_value")?
+        .get("statuses")?
+        .as_array()
+        .map(|statuses| statuses.len())
 }
 
 /// The report of a `get_buckets` reply (`data` object `{buckets: [...]}`): `get_buckets
@@ -2903,11 +2944,21 @@ fn buckets_report(data: &serde_json::Value) -> Vec<String> {
         format!("get_buckets buckets={count}"),
         format!("buckets: {names}"),
     ];
+    // What the app's reader makes of the saved statuses: how many it returns and how many it
+    // leaves out. A reply it refuses (not a bucket reply, a list of the wrong type) has no counts.
+    let counts = parse_saved_statuses(data).ok();
     for name in DETAIL_BUCKETS {
         let mut line = format!("{name}: present={}", details.contains_key(name));
         if name == "custom_user_statuses" {
-            let saved = saved.map_or_else(|| "-".to_owned(), |n| n.to_string());
-            line.push_str(&format!(" statuses={saved}"));
+            let dash = || "-".to_owned();
+            let saved = saved.map_or_else(dash, |n| n.to_string());
+            let parsed = counts
+                .as_ref()
+                .map_or_else(dash, |c| c.statuses.len().to_string());
+            let skipped = counts.as_ref().map_or_else(dash, |c| c.skipped.to_string());
+            line.push_str(&format!(
+                " statuses={saved} parsed={parsed} skipped={skipped}"
+            ));
         }
         lines.push(line);
     }
@@ -3257,6 +3308,120 @@ fn status_guard(allowed: Option<&str>) -> Result<(), Failure> {
     }
 }
 
+struct SavedStatusPlan {
+    entry: WireSavedStatus,
+    remove_at: Option<u64>,
+    confirmed: bool,
+}
+
+fn saved_status_args(args: &[&str]) -> Option<SavedStatusPlan> {
+    let unconfirmed = args.strip_suffix(&["--confirm-bucket"]);
+    let (remove_at, emoji, text) = match unconfirmed.unwrap_or(args) {
+        ["add", emoji, text] => (None, *emoji, *text),
+        ["remove", version, emoji, text] => (Some(version.parse().ok()?), *emoji, *text),
+        _ => return None,
+    };
+    let entry = WireSavedStatus {
+        availability: Availability::Default,
+        notifications: Notifications::Enabled,
+        custom: CustomStatus {
+            text: text.to_owned(),
+            emoji: emoji.to_owned(),
+        },
+    };
+    CustomStatuses::validate_entry(&entry).ok()?;
+    Some(SavedStatusPlan {
+        entry,
+        remove_at,
+        confirmed: unconfirmed.is_some(),
+    })
+}
+
+impl SavedStatusPlan {
+    /// Undo only the exact entry appended by `add`, never a similar pre-existing one.
+    fn edit(
+        &self,
+        version: u64,
+        mut entries: Vec<WireSavedStatus>,
+    ) -> Result<Vec<WireSavedStatus>, Failure> {
+        if let Some(expected) = self.remove_at {
+            if expected != version || entries.last() != Some(&self.entry) {
+                return Err((1, "saved status list changed; nothing was sent".into()));
+            }
+            entries.pop();
+        }
+        if entries
+            .iter()
+            .any(|entry| entry.custom == self.entry.custom)
+        {
+            return Err((1, "duplicate saved status; nothing was sent".into()));
+        }
+        if self.remove_at.is_none() {
+            entries.push(self.entry.clone());
+        }
+        Ok(entries)
+    }
+}
+
+async fn read_saved_list(client: &Client) -> Result<(u64, Vec<WireSavedStatus>), ProtoError> {
+    saved_status_snapshot(&client.buckets_raw(0).await?)
+}
+
+async fn saved_status_set(plan: SavedStatusPlan) -> Result<(), Failure> {
+    status_guard(write_only()?.as_deref())?;
+    let (client, _events) =
+        Client::start(&load_session()?, ClientConfig::production()).map_err(fail)?;
+    let (version, before) = read_saved_list(&client).await.map_err(|_| {
+        (
+            1,
+            "cannot read the complete saved list; nothing was written".to_owned(),
+        )
+    })?;
+    let count = before.len();
+    let expected = plan.edit(version, before)?;
+    let statuses = CustomStatuses::try_from(expected.clone()).map_err(fail)?;
+    let reply = match client.set_saved_statuses(statuses, version).await {
+        Ok(reply) => reply,
+        Err(SavedStatusError::ListChanged) => {
+            let refreshed = read_saved_list(&client).await.is_ok();
+            return Err((
+                1,
+                format!(
+                    "saved status list changed (object_version_is_mismatch); refreshed={refreshed}, edit dropped"
+                ),
+            ));
+        }
+        Err(SavedStatusError::Write(ManageError::Unknown(_))) => {
+            return Err((
+                3,
+                "set_bucket outcome unknown; check the saved list before repeating".into(),
+            ));
+        }
+        Err(SavedStatusError::Write(_)) => return Err((1, "saved list not changed".into())),
+    };
+    println!("set_bucket accepted before={count}");
+    for line in bucket_reply_envelope(&reply).lines() {
+        println!("{line}");
+    }
+    let (new_version, after) = read_saved_list(&client).await.map_err(|_| {
+        (
+            3,
+            "set_bucket accepted; saved list read-back failed".to_owned(),
+        )
+    })?;
+    if new_version <= version || after != expected {
+        return Err((
+            3,
+            "set_bucket accepted; saved list changed or not confirmed".into(),
+        ));
+    }
+    println!(
+        "saved statuses={} version={new_version} verified=true",
+        after.len()
+    );
+    Ok(())
+}
+
 /// What `mute <chat> on|off [--confirm-write]` asks for.
 #[derive(Debug, PartialEq, Eq)]
 struct MutePlan<'a> {
@@ -3346,16 +3511,7 @@ fn mute_sent_report(
     let kept = before
         .get(plan.chat)
         .is_some_and(|entry| entry.mute_mentions);
-    let mut envelope = Shape::scrubbed();
-    match reply {
-        serde_json::Value::Object(map) => {
-            for (key, value) in map {
-                let key = envelope.key(key);
-                envelope.note(&key, value);
-            }
-        }
-        other => envelope.note("(root)", other),
-    }
+    let envelope = bucket_reply_envelope(reply);
     let record = parse_chat_mutings(reply).ok();
     let mut lines = vec![
         muting_line("chat_mutings before:", before, plan.chat),
@@ -3371,6 +3527,20 @@ fn mute_sent_report(
     ];
     lines.extend(envelope.lines());
     lines
+}
+
+fn bucket_reply_envelope(reply: &serde_json::Value) -> Shape {
+    let mut envelope = Shape::scrubbed();
+    match reply {
+        serde_json::Value::Object(map) => {
+            for (key, value) in map {
+                let key = envelope.key(key);
+                envelope.note(&key, value);
+            }
+        }
+        other => envelope.note("(root)", other),
+    }
+    envelope
 }
 
 /// The bucket read again after the write: its counts and booleans, whether the version advanced
@@ -3655,8 +3825,7 @@ where
 
 /// Subscribes to the account's own status, keeps the connection for `seconds` and prints each
 /// subscription's parsed reply as [`watch_report`] says. A read: nothing is written. No
-/// subscription id reaches stdout (`connect_silent`), and no push is printed: the transport
-/// drops a push of a kind it does not decode, so `_events` only has to stay alive.
+/// subscription id reaches stdout (`connect_silent`); decoded pushes are not printed.
 async fn status_watch(seconds: u32) -> Result<(), Failure> {
     let session = load_session()?;
     let own = session.identity.guid.clone();
@@ -3674,6 +3843,116 @@ async fn status_watch(seconds: u32) -> Result<(), Failure> {
         Ok(())
     })
     .await
+}
+
+/// The arguments after `presence`.
+#[derive(Debug, PartialEq, Eq)]
+struct PresenceArgs<'a> {
+    subject: KeysSubject<'a>,
+    /// How long the connection is kept; `None` is one subscription and out.
+    seconds: Option<u32>,
+}
+
+/// The arguments after `presence`: a guid or `--partner <private chat id>` (not both) and
+/// `--seconds <n>` with `n` from 1 to 3600, each at most once, in any order. No person, a blank or
+/// flag-looking guid, a malformed chat id or any other flag is a usage error (`None`).
+fn presence_args<'a>(args: &[&'a str]) -> Option<PresenceArgs<'a>> {
+    let mut subject = None;
+    let mut seconds = None;
+    let mut args = args.iter().copied();
+    while let Some(arg) = args.next() {
+        match arg {
+            "--seconds" if seconds.is_none() => {
+                seconds = Some(
+                    args.next()?
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|s| (1..=STATUS_WATCH_MAX_SECONDS).contains(s))?,
+                );
+            }
+            "--partner" if subject.is_none() => {
+                let (partner, own) = private_chat_guids(args.next()?)?;
+                subject = Some(KeysSubject::Partner { partner, own });
+            }
+            guid if subject.is_none() && !guid.starts_with('-') && !guid.trim().is_empty() => {
+                subject = Some(KeysSubject::Guid(guid));
+            }
+            _ => return None,
+        }
+    }
+    Some(PresenceArgs {
+        subject: subject?,
+        seconds,
+    })
+}
+
+/// What one subscription of `presence` prints: the presence as a word (never a time) and the key
+/// paths and value kinds of the reply, a key that is not a plain field name as `<key>`. Never a
+/// guid, a name, a time or a text. A refused reply is the error.
+fn presence_report(
+    round: usize,
+    reply: &serde_json::Value,
+    asked: &str,
+    local_now_micros: i64,
+) -> Result<Vec<String>, ProtoError> {
+    let word = match parse_presence(reply, asked, local_now_micros)? {
+        WirePresence::Online => "online",
+        WirePresence::LastSeen(_) => "last-seen",
+        WirePresence::Unknown => "unknown",
+    };
+    let mut shape = Shape::scrubbed();
+    shape.add_root(reply);
+    let mut lines = vec![format!("subscribe {round} presence={word}")];
+    lines.extend(shape.lines());
+    Ok(lines)
+}
+
+/// The local clock in microseconds, for a reply that carries none of its own.
+fn local_now_micros() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| i64::try_from(elapsed.as_micros()).ok())
+        .unwrap_or(0)
+}
+
+/// Subscribes to one person's presence, once or for `--seconds`, and prints each reply as
+/// [`presence_report`] says. A read: nothing is written and no heartbeat is sent. No subscription
+/// id reaches stdout (`connect_silent`). A server refusal is an answer worth recording: it is
+/// printed and the watch goes on.
+async fn presence(args: PresenceArgs<'_>) -> Result<(), Failure> {
+    let session = load_session()?;
+    let asked = match args.subject {
+        KeysSubject::Guid(guid) => guid,
+        KeysSubject::Partner { partner, own } => {
+            if own != session.identity.guid {
+                return Err((
+                    2,
+                    "refusing: the chat id is not a private chat of the signed-in account"
+                        .to_owned(),
+                ));
+            }
+            partner
+        }
+    };
+    let (client, _events, _subscription) =
+        connect_silent(&session, ClientConfig::production()).await?;
+    let client = &client;
+    let round = |k: usize| async move {
+        let label = format!("subscribe {k}");
+        let lines = match client.subscribe_presence_raw(asked).await {
+            Ok(reply) => presence_report(k, &reply, asked, local_now_micros()).map_err(fail)?,
+            Err(error) => vec![refusal_line(&label, error)?],
+        };
+        for line in lines {
+            println!("{line}");
+        }
+        Ok::<(), Failure>(())
+    };
+    match args.seconds {
+        None => round(1).await,
+        Some(seconds) => watch_loop(seconds, round).await,
+    }
 }
 
 /// The arguments after `call-entries`.
@@ -5581,6 +5860,32 @@ mod tests {
     }
 
     #[test]
+    fn saved_status_probe_only_removes_its_exact_addition_at_the_confirmed_version() {
+        let emoji = "\u{2615}";
+        let add = saved_status_args(&["add", emoji, "SENTINEL", "--confirm-bucket"]).unwrap();
+        let remove =
+            saved_status_args(&["remove", "17", emoji, "SENTINEL", "--confirm-bucket"]).unwrap();
+        assert!(saved_status_args(&["add", emoji, "text", "--confirm-write"]).is_none());
+        assert!(saved_status_args(&["add", emoji, " ", "--confirm-bucket"]).is_none());
+        assert!(saved_status_args(&["add", "x", "text", "--confirm-bucket"]).is_none());
+        assert!(saved_status_args(&["remove", emoji, "text", "--confirm-bucket"]).is_none());
+        let mut original = add.entry.clone();
+        original.custom.text = "keep".into();
+        original.availability = Availability::Busy;
+        let before = vec![original];
+        let after = add.edit(16, before.clone()).unwrap();
+        assert_eq!(after, [before[0].clone(), add.entry.clone()]);
+        assert!(add.edit(17, after.clone()).is_err());
+        assert!(remove.edit(16, after.clone()).is_err());
+        assert!(remove.edit(18, after.clone()).is_err());
+        assert!(remove.edit(17, before.clone()).is_err());
+        let mut changed = after.clone();
+        changed[1].notifications = Notifications::Disabled;
+        assert!(remove.edit(17, changed).is_err());
+        assert_eq!(remove.edit(17, after).unwrap(), before);
+    }
+
+    #[test]
     fn mute_takes_a_chat_a_word_and_only_the_confirm_flag() {
         let plan = |muted, confirmed| MutePlan {
             chat: "c",
@@ -5978,6 +6283,168 @@ mod tests {
         ] {
             assert!(USAGE.contains(needle), "{needle}");
         }
+    }
+
+    #[test]
+    fn presence_takes_a_person_and_an_optional_number_of_seconds() {
+        let guid = |g| KeysSubject::Guid(g);
+        assert_eq!(
+            presence_args(&["g1"]),
+            Some(PresenceArgs {
+                subject: guid("g1"),
+                seconds: None
+            })
+        );
+        assert_eq!(
+            presence_args(&["g1", "--seconds", "90"]),
+            Some(PresenceArgs {
+                subject: guid("g1"),
+                seconds: Some(90)
+            })
+        );
+        assert_eq!(
+            presence_args(&["--seconds", "1", "g1"]),
+            Some(PresenceArgs {
+                subject: guid("g1"),
+                seconds: Some(1)
+            })
+        );
+        assert_eq!(
+            presence_args(&["--partner", "peer_me", "--seconds", "3600"]),
+            Some(PresenceArgs {
+                subject: KeysSubject::Partner {
+                    partner: "peer",
+                    own: "me"
+                },
+                seconds: Some(3600)
+            })
+        );
+    }
+
+    #[test]
+    fn presence_refuses_anything_that_is_not_one_person_and_one_valid_duration() {
+        for bad in [
+            &[][..],
+            &["--seconds", "5"],
+            &["g1", "g2"],
+            &["g1", "--partner", "peer_me"],
+            &["--partner"],
+            &["--partner", "no-separator"],
+            &["--partner", "a_b_c"],
+            &["--partner", "0/0/group"],
+            &["", "--seconds", "5"],
+            &["  "],
+            &["--own"],
+            &["--confirm-write"],
+            &["g1", "--seconds"],
+            &["g1", "--seconds", "0"],
+            &["g1", "--seconds", "3601"],
+            &["g1", "--seconds", "x"],
+            &["g1", "--seconds", "-1"],
+            &["g1", "--seconds", "5", "--seconds", "6"],
+            &["g1", "stray"],
+        ] {
+            assert_eq!(presence_args(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_presence_report_prints_a_word_and_the_shape_and_never_a_value() {
+        use serde_json::json;
+        const BEAT: i64 = 1_795_444_073_973_086;
+        let reply = json!({
+            "CurrentTime": BEAT + 10_000_000,
+            "LastMessage": {
+                "ClientMessage": { "Heartbeat": { "Type": 2, "OnlineUntil": 300 } },
+                "ServerMessageInfo": {
+                    "From": { "Guid": "sentinel-guid", "DisplayName": "sentinel-name" },
+                    "Timestamp": BEAT,
+                },
+            },
+            "LastMessages": [],
+            "Map": { "0f1e2d3c4b5a69788796a5b4c3d2e1f0": 1 },
+            "RequestId": "sentinel-request-id",
+        });
+        let lines = presence_report(2, &reply, "sentinel-guid", 0).unwrap();
+        assert_eq!(lines[0], "subscribe 2 presence=online");
+        let shape = lines[1..].join("\n");
+        for path in [
+            "CurrentTime\tnumber",
+            "LastMessage.ClientMessage.Heartbeat.OnlineUntil\tnumber",
+            "LastMessage.ClientMessage.Heartbeat.Type\tnumber",
+            "LastMessage.ServerMessageInfo.From.Guid\tstring",
+            "LastMessage.ServerMessageInfo.Timestamp\tnumber",
+            "LastMessages\tarray[0]",
+            "Map.<key>\tnumber",
+            "RequestId\tstring",
+        ] {
+            assert!(shape.lines().any(|l| l == path), "{path}\n{shape}");
+        }
+        let text = lines.join("\n");
+        for sentinel in [
+            "sentinel",
+            "1795444073973086",
+            "1795444083973086",
+            "300\n",
+            "0f1e2d3c",
+        ] {
+            assert!(!text.contains(sentinel), "{sentinel}\n{text}");
+        }
+    }
+
+    #[test]
+    fn the_presence_report_words_cover_the_three_outcomes_and_a_refusal_is_an_error() {
+        use serde_json::json;
+        let beat = |at: i64| {
+            json!({
+                "CurrentTime": 1_795_444_700_000_000_i64,
+                "LastMessage": {
+                    "ClientMessage": { "Heartbeat": { "Type": 2 } },
+                    "ServerMessageInfo": { "From": { "Guid": "g" }, "Timestamp": at },
+                },
+            })
+        };
+        let word = |reply: &serde_json::Value| {
+            presence_report(1, reply, "g", 0).unwrap()[0]
+                .split_once(' ')
+                .map(|(_, rest)| rest.to_owned())
+                .unwrap()
+        };
+        assert_eq!(word(&beat(1_795_444_690_000_000)), "1 presence=online");
+        assert_eq!(word(&beat(1_795_444_000_000_000)), "1 presence=last-seen");
+        assert_eq!(word(&json!({ "RequestId": "r" })), "1 presence=unknown");
+        assert!(presence_report(1, &json!({ "Status": 4 }), "g", 0).is_err());
+    }
+
+    #[test]
+    fn the_usage_text_names_presence_as_a_read() {
+        for needle in [
+            "bt-probe presence <guid> | --partner <private chat id> [--seconds <n>]",
+            "presence is read-only",
+            "the heartbeat as a request does not exist",
+        ] {
+            assert!(USAGE.contains(needle), "{needle}");
+        }
+    }
+
+    /// `presence` turns the transport's `debug` on (the key paths of an ignored push are logged
+    /// there) whatever `BT_LOG` says, and no other command's filter changes.
+    #[test]
+    fn presence_lifts_the_transport_to_debug_and_no_other_command_changes_the_filter() {
+        let base = || yandex_proto::log::parse_filter(Some("warn")).unwrap();
+        assert!(
+            command_filter(&["presence", "g"], base())
+                .to_string()
+                .contains("yandex_proto::xiva=debug")
+        );
+        for args in [&["status-watch"][..], &["chats"], &["media", "c", "files"]] {
+            assert_eq!(
+                command_filter(args, base()).to_string(),
+                base().to_string(),
+                "{args:?}"
+            );
+        }
+        assert!(counts_only(&["presence", "g"]));
     }
 
     /// Runs `watch_loop` under paused time with every subscribe taking `reply_secs` to be
@@ -6897,6 +7364,7 @@ mod search_chat_log_tests {
     fn only_the_commands_that_print_counts_are_counts_only() {
         assert!(counts_only(&["search-chat", "0/0/c", "q"]));
         assert!(counts_only(&["search-chat"]));
+        assert!(counts_only(&["saved-status-set", "add"]));
         assert!(counts_only(&["media", "0/0/c", "files"]));
         assert!(counts_only(&["media"]));
         for other in [&[][..], &["search", "q"], &["history", "0/0/c"], &["me"]] {
@@ -7057,7 +7525,7 @@ mod media_tests {
             "info": { "has_prev": false, "has_next": false },
             "messages": [text_row(CHAT, 1_111_111_111), text_row(CHAT, 2_222_222_222)],
             "metadata": [
-                { "links": [format!("https://{SENTINEL}.example"), "https://b.example"], "preview": [{ "title": SENTINEL }, {}] },
+                { "links": [format!("https://{SENTINEL}.example"), "https://b.example"], "preview": [{ "url": format!("https://{SENTINEL}.example"), "title": SENTINEL }, {}] },
                 { "links": [] },
             ],
         });
@@ -8656,14 +9124,15 @@ mod buckets_tests {
     const SENTINEL: &str = "SENTINEL-VALUE";
 
     /// A `get_buckets` reply with sentinel strings wherever a real account holds user data: the
-    /// saved statuses' text and emoji, a preference's value, a chat id as a map key, a bucket
-    /// named by free text and an envelope string.
+    /// saved statuses' text and emoji (in the shape R7 observed: `bucket_value.statuses[]`, one
+    /// entry with a string notification mode the parser drops), a preference's value, a chat id
+    /// as a map key, a bucket named by free text and an envelope string.
     fn marked_reply() -> serde_json::Value {
         json!({
             "buckets": [
                 {
                     "bucket_name": "custom_user_statuses",
-                    "data": { "statuses": [
+                    "bucket_value": { "statuses": [
                         { "text": SENTINEL, "emoji": SENTINEL, "availability": 1, "notification_mode": 0 },
                         { "text": SENTINEL, "emoji": SENTINEL, "availability": 3, "notification_mode": "DISABLED" },
                     ] },
@@ -8708,7 +9177,7 @@ mod buckets_tests {
             [
                 "get_buckets buckets=4",
                 "buckets: <other>,chat_mutings,custom_user_statuses,preferences",
-                "custom_user_statuses: present=true statuses=2",
+                "custom_user_statuses: present=true statuses=2 parsed=1 skipped=1",
                 "preferences: present=true",
                 "get_buckets envelope",
                 "buckets\tarray[4]",
@@ -8716,13 +9185,13 @@ mod buckets_tests {
                 "note\tstring",
                 "bucket custom_user_statuses",
                 "bucket_name\tstring",
-                "data\tobject",
-                "data.statuses\tarray[2]",
-                "data.statuses[]\tobject",
-                "data.statuses[].availability\tnumber",
-                "data.statuses[].emoji\tstring",
-                "data.statuses[].notification_mode\tnumber|string",
-                "data.statuses[].text\tstring",
+                "bucket_value\tobject",
+                "bucket_value.statuses\tarray[2]",
+                "bucket_value.statuses[]\tobject",
+                "bucket_value.statuses[].availability\tnumber",
+                "bucket_value.statuses[].emoji\tstring",
+                "bucket_value.statuses[].notification_mode\tnumber|string",
+                "bucket_value.statuses[].text\tstring",
                 "version\tnumber",
                 "bucket preferences",
                 "bucket_name\tstring",
@@ -8751,7 +9220,7 @@ mod buckets_tests {
             [
                 "get_buckets buckets=-",
                 "buckets: -",
-                "custom_user_statuses: present=false statuses=-",
+                "custom_user_statuses: present=false statuses=- parsed=- skipped=-",
                 "preferences: present=false",
                 "get_buckets envelope",
                 "max_version\tnumber",
@@ -8763,23 +9232,56 @@ mod buckets_tests {
         ] }));
         assert_eq!(lines[0], "get_buckets buckets=2");
         assert_eq!(lines[1], "buckets: <unnamed>,custom_user_statuses");
-        assert_eq!(lines[2], "custom_user_statuses: present=true statuses=-");
+        assert_eq!(
+            lines[2],
+            "custom_user_statuses: present=true statuses=- parsed=0 skipped=0"
+        );
     }
 
     #[test]
-    fn the_statuses_count_is_read_from_the_data_or_the_bucket_value_key() {
-        for key in ["data", "bucket_value"] {
-            let reply = json!({ "buckets": [{
+    fn the_counts_are_read_from_the_bucket_value_key_only_and_add_up() {
+        let entry = |availability: serde_json::Value| json!({ "text": "t", "emoji": "e", "availability": availability, "notification_mode": 0 });
+        let reply = |entries: Vec<serde_json::Value>| {
+            json!({ "buckets": [{
                 "bucket_name": "custom_user_statuses",
-                key: { "statuses": [{}, {}, {}] },
+                "bucket_value": { "statuses": entries },
                 "version": 1,
-            }] });
-            assert_eq!(
-                buckets_report(&reply)[2],
-                "custom_user_statuses: present=true statuses=3",
-                "{key}"
-            );
-        }
+            }] })
+        };
+        // Two usable entries, one outside 0-3, one a string, one empty object, one past the
+        // fifth: parsed and skipped add up to the raw count.
+        let lines = buckets_report(&reply(vec![
+            entry(json!(1)),
+            entry(json!(7)),
+            entry(json!("1")),
+            json!({}),
+            entry(json!(2)),
+            entry(json!(0)),
+        ]));
+        assert_eq!(
+            lines[2],
+            "custom_user_statuses: present=true statuses=6 parsed=2 skipped=4"
+        );
+        // The record is read from `bucket_value` (R7), not from another container key.
+        let reply = json!({ "buckets": [{
+            "bucket_name": "custom_user_statuses",
+            "data": { "statuses": [{}, {}, {}] },
+            "version": 1,
+        }] });
+        assert_eq!(
+            buckets_report(&reply)[2],
+            "custom_user_statuses: present=true statuses=- parsed=0 skipped=0"
+        );
+        // A list of the wrong type is a shape the parser refuses: no counts, not a zero.
+        let reply = json!({ "buckets": [{
+            "bucket_name": "custom_user_statuses",
+            "bucket_value": { "statuses": "SENTINEL-VALUE" },
+            "version": 1,
+        }] });
+        assert_eq!(
+            buckets_report(&reply)[2],
+            "custom_user_statuses: present=true statuses=- parsed=- skipped=-"
+        );
     }
 
     #[test]
@@ -8788,6 +9290,8 @@ mod buckets_tests {
             "bt-probe buckets [--keys]",
             "buckets is read-only",
             "BT_WRITE_ONLY_CHAT does not apply",
+            "`parsed=<n>`",
+            "`skipped=<n>`",
         ] {
             assert!(USAGE.contains(needle), "{needle}");
         }

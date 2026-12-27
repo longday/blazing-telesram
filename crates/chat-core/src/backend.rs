@@ -1,11 +1,12 @@
 //! The seam between the sync engine and the network. Domain types only: the protocol crate
 //! implements [`Backend`], tests implement it with a fake. The only writes are the user's own
-//! actions listed on the trait: send, edit, delete, react, read position, typing and creating
-//! a private chat.
+//! actions listed on the trait: send, edit, delete, react, read position, typing, creating
+//! a chat and setting the account's status.
 
 use crate::model::{
-    ChatId, ChatMembers, ChatSummary, HistoryChunk, MediaRef, Message, MessagePreview, MessageTs,
-    PayloadId, Profile, ReactorsPage, ReplyTarget, SearchHits, ThreadList, UserCard, UserId,
+    ChatId, ChatMembers, ChatSummary, HistoryChunk, InChatHits, MediaChunk, MediaRef, MediaTab,
+    Message, MessagePreview, MessageTs, OwnStatus, OwnStatusRead, PayloadId, Profile, ReactorsPage,
+    ReplyTarget, SavedStatus, SearchHits, StatusChange, ThreadList, UserCard, UserId,
 };
 use crate::reactions::{ReactionCode, ReactionsUpdate};
 use std::io::Write;
@@ -47,10 +48,20 @@ pub enum CreateError {
     Unknown(String),
 }
 
+/// Neither failure is retried. Only an uncertain outcome calls for a fresh read.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum StatusError {
+    #[error("{0}")]
+    Failed(BackendError),
+    #[error("outcome unknown: {0}")]
+    Unknown(String),
+}
+
 /// What a subscription delivers. The backend owns reconnection of its live connection and
 /// reports it with `Disconnected`/`Reconnected`; the engine reloads state on `Reconnected`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum LiveEvent {
+    OwnStatus(OwnStatus),
     /// New or edited message.
     MessageUpserted(Message),
     /// An own message that carries the send's `PayloadId`, from this or another client.
@@ -97,6 +108,19 @@ pub enum LiveEvent {
 pub trait Backend: Send + Sync + 'static {
     /// Validates the session and returns the account id (the cache key).
     fn bootstrap(&self) -> impl Future<Output = Result<UserId, BackendError>> + Send;
+
+    /// The current account's status and the server clock of this read.
+    fn own_status(&self) -> impl Future<Output = Result<OwnStatusRead, BackendError>> + Send;
+
+    /// The account's saved choices in server order, independent of the current status.
+    fn saved_statuses(&self)
+    -> impl Future<Output = Result<Vec<SavedStatus>, BackendError>> + Send;
+
+    /// One user choice. Success carries that choice with the acknowledged server timestamp.
+    fn set_status(
+        &self,
+        change: StatusChange,
+    ) -> impl Future<Output = Result<OwnStatus, StatusError>> + Send;
 
     /// Every visible chat, hidden namespaces already excluded.
     fn chat_list(&self) -> impl Future<Output = Result<Vec<ChatSummary>, BackendError>> + Send;
@@ -197,6 +221,26 @@ pub trait Backend: Send + Sync + 'static {
         query: &str,
         limit: usize,
     ) -> impl Future<Output = Result<SearchHits, BackendError>> + Send;
+
+    /// One read-only page in server order. Count the page before dropping hits of
+    /// other chats. As for `search`, never log typed text above `trace`.
+    fn search_in_chat(
+        &self,
+        chat: &ChatId,
+        query: &str,
+        limit: u32,
+        important_only: bool,
+    ) -> impl Future<Output = Result<InChatHits, BackendError>> + Send;
+
+    /// Read one page of file or link metadata, without downloading the files.
+    /// Pass the previous page's cursor unchanged, or `None` for the newest page.
+    fn media_messages(
+        &self,
+        chat: &ChatId,
+        tab: MediaTab,
+        before: Option<MessageTs>,
+        limit: u32,
+    ) -> impl Future<Output = Result<MediaChunk, BackendError>> + Send;
 
     /// The people of `chat`. A group or channel is read from the server (paged, bounded; the
     /// server refusing the list is `Rejected`, `permanent`); a private chat is answered from

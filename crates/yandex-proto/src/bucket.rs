@@ -1,10 +1,10 @@
-//! The closed write of one registry bucket, and the reader of its record in `get_buckets`.
+//! Closed registry bucket writes and their versioned `get_buckets` records.
 //!
 //! A bucket is a named, versioned record of the account's settings. The registry reads all of
 //! them with `get_buckets` (a read, see [`crate::request::ReadRequest::GetBuckets`]) and writes
 //! one with `set_bucket`. [`BucketWrite`] is the only way to build a `set_bucket`: each variant
 //! fixes its bucket name, and the name is not a parameter, so no other bucket (the account's
-//! `preferences`, its folders, its statuses) can be expressed. [`SET_BUCKET_METHODS`] lists the
+//! `preferences` or its folders) can be expressed. [`SET_BUCKET_METHODS`] lists the
 //! one wire method it can produce; it is disjoint from [`crate::request::ALLOWED_METHODS`] and
 //! [`crate::manage::MANAGE_METHODS`], so a bucket write cannot be built through either.
 //!
@@ -16,14 +16,133 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use serde_json::{Value as Json, json};
+use unicode_properties::UnicodeEmoji;
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::error::ProtoError;
+use crate::manage::ManageError;
+use crate::wire::{SAVED_STATUS_LIMIT, WireSavedStatus, parse_saved_statuses};
+use crate::write::{Availability, Notifications};
 
 /// Every wire method [`BucketWrite`] can put on the wire.
 pub const SET_BUCKET_METHODS: [&str; 1] = ["set_bucket"];
 
 /// The bucket that holds the account's muted chats, keyed by chat id.
 const CHAT_MUTINGS: &str = "chat_mutings";
+const CUSTOM_STATUSES: &str = "custom_user_statuses";
+
+/// The registry replaces this entire list. Only a complete, valid list can enter a write.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CustomStatuses(Vec<WireSavedStatus>);
+
+impl TryFrom<Vec<WireSavedStatus>> for CustomStatuses {
+    type Error = ProtoError;
+
+    fn try_from(entries: Vec<WireSavedStatus>) -> Result<Self, Self::Error> {
+        if entries.len() > SAVED_STATUS_LIMIT {
+            return Err(ProtoError::Protocol("too many saved statuses".into()));
+        }
+        for entry in &entries {
+            Self::validate_entry(entry)?;
+        }
+        Ok(Self(entries))
+    }
+}
+
+impl CustomStatuses {
+    /// Also used before opening a connection for a probe edit.
+    pub fn validate_entry(entry: &WireSavedStatus) -> Result<(), ProtoError> {
+        let text = &entry.custom.text;
+        if text.trim().is_empty() || text.chars().nth(75).is_some() || text.contains(['\r', '\n']) {
+            return Err(ProtoError::Protocol("invalid saved status text".into()));
+        }
+        if !usable_emoji(&entry.custom.emoji) {
+            return Err(ProtoError::Protocol("invalid saved status emoji".into()));
+        }
+        Ok(())
+    }
+}
+
+fn usable_emoji(emoji: &str) -> bool {
+    let Some(first) = emoji.chars().next() else {
+        return false;
+    };
+    if !first.is_emoji_char() || emoji.graphemes(true).next() != Some(emoji) {
+        return false;
+    }
+    match first {
+        '#' | '*' | '0'..='9' => emoji.ends_with('\u{20e3}'),
+        '\u{1f1e6}'..='\u{1f1ff}' => emoji
+            .chars()
+            .nth(1)
+            .is_some_and(|c| matches!(c, '\u{1f1e6}'..='\u{1f1ff}')),
+        _ => !first.is_emoji_component() && !emoji.ends_with('\u{200d}'),
+    }
+}
+
+fn saved_entry(entry: &WireSavedStatus) -> Json {
+    let availability = match entry.availability {
+        Availability::Default => 0,
+        Availability::Away => 1,
+        Availability::Busy => 2,
+        Availability::DoNotDisturb => 3,
+    };
+    let mode = match entry.notifications {
+        Notifications::Enabled => 0,
+        Notifications::Disabled => 1,
+    };
+    json!({"text": entry.custom.text, "emoji": entry.custom.emoji,
+           "availability": availability, "notification_mode": mode})
+}
+
+/// Unlike the display reader, a read for editing must not drop malformed entries or unknown
+/// fields: a subsequent whole-list write would delete them. Never guess a missing version.
+pub fn saved_status_snapshot(data: &Json) -> Result<(u64, Vec<WireSavedStatus>), ProtoError> {
+    let invalid = || ProtoError::Protocol("incomplete saved status record".into());
+    let mut records = data["buckets"]
+        .as_array()
+        .ok_or_else(invalid)?
+        .iter()
+        .filter(|record| record["bucket_name"] == CUSTOM_STATUSES);
+    let record = records.next().ok_or_else(invalid)?;
+    let version = record["version"].as_u64().ok_or_else(invalid)?;
+    let value = &record["bucket_value"];
+    if records.next().is_some() || value.as_object().is_none_or(|map| map.len() != 1) {
+        return Err(invalid());
+    }
+    let raw = value["statuses"].as_array().ok_or_else(invalid)?;
+    let parsed = parse_saved_statuses(data)?;
+    // The display reader requires all four known fields; a fifth would be lost on write.
+    if parsed.skipped != 0
+        || raw
+            .iter()
+            .any(|entry| entry.as_object().is_none_or(|map| map.len() != 4))
+    {
+        return Err(invalid());
+    }
+    Ok((version, parsed.statuses))
+}
+
+/// A version refusal terminates the edit. The caller may refresh the list but not reapply it.
+#[derive(Debug, thiserror::Error)]
+pub enum SavedStatusError {
+    #[error("saved status list changed (object_version_is_mismatch)")]
+    ListChanged,
+    #[error(transparent)]
+    Write(ManageError),
+}
+
+impl From<ManageError> for SavedStatusError {
+    fn from(error: ManageError) -> Self {
+        if matches!(&error, ManageError::Rejected(ProtoError::Protocol(message))
+            if message == "set_bucket failed: object_version_is_mismatch")
+        {
+            Self::ListChanged
+        } else {
+            Self::Write(error)
+        }
+    }
+}
 
 /// One write of one bucket. Each variant names its bucket itself.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,12 +157,17 @@ pub enum BucketWrite {
         mute_mentions: bool,
         version: u64,
     },
+    /// Replaces only the saved statuses, conditional on the version read before the edit.
+    CustomStatuses {
+        statuses: CustomStatuses,
+        version: u64,
+    },
 }
 
 impl BucketWrite {
     pub fn method(&self) -> &'static str {
         match self {
-            Self::ChatMuting { .. } => SET_BUCKET_METHODS[0],
+            Self::ChatMuting { .. } | Self::CustomStatuses { .. } => SET_BUCKET_METHODS[0],
         }
     }
 
@@ -51,6 +175,7 @@ impl BucketWrite {
     pub fn bucket_name(&self) -> &'static str {
         match self {
             Self::ChatMuting { .. } => CHAT_MUTINGS,
+            Self::CustomStatuses { .. } => CUSTOM_STATUSES,
         }
     }
 
@@ -66,6 +191,10 @@ impl BucketWrite {
                 json!({ chat: { "mute": muted, "mute_mentions": mute_mentions } }),
                 version,
             ),
+            Self::CustomStatuses { statuses, version } => {
+                let entries = statuses.0.iter().map(saved_entry).collect();
+                (json!({"statuses": Json::Array(entries)}), version)
+            }
         };
         json!({
             "method": self.method(),
@@ -186,6 +315,106 @@ mod tests {
         serde_json::from_str(&write.registry_body()).unwrap()
     }
 
+    fn saved(text: &str, emoji: &str) -> WireSavedStatus {
+        WireSavedStatus {
+            availability: Availability::Away,
+            notifications: Notifications::Disabled,
+            custom: crate::write::CustomStatus {
+                text: text.into(),
+                emoji: emoji.into(),
+            },
+        }
+    }
+
+    #[test]
+    fn saved_statuses_write_the_whole_list_and_its_read_version_only() {
+        let emoji = "\u{1f469}\u{200d}\u{1f4bb}";
+        let write = BucketWrite::CustomStatuses {
+            statuses: CustomStatuses::try_from(vec![saved("preferences", emoji)]).unwrap(),
+            version: 17,
+        };
+        assert_eq!(write.method(), "set_bucket");
+        assert_eq!(
+            body(&write),
+            json!({"method":"set_bucket","params":{
+                "bucket_name":"custom_user_statuses","version":17,
+                "bucket_value":{"statuses":[{"text":"preferences","emoji":emoji,
+                    "availability":1,"notification_mode":1}]}
+            }})
+        );
+        let debug = format!("{write:?}");
+        assert!(!debug.contains("preferences") && !debug.contains(emoji));
+        let empty = BucketWrite::CustomStatuses {
+            statuses: CustomStatuses::try_from(vec![]).unwrap(),
+            version: 18,
+        };
+        assert_eq!(
+            body(&empty)["params"]["bucket_value"],
+            json!({"statuses":[]})
+        );
+    }
+
+    #[test]
+    fn saved_statuses_require_usable_entries_and_at_most_five() {
+        let entry = saved(&"я".repeat(75), "\u{2615}");
+        assert!(CustomStatuses::try_from(vec![entry.clone(); 5]).is_ok());
+        assert!(CustomStatuses::try_from(vec![entry; 6]).is_err());
+        for invalid in [
+            saved(" \t", "\u{2615}"),
+            saved(&"я".repeat(76), "\u{2615}"),
+            saved("text", ""),
+            saved("text", " "),
+            saved("text", "x"),
+            saved("text", "\u{2615}\u{2615}"),
+        ] {
+            assert!(CustomStatuses::try_from(vec![invalid]).is_err());
+        }
+    }
+
+    #[test]
+    fn a_partial_or_ambiguous_read_cannot_replace_the_saved_list() {
+        let record = json!({"bucket_name":"custom_user_statuses","version":9,
+            "bucket_value":{"statuses":[{"text":"keep","emoji":"\u{2615}",
+                "availability":2,"notification_mode":0}]}});
+        let mut data = json!({"buckets":[record]});
+        let (version, entries) = saved_status_snapshot(&data).unwrap();
+        assert_eq!(version, 9);
+        assert_eq!(entries[0].custom.text, "keep");
+        assert!(saved_status_snapshot(&json!({"buckets":[record,record]})).is_err());
+        assert!(saved_status_snapshot(&json!({"buckets":[]})).is_err());
+        for path in [
+            "/buckets/0/version",
+            "/buckets/0/bucket_value/statuses",
+            "/buckets/0/bucket_value/statuses/0/availability",
+        ] {
+            let mut bad = data.clone();
+            *bad.pointer_mut(path).unwrap() = Json::Null;
+            assert!(saved_status_snapshot(&bad).is_err());
+        }
+        data["buckets"][0]["bucket_value"]["statuses"][0]["extra"] = json!(true);
+        assert!(saved_status_snapshot(&data).is_err());
+    }
+
+    #[test]
+    fn a_version_conflict_drops_the_edit_instead_of_retrying_it() {
+        let conflict =
+            || ProtoError::Protocol("set_bucket failed: object_version_is_mismatch".into());
+        assert!(matches!(
+            SavedStatusError::from(ManageError::Rejected(conflict())),
+            SavedStatusError::ListChanged
+        ));
+        for error in [
+            ManageError::Unknown(conflict()),
+            ManageError::NotSent(conflict()),
+            ManageError::Rejected(ProtoError::Protocol("set_bucket failed: denied".into())),
+        ] {
+            assert!(matches!(
+                SavedStatusError::from(error),
+                SavedStatusError::Write(_)
+            ));
+        }
+    }
+
     fn write(muted: bool, mute_mentions: bool) -> BucketWrite {
         BucketWrite::ChatMuting {
             chat: CHAT.into(),
@@ -257,8 +486,7 @@ mod tests {
 
     #[test]
     fn no_variant_takes_a_bucket_name() {
-        // Every variant of the write fixes its bucket: the one there is writes `chat_mutings`
-        // whatever it carries, so no other bucket can be expressed.
+        // Even a chat id spelling another bucket's name cannot select it.
         assert_eq!(write(true, false).bucket_name(), "chat_mutings");
         let body = body(&BucketWrite::ChatMuting {
             chat: "preferences".into(),

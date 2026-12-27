@@ -173,6 +173,18 @@ pub struct WireVideo {
     pub duration_ms: u64,
 }
 
+/// History events only. Meeting identifiers are not needed to display a call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WireCall {
+    Personal {
+        reason: Option<i64>,
+        duration_secs: Option<u64>,
+        video: bool,
+    },
+    GroupStarted,
+    GroupEnded,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WireBody {
     Text(String),
@@ -200,6 +212,7 @@ pub enum WireBody {
     Poll {
         title: String,
     },
+    Call(WireCall),
     /// Chat event; `kind` is the variant key (`ChatCreatedInfo`, `ParticipantsChangedDiffV2`, ...).
     System {
         kind: String,
@@ -416,6 +429,12 @@ pub enum PushEvent {
         action: Option<ReactionAction>,
         code: Option<i64>,
         reactions: WireReactions,
+    },
+    /// The sender changed status. An empty `UserStatus` means a reset.
+    UserStatus {
+        guid: String,
+        at: Option<Micros>,
+        status: WireOwnStatus,
     },
     /// Presence and other events this client does not act on.
     Ignored {
@@ -709,6 +728,23 @@ fn plain_body(plain: &Json) -> WireBody {
         .map_or(WireBody::Empty, |key| WireBody::Other(key.clone()))
 }
 
+// A sibling such as IncrementUnreadCounter can precede the body key.
+fn call_body(system: &Json) -> Option<WireCall> {
+    if let Some(call) = system.get("PersonalMeetingEndedMessage") {
+        return Some(WireCall::Personal {
+            reason: call.get("Reason").and_then(Json::as_i64),
+            duration_secs: call.get("DurationSeconds").and_then(Json::as_u64),
+            video: call.get("CallType").is_none_or(|v| v.as_f64() == Some(0.0)),
+        });
+    }
+    if system.get("MeetingStartedMessage").is_some() {
+        return Some(WireCall::GroupStarted);
+    }
+    system
+        .get("MeetingEndedMessage")
+        .map(|_| WireCall::GroupEnded)
+}
+
 fn system_body(system: &Json) -> WireBody {
     let kind = system
         .as_object()
@@ -838,7 +874,8 @@ pub fn parse_server_message(raw: &Json, chat_hint: Option<&str>) -> Result<WireM
         let own = !matches!(body, WireBody::Empty);
         (body, relation(Some(plain), originals, own))
     } else if let Some(system) = system {
-        (system_body(system), Relation::None)
+        let body = call_body(system).map_or_else(|| system_body(system), WireBody::Call);
+        (body, Relation::None)
     } else {
         let kind = client
             .and_then(|c| c.as_object()?.keys().next().cloned())
@@ -1351,6 +1388,22 @@ pub fn parse_own_status(body: &Json) -> Result<WireOwnStatus, ProtoError> {
     ))
 }
 
+/// A status push has the same envelope as one `LastMessages` entry, but no reply clock.
+fn status_entry(message: &Json, server_time_micros: Option<Micros>) -> Option<WireUserStatus> {
+    let user_status = message
+        .pointer("/ClientMessage/UserStatus")
+        .filter(|v| v.is_object())?;
+    let info = present(message, "ServerMessageInfo")?;
+    Some(WireUserStatus {
+        guid: string(present(info, "From")?, "Guid")?,
+        status: read_user_status(
+            user_status,
+            int_field(info, "Timestamp"),
+            server_time_micros,
+        ),
+    })
+}
+
 /// The reply of a status subscription: `LastMessages[]`, each `{ClientMessage: {UserStatus},
 /// ServerMessageInfo: {From: {Guid}, Timestamp}}`. An entry that is not a status or has no author
 /// is skipped; no `LastMessages` is an empty list.
@@ -1365,22 +1418,99 @@ pub fn parse_status_subscription(body: &Json) -> Result<Vec<WireUserStatus>, Pro
     let server_time_micros = reply_clock(body);
     Ok(messages
         .iter()
-        .filter_map(|message| {
-            let user_status = message
-                .pointer("/ClientMessage/UserStatus")
-                .filter(|v| v.is_object())?;
-            let info = present(message, "ServerMessageInfo")?;
-            let guid = sender(info)?.guid?;
-            Some(WireUserStatus {
-                guid,
-                status: read_user_status(
-                    user_status,
-                    int_field(info, "Timestamp"),
-                    server_time_micros,
-                ),
-            })
-        })
+        .filter_map(|message| status_entry(message, server_time_micros))
         .collect())
+}
+
+/// The most saved statuses the web client keeps (R3). The server's list is read up to this many:
+/// an entry from the sixth on is skipped, not shown.
+pub const SAVED_STATUS_LIMIT: usize = 5;
+
+/// One entry of the account's saved statuses (the bucket `custom_user_statuses`): the text and
+/// emoji of a custom status and the availability and notification mode it is applied with. The
+/// text and emoji are the user's own words, so `Debug` names neither.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireSavedStatus {
+    pub availability: Availability,
+    pub notifications: Notifications,
+    pub custom: CustomStatus,
+}
+
+/// The saved statuses of a bucket reply, in the server's order, and how many entries were left
+/// out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireSavedStatuses {
+    pub statuses: Vec<WireSavedStatus>,
+    /// Entries not returned: the ones the reader cannot use whole, and every one past
+    /// [`SAVED_STATUS_LIMIT`]. With the entries returned they add up to the length of the list.
+    pub skipped: usize,
+}
+
+/// One saved status entry `{text, emoji, availability, notification_mode}`; `None` for one that
+/// is not usable whole: a blank text, a missing or empty emoji, an availability that is not an
+/// integer from 0 to 3, a notification mode that is not the integer 0 or 1 (R7 observed numbers
+/// only: a string is not accepted). The text is kept as sent.
+fn read_saved_status(entry: &Json) -> Option<WireSavedStatus> {
+    let text = string(entry, "text").filter(|text| !text.trim().is_empty())?;
+    let emoji = string(entry, "emoji")?;
+    let availability = match present(entry, "availability")?.as_i64()? {
+        0 => Availability::Default,
+        1 => Availability::Away,
+        2 => Availability::Busy,
+        3 => Availability::DoNotDisturb,
+        _ => return None,
+    };
+    let notifications = match present(entry, "notification_mode")?.as_i64()? {
+        0 => Notifications::Enabled,
+        1 => Notifications::Disabled,
+        _ => return None,
+    };
+    Some(WireSavedStatus {
+        availability,
+        notifications,
+        custom: CustomStatus { text, emoji },
+    })
+}
+
+/// The saved statuses of a `get_buckets` reply (`data` = `{buckets: [...]}`): the record named
+/// `custom_user_statuses`, found by name and read from `bucket_value.statuses[]` (R7); every other
+/// bucket is skipped without being looked into. No such record, or no list in it, is an empty
+/// list (an account that never saved a status may not have the record). A reply that is not an
+/// object with a `buckets` array, or whose list (or `bucket_value`) has the wrong type, is a
+/// protocol error: "none" is not guessed from a shape that changed.
+pub fn parse_saved_statuses(data: &Json) -> Result<WireSavedStatuses, ProtoError> {
+    let records = data
+        .get("buckets")
+        .and_then(Json::as_array)
+        .ok_or_else(|| ProtoError::Protocol("buckets reply has no buckets array".into()))?;
+    let record = records.iter().find(|record| {
+        record.get("bucket_name").and_then(Json::as_str) == Some("custom_user_statuses")
+    });
+    let value = record.and_then(|record| present(record, "bucket_value"));
+    let list = match value {
+        None => None,
+        Some(value) if value.is_object() => present(value, "statuses"),
+        Some(_) => {
+            return Err(ProtoError::Protocol(
+                "custom_user_statuses bucket_value is not an object".into(),
+            ));
+        }
+    };
+    let entries = match list {
+        None => &[],
+        Some(list) => list.as_array().map(Vec::as_slice).ok_or_else(|| {
+            ProtoError::Protocol("custom_user_statuses statuses is not an array".into())
+        })?,
+    };
+    let statuses: Vec<_> = entries
+        .iter()
+        .take(SAVED_STATUS_LIMIT)
+        .filter_map(read_saved_status)
+        .collect();
+    Ok(WireSavedStatuses {
+        skipped: entries.len() - statuses.len(),
+        statuses,
+    })
 }
 
 /// Decodes a server push body: a flat `{ClientMessage, ServerMessageInfo, ...}`.
@@ -1399,6 +1529,13 @@ pub fn decode_push(body: &Json) -> Result<PushEvent, WireError> {
             }
         } else {
             PushEvent::MessageUpserted(message)
+        });
+    }
+    if let Some(WireUserStatus { guid, status }) = status_entry(body, None) {
+        return Ok(PushEvent::UserStatus {
+            guid,
+            at: status.set_at_micros,
+            status,
         });
     }
     if let Some(typing) = present(client, "Typing") {

@@ -6,12 +6,15 @@ use std::io::Write;
 use serde_json::Value as Json;
 
 use crate::bootstrap::RegistryEndpoints;
-use crate::bucket::{ChatMutings, parse_chat_mutings};
+use crate::bucket::{
+    BucketWrite, ChatMutings, CustomStatuses, SavedStatusError, parse_chat_mutings,
+};
 use crate::error::ProtoError;
 use crate::manage::{CreatedChat, ManageError, ManageRequest, created_chat_id, parse_created_chat};
 use crate::media::{MediaClient, MediaConfig, MediaTarget};
 use crate::media_list::{MediaPage, parse_media_list};
 use crate::net::HttpSettings;
+use crate::presence::{WirePresence, parse_presence};
 use crate::registry::RegistryClient;
 use crate::request::{HISTORY_CHUNK, MediaKind, ReadRequest, SEARCH_LIMIT, SearchEntity};
 use crate::search::{InChatReply, SearchReply, parse_in_chat};
@@ -258,7 +261,7 @@ impl Client {
     /// Subscribes to the statuses of `guids` (socket `subscribe`, body type `USER_STATUS`) and
     /// returns each user's last status. The subscription lives one `TtlMcs` (60 s); the caller
     /// that keeps watching subscribes again. An empty list is refused before anything is sent.
-    /// Pushes that follow are not decoded into events: they stay `PushEvent::Ignored`.
+    /// Subsequent updates arrive separately as `PushEvent::UserStatus`.
     pub async fn subscribe_user_statuses(
         &self,
         guids: &[String],
@@ -275,6 +278,34 @@ impl Client {
             })
             .await?;
         parse_status_subscription(&reply)
+    }
+
+    /// Subscribes to the presence of one person (socket `subscribe`, body type `HEARTBEAT`) and
+    /// reads the answer: [`WirePresence::Online`], the last-seen time or `Unknown`. A read: the
+    /// client never sends a heartbeat. The subscription lives one `TtlMcs` (60 s); the caller
+    /// that keeps watching subscribes again. A blank guid is refused before anything is sent.
+    /// The pushes that follow are not decoded into events: they stay `PushEvent::Ignored`.
+    pub async fn subscribe_presence(&self, guid: &str) -> Result<WirePresence, ProtoError> {
+        parse_presence(
+            &self.subscribe_presence_raw(guid).await?,
+            guid,
+            now_micros(),
+        )
+    }
+
+    /// The unparsed reply of [`Client::subscribe_presence`], for the probe's shape research
+    /// (`bt-probe presence`); it carries a guid and a time, so it is never logged above `trace`.
+    pub async fn subscribe_presence_raw(&self, guid: &str) -> Result<Json, ProtoError> {
+        if guid.trim().is_empty() {
+            return Err(ProtoError::Protocol(
+                "a presence subscription needs a guid".into(),
+            ));
+        }
+        self.xiva
+            .request(ReadRequest::SubscribePresence {
+                guid: guid.to_owned(),
+            })
+            .await
     }
 
     /// The unparsed socket `whoami` reply for `guid` (the account's own or another user's), for
@@ -300,13 +331,24 @@ impl Client {
 
     /// The unparsed `data` object of the registry's `get_buckets` for the highest bucket
     /// `version` the caller knows (0 for every bucket), for the probe's shape research
-    /// (`bt-probe buckets`). A read: nothing is written (the only bucket write is
-    /// [`Client::set_chat_muted`]'s). The reply holds the account's settings, so it is never
-    /// logged above `trace`.
+    /// (`bt-probe buckets`). A read: nothing is written. The reply holds the account's settings,
+    /// so it is never logged above `trace`.
     pub async fn buckets_raw(&self, version: u64) -> Result<Json, ProtoError> {
         self.registry
             .execute(&ReadRequest::GetBuckets { version })
             .await
+    }
+
+    /// One conditional replacement of the saved list. Never retry, even on a version conflict.
+    pub async fn set_saved_statuses(
+        &self,
+        statuses: CustomStatuses,
+        version: u64,
+    ) -> Result<Json, SavedStatusError> {
+        self.registry
+            .write_bucket(&BucketWrite::CustomStatuses { statuses, version })
+            .await
+            .map_err(SavedStatusError::from)
     }
 
     /// The account's chat mutings: the `chat_mutings` record of one `get_buckets` read, the other
@@ -840,6 +882,28 @@ mod tests {
             assert!(write.contains(part), "{part}: {write}");
         }
         assert!(!write.contains("0/0/other") && !write.contains("sentinel"));
+    }
+
+    #[tokio::test]
+    async fn a_saved_status_conflict_never_resends_or_merges_the_edit() {
+        use crate::registry::stub::{json_response, serve};
+        let (base, seen) = serve(vec![
+            csrf_ok(),
+            json_response(
+                "200 OK",
+                r#"{"status":"error","data":{"code":"object_version_is_mismatch"}}"#,
+            ),
+        ]);
+        let client = client_with_registry(&base).await;
+        let statuses = CustomStatuses::try_from(vec![]).unwrap();
+        assert!(matches!(
+            client.set_saved_statuses(statuses, 17).await,
+            Err(SavedStatusError::ListChanged)
+        ));
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[1].contains("custom_user_statuses"));
+        assert!(seen[1].contains(r#""version":17"#));
     }
 
     /// A refusal (a scripted version mismatch) is returned as it is: no second write and no
@@ -1710,6 +1774,67 @@ mod tests {
                 .await
                 .is_ok()
         );
+        assert_eq!(sent.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn subscribing_to_presence_sends_the_one_guid_once_and_reads_the_heartbeat() {
+        let reply = json!({
+            "LastMessage": {
+                "ServerMessageInfo": { "From": { "Guid": "h" }, "Timestamp": 5_000_000 },
+                "ClientMessage": { "Heartbeat": { "Type": 2 } },
+            },
+            "CurrentTime": 6_000_000,
+        });
+        let (client, sent) = client_with_replies(vec![reply]).await;
+        assert_eq!(
+            client.subscribe_presence("h").await.unwrap(),
+            WirePresence::Online
+        );
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 1, "one read, nothing else");
+        let (method, body) = &sent[0];
+        assert_eq!(method, "subscribe");
+        assert_eq!(body["ToGuid"], "h");
+        assert_eq!(body["MessageBodyType"], 2);
+        assert_eq!(body["ClientTransportId"]["XivaSubscriptionId"], "s1");
+        for absent in ["ToGuids", "MessageBodyTypes", "ChatId", "ClientMessage"] {
+            assert!(body.get(absent).is_none(), "{absent}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn presence_of_another_person_in_the_reply_is_dropped() {
+        let reply = json!({
+            "LastMessage": {
+                "ServerMessageInfo": { "From": { "Guid": "someone-else" }, "Timestamp": 5_000_000 },
+                "ClientMessage": { "Heartbeat": { "Type": 2 } },
+            },
+            "CurrentTime": 6_000_000,
+        });
+        let (client, _) = client_with_replies(vec![reply]).await;
+        assert_eq!(
+            client.subscribe_presence("h").await.unwrap(),
+            WirePresence::Unknown
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_blank_presence_guid_is_refused_before_anything_is_sent_and_a_refusal_is_an_error() {
+        let (client, sent) =
+            client_with_replies(vec![json!({ "Status": 4, "Details": "gone" })]).await;
+        for blank in ["", "  "] {
+            assert!(matches!(
+                client.subscribe_presence(blank).await,
+                Err(ProtoError::Protocol(_))
+            ));
+        }
+        assert!(sent.lock().unwrap().is_empty(), "no frame for no guid");
+        // The scripted refusal is still unused: it is the first frame on the wire.
+        assert!(matches!(
+            client.subscribe_presence("h").await,
+            Err(ProtoError::Protocol(m)) if m.contains("ENTITY_NOT_FOUND")
+        ));
         assert_eq!(sent.lock().unwrap().len(), 1);
     }
 }

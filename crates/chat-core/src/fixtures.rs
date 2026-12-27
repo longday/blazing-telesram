@@ -41,8 +41,49 @@ pub fn msg(chat: &str, ts: MessageTs, text: &str) -> Message {
     }
 }
 
+pub fn saved_status() -> SavedStatus {
+    SavedStatus {
+        availability: Availability::Away,
+        notifications: Notifications::Disabled,
+        custom: CustomStatus {
+            text: "SENTINEL-TEXT".into(),
+            emoji: "SENTINEL-EMOJI".into(),
+        },
+    }
+}
+
+pub fn own_status(availability: Availability, set_at: i64) -> OwnStatus {
+    OwnStatus {
+        change: StatusChange::builtin(availability, None),
+        set_at: Some(set_at),
+    }
+}
+
 pub fn id(chat: &str) -> ChatId {
     ChatId(chat.into())
+}
+
+pub fn message_hit(chat: &str, timestamp: MessageTs, text: &str) -> MessageHit {
+    MessageHit {
+        chat: id(chat),
+        chat_title: format!("chat {chat}"),
+        timestamp,
+        author_name: Some("Sender".into()),
+        text: text.into(),
+    }
+}
+
+pub fn media_file(timestamp: MessageTs, name: &str) -> MediaListItem {
+    MediaListItem::File {
+        timestamp,
+        author: Some("Sender".into()),
+        media: MediaRef {
+            id: format!("file-{timestamp}"),
+            kind: MediaKind::File,
+        },
+        name: name.into(),
+        size: 1024,
+    }
 }
 
 pub fn reactor(guid: &str, code: i64, at: Option<MessageTs>) -> Reactor {

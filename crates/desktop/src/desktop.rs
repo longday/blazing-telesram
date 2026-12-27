@@ -18,7 +18,7 @@ use crate::search_results::{self, SearchView, StatusLine};
 use crate::store::{
     ChatFilter, ChatStore, CreationState, MembersState, ProfileState, SEARCH_DEBOUNCE,
     SEARCH_MIN_CHARS, SearchStatus, SessionState, StoreEvent, TimelineChange, UserCardSeed,
-    UserCardState,
+    UserCardState, next_local_midnight_secs, status_title,
 };
 use crate::theme::*;
 use crate::threads;
@@ -27,14 +27,16 @@ use crate::user_card;
 use crate::viewer::{self, Viewer};
 use crate::widgets::{Ellipsis, avatar, button};
 use bt_chat_core::model::{
-    ChatId, ChatKind, ChatSummary, ConnectionState, Delivery, GalleryItem, Message, MessageBody,
-    MessagePreview, MessageTs, ThreadFilter, ThreadId, UserId, is_thread_id,
+    Availability, ChatId, ChatKind, ChatSummary, ConnectionState, Delivery, GalleryItem, Message,
+    MessageBody, MessagePreview, MessageTs, SearchFailure, StatusChange, ThreadFilter, ThreadId,
+    UserId, is_thread_id,
 };
 use composer::{Compose, MessageMenu, Toast};
 use gpui::{prelude::*, *};
 pub(crate) use selecting::PickState;
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::num::NonZeroU32;
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
@@ -73,6 +75,31 @@ pub enum AccountMenu {
     Closed,
     Open,
     ConfirmSignOut,
+    /// The status menu, optionally with the duration panel for the chosen row.
+    Status(Option<StatusChoice>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusChoice {
+    Builtin(Availability),
+    Saved(usize),
+}
+
+#[derive(Clone, Copy)]
+enum StatusDuration {
+    Seconds(u32),
+    Midnight,
+    Indefinite,
+}
+
+impl StatusDuration {
+    fn seconds(self, clock: Clock) -> Option<NonZeroU32> {
+        match self {
+            Self::Seconds(seconds) => NonZeroU32::new(seconds),
+            Self::Midnight => NonZeroU32::new(next_local_midnight_secs(clock)),
+            Self::Indefinite => None,
+        }
+    }
 }
 
 struct OpenTimeline {
@@ -96,7 +123,14 @@ struct LogView {
     _poll: Task<()>,
 }
 
+#[derive(Clone, Copy)]
+enum SearchScope {
+    Global,
+    Chat,
+}
+
 /// The search field as the server search sees it: which text was last looked at and the debounce state.
+#[derive(Default)]
 struct SearchInput {
     /// The field content the generation counts changes of.
     seen: SharedString,
@@ -122,6 +156,8 @@ pub struct Desktop {
     clock: Clock,
     pub(crate) search: Entity<TextInput>,
     search_input: SearchInput,
+    pub(crate) chat_search: Entity<TextInput>,
+    chat_search_input: SearchInput,
     pub(crate) filter: ChatFilter,
     /// Whether the sidebar shows the thread list in place of the filter pills and the chat list.
     threads_mode: bool,
@@ -157,6 +193,7 @@ pub struct Desktop {
     pub(crate) delete_pending: Vec<(ChatId, MessageTs)>,
     toast: Option<Toast>,
     viewer: Option<Viewer>,
+    viewer_from_media: bool,
     log: Option<LogView>,
     /// Whether a blocking overlay covered the chat when focus was last placed.
     covered: bool,
@@ -173,13 +210,18 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) -> Self {
         let search = cx.new(|cx| TextInput::single_line("Поиск", cx));
+        let chat_search = cx.new(|cx| TextInput::single_line("Поиск", cx));
         let compose = Compose::new(cx);
         let player = cx.new(|cx| Player::new(store.clone(), cx));
         let native = native_window(window);
         let alerts = cx.new(|cx| Alerts::new(store.clone(), native, cx));
         let subscriptions = vec![
             cx.observe(&search, |this, _, cx| {
-                this.search_changed(cx);
+                this.search_changed(SearchScope::Global, cx);
+                cx.notify();
+            }),
+            cx.observe(&chat_search, |this, _, cx| {
+                this.search_changed(SearchScope::Chat, cx);
                 cx.notify();
             }),
             cx.observe(&compose.input, |_, _, cx| cx.notify()),
@@ -201,7 +243,7 @@ impl Desktop {
                     this.texts.borrow_mut().clear();
                 }
                 this.sync_viewer(cx);
-                this.sync_info();
+                this.sync_info(cx);
                 this.sync_profile(cx);
                 this.sync_user_card(cx);
                 this.sync_new_chat(cx);
@@ -222,6 +264,12 @@ impl Desktop {
                         this.clear_selection(cx);
                     }
                     StoreEvent::Connection => {
+                        // A saved row index belongs only to the current connection's list.
+                        if matches!(this.menu, AccountMenu::Status(Some(StatusChoice::Saved(_))))
+                            && this.store.read(cx).saved_statuses().is_empty()
+                        {
+                            this.menu = AccountMenu::Status(None);
+                        }
                         this.resume_search(cx);
                         this.resume_reads(cx);
                     }
@@ -266,12 +314,9 @@ impl Desktop {
             store,
             clock,
             search,
-            search_input: SearchInput {
-                seen: SharedString::default(),
-                generation: 0,
-                settled: 0,
-                timer: None,
-            },
+            search_input: SearchInput::default(),
+            chat_search,
+            chat_search_input: SearchInput::default(),
             filter: ChatFilter::All,
             threads_mode: false,
             thread_filter: ThreadFilter::All,
@@ -293,6 +338,7 @@ impl Desktop {
             delete_pending: Vec::new(),
             toast: None,
             viewer: None,
+            viewer_from_media: false,
             log: None,
             covered: false,
             focus,
@@ -319,12 +365,9 @@ impl Desktop {
             || self.store.read(cx).session() != SessionState::Active
     }
 
-    /// Moves keyboard focus out of the composer when an overlay opens and back when it closes.
+    /// Move focus out of a hidden search field or composer.
     fn place_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let covered = self.blocked(cx);
-        if covered == self.covered {
-            return;
-        }
         self.covered = covered;
         if !covered && self.open.is_some() && !self.thread_open() && !self.in_mode(cx) {
             window.focus(&self.compose.input.focus_handle(cx));
@@ -334,6 +377,24 @@ impl Desktop {
             window.focus(&self.focus);
         }
         cx.notify();
+    }
+
+    /// Restore focus in the window event that leaves search. Mouse-down can already have
+    /// moved focus away from the field; Escape can instead dismiss an overlay above it.
+    pub(crate) fn info_action(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        action: impl FnOnce(&mut Self, &mut Context<Self>),
+    ) {
+        let before = self.info_view;
+        action(self, cx);
+        if before == InfoView::Search
+            && self.info_view != InfoView::Search
+            && !self.search.focus_handle(cx).is_focused(window)
+        {
+            self.place_focus(window, cx);
+        }
     }
 
     /// Opens the chat info panel for the open chat (it asks for the member list) or closes it. Opening is
@@ -358,8 +419,7 @@ impl Desktop {
 
     pub(crate) fn close_info(&mut self, cx: &mut Context<Self>) {
         if self.info.take().is_some() {
-            self.info_view = InfoView::Root;
-            cx.notify();
+            self.set_info_view(InfoView::Root, cx);
         }
     }
 
@@ -433,21 +493,37 @@ impl Desktop {
         self.store.update(cx, |store, cx| store.close_thread(cx));
     }
 
-    /// The first view's row «Участники»: shows the list of people in the panel.
-    pub(crate) fn show_info_members(&mut self, cx: &mut Context<Self>) {
-        self.set_info_view(InfoView::Members, cx);
-    }
-
-    /// The list view's back control: shows the first view again; the list state is the store's and stays.
-    pub(crate) fn show_info_root(&mut self, cx: &mut Context<Self>) {
-        self.set_info_view(InfoView::Root, cx);
-    }
-
-    fn set_info_view(&mut self, view: InfoView, cx: &mut Context<Self>) {
-        if self.info_chat().is_some() && self.info_view != view {
+    pub(crate) fn set_info_view(&mut self, view: InfoView, cx: &mut Context<Self>) {
+        if self.info_view != view {
+            if self.info_view == InfoView::Search {
+                // Dropping the task cancels the debounce even if the view is reopened immediately.
+                self.chat_search_input = SearchInput::default();
+                self.chat_search
+                    .update(cx, |field, cx| field.set_text("", cx));
+            }
+            if matches!(self.info_view, InfoView::Search | InfoView::Important) {
+                self.store
+                    .update(cx, |store, cx| store.close_in_chat_search(cx));
+            }
+            if matches!(self.info_view, InfoView::Media(_)) && !matches!(view, InfoView::Media(_)) {
+                if self.viewer_from_media {
+                    self.close_viewer(cx);
+                }
+                self.store.update(cx, |store, cx| store.close_media(cx));
+            }
             self.info_view = view;
-            cx.notify();
+            match view {
+                InfoView::Important => self.run_chat_search(cx),
+                InfoView::Media(tab) => {
+                    if let Some(chat) = self.info_chat() {
+                        self.store
+                            .update(cx, |store, cx| store.open_media_tab(&chat, tab, cx));
+                    }
+                }
+                _ => {}
+            }
         }
+        cx.notify();
     }
 
     /// The retry of a failed member load; the store ignores it while a load is running.
@@ -465,10 +541,9 @@ impl Desktop {
     }
 
     /// The panel belongs to one chat: it closes when another chat (or none) is open.
-    fn sync_info(&mut self) {
+    fn sync_info(&mut self, cx: &mut Context<Self>) {
         if self.info_chat().is_none() {
-            self.info = None;
-            self.info_view = InfoView::Root;
+            self.close_info(cx);
         }
     }
 
@@ -985,33 +1060,76 @@ impl Desktop {
 
     /// Reacts to a change of the search field: a short or empty query cancels the server search at once,
     /// a longer one is sent after `SEARCH_DEBOUNCE` without further changes.
-    fn search_changed(&mut self, cx: &mut Context<Self>) {
-        let content = self.search.read(cx).content.clone();
-        if content == self.search_input.seen {
+    fn search_changed(&mut self, scope: SearchScope, cx: &mut Context<Self>) {
+        let (field, input) = match scope {
+            SearchScope::Global => (&self.search, &mut self.search_input),
+            SearchScope::Chat => (&self.chat_search, &mut self.chat_search_input),
+        };
+        let content = &field.read(cx).content;
+        if *content == input.seen {
             return;
         }
-        self.search_input.seen = content;
-        self.search_input.generation += 1;
-        let generation = self.search_input.generation;
-        let Some(query) = search_query(&self.search_input.seen) else {
-            self.search_input.settled = generation;
-            self.search_input.timer = None;
-            self.store.update(cx, |store, cx| store.cancel_search(cx));
+        input.seen = content.clone();
+        input.generation += 1;
+        let generation = input.generation;
+        let Some(query) = search_query(&input.seen) else {
+            input.settled = generation;
+            input.timer = None;
+            self.store.update(cx, |store, cx| match scope {
+                SearchScope::Global => store.cancel_search(cx),
+                SearchScope::Chat => store.close_in_chat_search(cx),
+            });
             return;
         };
         // A reply still on its way answers the old text: it must not show up before the new request is sent.
-        self.store
-            .update(cx, |store, _| store.supersede_search(query));
-        self.search_input.timer = Some(cx.spawn(async move |this, cx| {
+        self.store.update(cx, |store, _| match scope {
+            SearchScope::Global => store.supersede_search(query),
+            SearchScope::Chat => store.supersede_in_chat_search(query),
+        });
+        input.timer = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SEARCH_DEBOUNCE).await;
             this.update(cx, |this, cx| {
-                if this.search_input.generation == generation {
-                    this.search_input.settled = generation;
-                    this.run_search(cx);
+                let input = match scope {
+                    SearchScope::Global => &mut this.search_input,
+                    SearchScope::Chat => &mut this.chat_search_input,
+                };
+                if input.generation == generation {
+                    input.settled = generation;
+                    match scope {
+                        SearchScope::Global => this.run_search(cx),
+                        SearchScope::Chat => this.run_chat_search(cx),
+                    }
                 }
             })
             .ok();
         }));
+    }
+
+    /// Also used by the retry control. A pending edit owns its debounce, even across reconnects.
+    pub(crate) fn run_chat_search(&mut self, cx: &mut Context<Self>) {
+        let input = &self.chat_search_input;
+        let (query, important) = match self.info_view {
+            InfoView::Important => ("", true),
+            InfoView::Search if input.settled == input.generation => {
+                let Some(query) = search_query(&input.seen) else {
+                    return;
+                };
+                (query, false)
+            }
+            _ => return,
+        };
+        let Some(chat) = self.info_chat() else { return };
+        if self.store.read(cx).in_chat_search_state().is_some_and(|s| {
+            s.chat == chat
+                && s.important == important
+                && s.query == query
+                && !matches!(s.status, SearchStatus::Failed(_))
+        }) {
+            return;
+        }
+        self.store.update(cx, |store, cx| {
+            store.search_in_chat(chat, query.to_owned(), important, cx)
+        });
     }
 
     /// Sends the current field text to the server unless it is too short, the connection is down or that
@@ -1068,6 +1186,12 @@ impl Desktop {
                         | UserCardState::Failed { offline: true, .. }
                 )
             );
+        if store
+            .in_chat_search_state()
+            .is_some_and(|state| state.status == SearchStatus::Failed(SearchFailure::Offline))
+        {
+            self.run_chat_search(cx);
+        }
         if let Some(chat) = members {
             self.store
                 .update(cx, |store, cx| store.load_members(chat, cx));
@@ -1136,17 +1260,35 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         let in_open_chat = self.open.as_ref().is_some_and(|o| o.chat == chat);
-        if !in_open_chat || self.blocked(cx) || index >= self.gallery_of(&chat, ts, cx).len() {
+        if !in_open_chat || self.blocked(cx) {
             return;
         }
+        let items = self.gallery_of(&chat, ts, cx);
+        if index >= items.len() {
+            return;
+        }
+        self.store.update(cx, |store, _| store.want_gallery(&items));
         self.message_menu = None;
         self.close_reactors(cx);
         self.viewer = Some(Viewer { chat, ts, index });
         cx.notify();
     }
 
+    pub(crate) fn open_media_viewer(
+        &mut self,
+        chat: ChatId,
+        ts: MessageTs,
+        cx: &mut Context<Self>,
+    ) {
+        if self.viewer.is_none() {
+            self.open_viewer(chat, ts, 0, cx);
+            self.viewer_from_media = self.viewer.is_some();
+        }
+    }
+
     pub(crate) fn close_viewer(&mut self, cx: &mut Context<Self>) {
         if self.viewer.take().is_some() {
+            self.viewer_from_media = false;
             cx.notify();
         }
     }
@@ -1160,8 +1302,10 @@ impl Desktop {
         else {
             return;
         };
-        let next = viewer::step(index, self.gallery_of(&chat, ts, cx).len(), delta);
+        let items = self.gallery_of(&chat, ts, cx);
+        let next = viewer::step(index, items.len(), delta);
         if next != index {
+            self.store.update(cx, |store, _| store.want_gallery(&items));
             if let Some(viewer) = self.viewer.as_mut() {
                 viewer.index = next;
             }
@@ -1171,24 +1315,26 @@ impl Desktop {
 
     /// The pictures of the loaded message `ts`; empty when the message is gone or holds none.
     fn gallery_of(&self, chat: &ChatId, ts: MessageTs, cx: &App) -> Vec<GalleryItem> {
-        let held = self.store.read(cx).timeline(chat).and_then(|timeline| {
-            let ix = timeline
-                .messages
-                .binary_search_by_key(&ts, |m| m.timestamp)
-                .ok()?;
-            Some(timeline.messages[ix].body.gallery_items())
-        });
-        if let Some(items) = held {
-            return items;
-        }
-        // The parent of the open thread is held by the thread's row.
-        let in_open_chat = self.open.as_ref().is_some_and(|o| o.chat == *chat);
-        match self.thread_parent(cx) {
-            Some((_, parent)) if in_open_chat && parent.timestamp == ts => {
-                parent.body.gallery_items()
+        let store = self.store.read(cx);
+        if let Some(timeline) = store.timeline(chat)
+            && let Ok(ix) = timeline.messages.binary_search_by_key(&ts, |m| m.timestamp)
+        {
+            if timeline.messages[ix].body == MessageBody::Deleted {
+                return Vec::new();
             }
-            _ => Vec::new(),
+            let items = timeline.messages[ix].body.gallery_items();
+            if !items.is_empty() {
+                return items;
+            }
         }
+        if is_thread_id(&chat.0)
+            && self.open.as_ref().is_some_and(|o| o.chat == *chat)
+            && let Some((_, parent)) = self.thread_parent(cx)
+            && parent.timestamp == ts
+        {
+            return parent.body.gallery_items();
+        }
+        store.media_pictures(chat, ts).unwrap_or_default().to_vec()
     }
 
     /// Keeps the viewer on something that still exists: it closes when its message was deleted or lost
@@ -1197,6 +1343,10 @@ impl Desktop {
         let Some(viewer) = self.viewer.as_ref() else {
             return;
         };
+        if self.viewer_from_media && !matches!(self.info_view, InfoView::Media(_)) {
+            self.close_viewer(cx);
+            return;
+        }
         let (chat, ts, index) = (viewer.chat.clone(), viewer.ts, viewer.index);
         let len = self.gallery_of(&chat, ts, cx).len();
         let in_open_chat = self.open.as_ref().is_some_and(|o| o.chat == chat);
@@ -1433,6 +1583,247 @@ impl Desktop {
         cx.notify();
     }
 
+    fn status_row(&self, cx: &mut Context<Self>) -> Div {
+        let store = self.store.read(cx);
+        let view = store.status_view();
+        let pill = div()
+            .id("status-pill")
+            .debug_selector(|| "status-pill".into())
+            .max_w_full()
+            .h(px(26.))
+            .px(px(10.))
+            .rounded_full()
+            .bg(rgb(FIELD))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .text_size(px(13.))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(ROW_HOVER)))
+            .when_some(view.dot, |d, availability| {
+                let color = match availability {
+                    Availability::Default => 0x50b47b,
+                    Availability::Away => LOG_WARN,
+                    Availability::Busy => ACCENT,
+                    Availability::DoNotDisturb => DANGER,
+                };
+                d.child(div().flex_none().size(px(8.)).rounded_full().bg(rgb(color)))
+            })
+            .child(div().flex_none().child(view.title))
+            .when(view.notifications_off, |d| {
+                d.child(
+                    div()
+                        .debug_selector(|| "status-muted".into())
+                        .flex_none()
+                        .child("🔕"),
+                )
+            })
+            .when_some(view.emoji, |d, emoji| {
+                d.child(
+                    div()
+                        .debug_selector(|| "status-emoji".into())
+                        .flex_none()
+                        .child(emoji.to_owned()),
+                )
+            })
+            .when_some(view.text, |d, text| {
+                d.child(
+                    div()
+                        .debug_selector(|| "status-text".into())
+                        .min_w_0()
+                        .ellipsis(one_line(text)),
+                )
+            })
+            .when(view.pending, |d| {
+                d.child(
+                    div()
+                        .debug_selector(|| "status-pending".into())
+                        .flex_none()
+                        .text_color(rgb(ACCENT))
+                        .child("Отправка…"),
+                )
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.menu = match this.menu {
+                    AccountMenu::Status(_) => AccountMenu::Closed,
+                    _ => AccountMenu::Status(None),
+                };
+                cx.notify();
+            }));
+        div()
+            .flex_none()
+            .px(px(8.))
+            .pb(px(6.))
+            .child(div().flex().child(pill))
+            .when_some(store.status_error(), |d, error| {
+                d.child(
+                    div()
+                        .debug_selector(|| "status-error".into())
+                        .text_color(rgb(LOG_ERROR))
+                        .text_size(px(13.))
+                        .child(error.to_owned()),
+                )
+            })
+    }
+
+    fn choose_status(
+        &mut self,
+        choice: StatusChoice,
+        duration: StatusDuration,
+        cx: &mut Context<Self>,
+    ) {
+        let duration = duration.seconds(self.clock);
+        let change = match choice {
+            StatusChoice::Builtin(availability) => StatusChange::builtin(availability, duration),
+            StatusChoice::Saved(index) => {
+                let Some(saved) = self.store.read(cx).saved_statuses().get(index) else {
+                    return;
+                };
+                StatusChange {
+                    availability: saved.availability,
+                    notifications: saved.notifications,
+                    custom: Some(saved.custom.clone()),
+                    duration,
+                }
+            }
+        };
+        if self.store.update(cx, |s, cx| s.set_status(change, cx)) {
+            self.menu = AccountMenu::Closed;
+            cx.notify();
+        }
+    }
+
+    fn status_menu(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let AccountMenu::Status(selected) = self.menu else {
+            return None;
+        };
+        let store = self.store.read(cx);
+        let enabled = store.connection() == ConnectionState::Online
+            && store.session() == SessionState::Active
+            && !store.status_view().pending;
+        let mut panel = div()
+            .debug_selector(|| "status-menu".into())
+            .absolute()
+            .top(px(0.))
+            .left(px(8.))
+            .w(px(176.))
+            .occlude()
+            .rounded(px(10.))
+            .bg(rgb(FIELD))
+            .p(px(6.));
+        let status_entry = |id: SharedString, choice: StatusChoice, label: Div| {
+            let immediate = choice == StatusChoice::Builtin(Availability::Default);
+            let entry = menu_entry(id.clone(), label, enabled)
+                .flex()
+                .items_center()
+                .justify_between()
+                .when(!immediate, |d| d.child("›"))
+                .when(selected == Some(choice), |d| d.bg(rgb(ROW_SELECTED)))
+                .when(enabled, |d| {
+                    d.on_click(cx.listener(move |this, _, _, cx| {
+                        if immediate {
+                            this.choose_status(choice, StatusDuration::Indefinite, cx);
+                        } else if this.store.read(cx).connection() == ConnectionState::Online {
+                            this.menu = AccountMenu::Status(Some(choice));
+                            cx.notify();
+                        }
+                    }))
+                });
+            let mut row = div()
+                .relative()
+                .when(!enabled, |d| {
+                    d.debug_selector(move || format!("{id}-disabled"))
+                })
+                .child(entry);
+            if selected == Some(choice) {
+                row = row.child(self.status_durations(choice, enabled, cx));
+            }
+            row
+        };
+        for (id, availability) in [
+            ("status-menu-default", Availability::Default),
+            ("status-menu-away", Availability::Away),
+            ("status-menu-busy", Availability::Busy),
+            ("status-menu-dnd", Availability::DoNotDisturb),
+        ] {
+            panel = panel.child(status_entry(
+                id.into(),
+                StatusChoice::Builtin(availability),
+                div().child(status_title(availability)),
+            ));
+        }
+        if !store.saved_statuses().is_empty() {
+            panel = panel.child(
+                div()
+                    .debug_selector(|| "status-menu-separator".into())
+                    .h(px(1.))
+                    .mx(px(8.))
+                    .my(px(6.))
+                    .bg(rgb(DIVIDER)),
+            );
+        }
+        for (index, saved) in store.saved_statuses().iter().enumerate() {
+            let label = format!("{} {}", saved.custom.emoji, saved.custom.text);
+            panel = panel.child(status_entry(
+                format!("status-menu-saved-{index}").into(),
+                StatusChoice::Saved(index),
+                div().min_w_0().flex_1().ellipsis(label),
+            ));
+        }
+        Some(panel)
+    }
+
+    fn status_durations(&self, choice: StatusChoice, enabled: bool, cx: &Context<Self>) -> Div {
+        let mut panel = div()
+            .absolute()
+            .left(px(174.))
+            // Saved choices follow all four built-ins. Open upwards to fit a short window.
+            .when_else(
+                matches!(choice, StatusChoice::Saved(_)),
+                |d| d.bottom(px(-6.)),
+                |d| d.top(px(-6.)),
+            )
+            .w(px(144.))
+            .occlude()
+            .rounded(px(10.))
+            .bg(rgb(FIELD))
+            .p(px(6.));
+        for (id, label, duration) in [
+            (
+                "status-duration-30m",
+                "На 30 минут",
+                StatusDuration::Seconds(1800),
+            ),
+            (
+                "status-duration-1h",
+                "На 1 час",
+                StatusDuration::Seconds(3600),
+            ),
+            (
+                "status-duration-4h",
+                "На 4 часа",
+                StatusDuration::Seconds(14400),
+            ),
+            (
+                "status-duration-midnight",
+                "До конца дня",
+                StatusDuration::Midnight,
+            ),
+            (
+                "status-duration-none",
+                "Пока не сменю",
+                StatusDuration::Indefinite,
+            ),
+        ] {
+            panel = panel.child(menu_entry(id, label, enabled).when(enabled, |d| {
+                d.on_click(cx.listener(move |this, _, _, cx| {
+                    this.choose_status(choice, duration, cx);
+                }))
+            }));
+        }
+        panel
+    }
+
     fn sidebar(&mut self, cx: &mut Context<Self>) -> Div {
         let query = self.search.read(cx).content.to_string();
         let store = self.store.read(cx);
@@ -1521,10 +1912,9 @@ impl Desktop {
                                     .hover(|s| s.bg(rgb(ROW_HOVER)))
                                     .child("≡")
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.menu = if this.menu == AccountMenu::Closed {
-                                            AccountMenu::Open
-                                        } else {
-                                            AccountMenu::Closed
+                                        this.menu = match this.menu {
+                                            AccountMenu::Open => AccountMenu::Closed,
+                                            _ => AccountMenu::Open,
                                         };
                                         cx.notify();
                                     })),
@@ -1558,96 +1948,118 @@ impl Desktop {
                                     .on_click(cx.listener(|this, _, _, cx| this.toggle_log(cx))),
                             ),
                     )
-                    .child(threads_top)
-                    .when(!threads_mode, |d| {
-                        d.child(
-                            div()
-                                .flex_none()
-                                .px(px(8.))
-                                .pb(px(6.))
-                                .flex()
-                                .flex_wrap()
-                                .gap(px(4.))
-                                .children(FILTERS.into_iter().map(|(id, label, filter)| {
-                                    let active = self.filter == filter;
-                                    div()
-                                        .id(id)
-                                        .debug_selector(move || id.to_string())
-                                        .px(px(10.))
-                                        .py(px(4.))
-                                        .rounded_full()
-                                        .text_size(px(13.))
-                                        .cursor_pointer()
-                                        .when(active, |d| {
-                                            d.bg(rgb(ROW_SELECTED)).text_color(rgb(INK))
-                                        })
-                                        .when(!active, |d| {
-                                            d.text_color(rgb(MUTED)).hover(|s| s.bg(rgb(ROW_HOVER)))
-                                        })
-                                        .child(label)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.filter = filter;
-                                            cx.notify();
-                                        }))
-                                })),
-                        )
-                    })
-                    .child(match (threads_list, results, empty) {
-                        // Server results below the local rows: one scrolling column, the rows themselves unchanged.
-                        (Some(list), _, _) => list,
-                        (None, Some(results), empty) => {
-                            let local = match empty {
-                                Some(text) => div()
-                                    .debug_selector(|| "chat-list-empty".into())
-                                    .flex()
-                                    .justify_center()
-                                    .py(px(12.))
-                                    .text_color(rgb(MUTED))
-                                    .child(text),
-                                None => div()
-                                    .debug_selector(|| "chat-list".into())
-                                    .flex()
-                                    .flex_col()
-                                    .children(rows.iter().map(|id| self.chat_row(id, cx))),
-                            };
-                            div()
-                                .id("search-scroll")
-                                .debug_selector(|| "search-scroll".into())
-                                .flex_1()
-                                .min_h_0()
-                                .overflow_y_scroll()
-                                .child(local)
-                                .child(div().border_t_1().border_color(rgb(DIVIDER)).child(results))
-                                .into_any_element()
-                        }
-                        (None, None, Some(text)) => div()
-                            .debug_selector(|| "chat-list-empty".into())
-                            .flex_1()
-                            .flex()
-                            .justify_center()
-                            .pt(px(40.))
-                            .text_color(rgb(MUTED))
-                            .child(text)
-                            .into_any_element(),
-                        (None, None, None) => div()
-                            .debug_selector(|| "chat-list".into())
+                    .child(self.status_row(cx))
+                    // Anchor the popup to the bottom of the status row. The search field's
+                    // line height can make the header taller than its two fixed-size buttons.
+                    .child(
+                        div()
+                            .relative()
                             .flex_1()
                             .min_h_0()
-                            .child(
-                                uniform_list(
-                                    "chat-list",
-                                    count,
-                                    cx.processor(move |this, range: Range<usize>, _, cx| {
-                                        range
-                                            .filter_map(|ix| rows.get(ix))
-                                            .map(|id| this.chat_row(id, cx))
-                                            .collect::<Vec<_>>()
-                                    }),
+                            .flex()
+                            .flex_col()
+                            .child(threads_top)
+                            .when(!threads_mode, |d| {
+                                d.child(
+                                    div()
+                                        .flex_none()
+                                        .px(px(8.))
+                                        .pb(px(6.))
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap(px(4.))
+                                        .children(FILTERS.into_iter().map(
+                                            |(id, label, filter)| {
+                                                let active = self.filter == filter;
+                                                div()
+                                                    .id(id)
+                                                    .debug_selector(move || id.to_string())
+                                                    .px(px(10.))
+                                                    .py(px(4.))
+                                                    .rounded_full()
+                                                    .text_size(px(13.))
+                                                    .cursor_pointer()
+                                                    .when(active, |d| {
+                                                        d.bg(rgb(ROW_SELECTED)).text_color(rgb(INK))
+                                                    })
+                                                    .when(!active, |d| {
+                                                        d.text_color(rgb(MUTED))
+                                                            .hover(|s| s.bg(rgb(ROW_HOVER)))
+                                                    })
+                                                    .child(label)
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.filter = filter;
+                                                        cx.notify();
+                                                    }))
+                                            },
+                                        )),
                                 )
-                                .size_full(),
-                            )
-                            .into_any_element(),
-                    })
+                            })
+                            .child(match (threads_list, results, empty) {
+                                // Server results below the local rows: one scrolling column, the rows themselves unchanged.
+                                (Some(list), _, _) => list,
+                                (None, Some(results), empty) => {
+                                    let local = match empty {
+                                        Some(text) => div()
+                                            .debug_selector(|| "chat-list-empty".into())
+                                            .flex()
+                                            .justify_center()
+                                            .py(px(12.))
+                                            .text_color(rgb(MUTED))
+                                            .child(text),
+                                        None => div()
+                                            .debug_selector(|| "chat-list".into())
+                                            .flex()
+                                            .flex_col()
+                                            .children(rows.iter().map(|id| self.chat_row(id, cx))),
+                                    };
+                                    div()
+                                        .id("search-scroll")
+                                        .debug_selector(|| "search-scroll".into())
+                                        .flex_1()
+                                        .min_h_0()
+                                        .overflow_y_scroll()
+                                        .child(local)
+                                        .child(
+                                            div()
+                                                .border_t_1()
+                                                .border_color(rgb(DIVIDER))
+                                                .child(results),
+                                        )
+                                        .into_any_element()
+                                }
+                                (None, None, Some(text)) => div()
+                                    .debug_selector(|| "chat-list-empty".into())
+                                    .flex_1()
+                                    .flex()
+                                    .justify_center()
+                                    .pt(px(40.))
+                                    .text_color(rgb(MUTED))
+                                    .child(text)
+                                    .into_any_element(),
+                                (None, None, None) => div()
+                                    .debug_selector(|| "chat-list".into())
+                                    .flex_1()
+                                    .min_h_0()
+                                    .child(
+                                        uniform_list(
+                                            "chat-list",
+                                            count,
+                                            cx.processor(
+                                                move |this, range: Range<usize>, _, cx| {
+                                                    range
+                                                        .filter_map(|ix| rows.get(ix))
+                                                        .map(|id| this.chat_row(id, cx))
+                                                        .collect::<Vec<_>>()
+                                                },
+                                            ),
+                                        )
+                                        .size_full(),
+                                    )
+                                    .into_any_element(),
+                            })
+                            .children(self.status_menu(cx)),
+                    )
                     .when(self.menu == AccountMenu::Open, |d| {
                         let online = connection == ConnectionState::Online;
                         d.child(
@@ -2135,7 +2547,9 @@ impl Desktop {
                     .id("chat-header")
                     .debug_selector(|| "chat-header".into())
                     .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_info(cx)))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.info_action(window, cx, Desktop::toggle_info)
+                    }))
                     .h(px(56.))
                     .flex_none()
                     .px(px(16.))
@@ -2235,13 +2649,17 @@ pub(crate) fn menu_entry_style(enabled: bool) -> MenuEntryStyle {
     }
 }
 
-/// A creation row of the menu (`widgets::button` always has the hover and the pointer, which a disabled row
-/// must not have). The caller adds the click handler to an enabled one only.
-fn menu_entry(id: &'static str, label: &'static str, enabled: bool) -> Stateful<Div> {
+/// A menu row with hover and pointer only when enabled. The caller adds the click handler.
+fn menu_entry(
+    id: impl Into<SharedString>,
+    label: impl IntoElement,
+    enabled: bool,
+) -> Stateful<Div> {
     let style = menu_entry_style(enabled);
+    let id = id.into();
     div()
-        .id(id)
-        .debug_selector(|| id.into())
+        .id(id.clone())
+        .debug_selector(move || id.to_string())
         .px(px(14.))
         .py(px(8.))
         .rounded(px(8.))
@@ -2360,13 +2778,24 @@ impl Render for Desktop {
             self.validate_selection(cx);
         }
         if self.blocked(cx) != self.covered {
-            cx.defer_in(window, |this, window, cx| this.place_focus(window, cx));
+            cx.defer_in(window, |this, window, cx| {
+                if this.blocked(cx) != this.covered {
+                    this.place_focus(window, cx);
+                }
+            });
         }
         let sidebar = self.sidebar(cx);
         let pane = self.chat_pane(cx);
-        let info = self
-            .info_chat()
-            .map(|chat| info_panel::render(&chat, self.info_view, &self.store, cx));
+        let info = self.info_chat().map(|chat| {
+            info_panel::render(
+                &chat,
+                self.info_view,
+                &self.store,
+                &self.chat_search,
+                self.clock,
+                cx,
+            )
+        });
         let profile = self.profile.then(|| profile::render(&self.store, cx));
         let user_card = self.user_card.then(|| user_card::render(&self.store, cx));
         let new_chat = self
@@ -2395,7 +2824,9 @@ impl Render for Desktop {
                 }
             }))
             .on_action(cx.listener(|this, _: &ToggleLog, _, cx| this.toggle_log(cx)))
-            .on_action(cx.listener(|this, _: &Dismiss, _, cx| this.dismiss(cx)))
+            .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
+                this.info_action(window, cx, Desktop::dismiss)
+            }))
             .on_action(cx.listener(|this, _: &ViewerPrev, _, cx| this.step_viewer(-1, cx)))
             .on_action(cx.listener(|this, _: &ViewerNext, _, cx| this.step_viewer(1, cx)))
             .on_action(cx.listener(|this, _: &CopySelection, _, cx| this.copy_selection(cx)))

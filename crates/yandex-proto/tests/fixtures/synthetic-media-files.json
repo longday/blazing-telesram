@@ -1,8 +1,9 @@
 {
-  "_synthetic": "Built from the documented get_media_messages reply (info, messages oldest first, metadata); no live reply was read. Placeholders only.",
-  "info": { "has_prev": true, "has_next": false },
+  "_synthetic": "Built from the documented get_media_messages reply (info, messages oldest first, metadata) and the key paths recorded from live replies (rows are {Meta: {Origin}, ServerMessage}, info has_prev, has_next, next and prev); no live reply was read. Placeholders only.",
+  "info": { "has_prev": true, "has_next": false, "next": 1000000301, "prev": 1000000099 },
   "messages": [
     {
+      "Meta": { "Origin": 1 },
       "ServerMessage": {
         "ClientMessage": {
           "Plain": {
@@ -19,6 +20,7 @@
       }
     },
     {
+      "Meta": { "Origin": 1 },
       "ServerMessage": {
         "ClientMessage": {
           "Plain": {
@@ -35,6 +37,7 @@
       }
     },
     {
+      "Meta": { "Origin": 1 },
       "ServerMessage": {
         "ClientMessage": {
           "Plain": {

@@ -9004,6 +9004,8 @@ dependencies = [
  "tokio-tungstenite",
  "tracing",
  "tracing-subscriber",
+ "unicode-properties",
+ "unicode-segmentation",
  "uuid",
 ]
 

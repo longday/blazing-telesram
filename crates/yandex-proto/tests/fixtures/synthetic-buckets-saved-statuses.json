@@ -1,0 +1,40 @@
+{
+  "buckets": [
+    {
+      "bucket_name": "preferences",
+      "version": 4,
+      "bucket_value": {
+        "telemost_auto_status": true,
+        "telemost_auto_status_notifications": false,
+        "SENTINEL-PREFERENCE": "SENTINEL-PREFERENCE-VALUE"
+      }
+    },
+    {
+      "bucket_name": "custom_user_statuses",
+      "version": 12,
+      "bucket_value": {
+        "statuses": [
+          {
+            "text": "SENTINEL-SAVED-TEXT-1",
+            "emoji": "SENTINEL-EMOJI-1",
+            "availability": 1,
+            "notification_mode": 0
+          },
+          {
+            "text": "SENTINEL-SAVED-TEXT-2",
+            "emoji": "SENTINEL-EMOJI-2",
+            "availability": 3,
+            "notification_mode": 1
+          }
+        ]
+      }
+    },
+    {
+      "bucket_name": "chat_mutings",
+      "version": 305,
+      "bucket_value": {
+        "0/0/00000000-0000-4000-8000-0000000000a1": {"mute": true, "mute_mentions": false}
+      }
+    }
+  ]
+}

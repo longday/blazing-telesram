@@ -1,13 +1,15 @@
 //! UI-side state: the single place where `ClientEvent`s land and `Command`s leave.
 
+use crate::format::{Clock, day_key};
 use async_channel::{Receiver, Sender};
 use bt_chat_core::client::REACTORS_PAGE;
 use bt_chat_core::model::{
-    ChatId, ChatKind, ChatMembers, ChatSummary, ClientEvent, Command, ConnectionState, Delivery,
-    DownloadFailure, Draft, HistoryChunk, MediaKind, MediaRef, Message, MessageBody,
-    MessagePreview, MessageTs, PayloadId, PinnedMessage, Profile, Reactor, ReactorsPage,
-    ReplyTarget, SearchFailure, SearchHits, SearchId, ThreadFilter, ThreadId, ThreadSummary,
-    UserCard, UserId,
+    Availability, ChatId, ChatKind, ChatMembers, ChatSummary, ClientEvent, Command,
+    ConnectionState, Delivery, DownloadFailure, Draft, GalleryItem, HistoryChunk, MediaFailure,
+    MediaKind, MediaListItem, MediaRef, MediaTab, Message, MessageBody, MessageHit, MessagePreview,
+    MessageTs, Notifications, OwnStatus, PayloadId, PinnedMessage, Profile, Reactor, ReactorsPage,
+    ReplyTarget, SavedStatus, SearchFailure, SearchHits, SearchId, StatusChange, ThreadFilter,
+    ThreadId, ThreadSummary, UserCard, UserId,
 };
 use bt_chat_core::reactions::{ReactionCode, Reactions};
 use gpui::{Context, EventEmitter, Task};
@@ -177,11 +179,79 @@ pub struct SearchState {
     pub hits: SearchHits,
 }
 
+/// Search and the important list share the panel, never the sidebar's results.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InChatSearchState {
+    pub chat: ChatId,
+    pub important: bool,
+    pub id: SearchId,
+    pub query: String,
+    pub status: SearchStatus,
+    pub hits: Vec<MessageHit>,
+    pub full: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SearchStatus {
     Loading,
     Ready,
     Failed(SearchFailure),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaStatus {
+    Loading,
+    Ready,
+    Failed(MediaFailure),
+}
+
+/// `next` stays at the last successful page's pivot during a read and on failure.
+#[derive(Debug)]
+pub struct MediaTabState {
+    request: u64,
+    pub status: MediaStatus,
+    pub items: Vec<MediaListItem>,
+    pub more: bool,
+    pub next: Option<MessageTs>,
+}
+
+fn media_timestamp(item: &MediaListItem) -> MessageTs {
+    match item {
+        MediaListItem::File { timestamp, .. }
+        | MediaListItem::Link { timestamp, .. }
+        | MediaListItem::Picture { timestamp, .. } => *timestamp,
+    }
+}
+
+/// Only the open panel owns lists. Switching tabs keeps them; leaving drops them.
+struct MediaLists {
+    chat: ChatId,
+    files: Option<MediaTabState>,
+    links: Option<MediaTabState>,
+    media: Option<MediaTabState>,
+    // A page already in flight must not resurrect a deleted message.
+    deleted: HashSet<MessageTs>,
+}
+
+impl MediaLists {
+    fn remove(&mut self, ts: MessageTs) {
+        if self.deleted.insert(ts) {
+            for state in [&mut self.files, &mut self.links, &mut self.media]
+                .into_iter()
+                .flatten()
+            {
+                state.items.retain(|item| media_timestamp(item) != ts);
+            }
+        }
+    }
+
+    fn slot(&mut self, tab: MediaTab) -> &mut Option<MediaTabState> {
+        match tab {
+            MediaTab::Files => &mut self.files,
+            MediaTab::Links => &mut self.links,
+            MediaTab::Media => &mut self.media,
+        }
+    }
 }
 
 /// Where a plain read (the members of a chat, the own profile) stands. There is no entry before the
@@ -401,21 +471,201 @@ pub fn badge_total(chats: &HashMap<ChatId, ChatSummary>) -> u32 {
         .fold(0, |sum, chat| sum.saturating_add(chat.unread))
 }
 
+#[derive(Debug, Default)]
+enum StatusState {
+    #[default]
+    Unknown,
+    Loading,
+    Known(OwnStatus),
+    Sending {
+        previous: Option<OwnStatus>,
+        held: Option<OwnStatus>,
+    },
+}
+
+impl StatusState {
+    fn shown(&self) -> Option<&OwnStatus> {
+        match self {
+            Self::Known(status) => Some(status),
+            Self::Sending { previous, .. } => previous.as_ref(),
+            Self::Unknown | Self::Loading => None,
+        }
+    }
+
+    fn receive(&mut self, incoming: OwnStatus) {
+        // The engine resolves read/push races, including resets with no timestamp.
+        // Only a pending write needs a separate observation to compare with its reply.
+        if let Self::Sending { previous, held } = self {
+            let latest = held.as_ref().or(previous.as_ref());
+            if latest.is_none_or(|status| incoming.set_at > status.set_at) {
+                *held = Some(incoming);
+            }
+        } else {
+            *self = Self::Known(incoming);
+        }
+    }
+}
+
+struct StatusControl {
+    state: StatusState,
+    saved: Vec<SavedStatus>,
+    error: Option<String>,
+    clock: Clock,
+    server_offset_ms: i64,
+    expiry: Option<Task<()>>,
+}
+
+impl Default for StatusControl {
+    fn default() -> Self {
+        Self {
+            state: StatusState::Unknown,
+            saved: Vec::new(),
+            error: None,
+            clock: Clock::system(),
+            server_offset_ms: 0,
+            expiry: None,
+        }
+    }
+}
+
+impl StatusControl {
+    fn server_now_ms(&self) -> i64 {
+        self.clock.now_us() / 1000 + self.server_offset_ms
+    }
+
+    fn schedule_expiry(&mut self, cx: &mut Context<ChatStore>) {
+        self.expiry = None;
+        let Some(end) = self.state.shown().and_then(status_end_ms) else {
+            return;
+        };
+        let remaining = end - self.server_now_ms();
+        if remaining > 0 {
+            let timer = cx
+                .background_executor()
+                .timer(Duration::from_millis(remaining as u64));
+            self.expiry = Some(cx.spawn(async move |this, cx| {
+                timer.await;
+                // Expiry is presentation only. Keep the original timestamp for ordering.
+                this.update(cx, |_, cx| cx.notify()).ok();
+            }));
+        }
+    }
+}
+
+fn status_end_ms(status: &OwnStatus) -> Option<i64> {
+    Some(status.set_at? / 1000 + i64::from(status.change.duration?.get()) * 1000)
+}
+
+/// Borrow the server value rather than copying a custom status on every redraw.
+fn effective(status: &OwnStatus, now_server_ms: i64) -> &OwnStatus {
+    static EXPIRED: OwnStatus = OwnStatus {
+        change: StatusChange {
+            availability: Availability::Default,
+            notifications: Notifications::Enabled,
+            duration: None,
+            custom: None,
+        },
+        set_at: None,
+    };
+    if status_end_ms(status).is_some_and(|end| now_server_ms >= end) {
+        &EXPIRED
+    } else {
+        status
+    }
+}
+
+pub struct StatusView<'a> {
+    pub dot: Option<Availability>,
+    pub title: &'static str,
+    pub emoji: Option<&'a str>,
+    pub text: Option<&'a str>,
+    pub notifications_off: bool,
+    pub pending: bool,
+}
+
+pub fn status_title(availability: Availability) -> &'static str {
+    match availability {
+        Availability::Default => "В сети",
+        Availability::Away => "Нет на месте",
+        Availability::Busy => "Отвечу позже",
+        Availability::DoNotDisturb => "Не беспокоить",
+    }
+}
+
+fn status_view(state: &StatusState, now_server_ms: i64) -> StatusView<'_> {
+    let change = state.shown().map(|s| &effective(s, now_server_ms).change);
+    let dot = change.map(|c| c.availability);
+    let custom = change.and_then(|c| c.custom.as_ref());
+    StatusView {
+        dot,
+        title: dot.map_or("Статус неизвестен", status_title),
+        emoji: custom.map(|c| c.emoji.as_str()).filter(|s| !s.is_empty()),
+        text: custom.map(|c| c.text.as_str()).filter(|s| !s.is_empty()),
+        notifications_off: dot == Some(Availability::DoNotDisturb)
+            || change.is_some_and(|c| c.notifications == Notifications::Disabled),
+        pending: matches!(state, StatusState::Sending { .. }),
+    }
+}
+
+/// Find the first whole second on the next local day, not 24 hours from today's
+/// midnight: a clock change may shorten or lengthen the day. Starting at the
+/// floored second rounds the duration up even in the last fraction of a second.
+pub fn next_local_midnight_secs(now: Clock) -> u32 {
+    seconds_to_next_day(now.now_us().div_euclid(1_000_000), |seconds| {
+        day_key(seconds * 1_000_000, now)
+    })
+}
+
+fn seconds_to_next_day(now: i64, day: impl Fn(i64) -> i64) -> u32 {
+    let today = day(now);
+    let (mut low, mut high) = (1, 2 * 86_400);
+    while low < high {
+        let mid = (low + high) / 2;
+        if day(now + mid) <= today {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    low as u32
+}
+
+#[derive(Default)]
+struct MediaCache {
+    paths: HashMap<MediaRef, PathBuf>,
+    requested: HashSet<MediaRef>,
+}
+
+impl MediaCache {
+    /// Only avatars and thumbnails are automatic; originals and playback are explicit downloads.
+    fn want_media(&mut self, media: &MediaRef, commands: &Sender<Command>) {
+        if matches!(media.kind, MediaKind::File | MediaKind::Playback)
+            || self.paths.contains_key(media)
+            || self.requested.contains(media)
+        {
+            return;
+        }
+        self.requested.insert(media.clone());
+        let _ = commands.try_send(Command::FetchMedia(media.clone()));
+    }
+}
+
 pub struct ChatStore {
     commands: Sender<Command>,
     chats: HashMap<ChatId, ChatSummary>,
     chats_loaded: bool,
     selected: Option<ChatId>,
     timelines: HashMap<ChatId, Timeline>,
-    media: HashMap<MediaRef, PathBuf>,
-    media_requested: HashSet<MediaRef>,
+    media: MediaCache,
     downloads: HashMap<MediaRef, DownloadState>,
     connection: ConnectionState,
     session: SessionState,
     drafts: HashMap<ChatId, Draft>,
     typing: HashMap<ChatId, Vec<Typist>>,
     search: Option<SearchState>,
-    /// The id of the last issued search; never reused, also after `cancel_search`.
+    in_chat_search: Option<InChatSearchState>,
+    media_lists: Option<MediaLists>,
+    /// Shared across scopes and never reset, even on an account switch.
     last_search: SearchId,
     /// Member lists by chat, held in memory only.
     members: HashMap<ChatId, MembersState>,
@@ -425,6 +675,7 @@ pub struct ChatStore {
     profile: Option<ProfileState>,
     /// The same for the profile read.
     profile_stale: bool,
+    status: StatusControl,
     creation: Option<CreationState>,
     /// The person of the creation in flight.
     creating: Option<UserId>,
@@ -434,8 +685,7 @@ pub struct ChatStore {
     reactors: Option<ReactorsView>,
     /// The open user card.
     user_card: Option<UserCardView>,
-    /// The last `LoadReactors` or `LoadUserCard` token handed out; only grows, so it is never reset
-    /// by close, reopen or sign-out.
+    /// Shared by reactor, user card and media reads; never reset by close, reopen or sign-out.
     next_request: u64,
     /// When the open list is read again after a change of its message's reactions.
     refresh: RefreshSchedule,
@@ -472,19 +722,21 @@ impl ChatStore {
             chats_loaded: false,
             selected: None,
             timelines: HashMap::new(),
-            media: HashMap::new(),
-            media_requested: HashSet::new(),
+            media: MediaCache::default(),
             downloads: HashMap::new(),
             connection: ConnectionState::Connecting,
             session: SessionState::Active,
             drafts: HashMap::new(),
             typing: HashMap::new(),
             search: None,
+            in_chat_search: None,
+            media_lists: None,
             last_search: SearchId(0),
             members: HashMap::new(),
             members_stale: HashSet::new(),
             profile: None,
             profile_stale: false,
+            status: StatusControl::default(),
             creation: None,
             creating: None,
             pending_open: None,
@@ -505,14 +757,17 @@ impl ChatStore {
         self.chats_loaded = false;
         self.selected = None;
         self.timelines.clear();
-        self.media.clear();
-        self.media_requested.clear();
+        self.media.paths.clear();
+        self.media.requested.clear();
         self.downloads.clear();
         self.search = None;
+        self.in_chat_search = None;
+        self.media_lists = None;
         self.members.clear();
         self.members_stale.clear();
         self.profile = None;
         self.profile_stale = false;
+        self.status = StatusControl::default();
         self.reactors = None;
         self.user_card = None;
         self.cancel_refresh();
@@ -539,6 +794,8 @@ impl ChatStore {
                     .is_some_and(|id| !self.chats.contains_key(id))
                 {
                     self.selected = None;
+                    self.in_chat_search = None;
+                    self.media_lists = None;
                 }
                 cx.emit(StoreEvent::Chats);
                 self.open_pending(cx);
@@ -576,28 +833,48 @@ impl ChatStore {
                 self.reactors_gone(&chat, timestamp, cx);
             }
             ClientEvent::MediaReady { media, path } => {
-                self.media.insert(media.clone(), path);
+                self.media.paths.insert(media.clone(), path);
                 cx.emit(StoreEvent::Media(media));
             }
             // Re-requested when the chat or message that shows it is applied again.
             ClientEvent::MediaUnavailable(media) => {
-                self.media_requested.remove(&media);
+                self.media.requested.remove(&media);
             }
             ClientEvent::Connection(state) => {
                 // A read still out when the connection comes back was sent before it: its answer is
                 // not current (the HTTP request is not cancelled by the drop).
-                if state == ConnectionState::Online && self.connection != ConnectionState::Online {
+                let reconnected = state == ConnectionState::Online && self.connection != state;
+                if reconnected {
                     self.members_stale.extend(
                         (self.members.iter())
                             .filter(|(_, s)| **s == MembersState::Loading)
                             .map(|(chat, _)| chat.clone()),
                     );
                     self.profile_stale = self.profile == Some(ProfileState::Loading);
+                    self.status.state = StatusState::Loading;
+                } else if state != ConnectionState::Online {
+                    // A dropped write is reported just before the disconnect. Lose the
+                    // connection's status, but leave the reason visible to the user.
+                    self.status.state = StatusState::Unknown;
+                    self.status.server_offset_ms = 0;
+                    self.status.saved.clear();
+                    self.status.expiry = None;
                 }
                 self.connection = state;
+                if reconnected {
+                    for tab in [MediaTab::Files, MediaTab::Links, MediaTab::Media] {
+                        if self
+                            .media_list(tab)
+                            .is_some_and(|s| s.status == MediaStatus::Failed(MediaFailure::Offline))
+                        {
+                            self.request_media(tab);
+                        }
+                    }
+                }
                 cx.emit(StoreEvent::Connection);
             }
             ClientEvent::SessionExpired => {
+                self.status = StatusControl::default();
                 self.session = SessionState::Expired;
                 self.creation = None;
                 self.creating = None;
@@ -650,6 +927,71 @@ impl ChatStore {
             ClientEvent::SearchFailed { id, reason } => {
                 self.finish_search(id, None, SearchStatus::Failed(reason), cx);
             }
+            ClientEvent::InChatSearchResults {
+                id,
+                chat,
+                hits,
+                full,
+            } => {
+                let Some(state) = self.pending_in_chat_search(id, &chat) else {
+                    return;
+                };
+                state.status = SearchStatus::Ready;
+                state.hits = hits;
+                state.full = full;
+            }
+            ClientEvent::InChatSearchFailed { id, chat, reason } => {
+                let Some(state) = self.pending_in_chat_search(id, &chat) else {
+                    return;
+                };
+                state.status = SearchStatus::Failed(reason);
+            }
+            ClientEvent::MediaLoaded {
+                chat,
+                tab,
+                request,
+                mut page,
+            } => {
+                if let Some(lists) = &self.media_lists
+                    && !lists.deleted.is_empty()
+                {
+                    page.items
+                        .retain(|item| !lists.deleted.contains(&media_timestamp(item)));
+                }
+                let Some(state) = Self::pending_media(&mut self.media_lists, &chat, tab, request)
+                else {
+                    return;
+                };
+                if tab == MediaTab::Media {
+                    for item in &page.items {
+                        if let MediaListItem::Picture { pictures, .. } = item
+                            && let Some(cover) = pictures.first()
+                        {
+                            self.media.want_media(&cover.media, &self.commands);
+                        }
+                    }
+                }
+                if state.items.is_empty() {
+                    state.items = page.items;
+                } else {
+                    state.items.extend(page.items);
+                }
+                state.next = page.next;
+                state.more = page.more;
+                state.status = MediaStatus::Ready;
+            }
+            ClientEvent::MediaFailed {
+                chat,
+                tab,
+                request,
+                reason,
+            } => {
+                let Some(state) = Self::pending_media(&mut self.media_lists, &chat, tab, request)
+                else {
+                    return;
+                };
+                state.status = MediaStatus::Failed(reason);
+            }
             ClientEvent::Members(members) => {
                 self.finish_members(members.chat.clone(), MembersState::Ready(members), cx)
             }
@@ -659,6 +1001,53 @@ impl ChatStore {
                 offline,
             } => {
                 self.finish_members(chat, MembersState::Failed { reason, offline }, cx);
+            }
+            ClientEvent::OwnStatus {
+                status,
+                server_time_micros,
+            } => {
+                if self.connection != ConnectionState::Online
+                    || self.session != SessionState::Active
+                {
+                    return;
+                }
+                if let Some(status) = status {
+                    // A push has no clock; it must not erase the last read's correction.
+                    if let Some(server) = server_time_micros {
+                        self.status.server_offset_ms =
+                            server / 1000 - self.status.clock.now_us() / 1000;
+                    }
+                    self.status.state.receive(status);
+                    self.status.schedule_expiry(cx);
+                } else if !matches!(self.status.state, StatusState::Sending { .. }) {
+                    self.status.state = StatusState::Unknown;
+                    self.status.expiry = None;
+                }
+            }
+            ClientEvent::SavedStatuses(saved) => {
+                if self.connection == ConnectionState::Online
+                    && self.session == SessionState::Active
+                {
+                    self.status.saved = saved;
+                }
+            }
+            ClientEvent::StatusSent(sent) => {
+                let StatusState::Sending { held, .. } = &mut self.status.state else {
+                    return;
+                };
+                let newer = held.take().filter(|status| status.set_at > sent.set_at);
+                self.status.state = StatusState::Known(newer.unwrap_or(sent));
+                self.status.schedule_expiry(cx);
+            }
+            ClientEvent::StatusFailed { reason, .. } => {
+                self.status.error = Some(reason);
+                if let StatusState::Sending { previous, held } = &mut self.status.state {
+                    self.status.state = held
+                        .take()
+                        .or_else(|| previous.take())
+                        .map_or(StatusState::Unknown, StatusState::Known);
+                    self.status.schedule_expiry(cx);
+                }
             }
             ClientEvent::Profile(profile) => self.finish_profile(ProfileState::Ready(profile), cx),
             ClientEvent::ProfileFailed { reason, offline } => {
@@ -712,6 +1101,41 @@ impl ChatStore {
         cx.notify();
     }
 
+    pub fn status_view(&self) -> StatusView<'_> {
+        status_view(&self.status.state, self.status.server_now_ms())
+    }
+
+    pub fn saved_statuses(&self) -> &[SavedStatus] {
+        &self.status.saved
+    }
+
+    pub fn status_error(&self) -> Option<&str> {
+        self.status.error.as_deref()
+    }
+
+    pub fn set_status(&mut self, change: StatusChange, cx: &mut Context<Self>) -> bool {
+        if self.connection != ConnectionState::Online
+            || self.session != SessionState::Active
+            || matches!(self.status.state, StatusState::Sending { .. })
+        {
+            return false;
+        }
+        if self.commands.try_send(Command::SetStatus(change)).is_err() {
+            return false;
+        }
+        let previous = match std::mem::take(&mut self.status.state) {
+            StatusState::Known(status) => Some(status),
+            _ => None,
+        };
+        self.status.state = StatusState::Sending {
+            previous,
+            held: None,
+        };
+        self.status.error = None;
+        cx.notify();
+        true
+    }
+
     /// Stores the pin of a listed chat. Returns whether the open chat's bar has to be drawn
     /// again: the value differs and the chat is the open one. Touches nothing but the summary's
     /// `pinned_message`: no timeline, row preview or order, unread counter or typing state.
@@ -737,6 +1161,8 @@ impl ChatStore {
         if let Some(timeline) = self.timelines.get_mut(&chat) {
             timeline.loading_older = false;
         }
+        self.in_chat_search = None;
+        self.media_lists = None;
         self.selected = Some(chat.clone());
         self.send(Command::OpenChat(chat));
         cx.notify();
@@ -1000,7 +1426,7 @@ impl ChatStore {
     }
 
     pub fn media_path(&self, media: &MediaRef) -> Option<&Path> {
-        self.media.get(media).map(PathBuf::as_path)
+        self.media.paths.get(media).map(PathBuf::as_path)
     }
 
     /// Starts saving `original` (kind `File`, or `Playback` for the private copy) under `name`. The card shows `Running` at once;
@@ -1068,11 +1494,209 @@ impl ChatStore {
         cx.emit(StoreEvent::Reveal(path.clone()));
     }
 
+    fn next_search_id(&mut self) -> SearchId {
+        self.last_search = SearchId(self.last_search.0 + 1);
+        self.last_search
+    }
+
+    pub fn media_list(&self, tab: MediaTab) -> Option<&MediaTabState> {
+        let lists = self.media_lists.as_ref()?;
+        match tab {
+            MediaTab::Files => lists.files.as_ref(),
+            MediaTab::Links => lists.links.as_ref(),
+            MediaTab::Media => lists.media.as_ref(),
+        }
+    }
+
+    pub fn media_pictures(&self, chat: &ChatId, ts: MessageTs) -> Option<&[GalleryItem]> {
+        let lists = self
+            .media_lists
+            .as_ref()
+            .filter(|lists| lists.chat == *chat)?;
+        lists
+            .media
+            .as_ref()?
+            .items
+            .iter()
+            .find_map(|item| match item {
+                MediaListItem::Picture {
+                    timestamp,
+                    pictures,
+                    ..
+                } if *timestamp == ts => Some(pictures.as_slice()),
+                _ => None,
+            })
+    }
+
+    pub fn open_media_tab(&mut self, chat: &ChatId, tab: MediaTab, cx: &mut Context<Self>) {
+        if self
+            .media_lists
+            .as_ref()
+            .is_none_or(|lists| lists.chat != *chat)
+        {
+            self.media_lists = Some(MediaLists {
+                chat: chat.clone(),
+                files: None,
+                links: None,
+                media: None,
+                deleted: HashSet::new(),
+            });
+        }
+        if self.media_list(tab).is_none() {
+            self.request_media(tab);
+            cx.notify();
+        }
+    }
+
+    pub fn close_media(&mut self, cx: &mut Context<Self>) {
+        if self.media_lists.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn load_more_media(&mut self, chat: &ChatId, tab: MediaTab, cx: &mut Context<Self>) {
+        if self
+            .media_lists
+            .as_ref()
+            .is_some_and(|lists| lists.chat == *chat)
+            && self
+                .media_list(tab)
+                .is_some_and(|s| s.status == MediaStatus::Ready && s.more && s.next.is_some())
+        {
+            self.request_media(tab);
+            cx.notify();
+        }
+    }
+
+    pub fn retry_media(&mut self, chat: &ChatId, tab: MediaTab, cx: &mut Context<Self>) {
+        if self
+            .media_lists
+            .as_ref()
+            .is_some_and(|lists| lists.chat == *chat)
+            && self
+                .media_list(tab)
+                .is_some_and(|s| matches!(s.status, MediaStatus::Failed(_)))
+        {
+            self.request_media(tab);
+            cx.notify();
+        }
+    }
+
+    fn request_media(&mut self, tab: MediaTab) {
+        let Some(lists) = self.media_lists.as_mut() else {
+            return;
+        };
+        let state = lists.slot(tab).get_or_insert_with(|| MediaTabState {
+            request: 0,
+            status: MediaStatus::Loading,
+            items: Vec::new(),
+            more: false,
+            next: None,
+        });
+        if self.connection != ConnectionState::Online {
+            state.status = MediaStatus::Failed(MediaFailure::Offline);
+            return;
+        }
+        self.next_request += 1;
+        state.request = self.next_request;
+        state.status = MediaStatus::Loading;
+        let before = state.next;
+        let command = Command::LoadMedia {
+            chat: lists.chat.clone(),
+            tab,
+            before,
+            request: self.next_request,
+        };
+        self.send(command);
+    }
+
+    fn pending_media<'a>(
+        lists: &'a mut Option<MediaLists>,
+        chat: &ChatId,
+        tab: MediaTab,
+        request: u64,
+    ) -> Option<&'a mut MediaTabState> {
+        lists
+            .as_mut()
+            .filter(|lists| lists.chat == *chat)?
+            .slot(tab)
+            .as_mut()
+            .filter(|s| s.request == request && s.status == MediaStatus::Loading)
+    }
+
+    pub fn in_chat_search_state(&self) -> Option<&InChatSearchState> {
+        self.in_chat_search.as_ref()
+    }
+
+    pub fn search_in_chat(
+        &mut self,
+        chat: ChatId,
+        query: String,
+        important_only: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let (hits, full) = self
+            .in_chat_search
+            .take()
+            .filter(|s| s.chat == chat && s.important == important_only)
+            .map(|s| (s.hits, s.full))
+            .unwrap_or_default();
+        let (id, status) = if self.connection == ConnectionState::Online {
+            let id = self.next_search_id();
+            self.send(Command::SearchInChat {
+                id,
+                chat: chat.clone(),
+                query: query.clone(),
+                important_only,
+            });
+            (id, SearchStatus::Loading)
+        } else {
+            (SearchId(0), SearchStatus::Failed(SearchFailure::Offline))
+        };
+        self.in_chat_search = Some(InChatSearchState {
+            chat,
+            important: important_only,
+            id,
+            query,
+            status,
+            hits,
+            full,
+        });
+        cx.notify();
+    }
+
+    /// Invalidate an outstanding answer during the debounce, but keep the displayed page.
+    pub fn supersede_in_chat_search(&mut self, next: &str) {
+        if let Some(state) = self
+            .in_chat_search
+            .as_mut()
+            .filter(|s| !s.important && s.status == SearchStatus::Loading && s.query != next)
+        {
+            state.id = SearchId(0);
+            state.query.clear();
+        }
+    }
+
+    pub fn close_in_chat_search(&mut self, cx: &mut Context<Self>) {
+        if self.in_chat_search.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn pending_in_chat_search(
+        &mut self,
+        id: SearchId,
+        chat: &ChatId,
+    ) -> Option<&mut InChatSearchState> {
+        self.in_chat_search
+            .as_mut()
+            .filter(|s| s.id == id && &s.chat == chat && s.status == SearchStatus::Loading)
+    }
+
     /// Asks the server for `query`: the previous hits stay while the state is `Loading`. The UI applies the
     /// debounce, the minimum length and the offline rule before calling this.
     pub fn search(&mut self, query: String, cx: &mut Context<Self>) {
-        self.last_search = SearchId(self.last_search.0 + 1);
-        let id = self.last_search;
+        let id = self.next_search_id();
         let hits = self.search.take().map(|s| s.hits).unwrap_or_default();
         self.search = Some(SearchState {
             id,
@@ -1746,14 +2370,14 @@ impl ChatStore {
     /// Asks the core for avatars and image thumbnails once each. Files and playback copies are never
     /// downloaded here.
     fn want_media(&mut self, media: Option<&MediaRef>) {
-        let Some(media) = media else { return };
-        if matches!(media.kind, MediaKind::File | MediaKind::Playback)
-            || self.media.contains_key(media)
-        {
-            return;
+        if let Some(media) = media {
+            self.media.want_media(media, &self.commands);
         }
-        if self.media_requested.insert(media.clone()) {
-            self.send(Command::FetchMedia(media.clone()));
+    }
+
+    pub fn want_gallery(&mut self, items: &[GalleryItem]) {
+        for item in items {
+            self.want_media(Some(&item.media));
         }
     }
 
@@ -1762,11 +2386,7 @@ impl ChatStore {
         self.want_media(message.author_avatar.as_ref());
         match &message.body {
             MessageBody::Image { media, .. } => self.want_media(Some(media)),
-            MessageBody::Gallery { items, .. } => {
-                for item in items {
-                    self.want_media(Some(&item.media));
-                }
-            }
+            MessageBody::Gallery { items, .. } => self.want_gallery(items),
             _ => {}
         }
     }
@@ -1784,6 +2404,9 @@ impl ChatStore {
 
     fn apply_history(&mut self, chunk: HistoryChunk, cx: &mut Context<Self>) {
         for message in &chunk.messages {
+            if message.body == MessageBody::Deleted {
+                self.remove_media_message(&chunk.chat, message.timestamp);
+            }
             self.want_message_media(message);
         }
         // A send whose confirmation and echo were lost is told apart by its payload: its server copy
@@ -1802,7 +2425,16 @@ impl ChatStore {
             timeline.reached_start |= start;
         }
         let change = if timeline.loaded {
-            merge_chunk(&mut timeline.messages, chunk.messages, chunk.replaces)
+            let lists = self
+                .media_lists
+                .as_mut()
+                .filter(|lists| lists.chat == chunk.chat);
+            merge_chunk(
+                &mut timeline.messages,
+                chunk.messages,
+                chunk.replaces,
+                lists,
+            )
         } else {
             timeline.messages = normalized(chunk.messages);
             TimelineChange::Reset
@@ -1815,6 +2447,9 @@ impl ChatStore {
     }
 
     fn upsert(&mut self, message: Message, cx: &mut Context<Self>) {
+        if message.body == MessageBody::Deleted {
+            self.remove_media_message(&message.chat, message.timestamp);
+        }
         self.want_message_media(&message);
         if message.delivery == Delivery::Sent {
             self.typing_stopped(&message.chat, &message.author);
@@ -1865,7 +2500,18 @@ impl ChatStore {
         cx.emit(StoreEvent::Timeline { chat, change });
     }
 
+    fn remove_media_message(&mut self, chat: &ChatId, ts: MessageTs) {
+        if let Some(lists) = self
+            .media_lists
+            .as_mut()
+            .filter(|lists| lists.chat == *chat)
+        {
+            lists.remove(ts);
+        }
+    }
+
     fn delete(&mut self, chat: &ChatId, ts: MessageTs, cx: &mut Context<Self>) {
+        self.remove_media_message(chat, ts);
         let Some(timeline) = self.timelines.get_mut(chat) else {
             return;
         };
@@ -1977,6 +2623,7 @@ fn merge_chunk(
     old: &mut Vec<Message>,
     incoming: Vec<Message>,
     replaces: Option<(Option<MessageTs>, Option<MessageTs>)>,
+    mut lists: Option<&mut MediaLists>,
 ) -> TimelineChange {
     let incoming = normalized(incoming);
     let span = replaces.or_else(|| {
@@ -2005,6 +2652,8 @@ fn merge_chunk(
             merged.extend(incoming.next());
         } else if !covered(existing.timestamp) {
             merged.push(existing.clone());
+        } else if let Some(lists) = lists.as_deref_mut() {
+            lists.remove(existing.timestamp);
         }
     }
     merged.extend(incoming);
@@ -2072,7 +2721,7 @@ mod tests {
     #[test]
     fn older_page_is_a_prepend() {
         let mut old = vec![msg(3, "c"), msg(4, "d")];
-        let change = merge_chunk(&mut old, vec![msg(1, "a"), msg(2, "b")], None);
+        let change = merge_chunk(&mut old, vec![msg(1, "a"), msg(2, "b")], None, None);
         assert_eq!(
             change,
             TimelineChange::Delta {
@@ -2087,7 +2736,12 @@ mod tests {
     #[test]
     fn catch_up_chunk_appends_and_updates() {
         let mut old = vec![msg(1, "a"), msg(2, "b"), msg(3, "c")];
-        let change = merge_chunk(&mut old, vec![msg(2, "b"), msg(3, "C"), msg(4, "d")], None);
+        let change = merge_chunk(
+            &mut old,
+            vec![msg(2, "b"), msg(3, "C"), msg(4, "d")],
+            None,
+            None,
+        );
         assert_eq!(
             change,
             TimelineChange::Delta {
@@ -2102,7 +2756,7 @@ mod tests {
     #[test]
     fn chunk_replaces_its_span() {
         let mut old = vec![msg(1, "a"), msg(2, "b"), msg(3, "c")];
-        let change = merge_chunk(&mut old, vec![msg(1, "a"), msg(3, "c")], None);
+        let change = merge_chunk(&mut old, vec![msg(1, "a"), msg(3, "c")], None, None);
         assert_eq!(change, TimelineChange::Reset);
         assert_eq!(texts(&old), [1, 3]);
     }
@@ -2110,7 +2764,10 @@ mod tests {
     #[test]
     fn empty_chunk_changes_nothing() {
         let mut old = vec![msg(1, "a")];
-        assert_eq!(merge_chunk(&mut old, vec![], None), TimelineChange::Status);
+        assert_eq!(
+            merge_chunk(&mut old, vec![], None, None),
+            TimelineChange::Status
+        );
         assert_eq!(texts(&old), [1]);
     }
 
@@ -2121,6 +2778,323 @@ mod tests {
         assert_eq!(out[1].body, MessageBody::Text("b".into()));
     }
 
+    mod own_status {
+        use super::*;
+        use bt_chat_core::model::CustomStatus;
+        use gpui::{AppContext, Entity, TestAppContext};
+        use std::cell::Cell;
+        use std::num::NonZeroU32;
+        use std::rc::Rc;
+
+        fn status(availability: Availability, micros: i64) -> OwnStatus {
+            OwnStatus {
+                change: StatusChange::builtin(availability, None),
+                set_at: Some(micros),
+            }
+        }
+
+        fn feed(status: OwnStatus) -> ClientEvent {
+            ClientEvent::OwnStatus {
+                status: Some(status),
+                server_time_micros: None,
+            }
+        }
+
+        fn store(cx: &mut TestAppContext) -> (Entity<ChatStore>, Receiver<Command>) {
+            let (_, events) = async_channel::unbounded();
+            let (tx, commands) = async_channel::unbounded();
+            let store = cx.new(|cx| ChatStore::new(events, tx, cx));
+            store.update(cx, |s, cx| {
+                s.apply(ClientEvent::Connection(ConnectionState::Online), cx);
+                s.status.clock = Clock::fixed(0, 0);
+            });
+            (store, commands)
+        }
+
+        #[gpui::test]
+        fn saved_statuses_belong_only_to_the_active_connection(cx: &mut TestAppContext) {
+            let (store, commands) = store(cx);
+            let saved = SavedStatus {
+                availability: Availability::Away,
+                notifications: Notifications::Disabled,
+                custom: CustomStatus {
+                    text: "SENTINEL-TEXT".into(),
+                    emoji: "SENTINEL-EMOJI".into(),
+                },
+            };
+            store.update(cx, |s, cx| {
+                let received = || ClientEvent::SavedStatuses(vec![saved.clone()]);
+                for state in [ConnectionState::Connecting, ConnectionState::Offline] {
+                    s.apply(received(), cx);
+                    assert_eq!(s.saved_statuses(), std::slice::from_ref(&saved));
+                    s.apply(ClientEvent::Connection(state), cx);
+                    s.apply(received(), cx);
+                    assert!(s.saved_statuses().is_empty());
+                    s.apply(ClientEvent::Connection(ConnectionState::Online), cx);
+                    assert!(s.saved_statuses().is_empty());
+                }
+                s.apply(received(), cx);
+                s.apply(ClientEvent::SessionExpired, cx);
+                s.apply(received(), cx);
+                assert!(s.saved_statuses().is_empty());
+                assert!(commands.is_empty());
+            });
+        }
+
+        #[test]
+        fn custom_status_is_visible_but_not_logged_and_mute_is_independent() {
+            let mut away = status(Availability::Away, 0);
+            away.change.custom = Some(CustomStatus {
+                text: "sentinel-text".into(),
+                emoji: "sentinel-icon".into(),
+            });
+            away.change.notifications = Notifications::Disabled;
+            let state = StatusState::Known(away);
+            let view = status_view(&state, 0);
+            assert_eq!(view.title, "Нет на месте");
+            assert_eq!(view.text, Some("sentinel-text"));
+            assert_eq!(view.emoji, Some("sentinel-icon"));
+            assert!(view.notifications_off);
+            assert!(!format!("{state:?}").contains("sentinel"));
+
+            let mut dnd = status(Availability::DoNotDisturb, 0);
+            dnd.change.notifications = Notifications::Enabled;
+            assert!(status_view(&StatusState::Known(dnd), 0).notifications_off);
+        }
+
+        #[test]
+        fn expiry_is_inclusive_and_only_with_a_known_end() {
+            let mut away = status(Availability::Away, 1_000_000);
+            assert_eq!(effective(&away, i64::MAX), &away);
+            away.change.duration = NonZeroU32::new(1800);
+            assert_eq!(effective(&away, 1_800_999), &away);
+            assert_eq!(
+                effective(&away, 1_801_000).change,
+                StatusChange::builtin(Availability::Default, None)
+            );
+            away.set_at = None;
+            assert_eq!(effective(&away, i64::MAX), &away);
+        }
+
+        #[test]
+        fn midnight_rounds_up_and_uses_the_day_at_the_end_of_the_interval() {
+            for (now, seconds) in [
+                (15 * 3_600_000_000, 9 * 3600),
+                (86_399_000_000, 1),
+                (86_399_500_000, 1),
+                (0, 86_400),
+            ] {
+                assert_eq!(next_local_midnight_secs(Clock::fixed(now, 0)), seconds);
+            }
+            assert_eq!(next_local_midnight_secs(Clock::fixed(0, 3600)), 23 * 3600);
+            for shift in [-3600, 3600] {
+                let duration = seconds_to_next_day(0, |sec| {
+                    let offset = if sec < 7200 { 0 } else { shift };
+                    (sec + offset).div_euclid(86_400)
+                });
+                assert_eq!(i64::from(duration), 86_400 - shift);
+            }
+        }
+
+        #[gpui::test]
+        fn loading_failure_and_disconnect_never_imply_available(cx: &mut TestAppContext) {
+            let (store, commands) = store(cx);
+            store.update(cx, |s, cx| {
+                assert!(matches!(s.status.state, StatusState::Loading));
+                assert_eq!(s.status_view().dot, None);
+                assert_ne!(s.status_view().title, "В сети");
+                s.apply(
+                    ClientEvent::OwnStatus {
+                        status: None,
+                        server_time_micros: None,
+                    },
+                    cx,
+                );
+                assert_eq!(s.status_view().dot, None);
+                assert_ne!(s.status_view().title, "В сети");
+                let mut away = status(Availability::Away, 0);
+                away.change.duration = NonZeroU32::new(1800);
+                s.apply(feed(away.clone()), cx);
+                s.status.clock = Clock::fixed(1_200_000_000, 0);
+                assert_eq!(s.status_view().title, "Нет на месте");
+                s.apply(ClientEvent::Connection(ConnectionState::Offline), cx);
+                s.apply(feed(away), cx);
+                assert_eq!(s.status_view().dot, None);
+                assert!(!s.set_status(StatusChange::builtin(Availability::Busy, None), cx));
+            });
+            assert!(commands.is_empty());
+        }
+
+        #[gpui::test]
+        fn authoritative_reread_can_reset_or_invalidate_a_known_status(cx: &mut TestAppContext) {
+            let (store, _commands) = store(cx);
+            store.update(cx, |s, cx| {
+                let mut reset = status(Availability::Default, 0);
+                reset.set_at = None;
+                for answer in [Some(reset), None] {
+                    s.apply(feed(status(Availability::Away, 1)), cx);
+                    assert!(s.set_status(StatusChange::builtin(Availability::Busy, None), cx));
+                    s.apply(
+                        ClientEvent::StatusFailed {
+                            reason: "unknown".into(),
+                            offline: false,
+                        },
+                        cx,
+                    );
+                    assert_eq!(s.status_view().dot, Some(Availability::Away));
+                    let expected = answer.as_ref().map(|_| Availability::Default);
+                    s.apply(
+                        ClientEvent::OwnStatus {
+                            status: answer,
+                            server_time_micros: None,
+                        },
+                        cx,
+                    );
+                    assert_eq!(s.status_view().dot, expected);
+                    assert_eq!(s.status_error(), Some("unknown"));
+                }
+            });
+        }
+
+        #[gpui::test]
+        fn disconnect_keeps_the_write_failure_but_not_the_status(cx: &mut TestAppContext) {
+            let (store, _commands) = store(cx);
+            store.update(cx, |s, cx| {
+                s.apply(feed(status(Availability::Away, 1)), cx);
+                assert!(s.set_status(StatusChange::builtin(Availability::Busy, None), cx));
+                s.apply(
+                    ClientEvent::StatusFailed {
+                        reason: "lost connection".into(),
+                        offline: false,
+                    },
+                    cx,
+                );
+                s.apply(ClientEvent::Connection(ConnectionState::Offline), cx);
+                assert_eq!(s.status_view().dot, None);
+                assert_eq!(s.status_error(), Some("lost connection"));
+                s.apply(ClientEvent::AccountSwitched, cx);
+                assert_eq!(s.status_error(), None);
+            });
+        }
+
+        #[gpui::test]
+        fn a_refusal_after_disconnect_shows_the_reason_without_restoring_status(
+            cx: &mut TestAppContext,
+        ) {
+            let (store, _commands) = store(cx);
+            store.update(cx, |s, cx| {
+                s.apply(feed(status(Availability::Away, 1)), cx);
+                assert!(s.set_status(StatusChange::builtin(Availability::Busy, None), cx));
+                s.apply(ClientEvent::Connection(ConnectionState::Connecting), cx);
+                s.apply(
+                    ClientEvent::StatusFailed {
+                        reason: "offline".into(),
+                        offline: true,
+                    },
+                    cx,
+                );
+                assert_eq!(s.status_error(), Some("offline"));
+                assert_eq!(s.status_view().dot, None);
+            });
+        }
+
+        #[gpui::test]
+        fn server_clock_advances_expiry_and_wakes_only_the_view(cx: &mut TestAppContext) {
+            let (store, commands) = store(cx);
+            let mut away = status(Availability::Away, 0);
+            away.change.duration = NonZeroU32::new(1800);
+            store.update(cx, |s, cx| {
+                s.apply(
+                    ClientEvent::OwnStatus {
+                        status: Some(away.clone()),
+                        server_time_micros: Some(600_000_000),
+                    },
+                    cx,
+                );
+                s.status.clock = Clock::fixed(1_199_999_000, 0);
+                assert_eq!(s.status_view().title, "Нет на месте");
+            });
+            cx.run_until_parked();
+            let wakes = Rc::new(Cell::new(0));
+            let count = wakes.clone();
+            let _observer =
+                cx.update(|cx| cx.observe(&store, move |_, _| count.set(count.get() + 1)));
+            cx.executor().advance_clock(Duration::from_secs(1199));
+            cx.run_until_parked();
+            assert_eq!(wakes.get(), 0);
+            store.update(cx, |s, _| s.status.clock = Clock::fixed(1_200_000_000, 0));
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+            assert_eq!(wakes.get(), 1);
+            store.update(cx, |s, cx| {
+                assert_eq!(s.status_view().title, "В сети");
+                s.apply(ClientEvent::Connection(ConnectionState::Connecting), cx);
+                s.apply(ClientEvent::Connection(ConnectionState::Online), cx);
+                s.status.clock = Clock::fixed(1_200_000_000, 0);
+                s.apply(feed(away), cx);
+                assert_eq!(s.status_view().title, "Нет на месте");
+            });
+            assert!(commands.is_empty());
+        }
+
+        #[gpui::test]
+        fn only_a_newer_held_status_beats_the_ack(cx: &mut TestAppContext) {
+            for (at, expected) in [(9, "Отвечу позже"), (10, "Отвечу позже"), (11, "В сети")]
+            {
+                let (store, commands) = store(cx);
+                store.update(cx, |s, cx| {
+                    s.apply(feed(status(Availability::Away, 1)), cx);
+                    let sent = status(Availability::Busy, 10);
+                    assert!(s.set_status(sent.change.clone(), cx));
+                    assert!(!s.set_status(sent.change.clone(), cx));
+                    s.apply(feed(status(Availability::Default, at)), cx);
+                    assert!(s.status_view().pending);
+                    assert_eq!(s.status_view().title, "Нет на месте");
+                    assert_eq!(
+                        commands.try_recv(),
+                        Ok(Command::SetStatus(sent.change.clone()))
+                    );
+                    s.apply(ClientEvent::StatusSent(sent), cx);
+                    assert!(!s.status_view().pending);
+                    assert_eq!(s.status_view().title, expected);
+                });
+                assert!(commands.is_empty());
+            }
+        }
+
+        #[gpui::test]
+        fn refusal_keeps_previous_or_newest_held_and_reports_reason(cx: &mut TestAppContext) {
+            let (store, commands) = store(cx);
+            store.update(cx, |s, cx| {
+                s.apply(feed(status(Availability::Away, 1)), cx);
+                for held in [false, true] {
+                    assert!(s.set_status(StatusChange::builtin(Availability::Busy, None), cx));
+                    assert_eq!(s.status_error(), None);
+                    assert!(matches!(commands.try_recv(), Ok(Command::SetStatus(_))));
+                    if held {
+                        s.apply(feed(status(Availability::DoNotDisturb, 3)), cx);
+                        s.apply(feed(status(Availability::Default, 2)), cx);
+                    }
+                    s.apply(
+                        ClientEvent::StatusFailed {
+                            reason: "refused".into(),
+                            offline: false,
+                        },
+                        cx,
+                    );
+                    let title = if held {
+                        "Не беспокоить"
+                    } else {
+                        "Нет на месте"
+                    };
+                    assert_eq!(s.status_view().title, title);
+                    assert_eq!(s.status_error(), Some("refused"));
+                    assert!(!s.status_view().pending);
+                }
+            });
+            assert!(commands.is_empty());
+        }
+    }
     mod reactions {
         use super::*;
         use bt_chat_core::reactions::ReactionCount;
@@ -2674,6 +3648,473 @@ mod tests {
             rig.apply(cx, results(1, "ab"));
             rig.apply(cx, ClientEvent::SignedOut);
             assert_eq!(rig.state(cx), None);
+        }
+
+        impl Rig {
+            fn in_chat(&self, cx: &mut TestAppContext, query: &str, important: bool) {
+                self.store.update(cx, |s, cx| {
+                    s.search_in_chat(ChatId("room".into()), query.into(), important, cx)
+                });
+            }
+
+            fn scoped(&self, cx: &mut TestAppContext) -> Option<InChatSearchState> {
+                self.store
+                    .read_with(cx, |s, _| s.in_chat_search_state().cloned())
+            }
+        }
+
+        fn scoped_results(id: u64, chat: &str, text: &str, full: bool) -> ClientEvent {
+            ClientEvent::InChatSearchResults {
+                id: SearchId(id),
+                chat: ChatId(chat.into()),
+                hits: vec![MessageHit {
+                    chat: ChatId(chat.into()),
+                    chat_title: "Room".into(),
+                    timestamp: 7,
+                    author_name: None,
+                    text: text.into(),
+                }],
+                full,
+            }
+        }
+
+        #[gpui::test]
+        fn in_chat_edits_discard_stale_answers_before_and_after_dispatch(cx: &mut TestAppContext) {
+            let rig = Rig::new(cx);
+            rig.apply(cx, ClientEvent::Connection(ConnectionState::Online));
+            rig.in_chat(cx, "old", false);
+            rig.apply(cx, scoped_results(1, "room", "old", true));
+            rig.in_chat(cx, "aa", false);
+            let edit = |cx: &mut TestAppContext, text| {
+                rig.store
+                    .update(cx, |s, _| s.supersede_in_chat_search(text))
+            };
+            edit(cx, "aa");
+            let state = rig.scoped(cx).unwrap();
+            assert_eq!(state.id, SearchId(2));
+            assert_eq!(state.status, SearchStatus::Loading);
+            assert_eq!(state.hits[0].text, "old");
+            assert!(state.full);
+
+            edit(cx, "bb");
+            rig.apply(cx, scoped_results(2, "room", "aa", false));
+            let pending = rig.scoped(cx).unwrap();
+            assert_eq!(pending.id, SearchId(0));
+            assert!(pending.query.is_empty());
+            assert_eq!(pending.hits, state.hits);
+
+            rig.in_chat(cx, "bb", false);
+            rig.apply(cx, scoped_results(2, "room", "aa", false));
+            rig.apply(cx, scoped_results(3, "other", "wrong", false));
+            for (id, chat) in [(2, "room"), (3, "other")] {
+                rig.apply(
+                    cx,
+                    ClientEvent::InChatSearchFailed {
+                        id: SearchId(id),
+                        chat: ChatId(chat.into()),
+                        reason: SearchFailure::Failed,
+                    },
+                );
+            }
+            let loading = rig.scoped(cx).unwrap();
+            assert_eq!(loading.status, SearchStatus::Loading);
+            assert_eq!(loading.hits, state.hits);
+            rig.apply(cx, scoped_results(3, "room", "bb", false));
+            let ready = rig.scoped(cx).unwrap();
+            assert_eq!(ready.status, SearchStatus::Ready);
+            assert_eq!(ready.hits[0].text, "bb");
+            assert!(!ready.full);
+        }
+
+        #[gpui::test]
+        fn in_chat_search_is_independent_and_important_replaces_plain(cx: &mut TestAppContext) {
+            let rig = Rig::new(cx);
+            rig.apply(cx, ClientEvent::Connection(ConnectionState::Online));
+            rig.search(cx, "all");
+            rig.in_chat(cx, "plain", false);
+            rig.apply(cx, results(1, "all"));
+            rig.apply(cx, scoped_results(2, "room", "plain", false));
+            assert!(matches!(
+                rig.commands().as_slice(),
+                [Command::Search { .. }, Command::SearchInChat { .. }]
+            ));
+            rig.in_chat(cx, "", true);
+            assert_eq!(
+                rig.commands(),
+                [Command::SearchInChat {
+                    chat: ChatId("room".into()),
+                    id: SearchId(3),
+                    query: String::new(),
+                    important_only: true,
+                }]
+            );
+            let state = rig.scoped(cx).unwrap();
+            assert!(state.important && state.hits.is_empty());
+            rig.apply(cx, scoped_results(3, "room", "star", true));
+            assert_eq!(rig.scoped(cx).unwrap().hits[0].text, "star");
+            rig.in_chat(cx, "plain", false);
+            assert!(rig.scoped(cx).unwrap().hits.is_empty());
+            rig.store.update(cx, |s, cx| s.close_in_chat_search(cx));
+            rig.apply(cx, scoped_results(4, "room", "late", false));
+            assert_eq!(rig.scoped(cx), None);
+            assert_eq!(rig.state(cx).unwrap().hits, hits("all"));
+            assert!(matches!(
+                rig.commands().as_slice(),
+                [Command::SearchInChat { .. }]
+            ));
+        }
+
+        #[gpui::test]
+        fn offline_in_chat_search_and_failures_keep_only_the_same_rooms_hits(
+            cx: &mut TestAppContext,
+        ) {
+            let rig = Rig::new(cx);
+            rig.in_chat(cx, "ab", false);
+            assert!(rig.commands().is_empty());
+            assert_eq!(
+                rig.scoped(cx).unwrap().status,
+                SearchStatus::Failed(SearchFailure::Offline)
+            );
+            rig.apply(cx, ClientEvent::Connection(ConnectionState::Online));
+            rig.in_chat(cx, "ab", false);
+            let id = rig.scoped(cx).unwrap().id;
+            rig.apply(cx, scoped_results(id.0, "room", "ab", true));
+            rig.in_chat(cx, "cd", false);
+            let id = rig.scoped(cx).unwrap().id;
+            rig.apply(
+                cx,
+                ClientEvent::InChatSearchFailed {
+                    id,
+                    chat: ChatId("room".into()),
+                    reason: SearchFailure::Failed,
+                },
+            );
+            let failed = rig.scoped(cx).unwrap();
+            assert_eq!(failed.status, SearchStatus::Failed(SearchFailure::Failed));
+            assert_eq!(failed.hits[0].text, "ab");
+            rig.store.update(cx, |s, cx| {
+                s.search_in_chat(ChatId("other".into()), "cd".into(), false, cx)
+            });
+            let state = rig.scoped(cx).unwrap();
+            assert!(state.hits.is_empty() && !state.full);
+        }
+
+        mod media_lists {
+            use super::*;
+            use MediaTab::{Files, Links};
+            use bt_chat_core::model::MediaChunk;
+
+            fn room() -> ChatId {
+                ChatId("room".into())
+            }
+
+            fn link(timestamp: MessageTs) -> MediaListItem {
+                MediaListItem::Link {
+                    timestamp,
+                    author: None,
+                    address: format!("https://example.org/{timestamp}"),
+                    title: None,
+                }
+            }
+
+            fn loaded(request: u64, timestamp: MessageTs, more: bool) -> ClientEvent {
+                ClientEvent::MediaLoaded {
+                    chat: room(),
+                    tab: Links,
+                    request,
+                    page: MediaChunk {
+                        items: vec![link(timestamp)],
+                        more,
+                        next: Some(timestamp - 1),
+                    },
+                }
+            }
+
+            fn failed(request: u64, reason: MediaFailure) -> ClientEvent {
+                ClientEvent::MediaFailed {
+                    chat: room(),
+                    tab: Links,
+                    request,
+                    reason,
+                }
+            }
+
+            impl Rig {
+                fn open(&self, cx: &mut TestAppContext, tab: MediaTab) {
+                    self.store
+                        .update(cx, |s, cx| s.open_media_tab(&room(), tab, cx));
+                }
+
+                fn request(&self, tab: MediaTab, before: Option<MessageTs>) -> u64 {
+                    let commands = self.commands();
+                    let [
+                        Command::LoadMedia {
+                            chat,
+                            tab: actual,
+                            before: cursor,
+                            request,
+                        },
+                    ] = commands.as_slice()
+                    else {
+                        panic!("expected one media request, got {commands:?}");
+                    };
+                    assert_eq!((chat, *actual, *cursor), (&room(), tab, before));
+                    *request
+                }
+
+                fn links(
+                    &self,
+                    cx: &mut TestAppContext,
+                    status: MediaStatus,
+                    items: &[MediaListItem],
+                ) {
+                    self.store.read_with(cx, |s, _| {
+                        let state = s.media_list(Links).unwrap();
+                        assert_eq!(state.status, status);
+                        assert_eq!(state.items, items);
+                    });
+                }
+            }
+
+            #[gpui::test]
+            fn only_current_grid_pages_fetch_covers_and_viewer_fetches_the_rest_once(
+                cx: &mut TestAppContext,
+            ) {
+                let rig = Rig::new(cx);
+                rig.apply(cx, ClientEvent::Connection(ConnectionState::Online));
+                rig.open(cx, MediaTab::Media);
+                let stale = rig.request(MediaTab::Media, None);
+                rig.store.update(cx, |s, cx| s.close_media(cx));
+                rig.open(cx, MediaTab::Media);
+                let current = rig.request(MediaTab::Media, None);
+                let picture = |id: &str| GalleryItem {
+                    media: MediaRef {
+                        id: id.into(),
+                        kind: MediaKind::Thumbnail,
+                    },
+                    width: 800,
+                    height: 600,
+                    name: None,
+                };
+                let gallery = [picture("a"), picture("b"), picture("c")];
+                let other = picture("d");
+                let page = |request| ClientEvent::MediaLoaded {
+                    chat: room(),
+                    tab: MediaTab::Media,
+                    request,
+                    page: MediaChunk {
+                        items: vec![
+                            MediaListItem::Picture {
+                                timestamp: 90,
+                                author: None,
+                                pictures: gallery.to_vec(),
+                            },
+                            MediaListItem::Picture {
+                                timestamp: 70,
+                                author: None,
+                                pictures: vec![other.clone()],
+                            },
+                        ],
+                        more: false,
+                        next: Some(69),
+                    },
+                };
+                rig.apply(cx, page(stale));
+                assert!(rig.commands().is_empty());
+                rig.apply(cx, page(current));
+                assert!(matches!(
+                    rig.commands().as_slice(),
+                    [Command::FetchMedia(a), Command::FetchMedia(d)]
+                        if a == &gallery[0].media && d == &other.media
+                ));
+                rig.store.read_with(cx, |s, _| {
+                    assert_eq!(s.media_pictures(&room(), 90), Some(gallery.as_slice()));
+                    assert_eq!(
+                        s.media_pictures(&room(), 70),
+                        Some(std::slice::from_ref(&other))
+                    );
+                    assert!(s.media_pictures(&ChatId("other".into()), 90).is_none());
+                    assert!(s.media_pictures(&room(), 80).is_none());
+                });
+                rig.store.update(cx, |s, _| {
+                    s.want_gallery(&gallery);
+                    s.want_gallery(&gallery);
+                });
+                assert!(matches!(
+                    rig.commands().as_slice(),
+                    [Command::FetchMedia(b), Command::FetchMedia(c)]
+                        if b == &gallery[1].media && c == &gallery[2].media
+                ));
+                rig.store.update(cx, |s, cx| s.close_media(cx));
+                rig.store.read_with(cx, |s, _| {
+                    assert!(s.media_pictures(&room(), 90).is_none());
+                });
+            }
+
+            #[gpui::test]
+            fn grid_opened_offline_loads_once_on_reconnect(cx: &mut TestAppContext) {
+                let rig = Rig::new(cx);
+                rig.apply(cx, ClientEvent::Connection(ConnectionState::Offline));
+                rig.open(cx, MediaTab::Media);
+                rig.store.read_with(cx, |s, _| {
+                    assert_eq!(
+                        s.media_list(MediaTab::Media).unwrap().status,
+                        MediaStatus::Failed(MediaFailure::Offline)
+                    );
+                });
+                assert!(rig.commands().is_empty());
+                rig.apply(cx, ClientEvent::Connection(ConnectionState::Online));
+                rig.apply(cx, ClientEvent::Connection(ConnectionState::Online));
+                rig.request(MediaTab::Media, None);
+            }
+
+            #[gpui::test]
+            fn tabs_load_once_and_only_accept_their_own_opening(cx: &mut TestAppContext) {
+                let rig = Rig::new(cx);
+                rig.apply(cx, ClientEvent::Connection(ConnectionState::Online));
+                rig.open(cx, Links);
+                rig.open(cx, Links);
+                let old = rig.request(Links, None);
+                rig.links(cx, MediaStatus::Loading, &[]);
+                rig.open(cx, Files);
+                rig.open(cx, Links);
+                let files = rig.request(Files, None);
+                rig.apply(cx, loaded(files, 55, false));
+                rig.links(cx, MediaStatus::Loading, &[]);
+                rig.store.update(cx, |s, cx| s.close_media(cx));
+                rig.apply(cx, loaded(old, 50, false));
+                rig.store.read_with(cx, |s, _| {
+                    assert!(s.media_list(Files).is_none());
+                    assert!(s.media_list(Links).is_none());
+                });
+
+                rig.open(cx, Links);
+                let new = rig.request(Links, None);
+                rig.apply(cx, loaded(old, 50, false));
+                rig.apply(
+                    cx,
+                    ClientEvent::MediaFailed {
+                        chat: ChatId("other".into()),
+                        tab: Links,
+                        request: new,
+                        reason: MediaFailure::Failed,
+                    },
+                );
+                rig.links(cx, MediaStatus::Loading, &[]);
+                rig.apply(cx, loaded(new, 60, false));
+                rig.links(cx, MediaStatus::Ready, &[link(60)]);
+                rig.store
+                    .update(cx, |s, cx| s.select(ChatId("other".into()), cx));
+                rig.store
+                    .read_with(cx, |s, _| assert!(s.media_list(Links).is_none()));
+            }
+
+            #[gpui::test]
+            fn paging_keeps_rows_and_retries_the_same_cursor_once(cx: &mut TestAppContext) {
+                let rig = Rig::new(cx);
+                rig.apply(cx, ClientEvent::Connection(ConnectionState::Online));
+                let more = |cx: &mut TestAppContext| {
+                    rig.store
+                        .update(cx, |s, cx| s.load_more_media(&room(), Links, cx));
+                };
+                more(cx);
+                assert!(rig.commands().is_empty());
+                rig.open(cx, Links);
+                more(cx);
+                rig.apply(cx, loaded(rig.request(Links, None), 90, true));
+                more(cx);
+                more(cx);
+                let page = rig.request(Links, Some(89));
+                rig.links(cx, MediaStatus::Loading, &[link(90)]);
+                rig.apply(cx, failed(page, MediaFailure::Failed));
+                more(cx);
+                rig.links(cx, MediaStatus::Failed(MediaFailure::Failed), &[link(90)]);
+                assert!(rig.commands().is_empty());
+                for _ in 0..2 {
+                    rig.store
+                        .update(cx, |s, cx| s.retry_media(&room(), Links, cx));
+                }
+                let retry = rig.request(Links, Some(89));
+                rig.apply(cx, failed(page, MediaFailure::Failed));
+                rig.links(cx, MediaStatus::Loading, &[link(90)]);
+                rig.apply(cx, loaded(retry, 70, false));
+                more(cx);
+                rig.links(cx, MediaStatus::Ready, &[link(90), link(70)]);
+                assert!(rig.commands().is_empty());
+            }
+
+            #[gpui::test]
+            fn links_first_page_failure_needs_a_manual_retry(cx: &mut TestAppContext) {
+                let rig = Rig::new(cx);
+                rig.apply(cx, ClientEvent::Connection(ConnectionState::Online));
+                rig.open(cx, Links);
+                rig.apply(cx, failed(rig.request(Links, None), MediaFailure::Failed));
+                for _ in 0..3 {
+                    rig.open(cx, Links);
+                    rig.store
+                        .update(cx, |s, cx| s.load_more_media(&room(), Links, cx));
+                    rig.apply(cx, ClientEvent::Connection(ConnectionState::Offline));
+                    rig.apply(cx, ClientEvent::Connection(ConnectionState::Online));
+                    rig.links(cx, MediaStatus::Failed(MediaFailure::Failed), &[]);
+                }
+                assert!(rig.commands().is_empty());
+                for _ in 0..2 {
+                    rig.store
+                        .update(cx, |s, cx| s.retry_media(&room(), Links, cx));
+                }
+                rig.apply(cx, loaded(rig.request(Links, None), 80, false));
+                rig.links(cx, MediaStatus::Ready, &[link(80)]);
+            }
+
+            #[gpui::test]
+            fn reconnect_resumes_only_offline_pages_once(cx: &mut TestAppContext) {
+                let rig = Rig::new(cx);
+                rig.apply(cx, ClientEvent::Connection(ConnectionState::Online));
+                rig.open(cx, Links);
+                rig.apply(cx, loaded(rig.request(Links, None), 40, true));
+                rig.apply(cx, ClientEvent::Connection(ConnectionState::Offline));
+                rig.open(cx, Files);
+                rig.store.read_with(cx, |s, _| {
+                    assert_eq!(
+                        s.media_list(Files).unwrap().status,
+                        MediaStatus::Failed(MediaFailure::Offline)
+                    );
+                });
+                assert!(rig.commands().is_empty());
+                rig.apply(cx, ClientEvent::Connection(ConnectionState::Online));
+                rig.apply(cx, ClientEvent::Connection(ConnectionState::Online));
+                rig.request(Files, None);
+                rig.links(cx, MediaStatus::Ready, &[link(40)]);
+                rig.store
+                    .update(cx, |s, cx| s.load_more_media(&room(), Links, cx));
+                let page = rig.request(Links, Some(39));
+                rig.apply(cx, ClientEvent::Connection(ConnectionState::Offline));
+                rig.apply(cx, failed(page, MediaFailure::Offline));
+                rig.links(cx, MediaStatus::Failed(MediaFailure::Offline), &[link(40)]);
+                assert!(rig.commands().is_empty());
+                rig.apply(cx, ClientEvent::Connection(ConnectionState::Online));
+                rig.request(Links, Some(39));
+                rig.links(cx, MediaStatus::Loading, &[link(40)]);
+            }
+        }
+
+        #[gpui::test]
+        fn in_chat_search_drops_on_chat_and_account_changes(cx: &mut TestAppContext) {
+            let rig = Rig::new(cx);
+            rig.apply(cx, ClientEvent::Connection(ConnectionState::Online));
+            rig.in_chat(cx, "ab", false);
+            rig.store
+                .update(cx, |s, cx| s.select(ChatId("other".into()), cx));
+            assert_eq!(rig.scoped(cx), None);
+            for event in [ClientEvent::AccountSwitched, ClientEvent::SignedOut] {
+                rig.in_chat(cx, "ab", false);
+                let id = rig.scoped(cx).unwrap().id;
+                rig.apply(cx, event);
+                assert_eq!(rig.scoped(cx), None);
+                rig.in_chat(cx, "ab", false);
+                rig.apply(cx, scoped_results(id.0, "room", "late", false));
+                assert!(rig.scoped(cx).unwrap().hits.is_empty());
+            }
         }
     }
 
@@ -5181,7 +6622,7 @@ mod tests {
             assert_eq!(rig.commands(), [Command::FetchMedia(thumbnail)]);
             assert!(
                 rig.store
-                    .read_with(cx, |s, _| !s.media_requested.contains(&playback))
+                    .read_with(cx, |s, _| !s.media.requested.contains(&playback))
             );
         }
 

@@ -16,6 +16,7 @@ mod logging;
 #[cfg(target_os = "macos")]
 mod login;
 mod login_cookies;
+mod media_view;
 mod new_chat;
 #[cfg(target_os = "macos")]
 mod notifier;

@@ -4,7 +4,7 @@
 //! All state lives in one single-threaded event loop. Network calls run as spawned tasks that
 //! post their results back as inputs, so cache writes and event emission are totally ordered.
 
-use crate::backend::{Backend, BackendError, CreateError, LiveEvent};
+use crate::backend::{Backend, BackendError, CreateError, LiveEvent, StatusError};
 use crate::cache::{self, Cache, CacheError, OutboxEntry};
 use crate::model::*;
 use crate::paths::{
@@ -258,6 +258,17 @@ enum Input {
         id: SearchId,
         result: Result<SearchHits, BackendError>,
     },
+    InChatSearch {
+        id: SearchId,
+        chat: ChatId,
+        result: Result<InChatHits, BackendError>,
+    },
+    MediaList {
+        chat: ChatId,
+        tab: MediaTab,
+        request: u64,
+        result: Result<MediaChunk, BackendError>,
+    },
     /// The answer to a `LoadMembers` for `chat`.
     Members {
         chat: ChatId,
@@ -269,6 +280,19 @@ enum Input {
         timestamp: MessageTs,
         request: u64,
         result: Result<ReactorsPage, BackendError>,
+    },
+    OwnStatus {
+        token: u64,
+        known_at: Option<i64>,
+        result: Result<OwnStatusRead, BackendError>,
+    },
+    SavedStatuses {
+        token: u64,
+        result: Result<Vec<SavedStatus>, BackendError>,
+    },
+    StatusSet {
+        token: u64,
+        result: Result<OwnStatus, StatusError>,
     },
     /// The answer to a `LoadProfile`.
     Profile(Result<Profile, BackendError>),
@@ -418,6 +442,14 @@ struct Engine<B> {
     /// Chats whose member list is being read; a request for one of them is dropped, and an answer
     /// for a chat not in here (the account changed meanwhile) is ignored.
     members_inflight: HashSet<ChatId>,
+    /// Each read supersedes earlier snapshots, including across live reconnects where
+    /// `epoch` does not change. Writes remember the read generation in which they began.
+    status_read: u64,
+    status_sending: Option<u64>,
+    /// Advances on every Online, not on an own-status reread after an uncertain write.
+    saved_read: u64,
+    /// A push can overtake a snapshot. In that case only the snapshot's clock is new.
+    current_status: Option<OwnStatus>,
     /// A profile read is running.
     profile_inflight: bool,
     /// A chat creation is running (or its list refresh is); a second one is dropped meanwhile.
@@ -926,6 +958,10 @@ impl<B: Backend> Engine<B> {
             search_latest: None,
             reaction_inflight: HashMap::new(),
             members_inflight: HashSet::new(),
+            status_read: 0,
+            saved_read: 0,
+            status_sending: None,
+            current_status: None,
             profile_inflight: false,
             creation_inflight: false,
             creation_unverified: false,
@@ -1038,6 +1074,15 @@ impl<B: Backend> Engine<B> {
                 result,
             } => self.handle_action(chat, action, result),
             Input::Search { id, result } => self.handle_search(id, result),
+            Input::InChatSearch { id, chat, result } => {
+                self.handle_in_chat_search(id, chat, result)
+            }
+            Input::MediaList {
+                chat,
+                tab,
+                request,
+                result,
+            } => self.handle_media_list(chat, tab, request, result),
             Input::Members { chat, result } => self.handle_members(chat, result),
             Input::Reactors {
                 chat,
@@ -1045,6 +1090,20 @@ impl<B: Backend> Engine<B> {
                 request,
                 result,
             } => self.handle_reactors(chat, timestamp, request, result),
+            Input::OwnStatus {
+                token,
+                known_at,
+                result,
+            } => self.handle_own_status(token, known_at, result),
+            Input::SavedStatuses { token, result } => {
+                if self.is_online() && token == self.saved_read {
+                    match result {
+                        Err(BackendError::SessionExpired) => self.expire(),
+                        other => self.emit(ClientEvent::SavedStatuses(other.unwrap_or_default())),
+                    }
+                }
+            }
+            Input::StatusSet { token, result } => self.handle_status_set(token, result),
             Input::Profile(result) => self.handle_profile(result),
             Input::UserCard {
                 user,
@@ -1110,6 +1169,18 @@ impl<B: Backend> Engine<B> {
             Command::SaveDraft(draft) => self.save_draft(draft),
             Command::Search { id, query } => self.search(id, query),
             Command::CancelSearch => self.search_latest = None,
+            Command::SearchInChat {
+                id,
+                chat,
+                query,
+                important_only,
+            } => self.search_in_chat(id, chat, query, important_only),
+            Command::LoadMedia {
+                chat,
+                tab,
+                before,
+                request,
+            } => self.load_media_list(chat, tab, before, request),
             Command::LoadMembers(chat) => self.load_members(chat),
             Command::LoadReactors {
                 chat,
@@ -1117,6 +1188,8 @@ impl<B: Backend> Engine<B> {
                 before,
                 request,
             } => self.load_reactors(chat, timestamp, before, request),
+            Command::LoadOwnStatus => self.load_own_status(),
+            Command::SetStatus(change) => self.set_status(change),
             Command::LoadProfile => self.load_profile(),
             Command::LoadUserCard { user, request } => self.load_user_card(user, request),
             Command::CreatePrivateChat { user } => self.create(Creation::Private(user)),
@@ -1224,6 +1297,8 @@ impl<B: Backend> Engine<B> {
         // A connection starts with nothing watched, including after a reconnect.
         self.backend.watch(self.open_chat.as_ref());
         self.set_connection(ConnectionState::Online);
+        self.handle_command(Command::LoadOwnStatus);
+        self.load_saved_statuses();
         // An edit or deletion made while we were away is not in the cached preview.
         if let Some(chat) = self.open_chat.clone() {
             self.resolve_pin_preview(&chat, true);
@@ -1256,6 +1331,17 @@ impl<B: Backend> Engine<B> {
         }
     }
 
+    fn disconnect_status(&mut self) {
+        self.current_status = None;
+        if self.status_sending.take().is_some() {
+            // The reconnect's normal read resolves this uncertainty; never resend.
+            self.emit(ClientEvent::StatusFailed {
+                reason: "Соединение прервано, результат изменения статуса неизвестен".into(),
+                offline: false,
+            });
+        }
+    }
+
     fn connection_lost(&mut self) {
         if self.phase == Phase::Expired {
             return;
@@ -1264,6 +1350,7 @@ impl<B: Backend> Engine<B> {
         if let Some(pump) = self.live_pump.take() {
             pump.abort();
         }
+        self.disconnect_status();
         self.phase = Phase::Offline;
         self.epoch += 1;
         self.set_connection(ConnectionState::Offline);
@@ -1497,8 +1584,23 @@ impl<B: Backend> Engine<B> {
                 self.resolve_pin_preview(&chat, false);
             }
             LiveEvent::PinChanged { chat, pinned, at } => self.handle_pin_push(chat, pinned, at),
+            LiveEvent::OwnStatus(status) => {
+                if self.is_online()
+                    && self
+                        .current_status
+                        .as_ref()
+                        .is_none_or(|current| status.set_at > current.set_at)
+                {
+                    self.current_status = Some(status.clone());
+                    self.emit(ClientEvent::OwnStatus {
+                        status: Some(status),
+                        server_time_micros: None,
+                    });
+                }
+            }
             LiveEvent::Disconnected => {
                 if self.phase == Phase::Online {
+                    self.disconnect_status();
                     self.phase = Phase::Reconnecting;
                     self.set_connection(ConnectionState::Connecting);
                 }
@@ -2606,6 +2708,113 @@ impl<B: Backend> Engine<B> {
         }
     }
 
+    /// Independent of the global search. The store owns the panel's lifetime and
+    /// decides whether the reply still belongs to its open chat and current query.
+    fn search_in_chat(&self, id: SearchId, chat: ChatId, query: String, important_only: bool) {
+        if !self.is_online() {
+            return self.emit(ClientEvent::InChatSearchFailed {
+                id,
+                chat,
+                reason: SearchFailure::Offline,
+            });
+        }
+        let (backend, inputs) = (self.backend.clone(), self.inputs.clone());
+        tokio::spawn(async move {
+            let mut result = backend
+                .search_in_chat(&chat, &query, IN_CHAT_SEARCH_LIMIT, important_only)
+                .await;
+            if important_only && let Ok(page) = &mut result {
+                page.hits
+                    .sort_by_key(|hit| std::cmp::Reverse(hit.timestamp));
+            }
+            post(&inputs, Input::InChatSearch { id, chat, result });
+        });
+    }
+
+    fn handle_in_chat_search(
+        &mut self,
+        id: SearchId,
+        chat: ChatId,
+        result: Result<InChatHits, BackendError>,
+    ) {
+        match result {
+            Ok(InChatHits { hits, full }) => self.emit(ClientEvent::InChatSearchResults {
+                id,
+                chat,
+                hits,
+                full,
+            }),
+            Err(BackendError::SessionExpired) => self.expire(),
+            Err(error) => {
+                tracing::warn!(kind = error_kind(&error), "in-chat search failed");
+                self.emit(ClientEvent::InChatSearchFailed {
+                    id,
+                    chat,
+                    reason: SearchFailure::Failed,
+                });
+            }
+        }
+    }
+
+    // -- media lists ----------------------------------------------------------------------
+
+    fn load_media_list(
+        &self,
+        chat: ChatId,
+        tab: MediaTab,
+        before: Option<MessageTs>,
+        request: u64,
+    ) {
+        if !self.is_online() {
+            return self.emit(ClientEvent::MediaFailed {
+                chat,
+                tab,
+                request,
+                reason: MediaFailure::Offline,
+            });
+        }
+        let (backend, inputs) = (self.backend.clone(), self.inputs.clone());
+        tokio::spawn(async move {
+            let result = backend.media_messages(&chat, tab, before, MEDIA_PAGE).await;
+            post(
+                &inputs,
+                Input::MediaList {
+                    chat,
+                    tab,
+                    request,
+                    result,
+                },
+            );
+        });
+    }
+
+    fn handle_media_list(
+        &mut self,
+        chat: ChatId,
+        tab: MediaTab,
+        request: u64,
+        result: Result<MediaChunk, BackendError>,
+    ) {
+        match result {
+            Ok(page) => self.emit(ClientEvent::MediaLoaded {
+                chat,
+                tab,
+                request,
+                page,
+            }),
+            Err(BackendError::SessionExpired) => self.expire(),
+            Err(error) => {
+                tracing::warn!(kind = error_kind(&error), "media list failed");
+                self.emit(ClientEvent::MediaFailed {
+                    chat,
+                    tab,
+                    request,
+                    reason: MediaFailure::Failed,
+                });
+            }
+        }
+    }
+
     // -- members and profile --------------------------------------------------------------
 
     /// Reads the people of `chat`. Plain read: never queued, never cached. Offline answers at once
@@ -2761,6 +2970,131 @@ impl<B: Backend> Engine<B> {
                     reason: read_failure_reason(error),
                     offline,
                 });
+            }
+        }
+    }
+
+    fn load_saved_statuses(&mut self) {
+        self.saved_read += 1;
+        let token = self.saved_read;
+        let (backend, inputs) = (self.backend.clone(), self.inputs.clone());
+        tokio::spawn(async move {
+            let result = backend.saved_statuses().await;
+            post(&inputs, Input::SavedStatuses { token, result });
+        });
+    }
+
+    fn load_own_status(&mut self) {
+        if !self.is_online() {
+            return;
+        }
+        self.status_read += 1;
+        let token = self.status_read;
+        let known_at = self
+            .current_status
+            .as_ref()
+            .and_then(|status| status.set_at);
+        let (backend, inputs) = (self.backend.clone(), self.inputs.clone());
+        tokio::spawn(async move {
+            let result = backend.own_status().await;
+            post(
+                &inputs,
+                Input::OwnStatus {
+                    token,
+                    known_at,
+                    result,
+                },
+            );
+        });
+    }
+
+    fn handle_own_status(
+        &mut self,
+        token: u64,
+        known_at: Option<i64>,
+        result: Result<OwnStatusRead, BackendError>,
+    ) {
+        if token != self.status_read || !self.is_online() {
+            return;
+        }
+        let current_at = self
+            .current_status
+            .as_ref()
+            .and_then(|status| status.set_at);
+        match result {
+            Ok(read) => {
+                // An untimestamped reset is authoritative unless a change raced this read.
+                let stale = match read.status.set_at {
+                    Some(at) => current_at.is_some_and(|current| current > at),
+                    None => current_at != known_at,
+                };
+                if !stale {
+                    self.current_status = Some(read.status);
+                }
+                self.emit(ClientEvent::OwnStatus {
+                    status: self.current_status.clone(),
+                    server_time_micros: read.server_time_micros,
+                });
+            }
+            Err(BackendError::SessionExpired) => self.expire(),
+            // A push or acknowledgement already established the status during this read.
+            Err(_) if current_at != known_at => {}
+            Err(_) => {
+                self.current_status = None;
+                self.emit(ClientEvent::OwnStatus {
+                    status: None,
+                    server_time_micros: None,
+                });
+            }
+        }
+    }
+
+    fn set_status(&mut self, change: StatusChange) {
+        if !self.is_online() {
+            return self.emit(ClientEvent::StatusFailed {
+                reason: OFFLINE_REASON.into(),
+                offline: true,
+            });
+        }
+        if self.status_sending.is_some() {
+            return;
+        }
+        let token = self.status_read;
+        self.status_sending = Some(token);
+        let (backend, inputs) = (self.backend.clone(), self.inputs.clone());
+        tokio::spawn(async move {
+            let result = backend.set_status(change).await;
+            post(&inputs, Input::StatusSet { token, result });
+        });
+    }
+
+    fn handle_status_set(&mut self, token: u64, result: Result<OwnStatus, StatusError>) {
+        if self.status_sending != Some(token) || !self.is_online() {
+            return;
+        }
+        self.status_sending = None;
+        match result {
+            Ok(status) => {
+                if self
+                    .current_status
+                    .as_ref()
+                    .is_none_or(|current| status.set_at >= current.set_at)
+                {
+                    self.current_status = Some(status.clone());
+                }
+                self.emit(ClientEvent::StatusSent(status));
+            }
+            Err(StatusError::Failed(BackendError::SessionExpired)) => self.expire(),
+            Err(StatusError::Failed(error)) => self.emit(ClientEvent::StatusFailed {
+                reason: read_failure_reason(error),
+                offline: false,
+            }),
+            Err(StatusError::Unknown(reason)) => {
+                self.emit(ClientEvent::StatusFailed {
+                    reason,
+                    offline: false,
+                });
+                self.handle_command(Command::LoadOwnStatus);
             }
         }
     }
@@ -3693,6 +4027,8 @@ fn overlay_threads(
 
 #[cfg(test)]
 mod tests {
+    mod own_status;
+
     use super::*;
     use crate::fixtures::{chat, id, msg, reactor, user_card};
     use crate::reactions::ReactionCount;
@@ -3722,6 +4058,14 @@ mod tests {
     #[derive(Default)]
     struct FakeState {
         account: String,
+        status_reads: usize,
+        saved_reads: usize,
+        saved_result: Option<Result<Vec<SavedStatus>, BackendError>>,
+        saved_gate: Option<Arc<tokio::sync::Notify>>,
+        status_result: Option<Result<OwnStatusRead, BackendError>>,
+        status_writes: Vec<StatusChange>,
+        status_error: Option<StatusError>,
+        status_gate: Option<Arc<tokio::sync::Notify>>,
         chats: Vec<ChatSummary>,
         history: HashMap<ChatId, Vec<Message>>,
         media: HashMap<String, Vec<u8>>,
@@ -3759,6 +4103,13 @@ mod tests {
         search_gate: Option<Arc<tokio::sync::Notify>>,
         /// Searches answered so far (after the gate).
         search_done: usize,
+        in_chat_result: Option<Result<InChatHits, BackendError>>,
+        in_chat_calls: Vec<(ChatId, String, u32, bool)>,
+        in_chat_gate: Option<Arc<tokio::sync::Notify>>,
+        media_list_calls: Vec<(ChatId, MediaTab, Option<MessageTs>, u32)>,
+        media_result: Option<Result<MediaChunk, BackendError>>,
+        /// Hold only the next page, so a newer request can finish first.
+        media_gate: Option<Arc<tokio::sync::Notify>>,
         /// When set, `react` records its call, then waits here before answering.
         react_gate: Option<Arc<tokio::sync::Notify>>,
         /// Answer of `members`; no users when unset.
@@ -4084,6 +4435,47 @@ mod tests {
             self.state().search_done += 1;
             result
         }
+        async fn search_in_chat(
+            &self,
+            chat: &ChatId,
+            query: &str,
+            limit: u32,
+            important_only: bool,
+        ) -> Result<InChatHits, BackendError> {
+            let (result, gate) = {
+                let mut s = self.state();
+                s.in_chat_calls
+                    .push((chat.clone(), query.into(), limit, important_only));
+                (
+                    s.in_chat_result.take().expect("in-chat search response"),
+                    s.in_chat_gate.clone(),
+                )
+            };
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
+            result
+        }
+        async fn media_messages(
+            &self,
+            chat: &ChatId,
+            tab: MediaTab,
+            before: Option<MessageTs>,
+            limit: u32,
+        ) -> Result<MediaChunk, BackendError> {
+            let (result, gate) = {
+                let mut s = self.state();
+                s.media_list_calls.push((chat.clone(), tab, before, limit));
+                (
+                    s.media_result.take().expect("media list response"),
+                    s.media_gate.take(),
+                )
+            };
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
+            result
+        }
         async fn members(&self, chat: &ChatSummary) -> Result<ChatMembers, BackendError> {
             let (result, gate) = {
                 let mut s = self.state();
@@ -4125,6 +4517,47 @@ mod tests {
                 })
             })
         }
+        async fn own_status(&self) -> Result<OwnStatusRead, BackendError> {
+            let mut s = self.state();
+            s.status_reads += 1;
+            s.status_result.clone().unwrap_or_else(|| {
+                Ok(OwnStatusRead {
+                    status: crate::fixtures::own_status(Availability::Default, 10),
+                    server_time_micros: Some(20),
+                })
+            })
+        }
+
+        async fn saved_statuses(&self) -> Result<Vec<SavedStatus>, BackendError> {
+            let (result, gate) = {
+                let mut s = self.state();
+                s.saved_reads += 1;
+                (s.saved_result.take(), s.saved_gate.take())
+            };
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
+            result.unwrap_or_else(|| Ok(Vec::new()))
+        }
+
+        async fn set_status(&self, change: StatusChange) -> Result<OwnStatus, StatusError> {
+            let (error, gate) = {
+                let mut s = self.state();
+                s.status_writes.push(change.clone());
+                (s.status_error.take(), s.status_gate.take())
+            };
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
+            match error {
+                Some(error) => Err(error),
+                None => Ok(OwnStatus {
+                    change,
+                    set_at: Some(SERVER_TS),
+                }),
+            }
+        }
+
         async fn profile(&self) -> Result<Profile, BackendError> {
             let (result, gate) = {
                 let mut s = self.state();
@@ -4298,6 +4731,19 @@ mod tests {
             self.next("online", |e| {
                 *e == ClientEvent::Connection(ConnectionState::Online)
             });
+        }
+
+        /// Establish a quiet starting point for tests that assert the entire event stream.
+        /// The two snapshots run independently, so either can arrive first.
+        fn online_with_statuses(&self) {
+            self.online();
+            let first = self.next("first status snapshot", |_| true);
+            let second = self.next("second status snapshot", |_| true);
+            assert!(matches!(
+                (first, second),
+                (ClientEvent::OwnStatus { .. }, ClientEvent::SavedStatuses(_))
+                    | (ClientEvent::SavedStatuses(_), ClientEvent::OwnStatus { .. })
+            ));
         }
 
         fn history(&self, what: &str) -> HistoryChunk {
@@ -5843,8 +6289,9 @@ mod tests {
             h.fake
                 .push(LiveEvent::MessageUpserted(msg("a", ts, "later")));
         }
-        if later > 0 {
-            h.until("the last live message", is_upsert_at(999 + later));
+        // Bound the wait for progress, not the total time for hundreds of SQLite commits.
+        for ts in 1000..1000 + later {
+            h.next("live message", is_upsert_at(ts));
         }
         gate.notify_one();
         let chunk = h.history("first history");
@@ -7447,7 +7894,7 @@ mod tests {
     #[test]
     fn own_typing_from_another_client_is_not_forwarded() {
         let h = start(|s, _| s.chats = vec![chat("a", Some(5), None)], 50);
-        h.online();
+        h.online_with_statuses();
         let typing = |user: &str| LiveEvent::Typing {
             chat: id("a"),
             user: UserId(user.into()),
@@ -11318,7 +11765,9 @@ mod tests {
         }
     }
 
+    mod in_chat_search;
     mod incoming;
+    mod media_lists;
     mod pins;
     mod reaction_model;
     mod threads;
