@@ -18128,16 +18128,21 @@ fn the_first_view_has_the_members_row_for_groups_and_channels_and_none_for_a_pri
             };
             let rows = root_rows(kind, state, connection);
             if kind == ChatKind::Group {
-                assert_eq!(rows, [members, search, RootRow::Important]);
+                assert_eq!(rows, [members, search, RootRow::Media, RootRow::Important]);
             } else {
-                assert_eq!(rows, [members, search]);
+                assert_eq!(rows, [members, search, RootRow::Media]);
             }
         }
     }
     assert_eq!(
         root_rows(ChatKind::Private, Some(&ready), ConnectionState::Online),
-        [RootRow::Search { channel: false }, RootRow::Important]
+        [
+            RootRow::Search { channel: false },
+            RootRow::Media,
+            RootRow::Important
+        ]
     );
 }
 
 mod chat_search;
+mod media_lists;

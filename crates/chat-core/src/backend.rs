@@ -4,9 +4,9 @@
 //! a chat and setting the account's status.
 
 use crate::model::{
-    ChatId, ChatMembers, ChatSummary, HistoryChunk, InChatHits, MediaRef, Message, MessagePreview,
-    MessageTs, OwnStatus, OwnStatusRead, PayloadId, Profile, ReactorsPage, ReplyTarget,
-    SavedStatus, SearchHits, StatusChange, UserCard, UserId,
+    ChatId, ChatMembers, ChatSummary, HistoryChunk, InChatHits, MediaChunk, MediaRef, MediaTab,
+    Message, MessagePreview, MessageTs, OwnStatus, OwnStatusRead, PayloadId, Profile, ReactorsPage,
+    ReplyTarget, SavedStatus, SearchHits, StatusChange, UserCard, UserId,
 };
 use crate::reactions::{ReactionCode, ReactionsUpdate};
 use std::io::Write;
@@ -226,6 +226,16 @@ pub trait Backend: Send + Sync + 'static {
         limit: u32,
         important_only: bool,
     ) -> impl Future<Output = Result<InChatHits, BackendError>> + Send;
+
+    /// Read one page of file or link metadata, without downloading the files.
+    /// Pass the previous page's cursor unchanged, or `None` for the newest page.
+    fn media_messages(
+        &self,
+        chat: &ChatId,
+        tab: MediaTab,
+        before: Option<MessageTs>,
+        limit: u32,
+    ) -> impl Future<Output = Result<MediaChunk, BackendError>> + Send;
 
     /// The people of `chat`. A group or channel is read from the server (paged, bounded; the
     /// server refusing the list is `Rejected`, `permanent`); a private chat is answered from

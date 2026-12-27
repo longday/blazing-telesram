@@ -420,9 +420,19 @@ impl Desktop {
                 self.store
                     .update(cx, |store, cx| store.close_in_chat_search(cx));
             }
+            if matches!(self.info_view, InfoView::Media(_)) && !matches!(view, InfoView::Media(_)) {
+                self.store.update(cx, |store, cx| store.close_media(cx));
+            }
             self.info_view = view;
-            if view == InfoView::Important {
-                self.run_chat_search(cx);
+            match view {
+                InfoView::Important => self.run_chat_search(cx),
+                InfoView::Media(tab) => {
+                    if let Some(chat) = self.info_chat() {
+                        self.store
+                            .update(cx, |store, cx| store.open_media_tab(&chat, tab, cx));
+                    }
+                }
+                _ => {}
             }
         }
         cx.notify();
