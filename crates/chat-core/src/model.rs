@@ -512,6 +512,50 @@ pub enum SearchFailure {
     Failed,
 }
 
+/// Number of messages in one page, before filtering or expanding link rows.
+pub const MEDIA_PAGE: u32 = 40;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MediaTab {
+    Files,
+    Links,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MediaListItem {
+    File {
+        timestamp: MessageTs,
+        author: Option<String>,
+        media: MediaRef,
+        name: String,
+        size: u64,
+    },
+    Link {
+        timestamp: MessageTs,
+        author: Option<String>,
+        address: String,
+        title: Option<String>,
+    },
+}
+
+/// A page in newest-first order. One message can yield zero or several rows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MediaChunk {
+    pub items: Vec<MediaListItem>,
+    /// Older messages exist and the page has a usable cursor.
+    pub more: bool,
+    /// Oldest wire timestamp minus one, independent of the visible rows.
+    pub next: Option<MessageTs>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaFailure {
+    /// The client could not send a request.
+    Offline,
+    /// The request was sent and failed.
+    Failed,
+}
+
 /// The account's chosen availability, not a presence signal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Availability {
@@ -708,6 +752,18 @@ pub enum ClientEvent {
         chat: ChatId,
         reason: SearchFailure,
     },
+    MediaLoaded {
+        chat: ChatId,
+        tab: MediaTab,
+        request: u64,
+        page: MediaChunk,
+    },
+    MediaFailed {
+        chat: ChatId,
+        tab: MediaTab,
+        request: u64,
+        reason: MediaFailure,
+    },
     /// The people of `ChatMembers.chat`, as loaded for a `LoadMembers`. Never cached.
     Members(ChatMembers),
     /// `LoadMembers` for `chat` produced no list. `offline` is set when the client could not ask
@@ -854,6 +910,14 @@ pub enum Command {
         chat: ChatId,
         query: String,
         important_only: bool,
+    },
+    /// Read one page, newest when `before` is absent. Each command gets its own
+    /// `MediaLoaded` or `MediaFailed` with the store's unchanged `request` token.
+    LoadMedia {
+        chat: ChatId,
+        tab: MediaTab,
+        before: Option<MessageTs>,
+        request: u64,
     },
     /// Read the people of `chat` (read-only). The reply is `Members` or `MembersFailed`; a
     /// second request for a chat whose load is still running is dropped.

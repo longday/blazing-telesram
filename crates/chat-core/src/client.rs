@@ -258,6 +258,12 @@ enum Input {
         chat: ChatId,
         result: Result<InChatHits, BackendError>,
     },
+    MediaList {
+        chat: ChatId,
+        tab: MediaTab,
+        request: u64,
+        result: Result<MediaChunk, BackendError>,
+    },
     /// The answer to a `LoadMembers` for `chat`.
     Members {
         chat: ChatId,
@@ -1035,6 +1041,12 @@ impl<B: Backend> Engine<B> {
             Input::InChatSearch { id, chat, result } => {
                 self.handle_in_chat_search(id, chat, result)
             }
+            Input::MediaList {
+                chat,
+                tab,
+                request,
+                result,
+            } => self.handle_media_list(chat, tab, request, result),
             Input::Members { chat, result } => self.handle_members(chat, result),
             Input::Reactors {
                 chat,
@@ -1152,6 +1164,12 @@ impl<B: Backend> Engine<B> {
                 query,
                 important_only,
             } => self.search_in_chat(id, chat, query, important_only),
+            Command::LoadMedia {
+                chat,
+                tab,
+                before,
+                request,
+            } => self.load_media_list(chat, tab, before, request),
             Command::LoadMembers(chat) => self.load_members(chat),
             Command::LoadReactors {
                 chat,
@@ -2490,6 +2508,65 @@ impl<B: Backend> Engine<B> {
         }
     }
 
+    // -- media lists ----------------------------------------------------------------------
+
+    fn load_media_list(
+        &self,
+        chat: ChatId,
+        tab: MediaTab,
+        before: Option<MessageTs>,
+        request: u64,
+    ) {
+        if !self.is_online() {
+            return self.emit(ClientEvent::MediaFailed {
+                chat,
+                tab,
+                request,
+                reason: MediaFailure::Offline,
+            });
+        }
+        let (backend, inputs) = (self.backend.clone(), self.inputs.clone());
+        tokio::spawn(async move {
+            let result = backend.media_messages(&chat, tab, before, MEDIA_PAGE).await;
+            post(
+                &inputs,
+                Input::MediaList {
+                    chat,
+                    tab,
+                    request,
+                    result,
+                },
+            );
+        });
+    }
+
+    fn handle_media_list(
+        &mut self,
+        chat: ChatId,
+        tab: MediaTab,
+        request: u64,
+        result: Result<MediaChunk, BackendError>,
+    ) {
+        match result {
+            Ok(page) => self.emit(ClientEvent::MediaLoaded {
+                chat,
+                tab,
+                request,
+                page,
+            }),
+            Err(BackendError::SessionExpired) => self.expire(),
+            Err(error) => {
+                tracing::warn!(kind = error_kind(&error), "media list failed");
+                self.emit(ClientEvent::MediaFailed {
+                    chat,
+                    tab,
+                    request,
+                    reason: MediaFailure::Failed,
+                });
+            }
+        }
+    }
+
     // -- members and profile --------------------------------------------------------------
 
     /// Reads the people of `chat`. Plain read: never queued, never cached. Offline answers at once
@@ -3726,6 +3803,10 @@ mod tests {
         in_chat_result: Option<Result<InChatHits, BackendError>>,
         in_chat_calls: Vec<(ChatId, String, u32, bool)>,
         in_chat_gate: Option<Arc<tokio::sync::Notify>>,
+        media_list_calls: Vec<(ChatId, MediaTab, Option<MessageTs>, u32)>,
+        media_result: Option<Result<MediaChunk, BackendError>>,
+        /// Hold only the next page, so a newer request can finish first.
+        media_gate: Option<Arc<tokio::sync::Notify>>,
         /// When set, `react` records its call, then waits here before answering.
         react_gate: Option<Arc<tokio::sync::Notify>>,
         /// Answer of `members`; no users when unset.
@@ -4037,6 +4118,26 @@ mod tests {
                 (
                     s.in_chat_result.take().expect("in-chat search response"),
                     s.in_chat_gate.clone(),
+                )
+            };
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
+            result
+        }
+        async fn media_messages(
+            &self,
+            chat: &ChatId,
+            tab: MediaTab,
+            before: Option<MessageTs>,
+            limit: u32,
+        ) -> Result<MediaChunk, BackendError> {
+            let (result, gate) = {
+                let mut s = self.state();
+                s.media_list_calls.push((chat.clone(), tab, before, limit));
+                (
+                    s.media_result.take().expect("media list response"),
+                    s.media_gate.take(),
                 )
             };
             if let Some(gate) = gate {
@@ -11335,6 +11436,7 @@ mod tests {
 
     mod in_chat_search;
     mod incoming;
+    mod media_lists;
     mod pins;
     mod reaction_model;
 }

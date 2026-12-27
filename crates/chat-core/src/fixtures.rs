@@ -73,6 +73,19 @@ pub fn message_hit(chat: &str, timestamp: MessageTs, text: &str) -> MessageHit {
     }
 }
 
+pub fn media_file(timestamp: MessageTs, name: &str) -> MediaListItem {
+    MediaListItem::File {
+        timestamp,
+        author: Some("Sender".into()),
+        media: MediaRef {
+            id: format!("file-{timestamp}"),
+            kind: MediaKind::File,
+        },
+        name: name.into(),
+        size: 1024,
+    }
+}
+
 pub fn reactor(guid: &str, code: i64, at: Option<MessageTs>) -> Reactor {
     Reactor {
         user: UserId(guid.into()),
