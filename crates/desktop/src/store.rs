@@ -5,9 +5,9 @@ use async_channel::{Receiver, Sender};
 use bt_chat_core::client::REACTORS_PAGE;
 use bt_chat_core::model::{
     Availability, ChatId, ChatKind, ChatMembers, ChatSummary, ClientEvent, Command,
-    ConnectionState, Delivery, DownloadFailure, Draft, HistoryChunk, MediaFailure, MediaKind,
-    MediaListItem, MediaRef, MediaTab, Message, MessageBody, MessageHit, MessagePreview, MessageTs,
-    Notifications, OwnStatus, PayloadId, PinnedMessage, Profile, Reactor, ReactorsPage,
+    ConnectionState, Delivery, DownloadFailure, Draft, GalleryItem, HistoryChunk, MediaFailure,
+    MediaKind, MediaListItem, MediaRef, MediaTab, Message, MessageBody, MessageHit, MessagePreview,
+    MessageTs, Notifications, OwnStatus, PayloadId, PinnedMessage, Profile, Reactor, ReactorsPage,
     ReplyTarget, SavedStatus, SearchFailure, SearchHits, SearchId, StatusChange, UserCard, UserId,
 };
 use bt_chat_core::reactions::{ReactionCode, Reactions};
@@ -151,11 +151,12 @@ pub struct MediaTabState {
     pub next: Option<MessageTs>,
 }
 
-/// Only the open panel owns lists. Switching tabs keeps both; leaving drops both.
+/// Only the open panel owns lists. Switching tabs keeps them; leaving drops them.
 struct MediaLists {
     chat: ChatId,
     files: Option<MediaTabState>,
     links: Option<MediaTabState>,
+    media: Option<MediaTabState>,
 }
 
 impl MediaLists {
@@ -163,6 +164,7 @@ impl MediaLists {
         match tab {
             MediaTab::Files => &mut self.files,
             MediaTab::Links => &mut self.links,
+            MediaTab::Media => &mut self.media,
         }
     }
 }
@@ -543,14 +545,33 @@ fn seconds_to_next_day(now: i64, day: impl Fn(i64) -> i64) -> u32 {
     low as u32
 }
 
+#[derive(Default)]
+struct MediaCache {
+    paths: HashMap<MediaRef, PathBuf>,
+    requested: HashSet<MediaRef>,
+}
+
+impl MediaCache {
+    /// Only avatars and thumbnails are automatic; originals and playback are explicit downloads.
+    fn want_media(&mut self, media: &MediaRef, commands: &Sender<Command>) {
+        if matches!(media.kind, MediaKind::File | MediaKind::Playback)
+            || self.paths.contains_key(media)
+            || self.requested.contains(media)
+        {
+            return;
+        }
+        self.requested.insert(media.clone());
+        let _ = commands.try_send(Command::FetchMedia(media.clone()));
+    }
+}
+
 pub struct ChatStore {
     commands: Sender<Command>,
     chats: HashMap<ChatId, ChatSummary>,
     chats_loaded: bool,
     selected: Option<ChatId>,
     timelines: HashMap<ChatId, Timeline>,
-    media: HashMap<MediaRef, PathBuf>,
-    media_requested: HashSet<MediaRef>,
+    media: MediaCache,
     downloads: HashMap<MediaRef, DownloadState>,
     connection: ConnectionState,
     session: SessionState,
@@ -610,8 +631,7 @@ impl ChatStore {
             chats_loaded: false,
             selected: None,
             timelines: HashMap::new(),
-            media: HashMap::new(),
-            media_requested: HashSet::new(),
+            media: MediaCache::default(),
             downloads: HashMap::new(),
             connection: ConnectionState::Connecting,
             session: SessionState::Active,
@@ -644,8 +664,8 @@ impl ChatStore {
         self.chats_loaded = false;
         self.selected = None;
         self.timelines.clear();
-        self.media.clear();
-        self.media_requested.clear();
+        self.media.paths.clear();
+        self.media.requested.clear();
         self.downloads.clear();
         self.search = None;
         self.in_chat_search = None;
@@ -718,12 +738,12 @@ impl ChatStore {
                 self.reactors_gone(&chat, timestamp, cx);
             }
             ClientEvent::MediaReady { media, path } => {
-                self.media.insert(media.clone(), path);
+                self.media.paths.insert(media.clone(), path);
                 cx.emit(StoreEvent::Media(media));
             }
             // Re-requested when the chat or message that shows it is applied again.
             ClientEvent::MediaUnavailable(media) => {
-                self.media_requested.remove(&media);
+                self.media.requested.remove(&media);
             }
             ClientEvent::Connection(state) => {
                 // A read still out when the connection comes back was sent before it: its answer is
@@ -747,7 +767,7 @@ impl ChatStore {
                 }
                 self.connection = state;
                 if reconnected {
-                    for tab in [MediaTab::Files, MediaTab::Links] {
+                    for tab in [MediaTab::Files, MediaTab::Links, MediaTab::Media] {
                         if self
                             .media_list(tab)
                             .is_some_and(|s| s.status == MediaStatus::Failed(MediaFailure::Offline))
@@ -837,9 +857,19 @@ impl ChatStore {
                 request,
                 page,
             } => {
-                let Some(state) = self.pending_media(&chat, tab, request) else {
+                let Some(state) = Self::pending_media(&mut self.media_lists, &chat, tab, request)
+                else {
                     return;
                 };
+                if tab == MediaTab::Media {
+                    for item in &page.items {
+                        if let MediaListItem::Picture { pictures, .. } = item
+                            && let Some(cover) = pictures.first()
+                        {
+                            self.media.want_media(&cover.media, &self.commands);
+                        }
+                    }
+                }
                 if state.items.is_empty() {
                     state.items = page.items;
                 } else {
@@ -855,7 +885,8 @@ impl ChatStore {
                 request,
                 reason,
             } => {
-                let Some(state) = self.pending_media(&chat, tab, request) else {
+                let Some(state) = Self::pending_media(&mut self.media_lists, &chat, tab, request)
+                else {
                     return;
                 };
                 state.status = MediaStatus::Failed(reason);
@@ -1231,7 +1262,7 @@ impl ChatStore {
     }
 
     pub fn media_path(&self, media: &MediaRef) -> Option<&Path> {
-        self.media.get(media).map(PathBuf::as_path)
+        self.media.paths.get(media).map(PathBuf::as_path)
     }
 
     /// Starts saving `original` (kind `File`, or `Playback` for the private copy) under `name`. The card shows `Running` at once;
@@ -1309,7 +1340,28 @@ impl ChatStore {
         match tab {
             MediaTab::Files => lists.files.as_ref(),
             MediaTab::Links => lists.links.as_ref(),
+            MediaTab::Media => lists.media.as_ref(),
         }
+    }
+
+    pub fn media_pictures(&self, chat: &ChatId, ts: MessageTs) -> Option<&[GalleryItem]> {
+        let lists = self
+            .media_lists
+            .as_ref()
+            .filter(|lists| lists.chat == *chat)?;
+        lists
+            .media
+            .as_ref()?
+            .items
+            .iter()
+            .find_map(|item| match item {
+                MediaListItem::Picture {
+                    timestamp,
+                    pictures,
+                    ..
+                } if *timestamp == ts => Some(pictures.as_slice()),
+                _ => None,
+            })
     }
 
     pub fn open_media_tab(&mut self, chat: &ChatId, tab: MediaTab, cx: &mut Context<Self>) {
@@ -1322,6 +1374,7 @@ impl ChatStore {
                 chat: chat.clone(),
                 files: None,
                 links: None,
+                media: None,
             });
         }
         if self.media_list(tab).is_none() {
@@ -1392,13 +1445,13 @@ impl ChatStore {
         self.send(command);
     }
 
-    fn pending_media(
-        &mut self,
+    fn pending_media<'a>(
+        lists: &'a mut Option<MediaLists>,
         chat: &ChatId,
         tab: MediaTab,
         request: u64,
-    ) -> Option<&mut MediaTabState> {
-        self.media_lists
+    ) -> Option<&'a mut MediaTabState> {
+        lists
             .as_mut()
             .filter(|lists| lists.chat == *chat)?
             .slot(tab)
@@ -2152,14 +2205,14 @@ impl ChatStore {
     /// Asks the core for avatars and image thumbnails once each. Files and playback copies are never
     /// downloaded here.
     fn want_media(&mut self, media: Option<&MediaRef>) {
-        let Some(media) = media else { return };
-        if matches!(media.kind, MediaKind::File | MediaKind::Playback)
-            || self.media.contains_key(media)
-        {
-            return;
+        if let Some(media) = media {
+            self.media.want_media(media, &self.commands);
         }
-        if self.media_requested.insert(media.clone()) {
-            self.send(Command::FetchMedia(media.clone()));
+    }
+
+    pub fn want_gallery(&mut self, items: &[GalleryItem]) {
+        for item in items {
+            self.want_media(Some(&item.media));
         }
     }
 
@@ -2168,11 +2221,7 @@ impl ChatStore {
         self.want_media(message.author_avatar.as_ref());
         match &message.body {
             MessageBody::Image { media, .. } => self.want_media(Some(media)),
-            MessageBody::Gallery { items, .. } => {
-                for item in items {
-                    self.want_media(Some(&item.media));
-                }
-            }
+            MessageBody::Gallery { items, .. } => self.want_gallery(items),
             _ => {}
         }
     }
@@ -3612,6 +3661,98 @@ mod tests {
                         assert_eq!(state.items, items);
                     });
                 }
+            }
+
+            #[gpui::test]
+            fn only_current_grid_pages_fetch_covers_and_viewer_fetches_the_rest_once(
+                cx: &mut TestAppContext,
+            ) {
+                let rig = Rig::new(cx);
+                rig.apply(cx, ClientEvent::Connection(ConnectionState::Online));
+                rig.open(cx, MediaTab::Media);
+                let stale = rig.request(MediaTab::Media, None);
+                rig.store.update(cx, |s, cx| s.close_media(cx));
+                rig.open(cx, MediaTab::Media);
+                let current = rig.request(MediaTab::Media, None);
+                let picture = |id: &str| GalleryItem {
+                    media: MediaRef {
+                        id: id.into(),
+                        kind: MediaKind::Thumbnail,
+                    },
+                    width: 800,
+                    height: 600,
+                    name: None,
+                };
+                let gallery = [picture("a"), picture("b"), picture("c")];
+                let other = picture("d");
+                let page = |request| ClientEvent::MediaLoaded {
+                    chat: room(),
+                    tab: MediaTab::Media,
+                    request,
+                    page: MediaChunk {
+                        items: vec![
+                            MediaListItem::Picture {
+                                timestamp: 90,
+                                author: None,
+                                pictures: gallery.to_vec(),
+                            },
+                            MediaListItem::Picture {
+                                timestamp: 70,
+                                author: None,
+                                pictures: vec![other.clone()],
+                            },
+                        ],
+                        more: false,
+                        next: Some(69),
+                    },
+                };
+                rig.apply(cx, page(stale));
+                assert!(rig.commands().is_empty());
+                rig.apply(cx, page(current));
+                assert!(matches!(
+                    rig.commands().as_slice(),
+                    [Command::FetchMedia(a), Command::FetchMedia(d)]
+                        if a == &gallery[0].media && d == &other.media
+                ));
+                rig.store.read_with(cx, |s, _| {
+                    assert_eq!(s.media_pictures(&room(), 90), Some(gallery.as_slice()));
+                    assert_eq!(
+                        s.media_pictures(&room(), 70),
+                        Some(std::slice::from_ref(&other))
+                    );
+                    assert!(s.media_pictures(&ChatId("other".into()), 90).is_none());
+                    assert!(s.media_pictures(&room(), 80).is_none());
+                });
+                rig.store.update(cx, |s, _| {
+                    s.want_gallery(&gallery);
+                    s.want_gallery(&gallery);
+                });
+                assert!(matches!(
+                    rig.commands().as_slice(),
+                    [Command::FetchMedia(b), Command::FetchMedia(c)]
+                        if b == &gallery[1].media && c == &gallery[2].media
+                ));
+                rig.store.update(cx, |s, cx| s.close_media(cx));
+                rig.store.read_with(cx, |s, _| {
+                    assert!(s.media_pictures(&room(), 90).is_none());
+                });
+            }
+
+            #[gpui::test]
+            fn grid_opened_offline_loads_once_on_reconnect(cx: &mut TestAppContext) {
+                let rig = Rig::new(cx);
+                rig.apply(cx, ClientEvent::Connection(ConnectionState::Offline));
+                rig.open(cx, MediaTab::Media);
+                rig.store.read_with(cx, |s, _| {
+                    assert_eq!(
+                        s.media_list(MediaTab::Media).unwrap().status,
+                        MediaStatus::Failed(MediaFailure::Offline)
+                    );
+                });
+                assert!(rig.commands().is_empty());
+                rig.apply(cx, ClientEvent::Connection(ConnectionState::Online));
+                rig.apply(cx, ClientEvent::Connection(ConnectionState::Online));
+                rig.request(MediaTab::Media, None);
             }
 
             #[gpui::test]
@@ -6242,7 +6383,7 @@ mod tests {
             assert_eq!(rig.commands(), [Command::FetchMedia(thumbnail)]);
             assert!(
                 rig.store
-                    .read_with(cx, |s, _| !s.media_requested.contains(&playback))
+                    .read_with(cx, |s, _| !s.media.requested.contains(&playback))
             );
         }
 
