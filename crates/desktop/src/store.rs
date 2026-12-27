@@ -151,15 +151,36 @@ pub struct MediaTabState {
     pub next: Option<MessageTs>,
 }
 
+fn media_timestamp(item: &MediaListItem) -> MessageTs {
+    match item {
+        MediaListItem::File { timestamp, .. }
+        | MediaListItem::Link { timestamp, .. }
+        | MediaListItem::Picture { timestamp, .. } => *timestamp,
+    }
+}
+
 /// Only the open panel owns lists. Switching tabs keeps them; leaving drops them.
 struct MediaLists {
     chat: ChatId,
     files: Option<MediaTabState>,
     links: Option<MediaTabState>,
     media: Option<MediaTabState>,
+    // A page already in flight must not resurrect a deleted message.
+    deleted: HashSet<MessageTs>,
 }
 
 impl MediaLists {
+    fn remove(&mut self, ts: MessageTs) {
+        if self.deleted.insert(ts) {
+            for state in [&mut self.files, &mut self.links, &mut self.media]
+                .into_iter()
+                .flatten()
+            {
+                state.items.retain(|item| media_timestamp(item) != ts);
+            }
+        }
+    }
+
     fn slot(&mut self, tab: MediaTab) -> &mut Option<MediaTabState> {
         match tab {
             MediaTab::Files => &mut self.files,
@@ -855,8 +876,14 @@ impl ChatStore {
                 chat,
                 tab,
                 request,
-                page,
+                mut page,
             } => {
+                if let Some(lists) = &self.media_lists
+                    && !lists.deleted.is_empty()
+                {
+                    page.items
+                        .retain(|item| !lists.deleted.contains(&media_timestamp(item)));
+                }
                 let Some(state) = Self::pending_media(&mut self.media_lists, &chat, tab, request)
                 else {
                     return;
@@ -1375,6 +1402,7 @@ impl ChatStore {
                 files: None,
                 links: None,
                 media: None,
+                deleted: HashSet::new(),
             });
         }
         if self.media_list(tab).is_none() {
@@ -2228,6 +2256,9 @@ impl ChatStore {
 
     fn apply_history(&mut self, chunk: HistoryChunk, cx: &mut Context<Self>) {
         for message in &chunk.messages {
+            if message.body == MessageBody::Deleted {
+                self.remove_media_message(&chunk.chat, message.timestamp);
+            }
             self.want_message_media(message);
         }
         // A send whose confirmation and echo were lost is told apart by its payload: its server copy
@@ -2246,7 +2277,16 @@ impl ChatStore {
             timeline.reached_start |= start;
         }
         let change = if timeline.loaded {
-            merge_chunk(&mut timeline.messages, chunk.messages, chunk.replaces)
+            let lists = self
+                .media_lists
+                .as_mut()
+                .filter(|lists| lists.chat == chunk.chat);
+            merge_chunk(
+                &mut timeline.messages,
+                chunk.messages,
+                chunk.replaces,
+                lists,
+            )
         } else {
             timeline.messages = normalized(chunk.messages);
             TimelineChange::Reset
@@ -2259,6 +2299,9 @@ impl ChatStore {
     }
 
     fn upsert(&mut self, message: Message, cx: &mut Context<Self>) {
+        if message.body == MessageBody::Deleted {
+            self.remove_media_message(&message.chat, message.timestamp);
+        }
         self.want_message_media(&message);
         if message.delivery == Delivery::Sent {
             self.typing_stopped(&message.chat, &message.author);
@@ -2309,7 +2352,18 @@ impl ChatStore {
         cx.emit(StoreEvent::Timeline { chat, change });
     }
 
+    fn remove_media_message(&mut self, chat: &ChatId, ts: MessageTs) {
+        if let Some(lists) = self
+            .media_lists
+            .as_mut()
+            .filter(|lists| lists.chat == *chat)
+        {
+            lists.remove(ts);
+        }
+    }
+
     fn delete(&mut self, chat: &ChatId, ts: MessageTs, cx: &mut Context<Self>) {
+        self.remove_media_message(chat, ts);
         let Some(timeline) = self.timelines.get_mut(chat) else {
             return;
         };
@@ -2421,6 +2475,7 @@ fn merge_chunk(
     old: &mut Vec<Message>,
     incoming: Vec<Message>,
     replaces: Option<(Option<MessageTs>, Option<MessageTs>)>,
+    mut lists: Option<&mut MediaLists>,
 ) -> TimelineChange {
     let incoming = normalized(incoming);
     let span = replaces.or_else(|| {
@@ -2449,6 +2504,8 @@ fn merge_chunk(
             merged.extend(incoming.next());
         } else if !covered(existing.timestamp) {
             merged.push(existing.clone());
+        } else if let Some(lists) = lists.as_deref_mut() {
+            lists.remove(existing.timestamp);
         }
     }
     merged.extend(incoming);
@@ -2516,7 +2573,7 @@ mod tests {
     #[test]
     fn older_page_is_a_prepend() {
         let mut old = vec![msg(3, "c"), msg(4, "d")];
-        let change = merge_chunk(&mut old, vec![msg(1, "a"), msg(2, "b")], None);
+        let change = merge_chunk(&mut old, vec![msg(1, "a"), msg(2, "b")], None, None);
         assert_eq!(
             change,
             TimelineChange::Delta {
@@ -2531,7 +2588,12 @@ mod tests {
     #[test]
     fn catch_up_chunk_appends_and_updates() {
         let mut old = vec![msg(1, "a"), msg(2, "b"), msg(3, "c")];
-        let change = merge_chunk(&mut old, vec![msg(2, "b"), msg(3, "C"), msg(4, "d")], None);
+        let change = merge_chunk(
+            &mut old,
+            vec![msg(2, "b"), msg(3, "C"), msg(4, "d")],
+            None,
+            None,
+        );
         assert_eq!(
             change,
             TimelineChange::Delta {
@@ -2546,7 +2608,7 @@ mod tests {
     #[test]
     fn chunk_replaces_its_span() {
         let mut old = vec![msg(1, "a"), msg(2, "b"), msg(3, "c")];
-        let change = merge_chunk(&mut old, vec![msg(1, "a"), msg(3, "c")], None);
+        let change = merge_chunk(&mut old, vec![msg(1, "a"), msg(3, "c")], None, None);
         assert_eq!(change, TimelineChange::Reset);
         assert_eq!(texts(&old), [1, 3]);
     }
@@ -2554,7 +2616,10 @@ mod tests {
     #[test]
     fn empty_chunk_changes_nothing() {
         let mut old = vec![msg(1, "a")];
-        assert_eq!(merge_chunk(&mut old, vec![], None), TimelineChange::Status);
+        assert_eq!(
+            merge_chunk(&mut old, vec![], None, None),
+            TimelineChange::Status
+        );
         assert_eq!(texts(&old), [1]);
     }
 

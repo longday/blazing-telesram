@@ -1,4 +1,4 @@
-//! Files and links in the chat info panel. Only visible rows are built; the last row
+//! Pictures, files and links in the chat info panel. Only visible rows are built; the last row
 //! doubles as the paging trigger, even if the server page contained no usable items.
 
 use crate::desktop::Desktop;
@@ -18,6 +18,7 @@ fn empty_text(tab: MediaTab) -> &'static str {
     match tab {
         MediaTab::Files => "В этом чате нет файлов",
         MediaTab::Links => "В этом чате нет ссылок",
+        MediaTab::Media => "В этом чате нет изображений",
     }
 }
 
@@ -25,6 +26,7 @@ fn tab_button(tab: MediaTab, active: MediaTab, cx: &Context<Desktop>) -> Statefu
     let (id, label) = match tab {
         MediaTab::Files => ("media-tab-files", "Файлы"),
         MediaTab::Links => ("media-tab-links", "Ссылки"),
+        MediaTab::Media => ("media-tab-media", "Медиа"),
     };
     div()
         .id(id)
@@ -117,10 +119,75 @@ fn actions(
         })
 }
 
+const COLUMNS: usize = 3;
+const CELL: f32 = 100.;
+
+fn grid_row(
+    items: &[MediaListItem],
+    chat: &ChatId,
+    store: &ChatStore,
+    cx: &Context<Desktop>,
+) -> Div {
+    div()
+        .w_full()
+        .h(px(CELL + 4.))
+        .flex()
+        .px(px(5.))
+        .gap(px(4.))
+        .children(items.iter().map(|item| {
+            let MediaListItem::Picture {
+                timestamp,
+                pictures,
+                ..
+            } = item
+            else {
+                unreachable!("the media tab contains only picture messages")
+            };
+            let ts = *timestamp;
+            let chat = chat.clone();
+            let count = pictures.len();
+            div()
+                .id(SharedString::from(format!("media-thumb-{ts}")))
+                .debug_selector(move || format!("media-thumb-{ts}"))
+                .relative()
+                .size(px(CELL))
+                .bg(rgb(PLACEHOLDER))
+                .overflow_hidden()
+                .cursor_pointer()
+                .on_click(
+                    cx.listener(move |this, _, _, cx| this.open_media_viewer(chat.clone(), ts, cx)),
+                )
+                .when_some(store.media_path(&pictures[0].media), |d, path| {
+                    d.child(
+                        img(path.to_path_buf())
+                            .object_fit(ObjectFit::Cover)
+                            .size_full()
+                            .debug_selector(move || format!("media-thumb-{ts}-loaded")),
+                    )
+                })
+                .when(count > 1, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .bottom(px(4.))
+                            .right(px(4.))
+                            .rounded(px(5.))
+                            .px(px(5.))
+                            .bg(rgba(0x000000aa))
+                            .text_color(rgb(INK))
+                            .text_size(px(12.))
+                            .debug_selector(move || format!("media-count-{ts}-{count}"))
+                            .child(count.to_string()),
+                    )
+                })
+        }))
+}
+
 fn row(tab: MediaTab) -> Div {
     let height = match tab {
         MediaTab::Files => 84.,
         MediaTab::Links => 64.,
+        MediaTab::Media => CELL + 4.,
     };
     div()
         .w_full()
@@ -141,6 +208,7 @@ fn item_row(
     cx: &Context<Desktop>,
 ) -> Div {
     match &items[ix] {
+        MediaListItem::Picture { .. } => unreachable!("pictures are rendered in grid rows"),
         MediaListItem::File {
             timestamp,
             author,
@@ -269,6 +337,7 @@ pub(crate) fn render(
             div()
                 .flex_none()
                 .flex()
+                .child(tab_button(MediaTab::Media, tab, cx))
                 .child(tab_button(MediaTab::Files, tab, cx))
                 .child(tab_button(MediaTab::Links, tab, cx)),
         );
@@ -276,7 +345,8 @@ pub(crate) fn render(
     let Some(list) = state.media_list(tab) else {
         return head;
     };
-    let count = list.items.len();
+    let columns = if tab == MediaTab::Media { COLUMNS } else { 1 };
+    let count = list.items.len().div_ceil(columns);
     let offline = state.connection() != ConnectionState::Online
         || matches!(list.status, MediaStatus::Failed(MediaFailure::Offline));
     let tail = match list.status {
@@ -291,6 +361,7 @@ pub(crate) fn render(
     let id = match tab {
         MediaTab::Files => "media-files-list",
         MediaTab::Links => "media-links-list",
+        MediaTab::Media => "media-grid",
     };
     let chat = chat.clone();
     head.when(offline, |d| {
@@ -316,10 +387,14 @@ pub(crate) fn render(
                     };
                     range
                         .filter_map(|ix| {
-                            if ix < list.items.len() {
-                                Some(item_row(&list.items, ix, store, clock, cx))
-                            } else {
+                            let start = ix * columns;
+                            if start >= list.items.len() {
                                 tail.map(|state| footer(state, &chat, tab, &this.store, cx))
+                            } else if tab == MediaTab::Media {
+                                let end = (start + columns).min(list.items.len());
+                                Some(grid_row(&list.items[start..end], &chat, store, cx))
+                            } else {
+                                Some(item_row(&list.items, ix, store, clock, cx))
                             }
                         })
                         .collect::<Vec<_>>()
