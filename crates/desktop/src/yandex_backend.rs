@@ -14,7 +14,7 @@ use yandex_proto::client::{Client, ClientConfig};
 use yandex_proto::error::ProtoError;
 use yandex_proto::manage::{MAX_CHAT_TITLE, ManageError};
 use yandex_proto::media::{AvatarSize, MediaTarget};
-use yandex_proto::media_list::{MediaItem, MediaPage};
+use yandex_proto::media_list::{MediaItem, MediaPage, pictures_of};
 use yandex_proto::request::MediaKind as WireMediaKind;
 use yandex_proto::search::SearchItems;
 use yandex_proto::session::Session;
@@ -812,6 +812,7 @@ impl Backend for YandexBackend {
         let kind = match tab {
             MediaTab::Files => WireMediaKind::File,
             MediaTab::Links => WireMediaKind::Link,
+            MediaTab::Media => WireMediaKind::Media,
         };
         let page = client
             .media_messages(&chat.0, kind, before, limit)
@@ -1529,14 +1530,14 @@ fn media_chunk(
     me: &str,
     users: &HashMap<String, WireUser>,
 ) -> MediaChunk {
-    // Paging counts wire rows, including skipped ones, not the addresses or files shown.
+    // Paging counts wire rows, including skipped ones, not the visible items.
     let next = page.next_pivot();
     let more = page.more(limit) && next.is_some();
     let items = page
         .items
         .into_iter()
-        .map(|item| match item {
-            MediaItem::File(item) => MediaListItem::File {
+        .filter_map(|item| match item {
+            MediaItem::File(item) => Some(MediaListItem::File {
                 timestamp: item.timestamp,
                 author: list_author(item.from.as_ref(), me, users),
                 media: MediaRef {
@@ -1545,7 +1546,7 @@ fn media_chunk(
                 },
                 name: item.file.name.unwrap_or_else(|| "Файл".into()),
                 size: item.file.size.unwrap_or(0),
-            },
+            }),
             MediaItem::Link(item) => {
                 let mut address = item.address;
                 const MAILTO: &str = "mailto:";
@@ -1555,15 +1556,20 @@ fn media_chunk(
                 {
                     address.drain(..MAILTO.len());
                 }
-                MediaListItem::Link {
+                Some(MediaListItem::Link {
                     timestamp: item.timestamp,
                     author: list_author(item.from.as_ref(), me, users),
                     address,
                     title: item.title,
-                }
+                })
             }
-            MediaItem::Message(_) => {
-                unreachable!("file and link reads never return whole messages")
+            MediaItem::Message(message) => {
+                let images = pictures_of(&message);
+                (!images.is_empty()).then(|| MediaListItem::Picture {
+                    timestamp: message.timestamp,
+                    author: list_author(message.from.as_ref(), me, users),
+                    pictures: images.iter().map(gallery_item).collect(),
+                })
             }
         })
         .collect();
@@ -3427,6 +3433,92 @@ mod tests {
         assert_eq!(seen.len(), 1);
         assert!(seen[0].contains(r#""chat_id":"0/1/g""#));
         assert!(seen[0].contains(r#""types":["file"]"#));
+        assert!(seen[0].contains(r#""prev":40"#));
+        assert!(seen[0].contains(r#""pivot_id":600"#));
+    }
+
+    #[tokio::test]
+    async fn media_pictures_group_galleries_and_keep_the_forwarding_sender_and_time() {
+        let chat = ChatId("0/1/g".into());
+        let image = |id: &str| {
+            json!({ "Image": {
+                "FileInfo": { "Id2": id, "Name": "photo.png" }, "Width": 640, "Height": 480
+            } })
+        };
+        let mut forward = server_row(&chat.0, 500, "u1", false, json!({}));
+        let mut original = image("b/original");
+        original["ChatId"] = json!("0/1/source");
+        forward["ForwardedMessages"] = json!([{
+            "Payload": original,
+            "ServerMessageInfo": { "Timestamp": 10, "From": { "Guid": "me" } }
+        }]);
+        let gallery = server_row(
+            &chat.0,
+            400,
+            "me",
+            false,
+            json!({ "Gallery": { "Items": [image("b/3"), image("b/1"), image("b/2")] } }),
+        );
+        let video = server_row(
+            &chat.0,
+            200,
+            "me",
+            false,
+            json!({ "MiscFile": {
+                "FileInfo": { "Id2": "b/video", "Name": "clip.mp4" },
+                "PreviewHint": { "VideoPreview": { "Width": 1, "Height": 1, "DurationMs": 5 } }
+            } }),
+        );
+        let text = server_row(
+            &chat.0,
+            100,
+            "me",
+            false,
+            json!({ "Text": { "MessageText": "no picture" } }),
+        );
+        let reply = json!({ "status": "ok", "data": {
+            "messages": [
+                { "ServerMessage": text }, { "ServerMessage": video },
+                { "ServerMessage": gallery }, { "ServerMessage": forward }
+            ],
+            "metadata": [],
+            "info": { "has_prev": true }
+        }});
+        let (config, seen) = registry_stub(vec![("200 OK", reply.to_string())]);
+        let cache = HashMap::from([user("u1", "Boris")]);
+        let (backend, _) = backend_with_config(config, None, vec![], cache).await;
+        let page = backend
+            .media_messages(&chat, MediaTab::Media, Some(600), MEDIA_PAGE)
+            .await
+            .unwrap();
+        assert_eq!((page.more, page.next), (true, Some(99)));
+        let picture = |id: &str| GalleryItem {
+            media: MediaRef {
+                id: id.into(),
+                kind: MediaKind::Thumbnail,
+            },
+            width: 640,
+            height: 480,
+            name: Some("photo.png".into()),
+        };
+        assert_eq!(
+            page.items,
+            [
+                MediaListItem::Picture {
+                    timestamp: 500,
+                    author: Some("Boris".into()),
+                    pictures: vec![picture("b/original")],
+                },
+                MediaListItem::Picture {
+                    timestamp: 400,
+                    author: Some("Вы".into()),
+                    pictures: vec![picture("b/3"), picture("b/1"), picture("b/2")],
+                },
+            ]
+        );
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].contains(r#""types":["image","gallery"]"#));
         assert!(seen[0].contains(r#""prev":40"#));
         assert!(seen[0].contains(r#""pivot_id":600"#));
     }

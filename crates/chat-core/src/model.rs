@@ -236,7 +236,7 @@ pub struct Draft {
 }
 
 /// One picture of a message: its preview handle (kind `Thumbnail`), pixel size and file name.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GalleryItem {
     pub media: MediaRef,
     pub width: u32,
@@ -519,6 +519,7 @@ pub const MEDIA_PAGE: u32 = 40;
 pub enum MediaTab {
     Files,
     Links,
+    Media,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -535,6 +536,12 @@ pub enum MediaListItem {
         author: Option<String>,
         address: String,
         title: Option<String>,
+    },
+    /// One row per message, with its pictures in viewer order.
+    Picture {
+        timestamp: MessageTs,
+        author: Option<String>,
+        pictures: Vec<GalleryItem>,
     },
 }
 

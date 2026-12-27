@@ -187,6 +187,7 @@ pub struct Desktop {
     delete_pending: Vec<(ChatId, MessageTs)>,
     toast: Option<Toast>,
     viewer: Option<Viewer>,
+    viewer_from_media: bool,
     log: Option<LogView>,
     /// Whether a blocking overlay covered the chat when focus was last placed.
     covered: bool,
@@ -324,6 +325,7 @@ impl Desktop {
             delete_pending: Vec::new(),
             toast: None,
             viewer: None,
+            viewer_from_media: false,
             log: None,
             covered: false,
             focus,
@@ -421,6 +423,9 @@ impl Desktop {
                     .update(cx, |store, cx| store.close_in_chat_search(cx));
             }
             if matches!(self.info_view, InfoView::Media(_)) && !matches!(view, InfoView::Media(_)) {
+                if self.viewer_from_media {
+                    self.close_viewer(cx);
+                }
                 self.store.update(cx, |store, cx| store.close_media(cx));
             }
             self.info_view = view;
@@ -1167,17 +1172,35 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         let in_open_chat = self.open.as_ref().is_some_and(|o| o.chat == chat);
-        if !in_open_chat || self.blocked(cx) || index >= self.gallery_of(&chat, ts, cx).len() {
+        if !in_open_chat || self.blocked(cx) {
             return;
         }
+        let items = self.gallery_of(&chat, ts, cx);
+        if index >= items.len() {
+            return;
+        }
+        self.store.update(cx, |store, _| store.want_gallery(&items));
         self.message_menu = None;
         self.close_reactors(cx);
         self.viewer = Some(Viewer { chat, ts, index });
         cx.notify();
     }
 
+    pub(crate) fn open_media_viewer(
+        &mut self,
+        chat: ChatId,
+        ts: MessageTs,
+        cx: &mut Context<Self>,
+    ) {
+        if self.viewer.is_none() {
+            self.open_viewer(chat, ts, 0, cx);
+            self.viewer_from_media = self.viewer.is_some();
+        }
+    }
+
     pub(crate) fn close_viewer(&mut self, cx: &mut Context<Self>) {
         if self.viewer.take().is_some() {
+            self.viewer_from_media = false;
             cx.notify();
         }
     }
@@ -1191,8 +1214,10 @@ impl Desktop {
         else {
             return;
         };
-        let next = viewer::step(index, self.gallery_of(&chat, ts, cx).len(), delta);
+        let items = self.gallery_of(&chat, ts, cx);
+        let next = viewer::step(index, items.len(), delta);
         if next != index {
+            self.store.update(cx, |store, _| store.want_gallery(&items));
             if let Some(viewer) = self.viewer.as_mut() {
                 viewer.index = next;
             }
@@ -1202,13 +1227,19 @@ impl Desktop {
 
     /// The pictures of the loaded message `ts`; empty when the message is gone or holds none.
     fn gallery_of(&self, chat: &ChatId, ts: MessageTs, cx: &App) -> Vec<GalleryItem> {
-        let Some(timeline) = self.store.read(cx).timeline(chat) else {
-            return Vec::new();
-        };
-        match timeline.messages.binary_search_by_key(&ts, |m| m.timestamp) {
-            Ok(ix) => timeline.messages[ix].body.gallery_items(),
-            Err(_) => Vec::new(),
+        let store = self.store.read(cx);
+        if let Some(timeline) = store.timeline(chat)
+            && let Ok(ix) = timeline.messages.binary_search_by_key(&ts, |m| m.timestamp)
+        {
+            if timeline.messages[ix].body == MessageBody::Deleted {
+                return Vec::new();
+            }
+            let items = timeline.messages[ix].body.gallery_items();
+            if !items.is_empty() {
+                return items;
+            }
         }
+        store.media_pictures(chat, ts).unwrap_or_default().to_vec()
     }
 
     /// Keeps the viewer on something that still exists: it closes when its message was deleted or lost
@@ -1217,6 +1248,10 @@ impl Desktop {
         let Some(viewer) = self.viewer.as_ref() else {
             return;
         };
+        if self.viewer_from_media && !matches!(self.info_view, InfoView::Media(_)) {
+            self.close_viewer(cx);
+            return;
+        }
         let (chat, ts, index) = (viewer.chat.clone(), viewer.ts, viewer.index);
         let len = self.gallery_of(&chat, ts, cx).len();
         let in_open_chat = self.open.as_ref().is_some_and(|o| o.chat == chat);

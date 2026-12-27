@@ -1,7 +1,7 @@
 use super::*;
 use crate::info_panel::InfoView;
 use crate::widgets::painted;
-use bt_chat_core::model::MediaTab::{Files, Links};
+use bt_chat_core::model::MediaTab::{Files, Links, Media};
 
 fn assert_text_in_row(cx: &mut VisualTestContext, row: &'static str, expected: &[&str]) {
     let area = bounds(cx, row).expect("row is on screen");
@@ -71,6 +71,195 @@ fn file(timestamp: i64) -> MediaListItem {
         name: "отчёт.pdf".into(),
         size: 1536,
     }
+}
+
+fn pictures(timestamp: MessageTs, ids: &[&str]) -> MediaListItem {
+    MediaListItem::Picture {
+        timestamp,
+        author: None,
+        pictures: ids.iter().map(|id| picture(id)).collect(),
+    }
+}
+
+fn grid(h: &Harness, cx: &mut VisualTestContext) -> u64 {
+    click(cx, "media-tab-media");
+    load(h, "g", Media, None)
+}
+
+#[gpui::test]
+fn grid_opens_a_gallery_outside_history_and_loads_every_preview_once(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_files(&h, cx);
+    let request = grid(&h, cx);
+    let items = vec![pictures(50, &["a", "b", "c"]), pictures(40, &["d"])];
+    h.feed(cx, [page(Media, request, items, None)]);
+    let fetch = |id| Command::FetchMedia(picture(id).media);
+    assert_eq!(h.commands(), [fetch("a"), fetch("d")]);
+    let first = bounds(cx, "media-thumb-50").unwrap();
+    let second = bounds(cx, "media-thumb-40").unwrap();
+    assert!(first.right() <= second.left());
+    assert!(shown(cx, "media-count-50-3"));
+    assert!(!shown(cx, "media-count-40-1"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let ready = |id: &str| {
+        let path = dir.path().join(format!("{id}.png"));
+        std::fs::write(&path, PNG_1X1).unwrap();
+        ClientEvent::MediaReady {
+            media: picture(id).media,
+            path,
+        }
+    };
+    h.feed(cx, [ready("d")]);
+    assert!(shown(cx, "media-thumb-40-loaded"));
+    click(cx, "media-thumb-50");
+    assert_eq!(viewer_at(&h, cx), Some((50, 0)));
+    assert_eq!(h.commands(), [fetch("b"), fetch("c")]);
+    click(cx, "viewer-next");
+    click(cx, "viewer-next");
+    assert_eq!(viewer_at(&h, cx), Some((50, 2)));
+    h.feed(cx, [ready("a"), ready("b")]);
+    assert!(!shown(cx, "viewer-image-loaded"));
+    h.feed(cx, [ready("c")]);
+    assert!(shown(cx, "viewer-pos-3-3"));
+    assert!(shown(cx, "viewer-image-loaded"));
+    assert!(h.commands().is_empty());
+    h.desktop
+        .update(cx, |d, cx| d.set_info_view(InfoView::Root, cx));
+    cx.run_until_parked();
+    assert_eq!(viewer_at(&h, cx), None);
+}
+
+#[gpui::test]
+fn only_the_grid_viewer_closes_with_the_panel_for_a_shared_message(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    go_online(&h, cx);
+    open_with(&h, cx, vec![four_pictures()]);
+    click(cx, "chat-header");
+    h.commands();
+    for from_grid in [false, true] {
+        click(cx, "info-row-media");
+        load(&h, "g", Files, None);
+        let request = grid(&h, cx);
+        h.feed(
+            cx,
+            [page(
+                Media,
+                request,
+                vec![pictures(ts(2), &["v/1", "v/2", "v/3", "v/4"])],
+                None,
+            )],
+        );
+        if from_grid {
+            click(cx, "media-thumb-2");
+        } else {
+            open_viewer(&h, cx, ts(2), 0);
+        }
+        assert_eq!(viewer_at(&h, cx), Some((ts(2), 0)));
+        click(cx, "viewer-next");
+        assert!(h.commands().is_empty());
+        h.desktop
+            .update(cx, |d, cx| d.set_info_view(InfoView::Root, cx));
+        cx.run_until_parked();
+        assert_eq!(viewer_at(&h, cx), (!from_grid).then_some((ts(2), 1)));
+        h.desktop.update(cx, |d, cx| d.close_viewer(cx));
+        cx.run_until_parked();
+    }
+}
+
+#[gpui::test]
+fn deleting_a_grid_message_closes_either_viewer_and_discards_late_items(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    go_online(&h, cx);
+    open_with(&h, cx, vec![four_pictures()]);
+    click(cx, "chat-header");
+    h.commands();
+    click(cx, "info-row-media");
+    load(&h, "g", Files, None);
+    let request = grid(&h, cx);
+    let delete = |timestamp| ClientEvent::MessageDeleted {
+        chat: chat_g(),
+        timestamp,
+    };
+    h.feed(
+        cx,
+        [
+            delete(5),
+            page(
+                Media,
+                request,
+                vec![
+                    pictures(5, &["late"]),
+                    pictures(4, &["outside"]),
+                    pictures(3, &["removed"]),
+                    pictures(2, &["v/1"]),
+                    pictures(1, &["upsert"]),
+                ],
+                None,
+            ),
+        ],
+    );
+    assert!(!shown(cx, "media-thumb-5"));
+    assert!(
+        !h.commands()
+            .contains(&Command::FetchMedia(picture("late").media))
+    );
+    open_viewer(&h, cx, 2, 0);
+    assert_eq!(viewer_at(&h, cx), Some((2, 0)));
+    h.feed(cx, [delete(2)]);
+    assert_eq!(viewer_at(&h, cx), None);
+    click(cx, "media-thumb-4");
+    assert_eq!(viewer_at(&h, cx), Some((4, 0)));
+    h.feed(cx, [delete(4)]);
+    assert_eq!(viewer_at(&h, cx), None);
+    h.feed(
+        cx,
+        [ClientEvent::MessageUpserted(message(
+            "g",
+            1,
+            "alice",
+            false,
+            MessageBody::Deleted,
+        ))],
+    );
+    h.feed(
+        cx,
+        [ClientEvent::MessageUpserted(message(
+            "g",
+            3,
+            "alice",
+            false,
+            MessageBody::Gallery {
+                items: vec![picture("removed")],
+                caption: None,
+            },
+        ))],
+    );
+    click(cx, "media-thumb-3");
+    assert_eq!(viewer_at(&h, cx), Some((3, 0)));
+    h.feed(cx, [history("g", vec![text("g", 2), text("g", 6)], true)]);
+    assert_eq!(viewer_at(&h, cx), None);
+    assert!(
+        h.store
+            .read_with(cx, |s, _| s.media_list(Media).unwrap().items.is_empty())
+    );
+}
+
+#[gpui::test]
+fn grid_retries_a_failed_page_only_on_click_and_handles_empty_pages(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_files(&h, cx);
+    let request = grid(&h, cx);
+    h.feed(cx, [page(Media, request, vec![], Some(29))]);
+    let request = load(&h, "g", Media, Some(29));
+    h.feed(cx, [failed(Media, request)]);
+    assert!(shown(cx, "media-error"));
+    assert!(h.commands().is_empty());
+    click(cx, "media-retry");
+    let request = load(&h, "g", Media, Some(29));
+    painted::clear();
+    h.feed(cx, [page(Media, request, vec![], None)]);
+    assert_text_in_row(cx, "media-empty", &["В этом чате нет изображений"]);
 }
 
 fn assert_closed(h: &Harness, cx: &mut VisualTestContext) {
