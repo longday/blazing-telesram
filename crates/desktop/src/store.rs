@@ -5,10 +5,10 @@ use async_channel::{Receiver, Sender};
 use bt_chat_core::client::REACTORS_PAGE;
 use bt_chat_core::model::{
     Availability, ChatId, ChatKind, ChatMembers, ChatSummary, ClientEvent, Command,
-    ConnectionState, Delivery, DownloadFailure, Draft, HistoryChunk, MediaKind, MediaRef, Message,
-    MessageBody, MessageHit, MessagePreview, MessageTs, Notifications, OwnStatus, PayloadId,
-    PinnedMessage, Profile, Reactor, ReactorsPage, ReplyTarget, SavedStatus, SearchFailure,
-    SearchHits, SearchId, StatusChange, UserCard, UserId,
+    ConnectionState, Delivery, DownloadFailure, Draft, HistoryChunk, MediaFailure, MediaKind,
+    MediaListItem, MediaRef, MediaTab, Message, MessageBody, MessageHit, MessagePreview, MessageTs,
+    Notifications, OwnStatus, PayloadId, PinnedMessage, Profile, Reactor, ReactorsPage,
+    ReplyTarget, SavedStatus, SearchFailure, SearchHits, SearchId, StatusChange, UserCard, UserId,
 };
 use bt_chat_core::reactions::{ReactionCode, Reactions};
 use gpui::{Context, EventEmitter, Task};
@@ -132,6 +132,39 @@ pub enum SearchStatus {
     Loading,
     Ready,
     Failed(SearchFailure),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaStatus {
+    Loading,
+    Ready,
+    Failed(MediaFailure),
+}
+
+/// `next` stays at the last successful page's pivot during a read and on failure.
+#[derive(Debug)]
+pub struct MediaTabState {
+    request: u64,
+    pub status: MediaStatus,
+    pub items: Vec<MediaListItem>,
+    pub more: bool,
+    pub next: Option<MessageTs>,
+}
+
+/// Only the open panel owns lists. Switching tabs keeps both; leaving drops both.
+struct MediaLists {
+    chat: ChatId,
+    files: Option<MediaTabState>,
+    links: Option<MediaTabState>,
+}
+
+impl MediaLists {
+    fn slot(&mut self, tab: MediaTab) -> &mut Option<MediaTabState> {
+        match tab {
+            MediaTab::Files => &mut self.files,
+            MediaTab::Links => &mut self.links,
+        }
+    }
 }
 
 /// Where a plain read (the members of a chat, the own profile) stands. There is no entry before the
@@ -525,6 +558,7 @@ pub struct ChatStore {
     typing: HashMap<ChatId, Vec<Typist>>,
     search: Option<SearchState>,
     in_chat_search: Option<InChatSearchState>,
+    media_lists: Option<MediaLists>,
     /// Shared across scopes and never reset, even on an account switch.
     last_search: SearchId,
     /// Member lists by chat, held in memory only.
@@ -545,8 +579,7 @@ pub struct ChatStore {
     reactors: Option<ReactorsView>,
     /// The open user card.
     user_card: Option<UserCardView>,
-    /// The last `LoadReactors` or `LoadUserCard` token handed out; only grows, so it is never reset
-    /// by close, reopen or sign-out.
+    /// Shared by reactor, user card and media reads; never reset by close, reopen or sign-out.
     next_request: u64,
     /// When the open list is read again after a change of its message's reactions.
     refresh: RefreshSchedule,
@@ -586,6 +619,7 @@ impl ChatStore {
             typing: HashMap::new(),
             search: None,
             in_chat_search: None,
+            media_lists: None,
             last_search: SearchId(0),
             members: HashMap::new(),
             members_stale: HashSet::new(),
@@ -615,6 +649,7 @@ impl ChatStore {
         self.downloads.clear();
         self.search = None;
         self.in_chat_search = None;
+        self.media_lists = None;
         self.members.clear();
         self.members_stale.clear();
         self.profile = None;
@@ -645,6 +680,7 @@ impl ChatStore {
                 {
                     self.selected = None;
                     self.in_chat_search = None;
+                    self.media_lists = None;
                 }
                 cx.emit(StoreEvent::Chats);
                 self.open_pending(cx);
@@ -692,7 +728,8 @@ impl ChatStore {
             ClientEvent::Connection(state) => {
                 // A read still out when the connection comes back was sent before it: its answer is
                 // not current (the HTTP request is not cancelled by the drop).
-                if state == ConnectionState::Online && self.connection != ConnectionState::Online {
+                let reconnected = state == ConnectionState::Online && self.connection != state;
+                if reconnected {
                     self.members_stale.extend(
                         (self.members.iter())
                             .filter(|(_, s)| **s == MembersState::Loading)
@@ -709,6 +746,16 @@ impl ChatStore {
                     self.status.expiry = None;
                 }
                 self.connection = state;
+                if reconnected {
+                    for tab in [MediaTab::Files, MediaTab::Links] {
+                        if self
+                            .media_list(tab)
+                            .is_some_and(|s| s.status == MediaStatus::Failed(MediaFailure::Offline))
+                        {
+                            self.request_media(tab);
+                        }
+                    }
+                }
                 cx.emit(StoreEvent::Connection);
             }
             ClientEvent::SessionExpired => {
@@ -783,6 +830,35 @@ impl ChatStore {
                     return;
                 };
                 state.status = SearchStatus::Failed(reason);
+            }
+            ClientEvent::MediaLoaded {
+                chat,
+                tab,
+                request,
+                page,
+            } => {
+                let Some(state) = self.pending_media(&chat, tab, request) else {
+                    return;
+                };
+                if state.items.is_empty() {
+                    state.items = page.items;
+                } else {
+                    state.items.extend(page.items);
+                }
+                state.next = page.next;
+                state.more = page.more;
+                state.status = MediaStatus::Ready;
+            }
+            ClientEvent::MediaFailed {
+                chat,
+                tab,
+                request,
+                reason,
+            } => {
+                let Some(state) = self.pending_media(&chat, tab, request) else {
+                    return;
+                };
+                state.status = MediaStatus::Failed(reason);
             }
             ClientEvent::Members(members) => {
                 self.finish_members(members.chat.clone(), MembersState::Ready(members), cx)
@@ -941,6 +1017,7 @@ impl ChatStore {
             timeline.loading_older = false;
         }
         self.in_chat_search = None;
+        self.media_lists = None;
         self.selected = Some(chat.clone());
         self.send(Command::OpenChat(chat));
         cx.notify();
@@ -1225,6 +1302,108 @@ impl ChatStore {
     fn next_search_id(&mut self) -> SearchId {
         self.last_search = SearchId(self.last_search.0 + 1);
         self.last_search
+    }
+
+    pub fn media_list(&self, tab: MediaTab) -> Option<&MediaTabState> {
+        let lists = self.media_lists.as_ref()?;
+        match tab {
+            MediaTab::Files => lists.files.as_ref(),
+            MediaTab::Links => lists.links.as_ref(),
+        }
+    }
+
+    pub fn open_media_tab(&mut self, chat: &ChatId, tab: MediaTab, cx: &mut Context<Self>) {
+        if self
+            .media_lists
+            .as_ref()
+            .is_none_or(|lists| lists.chat != *chat)
+        {
+            self.media_lists = Some(MediaLists {
+                chat: chat.clone(),
+                files: None,
+                links: None,
+            });
+        }
+        if self.media_list(tab).is_none() {
+            self.request_media(tab);
+            cx.notify();
+        }
+    }
+
+    pub fn close_media(&mut self, cx: &mut Context<Self>) {
+        if self.media_lists.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn load_more_media(&mut self, chat: &ChatId, tab: MediaTab, cx: &mut Context<Self>) {
+        if self
+            .media_lists
+            .as_ref()
+            .is_some_and(|lists| lists.chat == *chat)
+            && self
+                .media_list(tab)
+                .is_some_and(|s| s.status == MediaStatus::Ready && s.more && s.next.is_some())
+        {
+            self.request_media(tab);
+            cx.notify();
+        }
+    }
+
+    pub fn retry_media(&mut self, chat: &ChatId, tab: MediaTab, cx: &mut Context<Self>) {
+        if self
+            .media_lists
+            .as_ref()
+            .is_some_and(|lists| lists.chat == *chat)
+            && self
+                .media_list(tab)
+                .is_some_and(|s| matches!(s.status, MediaStatus::Failed(_)))
+        {
+            self.request_media(tab);
+            cx.notify();
+        }
+    }
+
+    fn request_media(&mut self, tab: MediaTab) {
+        let Some(lists) = self.media_lists.as_mut() else {
+            return;
+        };
+        let state = lists.slot(tab).get_or_insert_with(|| MediaTabState {
+            request: 0,
+            status: MediaStatus::Loading,
+            items: Vec::new(),
+            more: false,
+            next: None,
+        });
+        if self.connection != ConnectionState::Online {
+            state.status = MediaStatus::Failed(MediaFailure::Offline);
+            return;
+        }
+        self.next_request += 1;
+        state.request = self.next_request;
+        state.status = MediaStatus::Loading;
+        let before = state.next;
+        let command = Command::LoadMedia {
+            chat: lists.chat.clone(),
+            tab,
+            before,
+            request: self.next_request,
+        };
+        self.send(command);
+    }
+
+    fn pending_media(
+        &mut self,
+        chat: &ChatId,
+        tab: MediaTab,
+        request: u64,
+    ) -> Option<&mut MediaTabState> {
+        self.media_lists
+            .as_mut()
+            .filter(|lists| lists.chat == *chat)?
+            .slot(tab)
+            .as_mut()
+            .filter(|s| s.request == request && s.status == MediaStatus::Loading)
     }
 
     pub fn in_chat_search_state(&self) -> Option<&InChatSearchState> {
@@ -3356,6 +3535,213 @@ mod tests {
             });
             let state = rig.scoped(cx).unwrap();
             assert!(state.hits.is_empty() && !state.full);
+        }
+
+        mod media_lists {
+            use super::*;
+            use MediaTab::{Files, Links};
+            use bt_chat_core::model::MediaChunk;
+
+            fn room() -> ChatId {
+                ChatId("room".into())
+            }
+
+            fn link(timestamp: MessageTs) -> MediaListItem {
+                MediaListItem::Link {
+                    timestamp,
+                    author: None,
+                    address: format!("https://example.org/{timestamp}"),
+                    title: None,
+                }
+            }
+
+            fn loaded(request: u64, timestamp: MessageTs, more: bool) -> ClientEvent {
+                ClientEvent::MediaLoaded {
+                    chat: room(),
+                    tab: Links,
+                    request,
+                    page: MediaChunk {
+                        items: vec![link(timestamp)],
+                        more,
+                        next: Some(timestamp - 1),
+                    },
+                }
+            }
+
+            fn failed(request: u64, reason: MediaFailure) -> ClientEvent {
+                ClientEvent::MediaFailed {
+                    chat: room(),
+                    tab: Links,
+                    request,
+                    reason,
+                }
+            }
+
+            impl Rig {
+                fn open(&self, cx: &mut TestAppContext, tab: MediaTab) {
+                    self.store
+                        .update(cx, |s, cx| s.open_media_tab(&room(), tab, cx));
+                }
+
+                fn request(&self, tab: MediaTab, before: Option<MessageTs>) -> u64 {
+                    let commands = self.commands();
+                    let [
+                        Command::LoadMedia {
+                            chat,
+                            tab: actual,
+                            before: cursor,
+                            request,
+                        },
+                    ] = commands.as_slice()
+                    else {
+                        panic!("expected one media request, got {commands:?}");
+                    };
+                    assert_eq!((chat, *actual, *cursor), (&room(), tab, before));
+                    *request
+                }
+
+                fn links(
+                    &self,
+                    cx: &mut TestAppContext,
+                    status: MediaStatus,
+                    items: &[MediaListItem],
+                ) {
+                    self.store.read_with(cx, |s, _| {
+                        let state = s.media_list(Links).unwrap();
+                        assert_eq!(state.status, status);
+                        assert_eq!(state.items, items);
+                    });
+                }
+            }
+
+            #[gpui::test]
+            fn tabs_load_once_and_only_accept_their_own_opening(cx: &mut TestAppContext) {
+                let rig = Rig::new(cx);
+                rig.apply(cx, ClientEvent::Connection(ConnectionState::Online));
+                rig.open(cx, Links);
+                rig.open(cx, Links);
+                let old = rig.request(Links, None);
+                rig.links(cx, MediaStatus::Loading, &[]);
+                rig.open(cx, Files);
+                rig.open(cx, Links);
+                let files = rig.request(Files, None);
+                rig.apply(cx, loaded(files, 55, false));
+                rig.links(cx, MediaStatus::Loading, &[]);
+                rig.store.update(cx, |s, cx| s.close_media(cx));
+                rig.apply(cx, loaded(old, 50, false));
+                rig.store.read_with(cx, |s, _| {
+                    assert!(s.media_list(Files).is_none());
+                    assert!(s.media_list(Links).is_none());
+                });
+
+                rig.open(cx, Links);
+                let new = rig.request(Links, None);
+                rig.apply(cx, loaded(old, 50, false));
+                rig.apply(
+                    cx,
+                    ClientEvent::MediaFailed {
+                        chat: ChatId("other".into()),
+                        tab: Links,
+                        request: new,
+                        reason: MediaFailure::Failed,
+                    },
+                );
+                rig.links(cx, MediaStatus::Loading, &[]);
+                rig.apply(cx, loaded(new, 60, false));
+                rig.links(cx, MediaStatus::Ready, &[link(60)]);
+                rig.store
+                    .update(cx, |s, cx| s.select(ChatId("other".into()), cx));
+                rig.store
+                    .read_with(cx, |s, _| assert!(s.media_list(Links).is_none()));
+            }
+
+            #[gpui::test]
+            fn paging_keeps_rows_and_retries_the_same_cursor_once(cx: &mut TestAppContext) {
+                let rig = Rig::new(cx);
+                rig.apply(cx, ClientEvent::Connection(ConnectionState::Online));
+                let more = |cx: &mut TestAppContext| {
+                    rig.store
+                        .update(cx, |s, cx| s.load_more_media(&room(), Links, cx));
+                };
+                more(cx);
+                assert!(rig.commands().is_empty());
+                rig.open(cx, Links);
+                more(cx);
+                rig.apply(cx, loaded(rig.request(Links, None), 90, true));
+                more(cx);
+                more(cx);
+                let page = rig.request(Links, Some(89));
+                rig.links(cx, MediaStatus::Loading, &[link(90)]);
+                rig.apply(cx, failed(page, MediaFailure::Failed));
+                more(cx);
+                rig.links(cx, MediaStatus::Failed(MediaFailure::Failed), &[link(90)]);
+                assert!(rig.commands().is_empty());
+                for _ in 0..2 {
+                    rig.store
+                        .update(cx, |s, cx| s.retry_media(&room(), Links, cx));
+                }
+                let retry = rig.request(Links, Some(89));
+                rig.apply(cx, failed(page, MediaFailure::Failed));
+                rig.links(cx, MediaStatus::Loading, &[link(90)]);
+                rig.apply(cx, loaded(retry, 70, false));
+                more(cx);
+                rig.links(cx, MediaStatus::Ready, &[link(90), link(70)]);
+                assert!(rig.commands().is_empty());
+            }
+
+            #[gpui::test]
+            fn links_first_page_failure_needs_a_manual_retry(cx: &mut TestAppContext) {
+                let rig = Rig::new(cx);
+                rig.apply(cx, ClientEvent::Connection(ConnectionState::Online));
+                rig.open(cx, Links);
+                rig.apply(cx, failed(rig.request(Links, None), MediaFailure::Failed));
+                for _ in 0..3 {
+                    rig.open(cx, Links);
+                    rig.store
+                        .update(cx, |s, cx| s.load_more_media(&room(), Links, cx));
+                    rig.apply(cx, ClientEvent::Connection(ConnectionState::Offline));
+                    rig.apply(cx, ClientEvent::Connection(ConnectionState::Online));
+                    rig.links(cx, MediaStatus::Failed(MediaFailure::Failed), &[]);
+                }
+                assert!(rig.commands().is_empty());
+                for _ in 0..2 {
+                    rig.store
+                        .update(cx, |s, cx| s.retry_media(&room(), Links, cx));
+                }
+                rig.apply(cx, loaded(rig.request(Links, None), 80, false));
+                rig.links(cx, MediaStatus::Ready, &[link(80)]);
+            }
+
+            #[gpui::test]
+            fn reconnect_resumes_only_offline_pages_once(cx: &mut TestAppContext) {
+                let rig = Rig::new(cx);
+                rig.apply(cx, ClientEvent::Connection(ConnectionState::Online));
+                rig.open(cx, Links);
+                rig.apply(cx, loaded(rig.request(Links, None), 40, true));
+                rig.apply(cx, ClientEvent::Connection(ConnectionState::Offline));
+                rig.open(cx, Files);
+                rig.store.read_with(cx, |s, _| {
+                    assert_eq!(
+                        s.media_list(Files).unwrap().status,
+                        MediaStatus::Failed(MediaFailure::Offline)
+                    );
+                });
+                assert!(rig.commands().is_empty());
+                rig.apply(cx, ClientEvent::Connection(ConnectionState::Online));
+                rig.apply(cx, ClientEvent::Connection(ConnectionState::Online));
+                rig.request(Files, None);
+                rig.links(cx, MediaStatus::Ready, &[link(40)]);
+                rig.store
+                    .update(cx, |s, cx| s.load_more_media(&room(), Links, cx));
+                let page = rig.request(Links, Some(39));
+                rig.apply(cx, ClientEvent::Connection(ConnectionState::Offline));
+                rig.apply(cx, failed(page, MediaFailure::Offline));
+                rig.links(cx, MediaStatus::Failed(MediaFailure::Offline), &[link(40)]);
+                assert!(rig.commands().is_empty());
+                rig.apply(cx, ClientEvent::Connection(ConnectionState::Online));
+                rig.request(Links, Some(39));
+                rig.links(cx, MediaStatus::Loading, &[link(40)]);
+            }
         }
 
         #[gpui::test]
