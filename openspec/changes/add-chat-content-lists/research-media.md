@@ -1,5 +1,15 @@
 # Research: media, files and links of a chat (`get_media_messages`)
 
+## R-app-media (3.3, partial, 2026-12-27)
+
+Guarded macOS release, isolated cache. Opened the panel, saw file download controls, switched to Links and back. No original downloaded, no account write sent. No user-designated chat or approved download. The title sweep, 20-chat retry measurement, chat-kind matrix and forwarded-file timestamp comparison remain unverified live.
+
+## R-app-grid (4.2, partial, 2026-12-27)
+
+The grid showed thumbnails and a count badge. Scrolling to the end caused another media request. A three-picture album opened; each position showed image detail, and Escape returned to the grid. Another album advanced to its second position but the image check there was inconclusive. One media fetch returned 403 during the run; not linked to a particular image. No media-list request failed. No outgoing writes observed.
+
+The app check did not establish which messages were outside loaded history, forwarded or videos. Automated tests cover those cases, removal during viewing, late pages, and closing only the grid-origin viewer on panel exit.
+
 Notes of the change `add-chat-content-lists` (CCL) for units M (files and links) and G (the picture grid), and for the important list (see the finding below). One writer at a time per section: **R-bundle** is task 0.2 (static, below); R-media-live is 0.4 (after 3.1), R-app-media 3.3, R-app-grid 4.2. The sister note is `research-search.md` (in-chat `search`); the method, the build and the file list are recorded there once and are not repeated: **build 3.7.5, files under `https://yastatic.net/s3/chat-static/telemessenger/_/3.7.5/web/`, read on 2026-11-30, anonymous and cookie-less, nothing called** (see "Method" in `research-search.md`). No code is reproduced; names of wire methods, keys, i18n keys and module roles only.
 
 ## R-bundle (task 0.2, static, 2026-11-30)
