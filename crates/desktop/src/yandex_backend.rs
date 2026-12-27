@@ -14,6 +14,8 @@ use yandex_proto::client::{Client, ClientConfig};
 use yandex_proto::error::ProtoError;
 use yandex_proto::manage::{MAX_CHAT_TITLE, ManageError};
 use yandex_proto::media::{AvatarSize, MediaTarget};
+use yandex_proto::media_list::{MediaItem, MediaPage};
+use yandex_proto::request::MediaKind as WireMediaKind;
 use yandex_proto::search::SearchItems;
 use yandex_proto::session::Session;
 use yandex_proto::wire::{
@@ -799,6 +801,40 @@ impl Backend for YandexBackend {
         })
     }
 
+    async fn media_messages(
+        &self,
+        chat: &ChatId,
+        tab: MediaTab,
+        before: Option<MessageTs>,
+        limit: u32,
+    ) -> Result<MediaChunk, BackendError> {
+        let (client, me) = self.client()?;
+        let kind = match tab {
+            MediaTab::Files => WireMediaKind::File,
+            MediaTab::Links => WireMediaKind::Link,
+        };
+        let page = client
+            .media_messages(&chat.0, kind, before, limit)
+            .await
+            .map_err(backend_error)?;
+        let anonymous = page.items.iter().filter_map(|item| {
+            let from = match item {
+                MediaItem::File(item) => item.from.as_ref()?,
+                MediaItem::Link(item) => item.from.as_ref()?,
+                MediaItem::Message(message) => message.from.as_ref()?,
+            };
+            let guid = from.guid.as_ref()?;
+            (from.display_name.is_none() && guid != &me).then(|| guid.clone())
+        });
+        Users {
+            client: &client,
+            cache: &self.users,
+        }
+        .load(anonymous.collect())
+        .await?;
+        Ok(media_chunk(page, limit, &me, &self.users.lock().unwrap()))
+    }
+
     async fn members(&self, chat: &ChatSummary) -> Result<ChatMembers, BackendError> {
         let (client, me) = self.client()?;
         if chat.kind == ChatKind::Private {
@@ -1464,22 +1500,74 @@ fn search_hits(
             .messages
             .iter()
             .take(limit)
-            .map(|m| {
-                let own = m.from.as_ref().and_then(|f| f.guid.as_deref()) == Some(me);
-                MessageHit {
-                    chat: ChatId(m.chat.clone()),
-                    chat_title: chat_title(&m.chat).unwrap_or_default(),
-                    timestamp: m.timestamp,
-                    author_name: if own {
-                        Some("Вы".into())
-                    } else {
-                        sender_name(m.from.as_ref(), users)
-                    },
-                    text: body(&m.body).preview_text(),
-                }
+            .map(|m| MessageHit {
+                chat: ChatId(m.chat.clone()),
+                chat_title: chat_title(&m.chat).unwrap_or_default(),
+                timestamp: m.timestamp,
+                author_name: list_author(m.from.as_ref(), me, users),
+                text: body(&m.body).preview_text(),
             })
             .collect(),
     }
+}
+
+fn list_author(
+    from: Option<&WireSender>,
+    me: &str,
+    users: &HashMap<String, WireUser>,
+) -> Option<String> {
+    if from.and_then(|sender| sender.guid.as_deref()) == Some(me) {
+        Some("Вы".into())
+    } else {
+        sender_name(from, users)
+    }
+}
+
+fn media_chunk(
+    page: MediaPage,
+    limit: u32,
+    me: &str,
+    users: &HashMap<String, WireUser>,
+) -> MediaChunk {
+    // Paging counts wire rows, including skipped ones, not the addresses or files shown.
+    let next = page.next_pivot();
+    let more = page.more(limit) && next.is_some();
+    let items = page
+        .items
+        .into_iter()
+        .map(|item| match item {
+            MediaItem::File(item) => MediaListItem::File {
+                timestamp: item.timestamp,
+                author: list_author(item.from.as_ref(), me, users),
+                media: MediaRef {
+                    id: item.file.id,
+                    kind: MediaKind::File,
+                },
+                name: item.file.name.unwrap_or_else(|| "Файл".into()),
+                size: item.file.size.unwrap_or(0),
+            },
+            MediaItem::Link(item) => {
+                let mut address = item.address;
+                const MAILTO: &str = "mailto:";
+                if address
+                    .get(..MAILTO.len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(MAILTO))
+                {
+                    address.drain(..MAILTO.len());
+                }
+                MediaListItem::Link {
+                    timestamp: item.timestamp,
+                    author: list_author(item.from.as_ref(), me, users),
+                    address,
+                    title: item.title,
+                }
+            }
+            MediaItem::Message(_) => {
+                unreachable!("file and link reads never return whole messages")
+            }
+        })
+        .collect();
+    MediaChunk { items, more, next }
 }
 
 fn authors(messages: &[WireMessage]) -> Vec<String> {
@@ -3260,6 +3348,184 @@ mod tests {
         assert!(!seen[0].contains("messages_filter"));
         assert!(seen[1].contains(r#""query":"""#));
         assert!(seen[1].contains(r#""messages_filter":{"is_important":true}"#));
+    }
+
+    #[tokio::test]
+    async fn media_files_keep_download_handles_and_the_forwarding_sender_and_time() {
+        assert_eq!(MEDIA_PAGE, yandex_proto::request::MEDIA_PAGE);
+        let chat = ChatId("0/1/g".into());
+        let mut forward = server_row(&chat.0, 500, "u1", false, json!({}));
+        forward["ForwardedMessages"] = json!([{
+            "Payload": {
+                "ChatId": "0/1/source",
+                "MiscFile": { "FileInfo": { "Id2": "b/doc", "Name": "a.pdf", "Size": 42 } }
+            },
+            "ServerMessageInfo": { "Timestamp": 10, "From": { "Guid": "me" } }
+        }]);
+        let video = server_row(
+            &chat.0,
+            300,
+            "me",
+            false,
+            json!({ "MiscFile": { "FileInfo": { "Id2": "b/video", "Name": "clip.mp4" } } }),
+        );
+        let reply = json!({ "status": "ok", "data": {
+            "messages": [
+                { "ServerMessage": {
+                    "ClientMessage": { "Plain": {
+                        "ChatId": chat.0, "MiscFile": { "FileInfo": { "Id2": "b/plain" } }
+                    }},
+                    "ServerMessageInfo": { "Timestamp": 100 }
+                }},
+                { "ServerMessage": video },
+                { "ServerMessage": forward }
+            ],
+            "info": { "has_prev": true }
+        }});
+        let (config, seen) = registry_stub(vec![("200 OK", reply.to_string())]);
+        let cache = HashMap::from([user("u1", "Boris")]);
+        let (backend, _) = backend_with_config(config, None, vec![], cache).await;
+        let page = backend
+            .media_messages(&chat, MediaTab::Files, Some(600), MEDIA_PAGE)
+            .await
+            .unwrap();
+        assert_eq!((page.more, page.next), (true, Some(99)));
+        let file = |id: &str| MediaRef {
+            id: id.into(),
+            kind: MediaKind::File,
+        };
+        assert_eq!(
+            page.items,
+            [
+                MediaListItem::File {
+                    timestamp: 500,
+                    author: Some("Boris".into()),
+                    media: file("b/doc"),
+                    name: "a.pdf".into(),
+                    size: 42,
+                },
+                MediaListItem::File {
+                    timestamp: 300,
+                    author: Some("Вы".into()),
+                    media: file("b/video"),
+                    name: "clip.mp4".into(),
+                    size: 0,
+                },
+                MediaListItem::File {
+                    timestamp: 100,
+                    author: None,
+                    media: file("b/plain"),
+                    name: "Файл".into(),
+                    size: 0,
+                },
+            ]
+        );
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].contains(r#""chat_id":"0/1/g""#));
+        assert!(seen[0].contains(r#""types":["file"]"#));
+        assert!(seen[0].contains(r#""prev":40"#));
+        assert!(seen[0].contains(r#""pivot_id":600"#));
+    }
+
+    #[tokio::test]
+    async fn media_links_remove_only_a_leading_mailto_and_keep_each_title() {
+        let chat = ChatId("0/1/g".into());
+        let message = server_row(
+            &chat.0,
+            200,
+            "u1",
+            false,
+            json!({ "Text": { "MessageText": "links" } }),
+        );
+        let reply = json!({ "status": "ok", "data": {
+            "messages": [{ "ServerMessage": message }],
+            "metadata": [{
+                "links": ["MaIlTo:one@example.org", "https://example.org/mailto:two"],
+                "preview": [{ "url": "MaIlTo:one@example.org", "title": "Email" }]
+            }]
+        }});
+        let (config, seen) = registry_stub(vec![
+            ("200 OK", reply.to_string()),
+            ("200 OK", users_reply(json!([record("u1")]))),
+        ]);
+        let (backend, _) = backend_with_config(config, None, vec![], HashMap::new()).await;
+        let page = backend
+            .media_messages(&chat, MediaTab::Links, None, MEDIA_PAGE)
+            .await
+            .unwrap();
+        assert_eq!(
+            page.items,
+            [
+                MediaListItem::Link {
+                    timestamp: 200,
+                    author: Some("SENTINEL-NAME".into()),
+                    address: "one@example.org".into(),
+                    title: Some("Email".into()),
+                },
+                MediaListItem::Link {
+                    timestamp: 200,
+                    author: Some("SENTINEL-NAME".into()),
+                    address: "https://example.org/mailto:two".into(),
+                    title: None,
+                },
+            ]
+        );
+        let seen = seen.lock().unwrap();
+        assert!(seen[0].contains(r#""types":["link"]"#));
+        assert!(seen[0].contains(r#""prev":40"#));
+    }
+
+    #[tokio::test]
+    async fn media_paging_uses_wire_rows_even_when_all_are_skipped_and_requires_a_cursor() {
+        let chat = ChatId("0/1/g".into());
+        let rows: Vec<_> = (100..140)
+            .map(|ts| {
+                let body = json!({ "Text": { "MessageText": "not a file" } });
+                json!({ "ServerMessage": server_row(&chat.0, ts, "me", false, body) })
+            })
+            .collect();
+        let reply = |data| {
+            (
+                "200 OK",
+                json!({ "status": "ok", "data": data }).to_string(),
+            )
+        };
+        let (config, _) = registry_stub(vec![
+            reply(json!({ "messages": rows, "info": { "has_prev": false } })),
+            reply(json!({ "messages": rows, "info": { "has_prev": true } })),
+            reply(json!({ "messages": rows })),
+            reply(json!({ "messages": [], "info": { "has_prev": true } })),
+        ]);
+        let (backend, _) = backend_with_config(config, None, vec![], HashMap::new()).await;
+        let expected_pages = [
+            (false, Some(99)),
+            (true, Some(99)),
+            (true, Some(99)),
+            (false, None),
+        ];
+        for expected in expected_pages {
+            let page = backend
+                .media_messages(&chat, MediaTab::Files, None, MEDIA_PAGE)
+                .await
+                .unwrap();
+            assert!(page.items.is_empty());
+            assert_eq!((page.more, page.next), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn media_links_report_a_503_without_retrying() {
+        let (config, seen) = registry_stub(vec![
+            ("503 Service Unavailable", "unavailable".into()),
+            ("200 OK", r#"{"status":"ok","data":{"messages":[]}}"#.into()),
+        ]);
+        let (backend, _) = backend_with_config(config, None, vec![], HashMap::new()).await;
+        let chat = ChatId("0/1/g".into());
+        let load = || backend.media_messages(&chat, MediaTab::Links, None, MEDIA_PAGE);
+        assert!(load().await.is_err());
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert!(load().await.unwrap().items.is_empty());
     }
 
     #[test]
