@@ -1,4 +1,4 @@
-//! Chat info panel: the people and message search of the open chat, right of the chat pane.
+//! Chat info panel: people, search and content lists of the open chat, right of the chat pane.
 //!
 //! The members view follows the store's `MembersState` (`body`); the rows are built on demand
 //! for the visible range, because a list may hold a thousand people. Only users are listed: the server's
@@ -12,7 +12,9 @@ use crate::search_results::{self, StatusLine};
 use crate::store::{ChatStore, MembersState, SearchStatus, UserCardSeed};
 use crate::theme::*;
 use crate::widgets::{Ellipsis, avatar, button};
-use bt_chat_core::model::{ChatId, ChatKind, ConnectionState, Member, MemberRole, SearchFailure};
+use bt_chat_core::model::{
+    ChatId, ChatKind, ConnectionState, MediaTab, Member, MemberRole, SearchFailure,
+};
 use gpui::{prelude::*, *};
 use std::ops::Range;
 
@@ -68,6 +70,7 @@ pub enum InfoView {
     Root,
     Members,
     Search,
+    Media(MediaTab),
     Important,
 }
 
@@ -81,6 +84,7 @@ pub enum RootRow {
     Search {
         channel: bool,
     },
+    Media,
     Important,
 }
 
@@ -113,9 +117,9 @@ pub fn root_rows(
         count: members_count_text(state, connection),
     };
     match kind {
-        ChatKind::Private => vec![search, RootRow::Important],
-        ChatKind::Group => vec![members(), search, RootRow::Important],
-        ChatKind::Channel => vec![members(), search],
+        ChatKind::Private => vec![search, RootRow::Media, RootRow::Important],
+        ChatKind::Group => vec![members(), search, RootRow::Media, RootRow::Important],
+        ChatKind::Channel => vec![members(), search, RootRow::Media],
     }
 }
 
@@ -324,6 +328,12 @@ fn root_row(row: RootRow, cx: &mut Context<Desktop>) -> Stateful<Div> {
             None,
             InfoView::Search,
         ),
+        RootRow::Media => (
+            "info-row-media",
+            "Медиа, файлы и ссылки",
+            None,
+            InfoView::Media(MediaTab::Files),
+        ),
         RootRow::Important => (
             "info-row-important",
             IMPORTANT_TITLE,
@@ -506,6 +516,9 @@ pub fn render(
     let content = match (view, chat_kind) {
         (InfoView::Search, _) => search(store, Some(field), clock, cx).into_any_element(),
         (InfoView::Important, _) => search(store, None, clock, cx).into_any_element(),
+        (InfoView::Media(tab), _) => {
+            crate::media_view::render(chat, tab, store, clock, cx).into_any_element()
+        }
         (InfoView::Root, Some(kind)) => {
             let state = store.read(cx);
             let members = state.members_state(chat);

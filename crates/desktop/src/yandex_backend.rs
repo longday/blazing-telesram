@@ -3367,7 +3367,10 @@ mod tests {
             300,
             "me",
             false,
-            json!({ "MiscFile": { "FileInfo": { "Id2": "b/video", "Name": "clip.mp4" } } }),
+            json!({ "MiscFile": {
+                "FileInfo": { "Id2": "b/video", "Name": "clip.mp4" },
+                "PreviewHint": { "VideoPreview": { "Width": 1, "Height": 1, "DurationMs": 5 } }
+            } }),
         );
         let reply = json!({ "status": "ok", "data": {
             "messages": [
