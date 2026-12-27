@@ -113,7 +113,7 @@ State at `main` `adefdcb` (2026-12-01); the holders are read from `.runtime/clai
 
 ## 4. Close
 
-- [ ] 4.1 Archive
+- [x] 4.1 Archive
   - **Depends:** units P and C merged and their checks recorded.
   - **Owns:** none by this change; **the Integrator** adds the section to `DEPENDENCIES.md`, records merge hashes and live results, runs `openspec archive add-call-events` (the delta syncs into the new main spec `call-events`) and comments on #48 with the link.
   - **Done when:** `openspec validate --all --strict` is green.
