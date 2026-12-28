@@ -67,6 +67,6 @@ None.
 - **O1** Calls: is the link hand-off (open the meeting in the browser) acceptable as the first slice, or must calls be in-app (default: hand-off, in-app only if unit K says it is feasible and the user wants it)?
 - **O2** Rename «Отдел» to «Подразделение» (default yes)?
 - **O3** Should the card's media and importance rows exist for a person with no private chat (they would show nothing)? Default: no.
-- **O4** Presence granularity: the dot and «В сети», plus the last-seen text when the server gives one (default yes), or the dot only?
+- **O4 decided (0.5):** show the dot and «В сети» or locally formatted last seen from the server heartbeat. No custom status. Hidden presence, gender and explicit offline pushes remain unconfirmed.
 - **O5** The «Чат» label (the web client's) instead of «Написать» (default: keep «Написать», the spec's word).
 - **O6** Which «Ещё» items, if any, does the user want built (report / block / clear history / hide)? Default: none until asked.
