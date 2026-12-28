@@ -13,3 +13,7 @@
 ## Amendments
 
 Go. D4 and the requirement count returned groups, not a presumed total. No artificial limit or «+». Preserve order, skip non-group namespaces, fall back to initials without an avatar. No request for the account or a deleted person. Treat a failed read like an empty section, not a failed card.
+
+## R-app (3.3, 2026-12-28)
+
+Guarded macOS release with a fresh cache. On `34f7868`, opening two different cards showed last seen and a common-group count on each; two registry reads for two openings. Selecting a loaded group closed the card. On the combined `409c8a5` build, the same selection closed the card and a history read followed. Scrolling the other card reached Media and Important below the groups without moving the header or footer. No account writes observed. Empty replies and inactive rows were checked in GPUI tests, not inferred from a screenshot.
