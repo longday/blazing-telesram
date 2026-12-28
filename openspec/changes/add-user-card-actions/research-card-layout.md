@@ -11,6 +11,10 @@ Guarded macOS release of `integ/add-user-card-actions` (`5688ea6`), fresh cache,
 
 GPUI tests also cover the jump from a group member to a different chat, absence of the rows without a private chat, for self and for deleted accounts, and reachability in a short window. CardGate approved 4.1. Both VMs passed fmt, build (zero warnings), workspace tests (2,294 passed each; one ignored on Linux) and Clippy (nine baseline warnings). Windows xwin check passed. Unit C is integrated here, not merged to `main` ahead of R and G.
 
+Combined check (`409c8a5`): the guarded macOS release showed last seen and a group count. Selecting a group closed the card and loaded history. On a different card, scrolling past the groups reached Media and Important while the header and actions stayed visible. Media opened Files; reopening the card and choosing Important replaced Files with Important. Three card openings, three common-group reads, two blocked writes, no outgoing push or chat creation observed. No live presence push was observed; 2.5 is still open.
+
+CombinedGate28 approved. Both VMs passed formatting, all-target builds and 2325 tests each (one ignored on Linux); nine baseline Clippy warnings, Windows xwin passed. Release to `main` still follows R → G → C.
+
 ## R-app (UCA task 1.2, 2026-11-30 and 2026-12-01)
 
 Release build of `main` `35d39da` (tree identical to `fda63db` apart from docs) in `bt-vm` (own `~/bt/src-UcaApp12`, `--locked --offline`, removed afterwards), real account, `BT_LOG=debug`, `BT_WRITE_ONLY_CHAT=uca12-matches-no-chat` (an id that matches no chat). Reads only. Input by CGEvents (`osascript`), window size by System Events, screenshots read and deleted at once (none committed). Booleans and counts only; no name, id or value is recorded.
