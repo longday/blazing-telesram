@@ -199,6 +199,14 @@ pub struct UserCard {
     pub me: bool,
 }
 
+/// A shared group on a user card, not necessarily in the loaded chat list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommonChat {
+    pub chat: ChatId,
+    pub title: String,
+    pub avatar: Option<MediaRef>,
+}
+
 /// The quote block of a reply. `partial` is set when the reply carries a fragment `Quote`
 /// (not the whole original); it is derived by the adapter, never on the wire, and a row
 /// stored without it loads as a whole-message quote.
@@ -841,6 +849,12 @@ pub enum ClientEvent {
         request: Option<u64>,
         presence: Presence,
     },
+    /// Groups for this card only, in server order. A failed read gives no rows.
+    CommonChats {
+        user: UserId,
+        request: u64,
+        items: Vec<CommonChat>,
+    },
     /// The chat the user asked for with `CreatePrivateChat`, `CreateGroupChat` or `CreateChannel`.
     /// `existing` is set when no request was needed (the account already had the chat, or the
     /// refreshed list showed it after an unknown result); otherwise the server created it. The
@@ -979,6 +993,11 @@ pub enum Command {
     },
     /// Read one sample. The store owns the lifetime and renewal of the subscription.
     SubscribePresence {
+        user: UserId,
+        request: u64,
+    },
+    /// Read shared groups once, echoing the loaded card's token in `CommonChats`.
+    LoadCommonChats {
         user: UserId,
         request: u64,
     },

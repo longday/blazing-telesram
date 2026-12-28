@@ -645,6 +645,26 @@ impl Desktop {
         }
     }
 
+    pub(crate) fn open_common_chat(
+        &mut self,
+        generation: u64,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let store = self.store.read(cx);
+        if !self.user_card || store.user_card_state().map(|v| v.generation) != Some(generation) {
+            return;
+        }
+        let Some(item) = store.common_chats().get(index) else {
+            return;
+        };
+        if store.chat(&item.chat).is_some() {
+            let chat = item.chat.clone();
+            self.close_user_card(cx);
+            self.select(chat, cx);
+        }
+    }
+
     /// «Написать» on the card: the card closes, then the write flow starts with the person as the
     /// card knows them (the loaded name and avatar, else the seed's, else «Без имени»).
     pub(crate) fn write_to_person(&mut self, cx: &mut Context<Self>) {

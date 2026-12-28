@@ -18,7 +18,7 @@ fn sample(user: &str, request: Option<u64>, presence: Presence) -> ClientEvent {
 fn ready(h: &Harness, cx: &mut VisualTestContext) -> u64 {
     let request = open_card(h, cx, "anna", "Анна");
     h.feed(cx, [card_answer(request, card_of("anna", "Анна"))]);
-    the_subscription(h.commands(), "anna")
+    card_reads(h.commands(), "anna", request)
 }
 
 // GPUI keeps old debug bounds even after the element disappears.
@@ -179,7 +179,7 @@ fn replacing_the_card_then_signing_out_cancels_both_subscriptions(cx: &mut TestA
             sample("anna", None, ONLINE),
         ],
     );
-    the_subscription(h.commands(), "bob");
+    card_reads(h.commands(), "bob", request);
     assert_hidden(&h, cx);
     pass(cx, Duration::from_secs(30));
     assert!(h.commands().is_empty());
@@ -208,6 +208,7 @@ fn self_deleted_and_disconnected_cards_neither_read_nor_show_presence(cx: &mut T
         assert_hidden(&h, cx);
         assert!(!shown(cx, "user-card-dot"));
         assert!(!shown(cx, "user-card-presence"));
+        assert!(!shown(cx, "user-card-common"));
         click(cx, "user-card-close");
     }
     let request = ready(&h, cx);
@@ -226,7 +227,7 @@ fn self_deleted_and_disconnected_cards_neither_read_nor_show_presence(cx: &mut T
     h.feed(cx, [ClientEvent::Connection(ConnectionState::Online)]);
     let load = the_load(h.commands(), "anna");
     h.feed(cx, [card_answer(load, card_of("anna", "Анна"))]);
-    let fresh = the_subscription(h.commands(), "anna");
+    let fresh = card_reads(h.commands(), "anna", load);
     assert_ne!(fresh, request);
     h.feed(cx, [sample("anna", Some(request), Presence::LastSeen(NOW))]);
     assert_hidden(&h, cx);

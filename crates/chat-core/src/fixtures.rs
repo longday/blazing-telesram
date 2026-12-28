@@ -97,6 +97,14 @@ pub fn reactor(guid: &str, code: i64, at: Option<MessageTs>) -> Reactor {
     }
 }
 
+pub fn common_chat(id: &str, title: &str) -> CommonChat {
+    CommonChat {
+        chat: ChatId(id.into()),
+        title: title.into(),
+        avatar: None,
+    }
+}
+
 pub fn heartbeat(last_seen: i64) -> Presence {
     Presence::Online {
         last_seen,

@@ -10,7 +10,7 @@ use crate::store::{ChatStore, UserCardState};
 use crate::theme::*;
 use crate::timeline::fragment_lines;
 use crate::widgets::{avatar, button};
-use bt_chat_core::model::{ConnectionState, Presence};
+use bt_chat_core::model::{CommonChat, ConnectionState, Presence};
 use gpui::{prelude::*, *};
 
 /// The title of the card's header.
@@ -141,7 +141,7 @@ fn notice(selector: &'static str, text: impl Into<SharedString>) -> Div {
         .child(text.into())
 }
 
-fn retry(cx: &mut Context<Desktop>) -> Stateful<Div> {
+fn retry(cx: &Context<Desktop>) -> Stateful<Div> {
     button("user-card-retry", "Повторить")
         .debug_selector(|| "user-card-retry".into())
         .on_click(cx.listener(|this, _, _, cx| this.reload_user_card(cx)))
@@ -194,10 +194,63 @@ fn line(
         )
 }
 
+pub(crate) fn common_title(items: &[CommonChat]) -> String {
+    format!("Общие чаты {}", items.len())
+}
+
+fn common_section(state: &ChatStore, generation: u64, cx: &Context<Desktop>) -> Div {
+    let items = state.common_chats();
+    div()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .debug_selector(|| "user-card-common".into())
+                .text_color(rgb(ACCENT))
+                .font_weight(FontWeight::MEDIUM)
+                .pb(px(6.))
+                .child(common_title(items)),
+        )
+        .children(items.iter().enumerate().map(|(index, item)| {
+            div()
+                .id(("user-card-common", index))
+                .debug_selector(move || format!("user-card-common-{index}"))
+                .flex_none()
+                .h(px(48.))
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .rounded(px(6.))
+                .child(avatar(
+                    state,
+                    item.avatar.as_ref(),
+                    &item.chat.0,
+                    &item.title,
+                    36.,
+                    format!("user-card-common-{index}-avatar"),
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .child(fragment_lines(&bar_text(&item.title), 1)),
+                )
+                .when(state.chat(&item.chat).is_some(), |row| {
+                    row.cursor_pointer()
+                        .hover(|s| s.bg(rgb(ROW_HOVER)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_common_chat(generation, index, cx)
+                        }))
+                })
+        }))
+}
+
 /// The modal: a header with the title and a close control, a body that scrolls when the window is too
 /// short for it, and the actions below it. Debug selectors: `user-card`, `user-card-panel`,
 /// `user-card-header`, `user-card-header-close`, `user-card-scroll`, `user-card-avatar`,
-/// `user-card-dot`, `user-card-presence`,
+/// `user-card-dot`, `user-card-presence`, `user-card-common`, `user-card-common-<index>`,
 /// `user-card-name`, `user-card-position`, `user-card-department`, `user-card-email`,
 /// `user-card-nickname` (each with a `-label`), `user-card-copy-email`, `user-card-copy-id`,
 /// `user-card-write`, `user-card-retry`, `user-card-close`, `user-card-loading`, `user-card-offline`,
@@ -379,8 +432,11 @@ pub fn render(store: &Entity<ChatStore>, cx: &mut Context<Desktop>) -> Div {
                         .flex()
                         .flex_col()
                         .gap(px(16.))
-                        .child(person)
-                        .child(div().flex().flex_col().child(content)),
+                        .child(person.flex_none())
+                        .child(div().flex_none().flex().flex_col().child(content))
+                        .when(!state.common_chats().is_empty(), |d| {
+                            d.child(common_section(state, view.generation, cx))
+                        }),
                 )
                 .child(
                     div()

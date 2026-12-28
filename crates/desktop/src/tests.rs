@@ -28,6 +28,7 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::time::Duration;
 
+mod common_chats;
 mod own_status;
 mod presence_chain;
 mod user_card_presence;
@@ -16119,6 +16120,23 @@ fn card_answer(request: u64, card: UserCard) -> ClientEvent {
     ClientEvent::UserCard { request, card }
 }
 
+fn card_reads(commands: Vec<Command>, guid: &str, generation: u64) -> u64 {
+    let [
+        Command::SubscribePresence { user, request },
+        Command::LoadCommonChats {
+            user: person,
+            request: token,
+        },
+    ] = commands.as_slice()
+    else {
+        panic!("expected presence then common chats, got {commands:?}");
+    };
+    assert_eq!(user.0, guid);
+    assert_eq!(person, user);
+    assert_eq!(*token, generation);
+    *request
+}
+
 fn the_subscription(commands: Vec<Command>, guid: &str) -> u64 {
     let [Command::SubscribePresence { user, request }] = commands.as_slice() else {
         panic!("expected one presence read, got {commands:?}");
@@ -16321,7 +16339,7 @@ fn a_record_shows_exactly_its_lines(cx: &mut TestAppContext) {
         assert!(shown(cx, selector), "{selector}");
     }
     assert!(!shown(cx, "user-card-deleted"));
-    the_subscription(h.commands(), "anna");
+    card_reads(h.commands(), "anna", request);
 }
 
 #[gpui::test]
@@ -16391,7 +16409,7 @@ fn a_failure_shows_the_reason_and_retry_asks_again_with_a_new_token(cx: &mut Tes
     assert_eq!(card_state(&h, cx), Some(UserCardState::Loading));
     h.feed(cx, [card_answer(second, full_card("anna", "Анна"))]);
     assert!(shown(cx, "user-card-position"), "the new answer is shown");
-    the_subscription(h.commands(), "anna");
+    card_reads(h.commands(), "anna", second);
 }
 
 #[gpui::test]
@@ -16431,7 +16449,7 @@ fn a_connection_drop_turns_a_shown_card_into_the_offline_notice(cx: &mut TestApp
     h.feed(cx, [card_answer(request, full_card("anna", "Анна"))]);
     assert!(shown(cx, "user-card-position"));
     assert!(!shown(cx, "user-card-offline"));
-    the_subscription(h.commands(), "anna");
+    card_reads(h.commands(), "anna", request);
     h.feed(cx, [ClientEvent::Connection(ConnectionState::Offline)]);
     assert!(shown(cx, "user-card-offline"));
     h.store.read_with(cx, |s, _| {
@@ -16465,7 +16483,7 @@ fn reconnect_asks_again(cx: &mut TestAppContext, answer: Option<fn(u64) -> Clien
     if let Some(answer) = answer {
         h.feed(cx, [answer(first)]);
         if matches!(card_state(&h, cx), Some(UserCardState::Ready(_))) {
-            the_subscription(h.commands(), "anna");
+            card_reads(h.commands(), "anna", first);
         }
     }
     h.feed(cx, [ClientEvent::Connection(ConnectionState::Offline)]);
@@ -16531,7 +16549,7 @@ fn a_reopened_card_shows_the_second_answer_even_when_the_first_arrives_after_it(
         Some(UserCardState::Ready(new)),
         "and the first one arriving last changes nothing"
     );
-    the_subscription(h.commands(), "anna");
+    card_reads(h.commands(), "anna", second);
 }
 
 #[gpui::test]
@@ -16551,7 +16569,7 @@ fn an_answer_for_another_person_or_after_a_retry_is_not_shown(cx: &mut TestAppCo
         Some(UserCardState::Ready(card_of("boris", "Борис")))
     );
 
-    the_subscription(h.commands(), "boris");
+    card_reads(h.commands(), "boris", second);
     // A stale token after a retry.
     click(cx, "user-card-close");
     let third = open_card(&h, cx, "anna", "Анна");
@@ -16593,7 +16611,7 @@ fn the_copy_buttons_put_the_email_and_the_guid_on_the_clipboard(cx: &mut TestApp
         );
     });
     assert!(card_is_open(&h, cx), "copying keeps the card");
-    the_subscription(h.commands(), "anna");
+    card_reads(h.commands(), "anna", request);
 }
 
 #[gpui::test]
@@ -16604,7 +16622,7 @@ fn write_on_a_person_with_a_private_chat_selects_it_and_closes_the_card(cx: &mut
     cx.run_until_parked();
     let request = the_load(h.commands(), "anna");
     h.feed(cx, [card_answer(request, card_of("anna", "Анна"))]);
-    the_subscription(h.commands(), "anna");
+    card_reads(h.commands(), "anna", request);
     click(cx, "user-card-write");
     cx.run_until_parked();
     assert!(!card_is_open(&h, cx));

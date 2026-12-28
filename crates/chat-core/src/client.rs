@@ -304,6 +304,12 @@ enum Input {
         request: u64,
         result: Result<Presence, BackendError>,
     },
+    CommonChats {
+        generation: u64,
+        user: UserId,
+        request: u64,
+        result: Result<Vec<CommonChat>, BackendError>,
+    },
     /// The answer to a creation; `chats` is the list read right after it (only when the chat may
     /// have been created).
     Created {
@@ -438,7 +444,7 @@ struct Engine<B> {
     /// `epoch` does not change. Writes remember the read generation in which they began.
     status_read: u64,
     status_sending: Option<u64>,
-    /// Invalidates saved statuses and presence reads even on live reconnects within one epoch.
+    /// Invalidates saved statuses, presence and common chats on live reconnects within one epoch.
     online_generation: u64,
     /// A push can overtake a snapshot. In that case only the snapshot's clock is new.
     current_status: Option<OwnStatus>,
@@ -1097,6 +1103,23 @@ impl<B: Backend> Engine<B> {
                     }
                 }
             }
+            Input::CommonChats {
+                generation,
+                user,
+                request,
+                result,
+            } => {
+                if self.is_online() && generation == self.online_generation {
+                    match result {
+                        Err(BackendError::SessionExpired) => self.expire(),
+                        other => self.emit(ClientEvent::CommonChats {
+                            user,
+                            request,
+                            items: other.unwrap_or_default(),
+                        }),
+                    }
+                }
+            }
             Input::Created {
                 creation,
                 result,
@@ -1205,6 +1228,7 @@ impl<B: Backend> Engine<B> {
             Command::LoadProfile => self.load_profile(),
             Command::LoadUserCard { user, request } => self.load_user_card(user, request),
             Command::SubscribePresence { user, request } => self.subscribe_presence(user, request),
+            Command::LoadCommonChats { user, request } => self.load_common_chats(user, request),
             Command::CreatePrivateChat { user } => self.create(Creation::Private(user)),
             Command::CreateGroupChat { title, users } => {
                 self.create(Creation::Group { title, users })
@@ -2977,6 +3001,30 @@ impl<B: Backend> Engine<B> {
         });
     }
 
+    fn load_common_chats(&self, user: UserId, request: u64) {
+        if !self.is_online() || user == self.account {
+            return self.emit(ClientEvent::CommonChats {
+                user,
+                request,
+                items: vec![],
+            });
+        }
+        let generation = self.online_generation;
+        let (backend, inputs) = (self.backend.clone(), self.inputs.clone());
+        tokio::spawn(async move {
+            let result = backend.common_chats(&user).await;
+            post(
+                &inputs,
+                Input::CommonChats {
+                    generation,
+                    user,
+                    request,
+                    result,
+                },
+            );
+        });
+    }
+
     // -- chat creation --------------------------------------------------------------------
 
     /// Starts a creation, a private chat, a group or a channel. Attempted once, never queued, never retried,
@@ -3884,6 +3932,8 @@ mod tests {
         user_card_calls: Vec<UserId>,
         presence_calls: Vec<UserId>,
         presence_results: VecDeque<Result<Presence, BackendError>>,
+        common_chats_calls: Vec<UserId>,
+        common_chats_results: VecDeque<Result<Vec<CommonChat>, BackendError>>,
         /// Answers of `create_private_chat`, `create_group_chat` and `create_channel`, then
         /// `Ok(None)` (created, the reply names no chat).
         create_results: VecDeque<Result<Option<ChatId>, CreateError>>,
@@ -4306,6 +4356,13 @@ mod tests {
             let mut s = self.state();
             s.presence_calls.push(user.clone());
             s.presence_results.pop_front().expect("presence answer")
+        }
+        async fn common_chats(&self, user: &UserId) -> Result<Vec<CommonChat>, BackendError> {
+            let mut s = self.state();
+            s.common_chats_calls.push(user.clone());
+            s.common_chats_results
+                .pop_front()
+                .expect("common chats answer")
         }
         async fn user_card(&self, user: &UserId) -> Result<Option<UserCard>, BackendError> {
             let mut s = self.state();
@@ -11494,6 +11551,7 @@ mod tests {
         }
     }
 
+    mod common_chats;
     mod in_chat_search;
     mod incoming;
     mod media_lists;

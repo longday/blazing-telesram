@@ -916,6 +916,26 @@ impl Backend for YandexBackend {
             .map_err(backend_error)
     }
 
+    async fn common_chats(&self, user: &UserId) -> Result<Vec<CommonChat>, BackendError> {
+        let (client, _) = self.client()?;
+        let rows = client.common_chats(&user.0).await.map_err(backend_error)?;
+        Ok(rows
+            .into_iter()
+            .filter(|row| yandex_proto::wire::namespace_of(&row.chat) == Some(0))
+            .map(|row| CommonChat {
+                chat: ChatId(row.chat),
+                title: row
+                    .title
+                    .filter(|name| !name.trim().is_empty())
+                    .unwrap_or_else(|| "Без названия".into()),
+                avatar: row.avatar.map(|id| MediaRef {
+                    id,
+                    kind: MediaKind::Avatar,
+                }),
+            })
+            .collect())
+    }
+
     async fn user_card(&self, user: &UserId) -> Result<Option<UserCard>, BackendError> {
         let (client, me) = self.client()?;
         // The card is not put into `users`: that map outlives it, and a card is memory-only.
@@ -6092,6 +6112,51 @@ pub(crate) mod tests {
                                "department": { "name": "SENTINEL-DEPARTMENT" } },
             "contacts": [{ "type": "email", "value": "sentinel@example.invalid", "default": true }],
         })
+    }
+
+    #[tokio::test]
+    async fn common_chats_keep_only_groups_in_server_order_and_never_write() {
+        let mut fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../yandex-proto/tests/fixtures/synthetic-common-chats.json"
+        ))
+        .unwrap();
+        let mut data = fixture["shared"].take();
+        let rows = data["chats"].as_array_mut().unwrap();
+        rows.insert(1, json!({"chat_id": "1/0/channel"}));
+        rows.insert(2, json!({"chat_id": "other_me"}));
+        rows.push(json!({"chat_id": "0/0/third", "name": "  "}));
+        let reply = json!({"status": "ok", "data": data});
+        let (config, seen) = registry_stub(vec![("200 OK", reply.to_string())]);
+        let (backend, sent) = backend_with_config(config, None, Vec::new(), HashMap::new()).await;
+        let items = backend.common_chats(&UserId(OTHER.into())).await.unwrap();
+        assert_eq!(
+            items,
+            [
+                CommonChat {
+                    chat: ChatId("0/0/first".into()),
+                    title: "Group A".into(),
+                    avatar: Some(MediaRef {
+                        id: "image".into(),
+                        kind: MediaKind::Avatar
+                    }),
+                },
+                CommonChat {
+                    chat: ChatId("0/0/second".into()),
+                    title: "Group B".into(),
+                    avatar: None
+                },
+                CommonChat {
+                    chat: ChatId("0/0/third".into()),
+                    title: "Без названия".into(),
+                    avatar: None
+                },
+            ]
+        );
+        assert!(sent.lock().unwrap().is_empty());
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].contains("get_chats_info"));
+        assert!(seen[0].contains(&format!(r#""common_with":"{OTHER}""#)));
     }
 
     #[tokio::test]
