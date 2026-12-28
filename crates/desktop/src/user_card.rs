@@ -3,14 +3,16 @@
 //! What it shows is a pure function of the store's `UserCardState` (`body`). The seed, the name and
 //! avatar the opening surface already knew, is drawn in every state, so the card is never anonymous.
 //! A line the server does not carry is not drawn at all: no label, no placeholder. There is no control
-//! that changes the person; the buttons copy, start a private chat, retry and close.
+//! that changes the person; the actions copy, open a private chat or its content, retry and close.
 
 use crate::desktop::{Desktop, bar_text};
+use crate::info_panel::{self, InfoView};
+use crate::new_chat;
 use crate::store::{ChatStore, UserCardState};
 use crate::theme::*;
 use crate::timeline::fragment_lines;
 use crate::widgets::{avatar, button};
-use bt_chat_core::model::ConnectionState;
+use bt_chat_core::model::{ChatId, ConnectionState, MediaTab};
 use gpui::{prelude::*, *};
 
 /// The title of the card's header.
@@ -179,7 +181,8 @@ fn line(
 /// `user-card-name`, `user-card-position`, `user-card-department`, `user-card-email`,
 /// `user-card-nickname` (each with a `-label`), `user-card-copy-email`, `user-card-copy-id`,
 /// `user-card-write`, `user-card-retry`, `user-card-close`, `user-card-loading`, `user-card-offline`,
-/// `user-card-error`, `user-card-error-reason`, `user-card-notfound`, `user-card-deleted`.
+/// `user-card-error`, `user-card-error-reason`, `user-card-notfound`, `user-card-deleted`,
+/// `user-card-row-media`, `user-card-row-important`.
 pub fn render(store: &Entity<ChatStore>, cx: &mut Context<Desktop>) -> Div {
     let state = store.read(cx);
     let Some(view) = state.user_card_state() else {
@@ -245,6 +248,11 @@ pub fn render(store: &Entity<ChatStore>, cx: &mut Context<Desktop>) -> Div {
                 .on_click(cx.listener(|this, _, _, cx| this.close_user_card(cx))),
         );
     let write = shown.can_write();
+    let private_chat = if write {
+        new_chat::existing_chat(state, &view.seed.user)
+    } else {
+        None
+    };
     let lines = shown.lines();
     let labels: Vec<&'static str> = lines.iter().map(|(_, label, _)| *label).collect();
     let content = match shown {
@@ -301,6 +309,27 @@ pub fn render(store: &Entity<ChatStore>, cx: &mut Context<Desktop>) -> Div {
                         .chain(copy_email)
                 }),
             ))
+            .when_some(private_chat, |d, chat| {
+                let row = |chat: ChatId, id, label, view| {
+                    info_panel::navigation_row(id, label, None)
+                        .w_full()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_chat_panel_at(chat.clone(), view, window, cx)
+                        }))
+                };
+                d.child(row(
+                    chat.clone(),
+                    "user-card-row-media",
+                    info_panel::MEDIA_TITLE,
+                    InfoView::Media(MediaTab::Files),
+                ))
+                .child(row(
+                    chat,
+                    "user-card-row-important",
+                    info_panel::IMPORTANT_TITLE,
+                    InfoView::Important,
+                ))
+            })
             .into_any_element(),
     };
     div()
