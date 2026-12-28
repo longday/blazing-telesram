@@ -20,7 +20,8 @@ use std::ops::Range;
 
 pub const WIDTH: f32 = 320.;
 const ROW_HEIGHT: f32 = 52.;
-const IMPORTANT_TITLE: &str = "Важные сообщения";
+pub(crate) const MEDIA_TITLE: &str = "Медиа, файлы и ссылки";
+pub(crate) const IMPORTANT_TITLE: &str = "Важные сообщения";
 /// The header holds the 56 px avatar (design D1) with 8 px above and below.
 const HEADER_HEIGHT: f32 = 72.;
 
@@ -330,7 +331,7 @@ fn root_row(row: RootRow, cx: &mut Context<Desktop>) -> Stateful<Div> {
         ),
         RootRow::Media => (
             "info-row-media",
-            "Медиа, файлы и ссылки",
+            MEDIA_TITLE,
             None,
             InfoView::Media(MediaTab::Files),
         ),
@@ -341,6 +342,20 @@ fn root_row(row: RootRow, cx: &mut Context<Desktop>) -> Stateful<Div> {
             InfoView::Important,
         ),
     };
+    navigation_row(id, label, count).on_click(cx.listener(move |this, _, window, cx| {
+        this.set_info_view(view, cx);
+        if view == InfoView::Search {
+            window.focus(&this.chat_search.focus_handle(cx));
+        }
+    }))
+}
+
+/// The panel and the user card offer the same navigation rows for chat content.
+pub(crate) fn navigation_row(
+    id: &'static str,
+    label: &'static str,
+    count: Option<String>,
+) -> Stateful<Div> {
     div()
         .id(id)
         .debug_selector(move || id.into())
@@ -362,12 +377,6 @@ fn root_row(row: RootRow, cx: &mut Context<Desktop>) -> Stateful<Div> {
             )
         })
         .child(div().text_color(rgb(MUTED)).child("›"))
-        .on_click(cx.listener(move |this, _, window, cx| {
-            this.set_info_view(view, cx);
-            if view == InfoView::Search {
-                window.focus(&this.chat_search.focus_handle(cx));
-            }
-        }))
 }
 
 fn search(
