@@ -75,8 +75,9 @@ use yandex_proto::runtime::RuntimeDir;
 use yandex_proto::search::{InChatReply, SearchSet};
 use yandex_proto::session::Session;
 use yandex_proto::wire::{
-    DEFAULT_EXCLUDED_NAMESPACES, Relation, WireBody, WireChat, WireChatKind, WireFile, WireMessage,
-    WireSavedStatus, WireUserStatus, check_status, parse_saved_statuses, without_refusal_reason,
+    DEFAULT_EXCLUDED_NAMESPACES, PushEvent, Relation, WireBody, WireChat, WireChatKind, WireFile,
+    WireMessage, WireSavedStatus, WireUserStatus, check_status, parse_saved_statuses,
+    without_refusal_reason,
 };
 use yandex_proto::write::{
     Availability, Committed, CustomStatus, Notifications, ReactionChange, ReplyRef, StatusChange,
@@ -148,7 +149,7 @@ chats --keys also prints `thread ids: shaped=<n> other=<n> parent-hidden=<yes|no
 thread-derived is read-only (a history read, BT_WRITE_ONLY_CHAT does not apply) and reads one thread id built inside the command, never typed or printed: `refused <n>` takes the thread at position <n> among the account's listed threads whose parent namespace has a digit other than 0 and 1 (the namespace the web client's radix-2 derivation refuses), checks that deriving the id again from its parent by radix 10 gives the same id (`derivation-matches=<true|false>`) and reads it; `no-thread <n>` takes the chat at position <n> among the chats whose newest message has a derivable thread id that the account's thread list does not name and whose message does not carry ThreadState.LastSeqNo above 0 (a message with replies has a thread even when the list does not name it). The candidates whose message says LastSeqNo is 0 come first, then those whose message says nothing usable about it; `thread-state: known=<n> unknown=<n>` counts the two. It derives the id by radix 10 and reads it only when the chosen candidate's message says LastSeqNo is 0; otherwise it prints `answer: unknown` and reads nothing. It prints `candidates=<n>` and `answer: <words>`, one of: `answers with data messages=<n>`, `answers without messages`, `refused status <n> <NAME>` (also when only the chat entry of the reply carries the status), `refused (other protocol error)`, `network error`, `other error`, `unknown` (the thread state of the chosen candidate is not known) or `unavailable` (no candidate at all, exit 0); the server's reason is never printed
 buckets is read-only (one registry get_buckets for every bucket, so BT_WRITE_ONLY_CHAT does not apply) and prints shapes, never values: `get_buckets buckets=<n>` (the number of buckets), `buckets: <names>` (the bucket names, sorted, each a plain word or <other>), for custom_user_statuses and preferences whether the bucket is present (and, for the saved statuses, `statuses=<n>` how many entries it holds, `parsed=<n>` how many the app's reader returns and `skipped=<n>` how many it leaves out: an entry with a blank text, no emoji, an availability or notification mode that is not a known number, or past the fifth; `-` when the reply is not one the reader accepts), then the key paths and value kinds of the reply's envelope and, for each of those two buckets, one `path<TAB>kinds` line per key path (kinds: string, number, bool, object, array[n], null; array elements merged under `path[]`; a map key that is not a plain field name prints as <key>). Any other bucket is named and nothing more: its keys may be ids. No text, emoji, name or id is printed; --keys is accepted and changes nothing
 status-watch is read-only (a socket subscribe to the statuses of the account's own guid, so BT_WRITE_ONLY_CHAT does not apply): it keeps the connection for --seconds <n> (1 to 3600, default 30), subscribing again every 50 s because a subscription lives 60 s, and prints per subscription `subscribe <k> entries=<n>` and one `status own=<bool> availability=<default|away|busy|dnd> notifications=<on|off> duration=<bool> custom=<bool> set-at=<bool>` line per entry: kinds and booleans only, never a guid, text, emoji or time. The transport decodes status pushes, but this command prints only subscription replies.
-presence is read-only (a socket subscribe to the presence of one person, body type HEARTBEAT, so BT_WRITE_ONLY_CHAT does not apply; the heartbeat as a request does not exist and nothing is sent from the account): <guid> names the person, or --partner <private chat id> takes the partner of the private chat `<partner>_<own>` (the own part must be the signed-in account), so that no guid is typed or printed. It subscribes once and prints `subscribe <k> presence=<online|last-seen|unknown>` (no time) and one `path<TAB>kinds` line per key path of the reply (kinds: string, number, bool, object, array[n], null; a map key that is not a plain field name prints as <key>): which keys the answer has, whether a time and an OnlineUntil are given. A server refusal prints `subscribe <k> refused: <status>` and the run goes on. --seconds <n> (1 to 3600) keeps the connection that long and subscribes again every 50 s, because a subscription lives 60 s, so that the pushes that follow can be seen: a heartbeat push is not decoded into an event, the transport drops it and logs `push ignored` with its kind and the key paths of the push (names only, never a value) at debug, which this command turns on for the transport whatever BT_LOG says. Its log never goes to trace; no name, id, time or text reaches the output
+presence is read-only (a socket subscribe to the presence of one person, body type HEARTBEAT, so BT_WRITE_ONLY_CHAT does not apply; the heartbeat as a request does not exist and nothing is sent from the account): <guid> names the person, or --partner <private chat id> takes the partner of the private chat `<partner>_<own>` (the own part must be the signed-in account), so that no guid is typed or printed. It subscribes once and prints `subscribe <k> presence=<online|last-seen|unknown>` (no time) and one `path<TAB>kinds` line per key path of the reply (kinds: string, number, bool, object, array[n], null; a map key that is not a plain field name prints as <key>): which keys the answer has, whether a time and an OnlineUntil are given. A server refusal prints `subscribe <k> refused: <status>` and the run goes on. --seconds <n> (1 to 3600) keeps the connection that long and subscribes again every 50 s, because a subscription lives 60 s, so that the pushes that follow can be seen: the command prints `push presence=online` for each heartbeat from that person. The transport logs only the kind of a decoded push and the key paths of an ignored push (names only, never a value) at debug, which this command turns on for the transport whatever BT_LOG says. Its log never goes to trace; no name, id, time or text reaches the output
 call-entries is read-only (socket history reads of the account's chats, so BT_WRITE_ONLY_CHAT does not apply) and prints shapes and counts, never a value: it reads the newest history page of the first <n> chats of the list (--chats <n>, at least 1; default every chat) and counts the call and meeting entries in them, the system bodies CallInfo, MeetingStartedMessage, MeetingEndedMessage and PersonalMeetingEndedMessage. The first line is `call-entries chats=<n> unreadable=<n> messages=<n>` (the pages asked for, the pages that could not be read, the history rows seen). Per body kind it prints `<kind> entries=<n> chats=<n>`; for a kind that occurs `<kind> author own=<n> other=<n> none=<n>` (whether the row's sender is the signed-in account, another person or absent: what decides a call's direction), one `<kind><TAB><path><TAB><k>/<n><TAB><kinds>` line per key path of the system message (present in k of the n entries; kinds: string, number, bool, object, array[n], null; a map key that is not a plain field name prints as <key>) and per enum field a line `<kind> Reason|Status|CallType: <word>=<n> ...`, a word being absent, number:<0 to 99> or string:<ENUM_NAME> (anything else <other>: whether the server writes the enums as numbers or as names). For MeetingStartedMessage the last line is `<kind> unmatched=<n> of <m> no-id=<k>`: the started entries whose MeetingId has no MeetingEndedMessage with the same MeetingId and a later time in the same page (the times are compared inside the command and never printed), and those without a MeetingId. No id, name, time or text is printed
 meeting-info is read-only (the chat list over the raw layer, so BT_WRITE_ONLY_CHAT does not apply, nothing is written) and prints shapes and counts, never an id, name, link, time or text: `meeting-info entries=<n> with-meeting=<m> infos=<k>` (the chat entries, those that carry a MeetingInfo key anywhere in them, and the MeetingInfo values found), `found at: <path>=<n> ...` (where the key sits in the entry), `kind with-meeting: Private=<n> Group=<n> Channel=<n>`, one `<path><TAB><k>/<infos><TAB><kinds>` line per key path of the MeetingInfo values (kinds: string, number, bool, object, array[n], null; a map key that is not a plain field name prints as <key>), `Status: <word>=<n> ...` (a word is absent, number:<0 to 99> or string:<ENUM_NAME>, anything else <other>), `Status/ParticipantsCount: <word>/<class>=<n> ...` (the class absent, zero, positive or <other>), `MeetingId shape: <class>/<length>=<n> ...` (the class absent, not-string:<kind>, empty, digits, word for letters, digits, _ and -, url-j-digits:<common|legal|other> for exactly https://<host>/j/<digits> with the host telemost.yandex.ru, telemost.360.yandex.ru or another, url-other or other; the length in characters, 999+ above 999) and `ChatId equals the entry's id: <n> of <infos>`; a histogram with nothing to count prints -
 create-channel creates a channel named <title> on the real account, once and never retried; the payload is the group's with channel true and no participants (description empty, is_public true: a public channel), the web client's own, not yet confirmed against the server. Without --confirm-create it prints the title and the payload values it would send and exits with code 2 without any request; the title must be non-blank and at most 250 characters, and nothing else may follow it except --confirm-create. With --confirm-create the BT_WRITE_ONLY_CHAT guard runs first: set to any value (even an id that matches no chat) it refuses the creation with exit code 2 and no request. Same exit codes as create-private; the channel stays on the account: the user removes or leaves it in the web client
@@ -3895,16 +3896,37 @@ fn presence_report(
     asked: &str,
     local_now_micros: i64,
 ) -> Result<Vec<String>, ProtoError> {
-    let word = match parse_presence(reply, asked, local_now_micros)? {
-        WirePresence::Online => "online",
-        WirePresence::LastSeen(_) => "last-seen",
-        WirePresence::Unknown => "unknown",
-    };
+    let word = presence_word(parse_presence(reply, asked, local_now_micros)?);
     let mut shape = Shape::scrubbed();
     shape.add_root(reply);
     let mut lines = vec![format!("subscribe {round} presence={word}")];
     lines.extend(shape.lines());
     Ok(lines)
+}
+
+fn presence_word(presence: WirePresence) -> &'static str {
+    match presence {
+        WirePresence::Online { .. } => "online",
+        WirePresence::LastSeen(_) => "last-seen",
+        WirePresence::Unknown => "unknown",
+    }
+}
+
+async fn presence_pushes(
+    mut events: XivaEvents,
+    asked: &str,
+    mut report: impl FnMut(&'static str),
+) -> Result<(), Failure> {
+    while let Some(event) = events.recv().await {
+        match event {
+            XivaEvent::Push(PushEvent::Presence { user, presence }) if user == asked => {
+                report(presence_word(presence));
+            }
+            XivaEvent::SessionExpired => return Err(fail(ProtoError::SessionExpired)),
+            _ => {}
+        }
+    }
+    Err((1, "connection task stopped".to_owned()))
 }
 
 /// The local clock in microseconds, for a reply that carries none of its own.
@@ -3935,7 +3957,7 @@ async fn presence(args: PresenceArgs<'_>) -> Result<(), Failure> {
             partner
         }
     };
-    let (client, _events, _subscription) =
+    let (client, events, _subscription) =
         connect_silent(&session, ClientConfig::production()).await?;
     let client = &client;
     let round = |k: usize| async move {
@@ -3951,7 +3973,10 @@ async fn presence(args: PresenceArgs<'_>) -> Result<(), Failure> {
     };
     match args.seconds {
         None => round(1).await,
-        Some(seconds) => watch_loop(seconds, round).await,
+        Some(seconds) => tokio::select! {
+            result = watch_loop(seconds, round) => result,
+            result = presence_pushes(events, asked, |word| println!("push presence={word}")) => result,
+        },
     }
 }
 
@@ -4834,6 +4859,9 @@ async fn listen(watch: Option<&str>) -> Result<(), Failure> {
     while let Some(event) = events.recv().await {
         match event {
             XivaEvent::SessionExpired => return Err(fail(ProtoError::SessionExpired)),
+            XivaEvent::Push(PushEvent::Presence { presence, .. }) => {
+                println!("push presence={}", presence_word(presence));
+            }
             XivaEvent::Push(push) => println!("{push:?}"),
             other => println!("{other:?}"),
         }
@@ -6414,6 +6442,26 @@ mod tests {
         assert_eq!(word(&beat(1_795_444_000_000_000)), "1 presence=last-seen");
         assert_eq!(word(&json!({ "RequestId": "r" })), "1 presence=unknown");
         assert!(presence_report(1, &json!({ "Status": 4 }), "g", 0).is_err());
+    }
+
+    #[tokio::test]
+    async fn presence_watch_reports_only_the_asked_person_as_a_word() {
+        let (send, events) = tokio::sync::mpsc::unbounded_channel();
+        for user in ["someone-else", "asked", "someone-else"] {
+            send.send(XivaEvent::Push(PushEvent::Presence {
+                user: user.into(),
+                presence: WirePresence::Online {
+                    last_seen: 123,
+                    until: 60_000_123,
+                },
+            }))
+            .unwrap();
+        }
+        drop(send);
+        let mut words = Vec::new();
+        let result = presence_pushes(events, "asked", |word| words.push(word)).await;
+        assert_eq!(words, ["online"]);
+        assert!(result.is_err(), "the socket stopped before the deadline");
     }
 
     #[test]

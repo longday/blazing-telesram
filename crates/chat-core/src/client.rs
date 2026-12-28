@@ -298,6 +298,12 @@ enum Input {
         request: u64,
         result: Result<Option<UserCard>, BackendError>,
     },
+    PersonPresence {
+        generation: u64,
+        user: UserId,
+        request: u64,
+        result: Result<Presence, BackendError>,
+    },
     /// The answer to a creation; `chats` is the list read right after it (only when the chat may
     /// have been created).
     Created {
@@ -432,8 +438,8 @@ struct Engine<B> {
     /// `epoch` does not change. Writes remember the read generation in which they began.
     status_read: u64,
     status_sending: Option<u64>,
-    /// Advances on every Online, not on an own-status reread after an uncertain write.
-    saved_read: u64,
+    /// Invalidates saved statuses and presence reads even on live reconnects within one epoch.
+    online_generation: u64,
     /// A push can overtake a snapshot. In that case only the snapshot's clock is new.
     current_status: Option<OwnStatus>,
     /// A profile read is running.
@@ -930,7 +936,7 @@ impl<B: Backend> Engine<B> {
             reaction_inflight: HashMap::new(),
             members_inflight: HashSet::new(),
             status_read: 0,
-            saved_read: 0,
+            online_generation: 0,
             status_sending: None,
             current_status: None,
             profile_inflight: false,
@@ -1060,7 +1066,7 @@ impl<B: Backend> Engine<B> {
                 result,
             } => self.handle_own_status(token, known_at, result),
             Input::SavedStatuses { token, result } => {
-                if self.is_online() && token == self.saved_read {
+                if self.is_online() && token == self.online_generation {
                     match result {
                         Err(BackendError::SessionExpired) => self.expire(),
                         other => self.emit(ClientEvent::SavedStatuses(other.unwrap_or_default())),
@@ -1074,6 +1080,23 @@ impl<B: Backend> Engine<B> {
                 request,
                 result,
             } => self.handle_user_card(user, request, result),
+            Input::PersonPresence {
+                generation,
+                user,
+                request,
+                result,
+            } => {
+                if self.is_online() && generation == self.online_generation {
+                    match result {
+                        Err(BackendError::SessionExpired) => self.expire(),
+                        other => self.emit(ClientEvent::PersonPresence {
+                            user,
+                            request: Some(request),
+                            presence: other.unwrap_or(Presence::Unknown),
+                        }),
+                    }
+                }
+            }
             Input::Created {
                 creation,
                 result,
@@ -1181,6 +1204,7 @@ impl<B: Backend> Engine<B> {
             Command::SetStatus(change) => self.set_status(change),
             Command::LoadProfile => self.load_profile(),
             Command::LoadUserCard { user, request } => self.load_user_card(user, request),
+            Command::SubscribePresence { user, request } => self.subscribe_presence(user, request),
             Command::CreatePrivateChat { user } => self.create(Creation::Private(user)),
             Command::CreateGroupChat { title, users } => {
                 self.create(Creation::Group { title, users })
@@ -1248,6 +1272,7 @@ impl<B: Backend> Engine<B> {
 
     fn become_online(&mut self, refresh_chats: bool) {
         self.phase = Phase::Online;
+        self.online_generation += 1;
         self.attempt = 0;
         // A connection starts with nothing watched, including after a reconnect.
         self.backend.watch(self.open_chat.as_ref());
@@ -1499,6 +1524,11 @@ impl<B: Backend> Engine<B> {
                 self.resolve_pin_preview(&chat, false);
             }
             LiveEvent::PinChanged { chat, pinned, at } => self.handle_pin_push(chat, pinned, at),
+            LiveEvent::PersonPresence { user, presence } => {
+                if self.is_online() {
+                    self.emit(ClientEvent::presence_push(user, presence));
+                }
+            }
             LiveEvent::OwnStatus(status) => {
                 if self.is_online()
                     && self
@@ -2708,9 +2738,8 @@ impl<B: Backend> Engine<B> {
         }
     }
 
-    fn load_saved_statuses(&mut self) {
-        self.saved_read += 1;
-        let token = self.saved_read;
+    fn load_saved_statuses(&self) {
+        let token = self.online_generation;
         let (backend, inputs) = (self.backend.clone(), self.inputs.clone());
         tokio::spawn(async move {
             let result = backend.saved_statuses().await;
@@ -2922,6 +2951,30 @@ impl<B: Backend> Engine<B> {
                 });
             }
         }
+    }
+
+    fn subscribe_presence(&self, user: UserId, request: u64) {
+        if !self.is_online() || user == self.account {
+            return self.emit(ClientEvent::PersonPresence {
+                user,
+                request: Some(request),
+                presence: Presence::Unknown,
+            });
+        }
+        let generation = self.online_generation;
+        let (backend, inputs) = (self.backend.clone(), self.inputs.clone());
+        tokio::spawn(async move {
+            let result = backend.subscribe_presence(&user).await;
+            post(
+                &inputs,
+                Input::PersonPresence {
+                    generation,
+                    user,
+                    request,
+                    result,
+                },
+            );
+        });
     }
 
     // -- chat creation --------------------------------------------------------------------
@@ -3829,6 +3882,8 @@ mod tests {
         user_card_results: HashMap<String, Result<Option<UserCard>, BackendError>>,
         /// Every `user_card` call: the guid.
         user_card_calls: Vec<UserId>,
+        presence_calls: Vec<UserId>,
+        presence_results: VecDeque<Result<Presence, BackendError>>,
         /// Answers of `create_private_chat`, `create_group_chat` and `create_channel`, then
         /// `Ok(None)` (created, the reply names no chat).
         create_results: VecDeque<Result<Option<ChatId>, CreateError>>,
@@ -4246,6 +4301,11 @@ mod tests {
                 gate.notified().await;
             }
             result
+        }
+        async fn subscribe_presence(&self, user: &UserId) -> Result<Presence, BackendError> {
+            let mut s = self.state();
+            s.presence_calls.push(user.clone());
+            s.presence_results.pop_front().expect("presence answer")
         }
         async fn user_card(&self, user: &UserId) -> Result<Option<UserCard>, BackendError> {
             let mut s = self.state();
@@ -11438,5 +11498,6 @@ mod tests {
     mod incoming;
     mod media_lists;
     mod pins;
+    mod presence;
     mod reaction_model;
 }

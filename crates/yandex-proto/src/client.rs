@@ -283,7 +283,7 @@ impl Client {
     /// reads the answer: [`WirePresence::Online`], the last-seen time or `Unknown`. A read: the
     /// client never sends a heartbeat. The subscription lives one `TtlMcs` (60 s); the caller
     /// that keeps watching subscribes again. A blank guid is refused before anything is sent.
-    /// The pushes that follow are not decoded into events: they stay `PushEvent::Ignored`.
+    /// Later heartbeats arrive as `PushEvent::Presence` on the socket's event stream.
     pub async fn subscribe_presence(&self, guid: &str) -> Result<WirePresence, ProtoError> {
         parse_presence(
             &self.subscribe_presence_raw(guid).await?,
@@ -1648,7 +1648,10 @@ mod tests {
         let (client, sent) = client_with_replies(vec![reply]).await;
         assert_eq!(
             client.subscribe_presence("h").await.unwrap(),
-            WirePresence::Online
+            WirePresence::Online {
+                last_seen: 5_000_000,
+                until: 65_000_000,
+            }
         );
         let sent = sent.lock().unwrap();
         assert_eq!(sent.len(), 1, "one read, nothing else");

@@ -733,8 +733,26 @@ fn live_push_fixtures() {
             timeout_secs: None,
         })
     );
+}
+
+#[test]
+fn live_heartbeat_push_fixture() {
+    let mut body = fixture("live-push-heartbeat.json");
+    let expected = |until| {
+        Ok(PushEvent::Presence {
+            user: "00000001-0000-4000-8000-000000000001".into(),
+            presence: WirePresence::Online {
+                last_seen: 1_795_172_228_977_025,
+                until,
+            },
+        })
+    };
+    assert_eq!(decode_push(&body), expected(1_795_172_288_977_025));
+    body["ClientMessage"]["Heartbeat"]["OnlineUntil"] = 300.into();
+    assert_eq!(decode_push(&body), expected(1_795_172_528_977_025));
+    body["ServerMessageInfo"]["From"] = serde_json::Value::Null;
     assert_eq!(
-        decode_push(&fixture("live-push-heartbeat.json")),
+        decode_push(&body),
         Ok(PushEvent::Ignored {
             kind: "Heartbeat".into()
         })
@@ -1282,21 +1300,49 @@ fn synthetic_own_status_fixtures() {
     );
 }
 
-/// The person-presence reply (synthetic: the live shape is confirmed by the change's live probe
-/// task) and the live heartbeat entry of the status subscribe. A heartbeat is a read of the
-/// person's presence, never an event: the push still decodes as `Ignored`.
+#[test]
+fn live_presence_fixtures() {
+    let replies = fixture("live-presence-subscribe-reply.json");
+    const ASKED: &str = "00000001-0000-4000-8000-000000000001";
+    let read = |case: &str| parse_presence(&replies[case], ASKED, 0);
+    assert_eq!(
+        read("online"),
+        Ok(WirePresence::Online {
+            last_seen: 1_700_000_000_000_000,
+            until: 1_700_000_060_000_000,
+        })
+    );
+    assert_eq!(
+        read("last_seen"),
+        Ok(WirePresence::LastSeen(1_700_000_000_000_000))
+    );
+    assert_eq!(read("nothing_known"), Ok(WirePresence::Unknown));
+}
+
 #[test]
 fn synthetic_presence_fixtures() {
     const ASKED: &str = "00000000-0000-4000-8000-000000000001";
     let replies = fixture("synthetic-presence-subscribe-reply.json");
     let read = |case: &str| parse_presence(&replies[case], ASKED, 0);
-    assert_eq!(read("online_single"), Ok(WirePresence::Online));
+    assert_eq!(
+        read("online_single"),
+        Ok(WirePresence::Online {
+            last_seen: 1_700_000_000_000_000,
+            until: 1_700_000_060_000_000,
+        })
+    );
     assert_eq!(
         read("stale_list"),
         Ok(WirePresence::LastSeen(1_700_000_100_000_000)),
         "the newest heartbeat of the asked person, not the other person's newer one"
     );
-    assert_eq!(read("window_still_open"), Ok(WirePresence::Online));
+    assert_eq!(
+        read("window_still_open"),
+        Ok(WirePresence::Online {
+            last_seen: 1_700_000_000_000_000,
+            until: 1_700_000_300_000_000,
+        })
+    );
     assert_eq!(
         read("window_lapsed"),
         Ok(WirePresence::LastSeen(1_700_000_000_000_000))
@@ -1317,13 +1363,6 @@ fn synthetic_presence_fixtures() {
         parse_presence(&status_reply, "00000000-0000-4000-8000-000000000001", 0),
         Ok(WirePresence::Unknown),
         "a status entry is not a heartbeat"
-    );
-
-    assert_eq!(
-        decode_push(&fixture("live-push-heartbeat.json")),
-        Ok(PushEvent::Ignored {
-            kind: "Heartbeat".into()
-        })
     );
 }
 

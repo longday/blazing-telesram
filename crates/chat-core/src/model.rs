@@ -170,6 +170,18 @@ pub struct Profile {
     pub status_text: Option<String>,
 }
 
+/// One heartbeat sample for the open card. Times are absolute Unix microseconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Presence {
+    Online {
+        last_seen: i64,
+        until: i64,
+    },
+    LastSeen(i64),
+    /// No information, not a claim that the person is offline.
+    Unknown,
+}
+
 /// Another person (or the account itself) as the server describes them, for the user card.
 /// Every line but `user` is optional: a line the server does not carry is `None`. `me` is set by
 /// the backend, which knows the account's own guid. Held in memory only, never cached.
@@ -823,6 +835,12 @@ pub enum ClientEvent {
         reason: String,
         offline: bool,
     },
+    /// Card-only sample. A reply echoes the store's token; a push has no token.
+    PersonPresence {
+        user: UserId,
+        request: Option<u64>,
+        presence: Presence,
+    },
     /// The chat the user asked for with `CreatePrivateChat`, `CreateGroupChat` or `CreateChannel`.
     /// `existing` is set when no request was needed (the account already had the chat, or the
     /// refreshed list showed it after an unknown result); otherwise the server created it. The
@@ -849,6 +867,16 @@ pub enum ClientEvent {
     CreationUnverified {
         reason: String,
     },
+}
+
+impl ClientEvent {
+    pub fn presence_push(user: UserId, presence: Presence) -> Self {
+        Self::PersonPresence {
+            user,
+            request: None,
+            presence,
+        }
+    }
 }
 
 /// UI to core. Writes are only the user's own actions: send, edit, delete, react, read, typing,
@@ -946,6 +974,11 @@ pub enum Command {
     /// `UserCardFailed`, each carrying `request`, a token chosen by the store and never
     /// interpreted by the core. Not deduplicated, not cached: every command is answered.
     LoadUserCard {
+        user: UserId,
+        request: u64,
+    },
+    /// Read one sample. The store owns the lifetime and renewal of the subscription.
+    SubscribePresence {
         user: UserId,
         request: u64,
     },
