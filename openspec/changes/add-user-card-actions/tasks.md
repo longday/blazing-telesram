@@ -163,7 +163,7 @@ Presence is not a registry read: the heartbeat of another person arrives as a **
   - **Tests (red first), for the lists that exist when this task starts (merged, not split off):** a person with a private chat in the list gets the row of each existing list and **no row for a list that is not available** (asserted absent: `user-card-row-media` is absent if the media list is not merged or was split off, `user-card-row-important` likewise); choosing a present row closes the card, opens that chat and shows its destination (`media-view` on «Файлы», or `important-list`); a person without a private chat gets no row; the current user's card and a deleted account get none; the card draws no list of its own. If only one list survives the tests cover that one and the absence of the other; if neither survives this task is dropped by 6.2.
   - **Done when:** green.
 
-- [ ] 4.2 [live] App check of the card rows
+- [x] 4.2 [live] App check of the card rows
   - **Owns:** `research-card-layout.md` (section "R-rows"), nothing else.
   - **Depends:** 4.1 merged; the live slot.
   - **Done when:** booleans recorded.

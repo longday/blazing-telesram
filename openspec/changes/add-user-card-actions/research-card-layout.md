@@ -1,5 +1,16 @@
 # Research: the card's layout (add-user-card-actions)
 
+## R-rows (4.2, 2026-12-28)
+
+Guarded macOS release of `integ/add-user-card-actions` (`5688ea6`), fresh cache, two private chats. Only interface labels and aggregate counts were recorded.
+
+- Both rows shown on both loaded cards: yes. Media above Important: yes.
+- Media closed the card and opened the panel with Files: yes, twice, one media-list request per chat.
+- Reopening the card over Files and choosing Important closed the card and replaced the panel with the important list: yes (empty state).
+- Account writes observed: no. Two read markers blocked locally. No original requested.
+
+GPUI tests also cover the jump from a group member to a different chat, absence of the rows without a private chat, for self and for deleted accounts, and reachability in a short window. CardGate approved 4.1. Both VMs passed fmt, build (zero warnings), workspace tests (2,294 passed each; one ignored on Linux) and Clippy (nine baseline warnings). Windows xwin check passed. Unit C is integrated here, not merged to `main` ahead of R and G.
+
 ## R-app (UCA task 1.2, 2026-11-30 and 2026-12-01)
 
 Release build of `main` `35d39da` (tree identical to `fda63db` apart from docs) in `bt-vm` (own `~/bt/src-UcaApp12`, `--locked --offline`, removed afterwards), real account, `BT_LOG=debug`, `BT_WRITE_ONLY_CHAT=uca12-matches-no-chat` (an id that matches no chat). Reads only. Input by CGEvents (`osascript`), window size by System Events, screenshots read and deleted at once (none committed). Booleans and counts only; no name, id or value is recorded.
