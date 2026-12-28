@@ -15,6 +15,7 @@ use yandex_proto::error::ProtoError;
 use yandex_proto::manage::{MAX_CHAT_TITLE, ManageError};
 use yandex_proto::media::{AvatarSize, MediaTarget};
 use yandex_proto::media_list::{MediaItem, MediaPage, pictures_of};
+use yandex_proto::presence::WirePresence;
 use yandex_proto::request::MediaKind as WireMediaKind;
 use yandex_proto::search::SearchItems;
 use yandex_proto::session::Session;
@@ -227,6 +228,14 @@ fn custom_status_of(custom: write::CustomStatus) -> CustomStatus {
     CustomStatus {
         text: custom.text,
         emoji: custom.emoji,
+    }
+}
+
+fn presence_of(wire: WirePresence) -> Presence {
+    match wire {
+        WirePresence::Online { last_seen, until } => Presence::Online { last_seen, until },
+        WirePresence::LastSeen(at) => Presence::LastSeen(at),
+        WirePresence::Unknown => Presence::Unknown,
     }
 }
 
@@ -570,6 +579,12 @@ impl Backend for YandexBackend {
                         online = false;
                         vec![LiveEvent::Disconnected]
                     }
+                    XivaEvent::Push(PushEvent::Presence { user, presence }) => {
+                        vec![LiveEvent::PersonPresence {
+                            user: UserId(user),
+                            presence: presence_of(presence),
+                        }]
+                    }
                     XivaEvent::Push(PushEvent::UserStatus { guid, status, .. }) => {
                         if guid != me {
                             continue;
@@ -890,6 +905,15 @@ impl Backend for YandexBackend {
         let (client, me) = self.client()?;
         let wire = client.whoami().await.map_err(backend_error)?;
         Ok(profile_of(wire, &me))
+    }
+
+    async fn subscribe_presence(&self, user: &UserId) -> Result<Presence, BackendError> {
+        let (client, _) = self.client()?;
+        client
+            .subscribe_presence(&user.0)
+            .await
+            .map(presence_of)
+            .map_err(backend_error)
     }
 
     async fn user_card(&self, user: &UserId) -> Result<Option<UserCard>, BackendError> {
@@ -2007,7 +2031,7 @@ fn typing_event(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
     use yandex_proto::frame::{IncomingFrame, RequestFrame};
@@ -5379,15 +5403,71 @@ mod tests {
     }
 
     /// Xiva push header: msgpack [1, "messenger", "event", 1], then the data marker.
-    fn status_push(guid: &str, at: i64, status: &serde_json::Value) -> SocketEvent {
+    fn push_frame(body: &serde_json::Value) -> SocketEvent {
         let mut bytes = b"\x03\x94\x01\xa9messenger\xa5event\x01\x05".to_vec();
         bytes.extend_from_slice(&[0; 11]);
-        let body = json!({
+        serde_json::to_writer(&mut bytes, body).unwrap();
+        SocketEvent::Binary(bytes)
+    }
+
+    fn status_push(guid: &str, at: i64, status: &serde_json::Value) -> SocketEvent {
+        push_frame(&json!({
             "ServerMessageInfo": {"From": {"Guid": guid}, "Timestamp": at},
             "ClientMessage": {"UserStatus": status},
+        }))
+    }
+
+    pub(crate) async fn heartbeat_event(guid: &str, at: i64) -> ClientEvent {
+        let mut body: serde_json::Value = serde_json::from_str(include_str!(
+            "../../yandex-proto/tests/fixtures/live-push-heartbeat.json"
+        ))
+        .unwrap();
+        body["ServerMessageInfo"]["From"]["Guid"] = guid.into();
+        body["ServerMessageInfo"]["Timestamp"] = at.into();
+        let (backend, _, socket) = scripted_backend(
+            ClientConfig::production(),
+            None,
+            vec![json!({})],
+            HashMap::new(),
+        )
+        .await;
+        let live = backend.subscribe().await.unwrap();
+        socket.send(push_frame(&body)).unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(2), live.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let LiveEvent::PersonPresence { user, presence } = event else {
+            panic!("expected the heartbeat in the adapter's live stream");
+        };
+        ClientEvent::presence_push(user, presence)
+    }
+
+    #[tokio::test]
+    async fn card_presence_read_keeps_the_server_window_and_does_not_write() {
+        let reply = json!({
+            "CurrentTime": 110_000_000,
+            "LastMessage": {
+                "ServerMessageInfo": {"From": {"Guid": "other"}, "Timestamp": 100_000_000},
+                "ClientMessage": {"Heartbeat": {"Type": 2, "OnlineUntil": 35}}
+            }
         });
-        serde_json::to_writer(&mut bytes, &body).unwrap();
-        SocketEvent::Binary(bytes)
+        let (backend, sent) = backend_with_replies(None, vec![reply], HashMap::new()).await;
+        assert_eq!(
+            backend
+                .subscribe_presence(&UserId("other".into()))
+                .await
+                .unwrap(),
+            Presence::Online {
+                last_seen: 100_000_000,
+                until: 135_000_000
+            }
+        );
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, "subscribe");
+        assert_eq!(sent[0].1["ToGuid"], "other");
+        assert_eq!(sent[0].1["MessageBodyType"], 2);
     }
 
     #[tokio::test(start_paused = true)]

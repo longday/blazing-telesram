@@ -10,7 +10,7 @@ use crate::store::{ChatStore, UserCardState};
 use crate::theme::*;
 use crate::timeline::fragment_lines;
 use crate::widgets::{avatar, button};
-use bt_chat_core::model::ConnectionState;
+use bt_chat_core::model::{ConnectionState, Presence};
 use gpui::{prelude::*, *};
 
 /// The title of the card's header.
@@ -113,6 +113,27 @@ pub fn body(state: &UserCardState, connection: ConnectionState) -> Body {
     }
 }
 
+fn presence_text(presence: Presence, now: i64) -> Option<SharedString> {
+    let seen = match presence {
+        Presence::Unknown => return None,
+        Presence::Online { .. } => return Some("В сети".into()),
+        Presence::LastSeen(seen) => seen,
+    };
+    let minutes = (now.saturating_sub(seen) / 60_000_000).max(1);
+    let (n, forms) = match minutes {
+        1..=59 => (minutes, ["минуту", "минуты", "минут"]),
+        60..=1439 => (minutes / 60, ["час", "часа", "часов"]),
+        _ => (minutes / 1440, ["день", "дня", "дней"]),
+    };
+    let unit = match (n % 10, n % 100) {
+        (_, 11..=14) => forms[2],
+        (1, _) => forms[0],
+        (2..=4, _) => forms[1],
+        _ => forms[2],
+    };
+    Some(format!("был(а) {n} {unit} назад").into())
+}
+
 fn notice(selector: &'static str, text: impl Into<SharedString>) -> Div {
     div()
         .debug_selector(move || selector.into())
@@ -176,6 +197,7 @@ fn line(
 /// The modal: a header with the title and a close control, a body that scrolls when the window is too
 /// short for it, and the actions below it. Debug selectors: `user-card`, `user-card-panel`,
 /// `user-card-header`, `user-card-header-close`, `user-card-scroll`, `user-card-avatar`,
+/// `user-card-dot`, `user-card-presence`,
 /// `user-card-name`, `user-card-position`, `user-card-department`, `user-card-email`,
 /// `user-card-nickname` (each with a `-label`), `user-card-copy-email`, `user-card-copy-id`,
 /// `user-card-write`, `user-card-retry`, `user-card-close`, `user-card-loading`, `user-card-offline`,
@@ -194,11 +216,11 @@ pub fn render(store: &Entity<ChatStore>, cx: &mut Context<Desktop>) -> Div {
         _ => (view.seed.name.clone(), view.seed.avatar.as_ref()),
     };
     let name = name.unwrap_or_else(|| "Без имени".into());
-    let person = div()
-        .flex()
-        .flex_col()
-        .items_center()
-        .gap(px(10.))
+    let presence = state.card_presence();
+    let portrait = div()
+        .relative()
+        .flex_none()
+        .size(px(96.))
         .child(avatar(
             state,
             media,
@@ -207,6 +229,26 @@ pub fn render(store: &Entity<ChatStore>, cx: &mut Context<Desktop>) -> Div {
             96.,
             "user-card-avatar".into(),
         ))
+        .when(matches!(presence, Presence::Online { .. }), |d| {
+            d.child(
+                div()
+                    .debug_selector(|| "user-card-dot".into())
+                    .absolute()
+                    .right(px(5.))
+                    .bottom(px(5.))
+                    .size(px(18.))
+                    .rounded_full()
+                    .border_2()
+                    .border_color(rgb(PANEL))
+                    .bg(rgb(ACCENT)),
+            )
+        });
+    let person = div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(10.))
+        .child(portrait)
         .child(
             div()
                 .debug_selector(|| "user-card-name".into())
@@ -217,7 +259,10 @@ pub fn render(store: &Entity<ChatStore>, cx: &mut Context<Desktop>) -> Div {
                 // One row of `ClampedText`, as in `line`: gpui's `truncate()` would leave a long name
                 // cut at the card's edge with no `…`.
                 .child(fragment_lines(&bar_text(&name), 1)),
-        );
+        )
+        .when_some(presence_text(presence, state.presence_now()), |d, text| {
+            d.child(notice("user-card-presence", text))
+        });
     let header = div()
         .debug_selector(|| "user-card-header".into())
         .h(px(HEADER_HEIGHT))
@@ -380,6 +425,32 @@ mod tests {
     // Not `super::*`: it would bring gpui's `test` attribute macro over `#[test]`.
     use super::{Body, UserCardState, body};
     use bt_chat_core::model::{ConnectionState, MediaKind, MediaRef, UserCard, UserId};
+
+    #[test]
+    fn heartbeat_text_uses_elapsed_microseconds_and_russian_plurals() {
+        use bt_chat_core::model::Presence;
+        let now = 1_700_000_000_000_000;
+        let online = Presence::Online {
+            last_seen: now,
+            until: now + 60_000_000,
+        };
+        assert_eq!(super::presence_text(online, now), Some("В сети".into()));
+        assert_eq!(super::presence_text(Presence::Unknown, now), None);
+        for (minutes, text) in [
+            (1, "был(а) 1 минуту назад"),
+            (22, "был(а) 22 минуты назад"),
+            (11, "был(а) 11 минут назад"),
+            (60, "был(а) 1 час назад"),
+            (180, "был(а) 3 часа назад"),
+            (60 * 12, "был(а) 12 часов назад"),
+            (1440, "был(а) 1 день назад"),
+            (1440 * 24, "был(а) 24 дня назад"),
+            (1440 * 111, "был(а) 111 дней назад"),
+        ] {
+            let seen = Presence::LastSeen(now - minutes * 60_000_000);
+            assert_eq!(super::presence_text(seen, now), Some(text.into()));
+        }
+    }
 
     fn card() -> UserCard {
         UserCard {

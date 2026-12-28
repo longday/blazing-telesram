@@ -29,6 +29,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 mod own_status;
+mod presence_chain;
+mod user_card_presence;
 
 const PNG_1X1: &[u8] = &[
     0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
@@ -16117,6 +16119,14 @@ fn card_answer(request: u64, card: UserCard) -> ClientEvent {
     ClientEvent::UserCard { request, card }
 }
 
+fn the_subscription(commands: Vec<Command>, guid: &str) -> u64 {
+    let [Command::SubscribePresence { user, request }] = commands.as_slice() else {
+        panic!("expected one presence read, got {commands:?}");
+    };
+    assert_eq!(user.0, guid);
+    *request
+}
+
 fn card_failed(guid: &str, request: u64, reason: &str, offline: bool) -> ClientEvent {
     ClientEvent::UserCardFailed {
         user: UserId(guid.into()),
@@ -16311,7 +16321,7 @@ fn a_record_shows_exactly_its_lines(cx: &mut TestAppContext) {
         assert!(shown(cx, selector), "{selector}");
     }
     assert!(!shown(cx, "user-card-deleted"));
-    assert!(h.commands().is_empty());
+    the_subscription(h.commands(), "anna");
 }
 
 #[gpui::test]
@@ -16381,7 +16391,7 @@ fn a_failure_shows_the_reason_and_retry_asks_again_with_a_new_token(cx: &mut Tes
     assert_eq!(card_state(&h, cx), Some(UserCardState::Loading));
     h.feed(cx, [card_answer(second, full_card("anna", "Анна"))]);
     assert!(shown(cx, "user-card-position"), "the new answer is shown");
-    assert!(h.commands().is_empty());
+    the_subscription(h.commands(), "anna");
 }
 
 #[gpui::test]
@@ -16421,6 +16431,7 @@ fn a_connection_drop_turns_a_shown_card_into_the_offline_notice(cx: &mut TestApp
     h.feed(cx, [card_answer(request, full_card("anna", "Анна"))]);
     assert!(shown(cx, "user-card-position"));
     assert!(!shown(cx, "user-card-offline"));
+    the_subscription(h.commands(), "anna");
     h.feed(cx, [ClientEvent::Connection(ConnectionState::Offline)]);
     assert!(shown(cx, "user-card-offline"));
     h.store.read_with(cx, |s, _| {
@@ -16453,6 +16464,9 @@ fn reconnect_asks_again(cx: &mut TestAppContext, answer: Option<fn(u64) -> Clien
     let first = open_card(&h, cx, "anna", "Анна");
     if let Some(answer) = answer {
         h.feed(cx, [answer(first)]);
+        if matches!(card_state(&h, cx), Some(UserCardState::Ready(_))) {
+            the_subscription(h.commands(), "anna");
+        }
     }
     h.feed(cx, [ClientEvent::Connection(ConnectionState::Offline)]);
     assert!(h.commands().is_empty());
@@ -16517,7 +16531,7 @@ fn a_reopened_card_shows_the_second_answer_even_when_the_first_arrives_after_it(
         Some(UserCardState::Ready(new)),
         "and the first one arriving last changes nothing"
     );
-    assert!(h.commands().is_empty());
+    the_subscription(h.commands(), "anna");
 }
 
 #[gpui::test]
@@ -16537,6 +16551,7 @@ fn an_answer_for_another_person_or_after_a_retry_is_not_shown(cx: &mut TestAppCo
         Some(UserCardState::Ready(card_of("boris", "Борис")))
     );
 
+    the_subscription(h.commands(), "boris");
     // A stale token after a retry.
     click(cx, "user-card-close");
     let third = open_card(&h, cx, "anna", "Анна");
@@ -16578,7 +16593,7 @@ fn the_copy_buttons_put_the_email_and_the_guid_on_the_clipboard(cx: &mut TestApp
         );
     });
     assert!(card_is_open(&h, cx), "copying keeps the card");
-    assert!(h.commands().is_empty());
+    the_subscription(h.commands(), "anna");
 }
 
 #[gpui::test]
@@ -16589,6 +16604,7 @@ fn write_on_a_person_with_a_private_chat_selects_it_and_closes_the_card(cx: &mut
     cx.run_until_parked();
     let request = the_load(h.commands(), "anna");
     h.feed(cx, [card_answer(request, card_of("anna", "Анна"))]);
+    the_subscription(h.commands(), "anna");
     click(cx, "user-card-write");
     cx.run_until_parked();
     assert!(!card_is_open(&h, cx));
