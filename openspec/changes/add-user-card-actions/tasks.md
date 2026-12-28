@@ -8,7 +8,7 @@ Rules every task follows (DEPENDENCIES.md): one owner per file at task granulari
 
 - `Presence { Online { last_seen: i64, until: i64 }, LastSeen(i64), Unknown }` in microseconds. `Backend::subscribe_presence(&UserId)` reads one sample. `Command::SubscribePresence { user, request }` → `ClientEvent::PersonPresence { user, request: Some(request), presence }`; `PushEvent::Presence { user, presence }` → `LiveEvent::PersonPresence { user, presence }` → the same client event with `request: None`. `ChatStore` owns renewal and expiry while the card is open. No outbound heartbeat or unsubscribe.
 - `ReadRequest::CommonChats { guid }` with `CommonChat { chat, title, avatar }`; the card details gain a card-scoped list. `Command::LoadCommonChats { user, request }` → `ClientEvent::CommonChats { user, request, items }`; `Backend::common_chats(&UserId)` returns `Result<Vec<CommonChat>, BackendError>`. Reuse the loaded card token. Errors give no rows.
-- Selectors: `user-card-header`, `user-card-scroll`, `user-card-presence`, `user-card-dot`, `user-card-common`, `user-card-common-row`, `user-card-row-media`, `user-card-row-important`; the existing ones keep their names.
+- Selectors: `user-card-header`, `user-card-scroll`, `user-card-presence`, `user-card-dot`, `user-card-common`, `user-card-common-<index>`, `user-card-row-media`, `user-card-row-important`; the existing ones keep their names.
 - `Desktop::open_chat_panel_at(chat, view: InfoView)` (unit C).
 
 ## Precondition: files held by other work
@@ -145,13 +145,13 @@ Presence is not a registry read: the heartbeat of another person arrives as a **
   - **Tests (red first):** the body has the person's id under `common_with` and no other filter; the exact-list test; the parser yields `(chat, title, avatar)` and keeps the order; an item without a chat id is dropped.
   - **Done when:** green; merged alone; then 0.4 runs.
 
-- [ ] 3.2 The app side: engine, state, store, section
+- [x] 3.2 The app side: engine, state, store, section
   - **Owns:** `backend.rs`, `client.rs`, `model.rs`, `fixtures.rs`, `store.rs`, `yandex_backend.rs`, `user_card.rs`, `desktop.rs`, `tests.rs`.
   - **Depends:** 3.1 on `main`; 0.6 (which applies 0.4); unit R merged or split off.
   - **Tests (red first):** the request is sent once after the details loaded and never before; two chats show «Общие чаты» with the number two and two rows; none shows no section; count only returned groups in a mixed group/channel/private reply, without «+»; a row of a chat in the loaded list closes the card and opens the chat; a row of a chat not in the list opens nothing; the section is absent for the current user and a deleted account; a reply for another person is discarded; nothing is cached; failure shows no section and no error line (optional text); offline sends nothing.
   - **Done when:** green.
 
-- [ ] 3.3 [live] App check of common chats
+- [x] 3.3 [live] App check of common chats
   - **Owns:** `research-common.md` (section "R-app"), nothing else.
   - **Depends:** 3.2 merged; the live slot.
   - **Done when:** booleans recorded.
