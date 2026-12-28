@@ -10,6 +10,13 @@ The grid showed thumbnails and a count badge. Scrolling to the end caused anothe
 
 The app check did not establish which messages were outside loaded history, forwarded or videos. Automated tests cover those cases, removal during viewing, late pages, and closing only the grid-origin viewer on panel exit.
 
+### Thumbnail diagnosis (2026-12-28, guarded macOS VM)
+
+- Eight pages, 18 two-picture messages. Of 36 thumbnails, 34 decoded with ImageIO; one first and one second thumbnail returned HTTP 404 again on a second read. No HTTP 403 in this sample.
+- In the instrumented app, the second position of a pair initially had no preview and no completed fetch. It acquired a preview after one successful fetch, including closing and reopening the pair while waiting.
+- In another chat the app received HTTP 403 for a forwarded single-picture cover. Matching the failed thumbnail to the media response in memory and repeating that same thumbnail request gave HTTP 403 again. No original was requested. This was not the pair's second image. The earlier run retained no identifiers for cross-run matching.
+- The outside-history and video checks and successful opening of a forwarded image remain unconfirmed live.
+
 Notes of the change `add-chat-content-lists` (CCL) for units M (files and links) and G (the picture grid), and for the important list (see the finding below). One writer at a time per section: **R-bundle** is task 0.2 (static, below); R-media-live is 0.4 (after 3.1), R-app-media 3.3, R-app-grid 4.2. The sister note is `research-search.md` (in-chat `search`); the method, the build and the file list are recorded there once and are not repeated: **build 3.7.5, files under `https://yastatic.net/s3/chat-static/telemessenger/_/3.7.5/web/`, read on 2026-11-30, anonymous and cookie-less, nothing called** (see "Method" in `research-search.md`). No code is reproduced; names of wire methods, keys, i18n keys and module roles only.
 
 ## R-bundle (task 0.2, static, 2026-11-30)
