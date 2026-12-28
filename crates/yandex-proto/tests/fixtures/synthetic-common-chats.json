@@ -1,0 +1,10 @@
+{
+  "shared": {
+    "chats": [
+      {"chat_id": "0/0/first", "name": "Group A", "avatar_id": "image", "members_count": 3},
+      {"chat_id": "0/0/second", "name": "Group B", "members_count": 4}
+    ]
+  },
+  "empty": {"chats": []},
+  "self": {"chats": []}
+}
