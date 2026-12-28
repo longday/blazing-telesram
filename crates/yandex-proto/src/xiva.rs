@@ -376,6 +376,7 @@ fn push_kind(event: &PushEvent) -> &'static str {
         PushEvent::Typing { .. } => "Typing",
         PushEvent::Reaction { .. } => "Reaction",
         PushEvent::UserStatus { .. } => "UserStatus",
+        PushEvent::Presence { .. } => "Presence",
         PushEvent::Ignored { .. } => "Ignored",
     }
 }
@@ -1593,6 +1594,38 @@ mod tests {
         ]);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn presence_push_is_forwarded_and_only_its_kind_is_logged() {
+        let capture = Capture::default();
+        let _guard = capture.install_at(tracing::Level::DEBUG);
+        let connector = FakeConnector::default();
+        let server = connector.accept();
+        let (_handle, mut events) = start(&connector);
+        next(&mut events).await;
+        let body = serde_json::from_str(include_str!("../tests/fixtures/live-push-heartbeat.json"))
+            .unwrap();
+        server.push_frame(body);
+        assert_eq!(
+            next(&mut events).await,
+            XivaEvent::Push(PushEvent::Presence {
+                user: "00000001-0000-4000-8000-000000000001".into(),
+                presence: crate::presence::WirePresence::Online {
+                    last_seen: 1_795_172_228_977_025,
+                    until: 1_795_172_288_977_025,
+                },
+            })
+        );
+        let text = capture.text();
+        assert!(text.contains("Presence"), "{text}");
+        capture.assert_absent(&[
+            "00000001-0000-4000-8000-000000000001",
+            "1795172228977025",
+            "1795172288977025",
+            "Heartbeat",
+            "push ignored",
+        ]);
+    }
+
     /// An undecoded push is dropped, and its debug line names the kind and the key paths of the
     /// push (what a probe needs to see which keys a new kind carries) and never a value.
     #[tokio::test(start_paused = true)]
@@ -1606,7 +1639,7 @@ mod tests {
         next(&mut events).await;
         server.push_frame(json!({
             "ClientMessage": { "Heartbeat": { "Type": 2, "OnlineUntil": 4711 } },
-            "ServerMessageInfo": { "From": { "Guid": GUID }, "Timestamp": 1795172228977025_i64 }
+            "ServerMessageInfo": { "From": { "Guid": GUID }, "Timestamp": "not-a-time" }
         }));
         // Frames are handled in order: the next event proves the ignored push was handled.
         server.push_frame(json!({
@@ -1628,7 +1661,7 @@ mod tests {
         ] {
             assert!(text.contains(path), "{path}\n{text}");
         }
-        capture.assert_absent(&[GUID, "4711", "1795172228977025"]);
+        capture.assert_absent(&[GUID, "4711", "not-a-time"]);
     }
 
     #[tokio::test(start_paused = true)]

@@ -4,9 +4,9 @@
 //! a chat and setting the account's status.
 
 use crate::model::{
-    ChatId, ChatMembers, ChatSummary, HistoryChunk, InChatHits, MediaChunk, MediaRef, MediaTab,
-    Message, MessagePreview, MessageTs, OwnStatus, OwnStatusRead, PayloadId, Profile, ReactorsPage,
-    ReplyTarget, SavedStatus, SearchHits, StatusChange, UserCard, UserId,
+    ChatId, ChatMembers, ChatSummary, CommonChat, HistoryChunk, InChatHits, MediaChunk, MediaRef,
+    MediaTab, Message, MessagePreview, MessageTs, OwnStatus, OwnStatusRead, PayloadId, Presence,
+    Profile, ReactorsPage, ReplyTarget, SavedStatus, SearchHits, StatusChange, UserCard, UserId,
 };
 use crate::reactions::{ReactionCode, ReactionsUpdate};
 use std::io::Write;
@@ -62,6 +62,10 @@ pub enum StatusError {
 #[derive(Clone, Debug, PartialEq)]
 pub enum LiveEvent {
     OwnStatus(OwnStatus),
+    PersonPresence {
+        user: UserId,
+        presence: Presence,
+    },
     /// New or edited message.
     MessageUpserted(Message),
     /// An own message that carries the send's `PayloadId`, from this or another client.
@@ -255,6 +259,18 @@ pub trait Backend: Send + Sync + 'static {
         &self,
         user: &UserId,
     ) -> impl Future<Output = Result<Option<UserCard>, BackendError>> + Send;
+
+    /// Read the latest heartbeat of one person. Later samples arrive via `LiveEvent`.
+    fn subscribe_presence(
+        &self,
+        user: &UserId,
+    ) -> impl Future<Output = Result<Presence, BackendError>> + Send;
+
+    /// One read of the groups shared with `user`, in server order. Never cached.
+    fn common_chats(
+        &self,
+        user: &UserId,
+    ) -> impl Future<Output = Result<Vec<CommonChat>, BackendError>> + Send;
 
     /// One page of the people who reacted to the message `(chat, timestamp)`: up to `limit`
     /// entries, those older than `before` when set, otherwise the first page, in server order.

@@ -9,6 +9,7 @@ use crate::bootstrap::RegistryEndpoints;
 use crate::bucket::{
     BucketWrite, ChatMutings, CustomStatuses, SavedStatusError, parse_chat_mutings,
 };
+use crate::common_chats::{CommonChat, parse_common_chats};
 use crate::error::ProtoError;
 use crate::manage::{CreatedChat, ManageError, ManageRequest, created_chat_id, parse_created_chat};
 use crate::media::{MediaClient, MediaConfig, MediaTarget};
@@ -283,7 +284,7 @@ impl Client {
     /// reads the answer: [`WirePresence::Online`], the last-seen time or `Unknown`. A read: the
     /// client never sends a heartbeat. The subscription lives one `TtlMcs` (60 s); the caller
     /// that keeps watching subscribes again. A blank guid is refused before anything is sent.
-    /// The pushes that follow are not decoded into events: they stay `PushEvent::Ignored`.
+    /// Later heartbeats arrive as `PushEvent::Presence` on the socket's event stream.
     pub async fn subscribe_presence(&self, guid: &str) -> Result<WirePresence, ProtoError> {
         parse_presence(
             &self.subscribe_presence_raw(guid).await?,
@@ -426,6 +427,23 @@ impl Client {
                 chat: chat.to_owned(),
                 before,
                 limit,
+            })
+            .await
+    }
+
+    /// Chats shared with this person, in registry order.
+    pub async fn common_chats(&self, guid: &str) -> Result<Vec<CommonChat>, ProtoError> {
+        parse_common_chats(&self.common_chats_raw(guid).await?)
+    }
+
+    /// Registry `data` for `bt-probe common-chats`, including any page metadata.
+    pub async fn common_chats_raw(&self, guid: &str) -> Result<Json, ProtoError> {
+        if guid.trim().is_empty() {
+            return Err(ProtoError::Protocol("common chats needs a guid".into()));
+        }
+        self.registry
+            .execute(&ReadRequest::CommonChats {
+                guid: guid.to_owned(),
             })
             .await
     }
@@ -1071,6 +1089,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn common_chats_reads_registry_data_without_csrf() {
+        use crate::registry::stub::{json_response, serve};
+        let (base, seen) = serve(vec![json_response(
+            "200 OK",
+            r#"{"status":"ok","data":{"chats":[{"chat_id":"0/0/c","name":"Team"}]}}"#,
+        )]);
+        let rows = client_with_registry(&base)
+            .await
+            .common_chats("g1")
+            .await
+            .unwrap();
+        assert_eq!(rows[0].chat, "0/0/c");
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].contains(r#""common_with":"g1""#));
+        assert!(!requests[0].to_lowercase().contains("x-csrf-token"));
+    }
+
+    #[tokio::test]
     async fn members_sends_the_paged_body_and_parses_the_live_group_page() {
         use crate::registry::stub::{json_response, serve};
         use crate::wire::WireMemberRole;
@@ -1648,7 +1685,10 @@ mod tests {
         let (client, sent) = client_with_replies(vec![reply]).await;
         assert_eq!(
             client.subscribe_presence("h").await.unwrap(),
-            WirePresence::Online
+            WirePresence::Online {
+                last_seen: 5_000_000,
+                until: 65_000_000,
+            }
         );
         let sent = sent.lock().unwrap();
         assert_eq!(sent.len(), 1, "one read, nothing else");

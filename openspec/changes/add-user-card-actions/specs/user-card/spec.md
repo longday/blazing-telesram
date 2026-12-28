@@ -15,7 +15,7 @@ From a read of the server the card SHALL show the position («Должность
 - **THEN** the card shows no line, no label and no placeholder for it
 
 ### Requirement: What the card never shows
-The card SHALL NOT show a phone number, gender, any internal flag or category, or the person's raw id, and SHALL NOT infer any of them from other fields. It SHALL show presence (online, last seen) only as the requirement "Presence" allows.
+The card SHALL NOT show a phone number, gender, any internal flag or category, the person's custom status or raw id, and SHALL NOT infer any of them from other fields. It SHALL show presence (online, last seen) only as the requirement "Presence" allows.
 
 #### Scenario: Record with presence-like and personal fields
 - **GIVEN** the server's record carries a connection flag, a gender, a category and an opaque phone id
@@ -37,7 +37,7 @@ The card SHALL have a header with the title «Пользователь» and a c
 - **THEN** the card shows no scrollbar
 
 ### Requirement: Presence
-The card SHALL show whether the person is online, with a dot on the avatar and the line «В сети», or the last-seen text the server gives, only when the server's presence for that person says so and only while the card is open. When the server gives no presence, or the person is the current user or a deleted account, the card SHALL show nothing for it and SHALL NOT guess it from other data. Presence SHALL be kept in memory only and forgotten with the card.
+The card SHALL show whether the person is online, with a dot on the avatar and the line «В сети», or last-seen text formatted from the server heartbeat, only when the server's presence for that person says so and only while the card is open. When the server gives no presence, or the person is the current user or a deleted account, the card SHALL show nothing for it and SHALL NOT guess it from other data. Presence SHALL be kept in memory only and forgotten with the card.
 
 #### Scenario: Person online
 - **GIVEN** the server reports the person as online
@@ -47,7 +47,7 @@ The card SHALL show whether the person is online, with a dot on the avatar and t
 #### Scenario: Person offline with a last-seen time
 - **GIVEN** the server reports the person as offline since some time
 - **WHEN** the card is open
-- **THEN** the card shows no dot and the last-seen text the server gave
+- **THEN** the card shows no dot and a relative last-seen time in minutes, hours or days
 
 #### Scenario: No presence from the server
 - **WHEN** the server gives no presence for the person
@@ -55,8 +55,8 @@ The card SHALL show whether the person is online, with a dot on the avatar and t
 
 #### Scenario: Presence changes while the card is open
 - **GIVEN** the card shows the person online
-- **WHEN** the server reports that the person went offline
-- **THEN** the dot and the line are replaced by what the server reports
+- **WHEN** the heartbeat window expires without a newer heartbeat
+- **THEN** the dot disappears and the card shows last seen without waiting for a push
 
 #### Scenario: Another card
 - **GIVEN** a presence reply for person A arrives after the user opened the card of person B
@@ -68,7 +68,7 @@ The card SHALL show whether the person is online, with a dot on the avatar and t
 - **THEN** the presence is forgotten and no update for it is processed
 
 ### Requirement: Common chats
-Once the details have loaded, the card SHALL show «Общие чаты» with the number of group chats that the account shares with the person and a row for each, with its avatar and title, as the server lists them. A row SHALL open that chat when it is in the loaded chat list and otherwise SHALL be shown without opening anything. The section SHALL NOT be shown for the current user, a deleted account, or when the server gives none.
+Once the details have loaded, the card SHALL show «Общие чаты» with the number of shared groups in the response and a row for each, with its avatar and title, as the server lists them. A row SHALL open that chat when it is in the loaded chat list and otherwise SHALL be shown without opening anything. The section SHALL NOT be shown for the current user, a deleted account, or when the server gives none.
 
 #### Scenario: Shared chats
 - **GIVEN** the server lists two group chats shared with the person
@@ -83,10 +83,10 @@ Once the details have loaded, the card SHALL show «Общие чаты» with t
 - **WHEN** the server lists none
 - **THEN** the card shows no «Общие чаты» section
 
-#### Scenario: Bounded list
-- **GIVEN** the server's page of shared chats is full
+#### Scenario: Count the returned groups
+- **GIVEN** the reply lists groups without a total or a continuation flag
 - **WHEN** the card shows the section
-- **THEN** the number is followed by «+» and is never shown alone
+- **THEN** the count is the number of returned groups, without «+»
 
 ### Requirement: Content rows
 When the account has a private chat with the person in the loaded chat list, the card SHALL offer «Медиа, файлы и ссылки» and «Важные сообщения» for each list that the client implements. Choosing one SHALL close the card, open that private chat and show that list in the chat's info panel. The card SHALL NOT draw the lists itself, and SHALL offer neither row for a person without such a private chat.

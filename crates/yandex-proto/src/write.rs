@@ -1004,7 +1004,8 @@ mod tests {
                 "get_chat_members",
                 "list_reactions",
                 "get_buckets",
-                "get_media_messages"
+                "get_media_messages",
+                "get_chats_info"
             ]
         );
     }

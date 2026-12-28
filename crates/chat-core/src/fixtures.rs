@@ -97,6 +97,21 @@ pub fn reactor(guid: &str, code: i64, at: Option<MessageTs>) -> Reactor {
     }
 }
 
+pub fn common_chat(id: &str, title: &str) -> CommonChat {
+    CommonChat {
+        chat: ChatId(id.into()),
+        title: title.into(),
+        avatar: None,
+    }
+}
+
+pub fn heartbeat(last_seen: i64) -> Presence {
+    Presence::Online {
+        last_seen,
+        until: last_seen + 60_000_000,
+    }
+}
+
 /// A card of `guid` with a name and nothing else, as a backend answers it.
 pub fn user_card(guid: &str, name: &str) -> UserCard {
     UserCard {
