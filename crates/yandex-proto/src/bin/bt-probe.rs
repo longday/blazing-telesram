@@ -64,6 +64,7 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
 use yandex_proto::bootstrap::{RegistryEndpoints, bootstrap};
+use yandex_proto::common_chats::parse_common_chats;
 use yandex_proto::media::{Exchange, MediaClient, MediaConfig, MediaTarget};
 use yandex_proto::media_list::{MediaItem, MediaPage, parse_media_list};
 use yandex_proto::presence::{WirePresence, parse_presence};
@@ -118,8 +119,10 @@ const USAGE: &str = "usage: bt-probe me | chats [--keys] | history <chat> [--bef
        bt-probe saved-status-set remove <version> <emoji> <text> --confirm-bucket
        bt-probe status-watch [--seconds <n>]
        bt-probe presence <guid> | --partner <private chat id> [--seconds <n>]
+       bt-probe common-chats <guid>
        bt-probe call-entries [--chats <n>]
        bt-probe meeting-info
+common-chats is read-only: registry get_chats_info with common_with only. Prints counts, field shapes and pagination flags, never identifiers or chat contents.
 the *-self commands refuse any chat but the account's own self chat
 saved-status-set changes only the real account's saved list, never its current status. It appends a new entry with notifications on or removes that exact last entry at the version printed after add. It requires --confirm-bucket and an unset BT_WRITE_ONLY_CHAT before connecting. It sends one set_bucket, never retries, and checks the list by reading it back. No status text or emoji is printed or logged.
 seen reports the message with timestamp <micros> and its own sequence number <n> (both from one history row) as read: the server moves the chat's read position to it. A report without --seq is not accepted: a timestamp-only marker is answered DUPLICATE and moves nothing
@@ -164,7 +167,11 @@ type Failure = (u8, String);
 fn counts_only(args: &[&str]) -> bool {
     matches!(
         args,
-        ["search-chat", ..] | ["media", ..] | ["presence", ..] | ["saved-status-set", ..]
+        ["search-chat", ..]
+            | ["media", ..]
+            | ["presence", ..]
+            | ["common-chats", ..]
+            | ["saved-status-set", ..]
     )
 }
 
@@ -211,6 +218,8 @@ fn init_logging(args: &[&str]) -> Result<(), String> {
 /// beats a broader one, so it also lowers a `trace` set for the transport).
 fn command_filter(args: &[&str], filter: EnvFilter) -> EnvFilter {
     match args {
+        // Even unrelated socket diagnostics can contain server-supplied keys or errors.
+        ["common-chats", ..] => EnvFilter::new("off,bt_probe=error"),
         ["presence", ..] => filter.add_directive(
             "yandex_proto::xiva=debug"
                 .parse::<Directive>()
@@ -406,6 +415,9 @@ fn main() -> ExitCode {
             Some(seconds) => block_on(status_watch(seconds)),
             None => return usage(),
         },
+        ["common-chats", guid] if !guid.trim().is_empty() && !guid.starts_with('-') => {
+            block_on(common_chats(guid))
+        }
         ["presence", rest @ ..] => match presence_args(rest) {
             Some(args) => block_on(presence(args)),
             None => return usage(),
@@ -3846,6 +3858,100 @@ async fn status_watch(seconds: u32) -> Result<(), Failure> {
     .await
 }
 
+async fn common_chats(guid: &str) -> Result<(), Failure> {
+    let session = load_session().map_err(|(code, _)| (code, "cannot load session".to_owned()))?;
+    let failure = |e| (1, format!("common-chats: {}", error_class(&e)));
+    let (client, _events) = Client::start(&session, ClientConfig::production()).map_err(failure)?;
+    let data = client.common_chats_raw(guid).await.map_err(failure)?;
+    println!("{}", common_chats_report(&data));
+    Ok(())
+}
+
+/// Keep the raw row count distinct from the decoder's usable rows. Never print arbitrary
+/// keys (maps may be keyed by id), type strings, or pagination tokens.
+fn common_chats_report(data: &serde_json::Value) -> String {
+    let mut shape = Shape::default();
+    shape.note("data", data);
+    let mut lines = Vec::new();
+    let mut known = usize::from(data.get("chats").is_some());
+    for key in [
+        "page",
+        "pages",
+        "total",
+        "total_count",
+        "count",
+        "limit",
+        "more",
+        "has_more",
+        "next",
+        "offset",
+    ] {
+        if let Some(value) = data.get(key) {
+            known += 1;
+            shape.note(key, value);
+            match key {
+                "more" | "has_more" if value.is_boolean() => lines.push(format!("{key}={value}")),
+                "total" | "total_count" | "count" | "limit" | "page" | "pages"
+                    if value.is_u64() =>
+                {
+                    lines.push(format!("{key}={value}"));
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(fields) = data.as_object() {
+        lines.push(format!("other_fields={}", fields.len() - known));
+    }
+    if let Some(chats) = data.get("chats") {
+        shape.note("chats", chats);
+    }
+    if let (Some(rows), Ok(parsed)) = (data["chats"].as_array(), parse_common_chats(data)) {
+        let (mut group, mut channel, mut private) = (0, 0, 0);
+        for chat in &parsed {
+            match yandex_proto::wire::namespace_of(&chat.chat) {
+                Some(0) => group += 1,
+                Some(1) => channel += 1,
+                None if private_chat_guids(&chat.chat).is_some() => private += 1,
+                _ => {}
+            }
+        }
+        let unknown = rows.len() - group - channel - private;
+        lines.push(format!(
+            "rows={} parsed={} group={group} channel={channel} private={private} unknown={unknown}",
+            rows.len(),
+            parsed.len()
+        ));
+        let mut fields = BTreeMap::new();
+        for row in rows {
+            shape.note("chats[]", row);
+            for key in [
+                "chat_id",
+                "name",
+                "title",
+                "avatar_id",
+                "avatar",
+                "members_count",
+                "member_count",
+                "type",
+                "chat_type",
+                "is_channel",
+                "is_private",
+            ] {
+                if let Some(value) = row.get(key) {
+                    *fields.entry(key).or_insert(0usize) += 1;
+                    shape.note(key, value);
+                }
+            }
+        }
+        lines.extend(fields.into_iter().map(|(key, n)| format!("{key}={n}")));
+    } else {
+        lines.push("chats-array=false".to_owned());
+    }
+    lines.extend(shape.lines());
+    lines.join("\n")
+}
+
 /// The arguments after `presence`.
 #[derive(Debug, PartialEq, Eq)]
 struct PresenceArgs<'a> {
@@ -6311,6 +6417,43 @@ mod tests {
         ] {
             assert!(USAGE.contains(needle), "{needle}");
         }
+    }
+
+    #[test]
+    fn common_chats_report_counts_kinds_and_fields_without_echoing_data() {
+        let data = serde_json::json!({
+            "chats": [
+                {"chat_id": "0/0/secret", "name": "secret", "avatar_id": "secret", "members_count": 77},
+                {"chat_id": "1/0/secret", "type": "secret"},
+                {"chat_id": "secret_me"},
+                {"secret": "secret"}
+            ],
+            "total": 6, "limit": 4, "has_more": true, "next": "secret",
+            "page": 1, "pages": 2, "secret": "secret"
+        });
+        let report = common_chats_report(&data);
+        for expected in [
+            "rows=4",
+            "parsed=3",
+            "group=1",
+            "channel=1",
+            "private=1",
+            "unknown=1",
+            "chat_id=3",
+            "name=1",
+            "avatar_id=1",
+            "members_count=1",
+            "total=6",
+            "page=1",
+            "pages=2",
+            "other_fields=1",
+            "limit=4",
+            "has_more=true",
+        ] {
+            assert!(report.contains(expected), "{report}");
+        }
+        assert!(!report.contains("secret") && !report.contains("77"));
+        assert!(counts_only(&["common-chats", "secret"]));
     }
 
     #[test]

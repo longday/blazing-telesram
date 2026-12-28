@@ -92,6 +92,8 @@ bt-probe buckets [--keys]                        # get_buckets: the number of bu
 bt-probe status-watch [--seconds <n>]            # subscribes to the own status and prints it as kinds and booleans
 ```
 
+`bt-probe common-chats <guid>` reads the chats shared with one person. It sends only `common_with` to the registry's `get_chats_info`, without a limit or other filters. It reports the returned and usable row counts, chat kinds inferred from IDs, field shapes and counts, and any recognised pagination counts and flags. It prints no IDs, titles, avatars or server error text. This read does not require `BT_WRITE_ONLY_CHAT`.
+
 `presence` reads whether one person is online, and it is read-only (a socket `subscribe` to the presence of that one person, body type `HEARTBEAT`; `BT_WRITE_ONLY_CHAT` does not apply, nothing is written, and the client has no way to send a heartbeat of its own). Name the person by guid or with `--partner <private chat id>` (the partner of the private chat `<partner>_<own>`, so no guid is typed or printed). It subscribes once and prints `subscribe <k> presence=<online|last-seen|unknown>` and one `path<TAB>kinds` line per key path of the reply: the word and the shape, never a guid, name or time. `--seconds <n>` (1 to 3600) keeps the connection and subscribes again every 50 s, because a subscription lives 60 s. A heartbeat from that person prints `push presence=online` without the sender or time. A server refusal prints `subscribe <k> refused: <status>` and the run goes on.
 
 ```sh

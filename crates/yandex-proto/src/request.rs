@@ -20,7 +20,7 @@ use crate::frame::RequestFrame;
 pub const HISTORY_CHUNK: u32 = 50;
 
 /// Every method name `ReadRequest` can put on the wire.
-pub const ALLOWED_METHODS: [&str; 10] = [
+pub const ALLOWED_METHODS: [&str; 11] = [
     "request_user",
     "get_users_data",
     "history",
@@ -31,6 +31,7 @@ pub const ALLOWED_METHODS: [&str; 10] = [
     "list_reactions",
     "get_buckets",
     "get_media_messages",
+    "get_chats_info",
 ];
 
 /// Reactor entries per `list_reactions` page: the web client's `2 x 15`. Provisional until the
@@ -74,6 +75,8 @@ pub enum ReadRequest {
     RequestUser,
     /// Registry HTTP; works on the bare cookie.
     GetUsersData { guids: Vec<String> },
+    /// Registry `get_chats_info`, only the web client's `common_with` form, without CSRF.
+    CommonChats { guid: String },
     /// Socket `history` without a chat id: metadata of every chat plus its newest message.
     ChatList,
     /// Socket `history` of one chat: up to `limit` messages strictly older than `before`
@@ -251,6 +254,7 @@ impl ReadRequest {
         match self {
             Self::RequestUser => "request_user",
             Self::GetUsersData { .. } => "get_users_data",
+            Self::CommonChats { .. } => "get_chats_info",
             Self::GetBuckets { .. } => "get_buckets",
             Self::ChatList
             | Self::History { .. }
@@ -271,6 +275,7 @@ impl ReadRequest {
         match self {
             Self::RequestUser => Route::Registry { csrf: true },
             Self::GetUsersData { .. }
+            | Self::CommonChats { .. }
             | Self::Search { .. }
             | Self::SearchInChat { .. }
             | Self::ChatMembers { .. }
@@ -293,6 +298,7 @@ impl ReadRequest {
         let params = match self {
             Self::RequestUser => json!({ "bind_phone_number": false }),
             Self::GetUsersData { guids } => json!({ "guids": guids }),
+            Self::CommonChats { guid } => json!({ "common_with": guid }),
             Self::GetBuckets { version } => json!({ "version": version, "versions": {} }),
             Self::Search {
                 query,
@@ -445,6 +451,7 @@ impl ReadRequest {
             Self::SubscribeUserStatuses { .. }
             | Self::RequestUser
             | Self::GetUsersData { .. }
+            | Self::CommonChats { .. }
             | Self::Search { .. }
             | Self::SearchInChat { .. }
             | Self::MediaMessages { .. }
@@ -484,6 +491,7 @@ mod tests {
             ReadRequest::GetUsersData {
                 guids: vec!["g1".into(), "g2".into()],
             },
+            ReadRequest::CommonChats { guid: "g1".into() },
             ReadRequest::ChatList,
             ReadRequest::History {
                 chat: "0/0/c".into(),
@@ -600,6 +608,7 @@ mod tests {
             match request {
                 ReadRequest::RequestUser
                 | ReadRequest::GetUsersData { .. }
+                | ReadRequest::CommonChats { .. }
                 | ReadRequest::ChatList
                 | ReadRequest::History { .. }
                 | ReadRequest::SubscribeChat { .. }
@@ -732,10 +741,10 @@ mod tests {
                 "get_chat_members",
                 "list_reactions",
                 "get_buckets",
-                "get_media_messages"
+                "get_media_messages",
+                "get_chats_info"
             ]
         );
-        assert_eq!(ALLOWED_METHODS.len(), 10);
         assert!(
             !ALLOWED_METHODS.contains(&"set_bucket"),
             "the bucket write is not a read (a closed write set of its own, unit E)"
@@ -743,6 +752,16 @@ mod tests {
         assert!(
             !ALLOWED_METHODS.contains(&"get_group_members"),
             "answers bad_request for every shape"
+        );
+    }
+
+    #[test]
+    fn common_chats_asks_only_for_chats_shared_with_one_person() {
+        let request = ReadRequest::CommonChats { guid: "g1".into() };
+        assert_eq!(request.route(), Route::Registry { csrf: false });
+        assert_eq!(
+            encode(&request),
+            ("get_chats_info".into(), json!({ "common_with": "g1" }))
         );
     }
 

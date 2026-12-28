@@ -14,6 +14,39 @@ use yandex_proto::wire::{
 };
 use yandex_proto::write::{Availability, Notifications};
 
+#[test]
+fn synthetic_common_chats_preserve_order_and_skip_only_unaddressable_rows() {
+    use yandex_proto::common_chats::{CommonChat, parse_common_chats};
+
+    let data = serde_json::json!({"chats": [
+        {"chat_id": "0/0/z", "name": "Team", "avatar_id": "picture"},
+        {"name": "No id"},
+        {"chat_id": ""},
+        {"chat_id": "1/0/a", "name": "", "avatar_id": null}
+    ]});
+    assert_eq!(
+        parse_common_chats(&data).unwrap(),
+        [
+            CommonChat {
+                chat: "0/0/z".into(),
+                title: Some("Team".into()),
+                avatar: Some("picture".into()),
+            },
+            CommonChat {
+                chat: "1/0/a".into(),
+                title: None,
+                avatar: None,
+            }
+        ]
+    );
+    assert!(
+        parse_common_chats(&serde_json::json!({"chats": []}))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(parse_common_chats(&serde_json::json!({"chats": {}})).is_err());
+}
+
 fn fixture(name: &str) -> Value {
     let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
