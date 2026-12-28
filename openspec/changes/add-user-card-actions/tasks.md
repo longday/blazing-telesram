@@ -7,7 +7,7 @@ Rules every task follows (DEPENDENCIES.md): one owner per file at task granulari
 ## Contracts (fixed here)
 
 - `Presence { Online { last_seen: i64, until: i64 }, LastSeen(i64), Unknown }` in microseconds. `Backend::subscribe_presence(&UserId)` reads one sample. `Command::SubscribePresence { user, request }` → `ClientEvent::PersonPresence { user, request: Some(request), presence }`; `PushEvent::Presence { user, presence }` → `LiveEvent::PersonPresence { user, presence }` → the same client event with `request: None`. `ChatStore` owns renewal and expiry while the card is open. No outbound heartbeat or unsubscribe.
-- `ReadRequest::CommonChats { guid, limit }` with `CommonChat { chat, title, avatar }`; the card details gain `common_chats: CommonChats { Loading, Ready { items, full }, Absent }`.
+- `ReadRequest::CommonChats { guid }` with `CommonChat { chat, title, avatar }`; the card details gain `common_chats: CommonChats { Loading, Ready { items, full }, Absent }`.
 - Selectors: `user-card-header`, `user-card-scroll`, `user-card-presence`, `user-card-dot`, `user-card-common`, `user-card-common-row`, `user-card-row-media`, `user-card-row-important`; the existing ones keep their names.
 - `Desktop::open_chat_panel_at(chat, view: InfoView)` (unit C).
 
@@ -115,9 +115,9 @@ Presence is not a registry read: the heartbeat of another person arrives as a **
   - **Merged (2026-12-02):** `main` `8794d2e` (`--no-ff` from `uca/p21` `e323fd0`); gate on the merged tree 1162 + 381 + 9 + 350 + 189 + 32 + 32, build 0 warnings, clippy 9, fmt clean, validate 34/34; 0.3 runs next in the live slot, after CCL 0.3 and 0.4.
 
 - [ ] 2.2 Decode and forward the presence push (proto)
-  - **Owns:** `crates/yandex-proto/src/wire.rs` (`PushEvent::Presence` and its branch in `decode_push`, before the `Ignored` fall-through; the doc of `PushEvent::Ignored` that says «Presence and other events» is corrected), `crates/yandex-proto/src/xiva.rs` (`push_kind` gets `"Presence"` and never the person's id; the push loop forwards the decoded event as `XivaEvent::Push` instead of dropping it; the log line carries the kind only; the `Ignored` count in the existing tests that expect a heartbeat to be dropped is updated, not deleted), `tests/wire_fixtures.rs` (the sanitised heartbeat push fixture).
+  - **Owns:** proto `presence.rs` (keep both heartbeat timestamps in `WirePresence::Online`), `client.rs` (tests), `bin/bt-probe.rs` (shape and watch), `crates/yandex-proto/src/wire.rs` (`PushEvent::Presence` and its branch in `decode_push`, before the `Ignored` fall-through; the doc of `PushEvent::Ignored` that says «Presence and other events» is corrected), `crates/yandex-proto/src/xiva.rs` (`push_kind` gets `"Presence"` and never the person's id; the push loop forwards the decoded event as `XivaEvent::Push` instead of dropping it; the log line carries the kind only; the `Ignored` count in the existing tests that expect a heartbeat to be dropped is updated, not deleted), `tests/wire_fixtures.rs` (the sanitised heartbeat push fixture).
   - **Depends:** 0.5; 2.1 on `main`; MENU unit C and any other claim on `wire.rs` / `xiva.rs` merged or absent.
-  - **Tests (red first):** a heartbeat push fixture decodes to `Presence { user, presence }` and no longer to `Ignored` (fails today: it is `Ignored`); a heartbeat without a person id is `Ignored`; the xiva push loop forwards it (a test next to the existing ones that feed frames through the loop) and logs its kind without any id; every other push kind decodes as before (the existing tests stay green).
+  - **Tests (red first):** check the exact default and explicit online deadlines and watch only the requested sender; a heartbeat push fixture decodes to `Presence { user, presence }` and no longer to `Ignored` (fails today: it is `Ignored`); a heartbeat without a person id is `Ignored`; the xiva push loop forwards it (a test next to the existing ones that feed frames through the loop) and logs its kind without any id; every other push kind decodes as before (the existing tests stay green).
   - **Done when:** green. It does **not** merge alone: the new variant forces arms in `push_kind` (here) and in the adapter's exhaustive match (2.3), so 2.2, 2.3, 2.4 are one merge unit and compile together.
 
 - [ ] 2.3 The app side: routing, engine, state, store, dot and line
@@ -139,7 +139,7 @@ Presence is not a registry read: the heartbeat of another person arrives as a **
 
 ## 3. Common chats [unit G, gated by 0.4, 0.6]
 
-- [ ] 3.1 The request, parser and probe (no app code)
+- [x] 3.1 The request, parser and probe (no app code)
   - **Owns:** `request.rs` (`get_chats_info` added to `ALLOWED_METHODS` and the variant; the exact-list test changes by exactly this name), a new `common_chats.rs` in `yandex-proto` and **`crates/yandex-proto/src/lib.rs`** (its module line), `client.rs`, `bin/bt-probe.rs` (`common-chats <guid>`), `tests/wire_fixtures.rs`, `README.md`.
   - **Depends:** the Precondition; the archived `add-user-profile-card/research-r2.md` §2; unit R 2.1 merged (`lib.rs` released by the Integrator 2026-12-28).
   - **Tests (red first):** the body has the person's id under `common_with` and no other filter; the exact-list test; the parser yields `(chat, title, avatar)` and keeps the order; an item without a chat id is dropped.

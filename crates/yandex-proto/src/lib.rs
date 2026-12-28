@@ -3,6 +3,7 @@
 pub mod bootstrap;
 pub mod bucket;
 pub mod client;
+pub mod common_chats;
 pub mod error;
 pub mod frame;
 pub mod log;

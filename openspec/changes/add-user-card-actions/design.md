@@ -20,7 +20,7 @@ Today the buttons are a stack: «Копировать ID», «Написать»
 
 ### D3. Presence (unit R)
 
-Go (0.5). Use socket `subscribe` with `HEARTBEAT` only. A `LastMessage` heartbeat has `ServerMessageInfo.Timestamp` in microseconds; tolerate `LastMessages[]`, taking the newest matching sample. Prefer reply `CurrentTime` to the local clock. Carry `Online { last_seen, until }` (absolute microseconds, `OnlineUntil` seconds added to the timestamp, default 60 s), `LastSeen(timestamp)` or `Unknown`. Pushes need `ServerMessageInfo.From.Guid`; forward `PushEvent::Presence` through Xiva and `LiveEvent::PersonPresence`, never logging the id or times. No heartbeat is sent.
+Go (0.5). Use socket `subscribe` with `HEARTBEAT` only. A `LastMessage` heartbeat has `ServerMessageInfo.Timestamp` in microseconds; tolerate `LastMessages[]`, taking the newest matching sample. Prefer reply `CurrentTime` to the local clock. For local expiry and relative text use the existing server clock offset when known, wall time otherwise. Carry `Online { last_seen, until }` (absolute microseconds, `OnlineUntil` seconds added to the timestamp, default 60 s), `LastSeen(timestamp)` or `Unknown`. Pushes need `ServerMessageInfo.From.Guid`; forward `PushEvent::Presence` through Xiva and `LiveEvent::PersonPresence`, never logging the id or times. No heartbeat is sent.
 
 Only a ready, online card of another non-deleted account starts a read; repeat every 50 s while eligible. Match replies to the current request and person, pushes to the person. Stop timers and forget presence on close, replacement, disconnect and sign-out. There is no unsubscribe command. No cache. Show nothing on missing data or refusal (refusal not observed): absence could reflect privacy. A removed employee whose account is not deleted follows the same heartbeat rule. Do not infer gender or subscribe to custom statuses.
 
@@ -28,7 +28,7 @@ Show «В сети» and a dot until the window ends; expire locally even withou
 
 ### D4. Common chats (unit G)
 
-`ReadRequest::CommonChats { guid, limit }` is the registry `get_chats_info` with `common_with`, added to `ALLOWED_METHODS` on purpose with its exact-list test; the parser yields `(chat id, title, avatar)` for each chat; the reply's shape is fixed by 0.4. The section «Общие чаты N» shows after the detail lines: N is the number of chats the server returned (with «+» when the page is full, as `chat-members` does), then rows of avatar and title; choosing a row closes the card and opens that chat **when it is in the loaded chat list**, otherwise the row is shown but does not open (the `message-search` rule for people without a chat). The request is sent when the details have loaded (not before), once per card, with the `No stale details` guard.
+`ReadRequest::CommonChats { guid }` is the registry `get_chats_info` with `common_with`, added to `ALLOWED_METHODS` on purpose with its exact-list test; the parser yields `(chat id, title, avatar)` for each chat; the reply's shape is fixed by 0.4. The section «Общие чаты N» shows after the detail lines: N is the number of chats the server returned (with «+» when the page is full, as `chat-members` does), then rows of avatar and title; choosing a row closes the card and opens that chat **when it is in the loaded chat list**, otherwise the row is shown but does not open (the `message-search` rule for people without a chat). The request is sent when the details have loaded (not before), once per card, with the `No stale details` guard.
 
 ### D5. Content rows (unit C)
 
