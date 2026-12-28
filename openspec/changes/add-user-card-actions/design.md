@@ -20,13 +20,17 @@ Today the buttons are a stack: «Копировать ID», «Написать»
 
 ### D3. Presence (unit R)
 
-A per-person presence subscribe, fixed by research (0.2, 0.3; applied by task 0.5): a socket form that returns the current state, and the later updates, which arrive as **pushes** (the heartbeat of the person), so the chain is: the subscribe form and its reply parser (`presence.rs`), a decoded `PushEvent::Presence` (`wire.rs` `decode_push`, which classes heartbeats `Ignored` today), forwarding in the Xiva push loop (`xiva.rs`, which drops `Ignored`), a log kind in `push_kind` (kind only, never an id), the adapter's `LiveEvent::PersonPresence` (`yandex_backend.rs`'s exhaustive match) and the store, mapped to `Presence { Online, LastSeen(ts), Unknown }`. `Unknown` draws nothing. The card state gets `presence: Presence` (memory only, with the rest of the details, forgotten with the card, `user-card` «Privacy»); the avatar gets a dot (8 px, the app's green) at `Online`; the line is «В сети», or «был(а) в сети <relative time>» when the server gives a time, with the existing time formatter (`format.rs`) and a gender-neutral word if research shows the server's own text (use the server's text, verbatim, if it sends one).
+Go (0.5). Use socket `subscribe` with `HEARTBEAT` only. A `LastMessage` heartbeat has `ServerMessageInfo.Timestamp` in microseconds; tolerate `LastMessages[]`, taking the newest matching sample. Prefer reply `CurrentTime` to the local clock. For local expiry and relative text use the existing server clock offset when known, wall time otherwise. Carry `Online { last_seen, until }` (absolute microseconds, `OnlineUntil` seconds added to the timestamp, default 60 s), `LastSeen(timestamp)` or `Unknown`. Pushes need `ServerMessageInfo.From.Guid`; forward `PushEvent::Presence` through Xiva and `LiveEvent::PersonPresence`, never logging the id or times. No heartbeat is sent.
 
-The subscription lives while the card is open: opening starts it, closing, session end, account switch and opening another card end it, and a reply for another person is discarded (the `No stale details` rule). A card of the current user shows no presence (the account is on). A deleted account shows none. If the server refuses or the form does not answer, the card shows nothing and says nothing: presence is optional text, not a state of the card.
+Only a ready, online card of another non-deleted account starts a read; repeat every 50 s while eligible. Match replies to the current request and person, pushes to the person. Stop timers and forget presence on close, replacement, disconnect and sign-out. There is no unsubscribe command. No cache. Show nothing on missing data or refusal (refusal not observed): absence could reflect privacy. A removed employee whose account is not deleted follows the same heartbeat rule. Do not infer gender or subscribe to custom statuses.
+
+Show «В сети» and a dot until the window ends; expire locally even without another event. Format «был(а) … назад» in minutes, hours or days with Russian plurals. Whether the server also signals going offline remains for 2.5; the observed lapse alone is not proof. See `research-presence.md` S1–S9 and Amendments 1–16.
 
 ### D4. Common chats (unit G)
 
-`ReadRequest::CommonChats { guid, limit }` is the registry `get_chats_info` with `common_with`, added to `ALLOWED_METHODS` on purpose with its exact-list test; the parser yields `(chat id, title, avatar)` for each chat; the reply's shape is fixed by 0.4. The section «Общие чаты N» shows after the detail lines: N is the number of chats the server returned (with «+» when the page is full, as `chat-members` does), then rows of avatar and title; choosing a row closes the card and opens that chat **when it is in the loaded chat list**, otherwise the row is shown but does not open (the `message-search` rule for people without a chat). The request is sent when the details have loaded (not before), once per card, with the `No stale details` guard.
+Go (0.6, `research-common.md`). Registry `get_chats_info` takes only `common_with`. Decode `data.chats[]` in order. Use only the observed group namespace 0: unlike the chat list these rows have no established private-chat marker. Use group ids, `name` or «Без названия», optional `avatar_id` with the usual initials fallback. Do not display `members_count`. No pagination or total was observed: «Общие чаты N» counts returned groups without «+» or a local cap.
+
+Read once after a ready card of another active account loads online. Keep the rows only on that card; match its user and generation, ignore late or duplicate replies. No section while loading, offline, on failure or when empty. Place the rows after details. A loaded chat opens after the card closes. Other rows stay visible but inactive.
 
 ### D5. Content rows (unit C)
 
@@ -47,6 +51,6 @@ Unit K produces two notes and no code:
 ## Risks
 
 - Presence may not be obtainable for this account, or only through a form that needs the chat-list subscription: 0.3 decides; unit R is then split off or dropped with #43's comment.
-- `common_with` may return only chats of one kind or require rights: 0.4 decides; unit G follows.
+- `common_with` returned only groups in 0.4; whether the server caps larger lists remains unknown.
 - A scroll container inside a modal that the spec says blocks the chat beneath it: the modal's backdrop handling is unchanged; only the body scrolls.
 - Calls may be infeasible or forbidden by the vendor's terms: the decision record says so; the card then simply has no call tiles.

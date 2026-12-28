@@ -17,7 +17,7 @@ This change describes all of it, with the research first wherever the wire is un
 
 - **Unit A: the card's layout and wording** (read-only, no new request): a title «Пользователь», a body that scrolls, the label «Подразделение». The row of action tiles is introduced by the first follow-up that adds a second working action (design D2).
 - **Unit R: presence** (gated by research and a live read): the dot on the avatar and the line «В сети» / last-seen text, only when the server says so, for the card on screen (#43).
-- **Unit G: «Общие чаты N»** (gated by a live read): the group chats the account shares with the person, as the server lists them; a row opens that chat (#44).
+- **Unit G: «Общие чаты N»** (read confirmed): returned groups in server order, without an inferred total. Only rows in the loaded chat list open (#44).
 - **Unit C: rows «Медиа, файлы и ссылки» and «Важные сообщения»** of the person's private chat: close the card, open that chat and show the view in its panel (uses `add-chat-content-lists`).
 - **Unit K: calls, video and «Ещё»: research and decision only.** Static research of the protocol and the web client's media stack (what starting a call does on the wire, what a desktop client needs), a reads-only live observation of the call events the account receives, and a decision record. Only if the record says go are follow-up changes proposed: `add-calls-from-card` (first slice per #48: call events in the timeline and handing the meeting to the browser; **no** microphone or camera code without its own design) and one change per «Ещё» item the user wants. **No code of unit K ships in this change**, and the card shows no «Звонок», «Видео» or «Ещё» tile until a follow-up implements one (rule 2).
 
@@ -67,6 +67,6 @@ None.
 - **O1** Calls: is the link hand-off (open the meeting in the browser) acceptable as the first slice, or must calls be in-app (default: hand-off, in-app only if unit K says it is feasible and the user wants it)?
 - **O2** Rename «Отдел» to «Подразделение» (default yes)?
 - **O3** Should the card's media and importance rows exist for a person with no private chat (they would show nothing)? Default: no.
-- **O4** Presence granularity: the dot and «В сети», plus the last-seen text when the server gives one (default yes), or the dot only?
+- **O4 decided (0.5):** show the dot and «В сети» or locally formatted last seen from the server heartbeat. No custom status. Hidden presence, gender and explicit offline pushes remain unconfirmed.
 - **O5** The «Чат» label (the web client's) instead of «Написать» (default: keep «Написать», the spec's word).
 - **O6** Which «Ещё» items, if any, does the user want built (report / block / clear history / hide)? Default: none until asked.

@@ -9,6 +9,7 @@ use crate::bootstrap::RegistryEndpoints;
 use crate::bucket::{
     BucketWrite, ChatMutings, CustomStatuses, SavedStatusError, parse_chat_mutings,
 };
+use crate::common_chats::{CommonChat, parse_common_chats};
 use crate::error::ProtoError;
 use crate::manage::{CreatedChat, ManageError, ManageRequest, created_chat_id, parse_created_chat};
 use crate::media::{MediaClient, MediaConfig, MediaTarget};
@@ -447,6 +448,23 @@ impl Client {
                 chat: chat.to_owned(),
                 before,
                 limit,
+            })
+            .await
+    }
+
+    /// Chats shared with this person, in registry order.
+    pub async fn common_chats(&self, guid: &str) -> Result<Vec<CommonChat>, ProtoError> {
+        parse_common_chats(&self.common_chats_raw(guid).await?)
+    }
+
+    /// Registry `data` for `bt-probe common-chats`, including any page metadata.
+    pub async fn common_chats_raw(&self, guid: &str) -> Result<Json, ProtoError> {
+        if guid.trim().is_empty() {
+            return Err(ProtoError::Protocol("common chats needs a guid".into()));
+        }
+        self.registry
+            .execute(&ReadRequest::CommonChats {
+                guid: guid.to_owned(),
             })
             .await
     }
@@ -1103,6 +1121,25 @@ mod tests {
             Err(ProtoError::Protocol(m)) if m.contains("no users")
         ));
         assert_eq!(client.user_card("g").await, Err(ProtoError::SessionExpired));
+    }
+
+    #[tokio::test]
+    async fn common_chats_reads_registry_data_without_csrf() {
+        use crate::registry::stub::{json_response, serve};
+        let (base, seen) = serve(vec![json_response(
+            "200 OK",
+            r#"{"status":"ok","data":{"chats":[{"chat_id":"0/0/c","name":"Team"}]}}"#,
+        )]);
+        let rows = client_with_registry(&base)
+            .await
+            .common_chats("g1")
+            .await
+            .unwrap();
+        assert_eq!(rows[0].chat, "0/0/c");
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].contains(r#""common_with":"g1""#));
+        assert!(!requests[0].to_lowercase().contains("x-csrf-token"));
     }
 
     #[tokio::test]
