@@ -5,8 +5,8 @@ Tasks marked `[approval]` write to the account. Each needs the user's approval f
 ## 1. Research and gates
 
 - [x] 1.1 The user confirms the three decisions in `design.md` «Decisions for the user»; record the answers there
-- [ ] 1.2 L0 (reads only): find the read that returns the account's relation to a listed and an unlisted thread; record it in `research.md`
-- [ ] 1.3 `bt-probe`: plain send, edit, reaction and `SeenMarker` to a named chat or thread id behind the write guard, a read that prints a thread's reply count and read position, and a way to watch the echo; refusal tests for each write. Prerequisite of 1.4 to 1.6 and 1.8
+- [x] 1.2 L0 (reads only): find the read that returns the account's relation to a listed and an unlisted thread; record it in `research.md`
+- [x] 1.3 `bt-probe`: plain send, edit, reaction and `SeenMarker` to a named chat or thread id behind the write guard, a read that prints a thread's reply count and read position, and a way to watch the echo; refusal tests for each write. Prerequisite of 1.4 to 1.6 and 1.8
 - [ ] 1.4 `[approval]` L1: one reply to an existing test thread through `bt-probe`; record the answer, the echo, the list entry and whether the account became subscribed. Gate for unit A
 - [ ] 1.5 `[approval]` L2: one edit, one reaction set and removed, one delete on that reply (four writes). Gate for unit A
 - [ ] 1.6 `[approval]` L3: one `SeenMarker` with the thread id; compare the read positions of the thread and the parent chat before and after. Gate for unit B
@@ -32,7 +32,7 @@ Tasks marked `[approval]` write to the account. Each needs the user's approval f
 
 ## 4. Unit C: subscription
 
-- [ ] 4.1 yandex-proto: `join_to_thread` and `leave_thread` in `manage.rs` and `bt-probe`, the probe checks the write guard with the thread id. Tests: request form, answer, guard refusal
+- [x] 4.1 yandex-proto: `join_to_thread` and `leave_thread` in `manage.rs` and `bt-probe`, the probe checks the write guard with the thread id. Tests: request form, answer, guard refusal
 - [ ] 4.2 yandex-proto and chat-core: the relation read found in 1.2; `Backend` join and leave, attempted once, list refresh after success; `YandexBackend` checks the write guard before the call. Tests: guard refusal, success, failure, offline, repeated click
 - [ ] 4.3 desktop: header control and its messages. Tests: unknown, can join, can leave, in flight
 - [ ] 4.4 Workspace checks, code review

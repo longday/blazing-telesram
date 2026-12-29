@@ -139,7 +139,7 @@ common-chats is read-only: registry get_chats_info with common_with only. Prints
 the *-self commands refuse any chat but the account's own self chat
 saved-status-set changes only the real account's saved list, never its current status. It appends a new entry with notifications on or removes that exact last entry at the version printed after add. It requires --confirm-bucket and an unset BT_WRITE_ONLY_CHAT before connecting. It sends one set_bucket, never retries, and checks the list by reading it back. No status text or emoji is printed or logged.
 seen reports the message with timestamp <micros> and its own sequence number <n> (both from one history row) as read: the server moves the chat's read position to it. A report without --seq is not accepted: a timestamp-only marker is answered DUPLICATE and moves nothing
-send-to sends a text without a reply, edit-in rewrites the account's own text message <micros> (its reply and importance stay; a message with any other content is refused with exit code 1) and react-in sets the reaction <code> or removes the account's own, each in the named <chat>, which may be a thread id. They, delete, seen, send-reply, thread-join and thread-leave are refused with exit code 2 before any connection unless BT_WRITE_ONLY_CHAT is set and equals <chat>. listen --watch takes a thread id too and prints its pushes
+send-to sends a text without a reply, edit-in rewrites the account's own text message <micros> (its reply and importance stay; a message with any other content is refused with exit code 1) and react-in sets the reaction <code> or removes the account's own, each in the named <chat>, which may be a thread id. They, delete, seen, send-reply, thread-join and thread-leave are refused with exit code 2 before any connection unless BT_WRITE_ONLY_CHAT is set and equals <chat>. An accepted write prints its class and the message's timestamp, which edit-in, react-in and delete take. listen --watch takes a thread id too and prints its pushes
 delete removes the message <micros> of <chat> (a write; it exists to clean up disposable test messages). chat-counters is a read (BT_WRITE_ONLY_CHAT does not apply): it prints `unread` and the numeric and boolean top-level keys of the chat's list entry and of its ChatInfo / PrivateChatInfo object as `path<TAB>value`, then the 14 newest history rows as `msg<TAB>timestamp<TAB>seq<TAB>kind` (seq `-` when absent, kind the body's variant name); never a title, an id or a text
 BT_WRITE_ONLY_CHAT limits every write command to the chat it names: a write to another chat, a set but empty value, and create-private / create-chat / create-channel (a new chat is never the named one) are refused with exit code 2 before any connection or request
 status-set changes the status the account's colleagues see, on the real account, once and never retried. <availability> is default (the plain «В сети»), away, busy or dnd («Не беспокоить», which also turns notifications off); --minutes <n> ends the status after n minutes (at least 1), --until-midnight at the next local midnight by the local UTC offset of now (the offset comes from `date +%z`; across a clock change the end can be an hour off), neither means no end. Without --confirm-status it prints what it would send and exits with code 2 without any request. With --confirm-status the BT_WRITE_ONLY_CHAT guard runs first: set to any value (even an id that matches no chat) it refuses the change with exit code 2 and no connection, because a status has no chat that could match it. It has no text or emoji option. It reads the acknowledgement itself and prints one line, ack status=<absent|1|8|9|other> message-info=<true|false> timestamp-mcs=<true|false>, no value from the reply; an absent Status and 9 are reported, not errors, and only other exits with code 1
@@ -854,13 +854,10 @@ async fn send_reply(chat: &str, text: &str, flags: ReplyArgs<'_>) -> Result<(), 
 async fn send_to(chat: &str, text: &str) -> Result<(), Failure> {
     let allowed = write_only()?;
     named_guard(allowed.as_deref(), chat).map_err(|e| (2, e))?;
-    let session = load_session()?;
-    let (client, _events) = connect(&session, ClientConfig::production()).await?;
-    let payload_id = uuid::Uuid::new_v4().to_string();
-    println!("payload: {payload_id}");
+    let (client, _events, _) = connect_silent(&load_session()?, ClientConfig::production()).await?;
     let request = WriteRequest::SendText {
         chat: chat.to_owned(),
-        payload_id,
+        payload_id: uuid::Uuid::new_v4().to_string(),
         text: text.to_owned(),
         reply: None,
     };
@@ -892,8 +889,7 @@ fn edit_request(chat: &str, message: &WireMessage, text: &str) -> Result<WriteRe
 async fn edit_in(chat: &str, timestamp: i64, text: &str) -> Result<(), Failure> {
     let allowed = write_only()?;
     named_guard(allowed.as_deref(), chat).map_err(|e| (2, e))?;
-    let session = load_session()?;
-    let (client, _events) = connect(&session, ClientConfig::production()).await?;
+    let (client, _events, _) = connect_silent(&load_session()?, ClientConfig::production()).await?;
     let message = find_message(&client, chat, timestamp).await?;
     let request = edit_request(chat, &message, text).map_err(|e| (1, e))?;
     print_committed(&client.push(request).await.map_err(fail)?);
@@ -1017,8 +1013,7 @@ async fn write_named(
 ) -> Result<(), Failure> {
     let allowed = write_only()?;
     guard(allowed.as_deref(), chat).map_err(|e| (2, e))?;
-    let session = load_session()?;
-    let (client, _events) = connect(&session, ClientConfig::production()).await?;
+    let (client, _events, _) = connect_silent(&load_session()?, ClientConfig::production()).await?;
     print_committed(&client.push(request).await.map_err(fail)?);
     Ok(())
 }
@@ -3094,6 +3089,30 @@ async fn find_unlisted_thread(
     Ok(None)
 }
 
+/// Whose record a `get_chats_info` answer holds, and its id when it is not the thread's.
+fn record_owner<'a>(data: &'a serde_json::Value, thread: &str) -> (&'static str, Option<&'a str>) {
+    let Some(record) = data.pointer("/chats/0") else {
+        return ("nothing", None);
+    };
+    let Some(id) = record.get("chat_id").and_then(|id| id.as_str()) else {
+        return ("a chat without an id", None);
+    };
+    if id == thread {
+        return ("the thread", None);
+    }
+    let stamp = thread
+        .rsplit_once('_')
+        .and_then(|(_, stamp)| stamp.parse().ok());
+    if stamp
+        .and_then(|stamp| derived_thread_id(id, stamp))
+        .as_deref()
+        == Some(thread)
+    {
+        return ("the parent chat", Some(id));
+    }
+    ("another chat", Some(id))
+}
+
 /// What the two sources say of the account's rights in `thread`: booleans and key paths. `mask`
 /// is the list entry's (`None` when it has none or the thread is not listed), `answer` the
 /// `get_chats_info` data.
@@ -3115,8 +3134,16 @@ fn rights_lines(
             return lines;
         }
     };
+    let owner = record_owner(data, thread);
     let info = parse_chat_rights(data, thread);
     lines.push(format!("get_chats_info: {}", words(info)));
+    lines.push(format!("record of: {}", owner.0));
+    if let Some(id) = owner.1 {
+        lines.push(format!(
+            "its rights: {}",
+            words(parse_chat_rights(data, id))
+        ));
+    }
     let agree = mask.zip(info).map(|(mask, info)| mask == info);
     lines.push(format!(
         "agree={}",
@@ -3155,6 +3182,19 @@ async fn thread_rights() -> Result<(), Failure> {
     let listed: BTreeSet<&str> = entry_ids(&list).into_iter().collect();
     println!("listed threads={}", listed.len());
     let (rows, _) = parse_threads(&list);
+    let count = |has: fn(Rights) -> bool| {
+        rows.iter()
+            .filter_map(|r| r.rights)
+            .filter(|r| has(*r))
+            .count()
+    };
+    println!(
+        "list masks: rows={} with-mask={} join={} leave={}",
+        rows.len(),
+        count(|_| true),
+        count(|r| r.join),
+        count(|r| r.leave)
+    );
     let mut picked: Vec<(String, bool, Option<Rights>)> = rows
         .into_iter()
         .take(RIGHTS_LISTED)
@@ -3771,16 +3811,28 @@ fn mute_refusal(plan: &MutePlan<'_>) -> String {
 /// A change of `what` that did not succeed, with the exit code that tells a safe repeat (1) from
 /// a change that may have happened (3).
 fn change_failure(error: ManageError, what: &str) -> Failure {
+    // The code of a refusal is the server's own text: shown only when it is made of plain words.
+    let shown = |e: ProtoError| match &e {
+        ProtoError::Protocol(text)
+            if !text
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || matches!(c, '_' | ' ' | ':')) =>
+        {
+            error_class(&e).to_string()
+        }
+        _ => e.to_string(),
+    };
     match error {
-        ManageError::NotSent(e) => (1, format!("not sent, nothing was changed: {e}")),
+        ManageError::NotSent(e) => (1, format!("not sent, nothing was changed: {}", shown(e))),
         ManageError::Rejected(e) => (
             1,
-            format!("rejected by the server, nothing was changed: {e}"),
+            format!("rejected by the server, nothing was changed: {}", shown(e)),
         ),
         ManageError::Unknown(e) => (
             3,
             format!(
-                "outcome unknown, {what} may have changed: check the web client before repeating: {e}"
+                "outcome unknown, {what} may have changed: check the web client before repeating: {}",
+                shown(e)
             ),
         ),
     }
@@ -9575,6 +9627,7 @@ mod thread_chain_tests {
                 "listed=true",
                 "list mask: join=false leave=true write=true write-to-thread=false",
                 "get_chats_info: join=false leave=true write=true write-to-thread=false",
+                "record of: the thread",
                 "agree=true",
                 "chats[0].relations\tobject",
                 "chats[0].relations.<key>\tnumber",
@@ -9586,11 +9639,24 @@ mod thread_chain_tests {
         );
         assert_no_value(&same.join("\n"));
         let differs = rights_lines(&id, true, mask, &answer(json!(["join"])));
-        assert_eq!(differs[3], "agree=false");
+        assert_eq!(differs[4], "agree=false");
         // An unlisted thread has no mask to agree with.
         let unlisted = rights_lines(&id, false, None, &answer(json!(["join"])));
         assert_eq!(unlisted[..2], ["listed=false", "list mask: unknown"]);
-        assert_eq!(unlisted[3], "agree=unknown");
+        assert_eq!(unlisted[4], "agree=unknown");
+        // The rights of the parent chat are not taken for the thread's.
+        let parent = Ok(json!({ "chats": [{ "chat_id": "0/0/MARKER", "rights": ["leave"] }] }));
+        let parent = rights_lines(&id, true, mask, &parent);
+        assert_eq!(
+            parent[2..6],
+            [
+                "get_chats_info: unknown",
+                "record of: the parent chat",
+                "its rights: join=false leave=true write=false write-to-thread=false",
+                "agree=unknown",
+            ]
+        );
+        assert_no_value(&parent.join("\n"));
     }
 
     #[test]
@@ -9600,6 +9666,8 @@ mod thread_chain_tests {
             rights_lines("100/0/x", false, None, &bare)[2..],
             [
                 "get_chats_info: unknown",
+                "record of: another chat",
+                "its rights: unknown",
                 "agree=unknown",
                 "chat_id\tstring",
                 "name\tstring"
