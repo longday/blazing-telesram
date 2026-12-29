@@ -527,29 +527,71 @@ fn older_replies_are_requested_under_the_thread_id(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn opening_a_thread_and_receiving_replies_in_it_never_marks_anything_read(cx: &mut TestAppContext) {
+fn the_newest_seen_reply_is_reported_for_the_thread_while_the_window_is_active(
+    cx: &mut TestAppContext,
+) {
     let (h, cx) = threads_harness(cx, vec![thread_row(1, 20, 3, false)]);
-    activate(cx);
-    h.store.update(cx, |s, cx| s.select_thread(tid(1), cx));
-    h.feed(
-        cx,
-        [history(
-            &tid(1).0,
-            vec![reply_in(1, 1), reply_in(1, 2)],
-            true,
-        )],
-    );
-    assert_eq!(h.commands(), [Command::OpenThread(tid(1))]);
+    open_thread_view(&h, cx, 1, vec![reply_in(1, 1), reply_in(1, 2)], true);
+    cx.run_until_parked();
+    assert!(h.commands().is_empty(), "the window is not active");
 
-    h.feed(
-        cx,
-        [ClientEvent::ThreadMessage {
-            thread: tid(1),
-            message: reply_in(1, 3),
-        }],
-    );
-    assert!(shown(cx, msg!(3)), "the live reply is shown");
-    assert!(h.commands().is_empty(), "nothing is reported as read");
+    // The parent (901) is newer by its timestamp and is not what is reported.
+    activate(cx);
+    assert_eq!(h.commands(), [mark_reply(2)]);
+    h.feed(cx, [live_reply(reply_in(1, 3))]);
+    assert_eq!(h.commands(), [mark_reply(3)]);
+
+    cx.deactivate_window();
+    h.feed(cx, [live_reply(reply_in(1, 4))]);
+    assert!(shown(cx, msg!(4)), "the live reply is shown");
+    assert!(h.commands().is_empty(), "and not reported");
+}
+
+fn mark_reply(i: i64) -> Command {
+    Command::MarkRead {
+        chat: thread_chat(1),
+        timestamp: ts(i),
+        seq: seq_of(i),
+    }
+}
+
+#[gpui::test]
+fn a_reply_below_the_view_is_not_reported_until_it_is_scrolled_to(cx: &mut TestAppContext) {
+    let (h, cx) = threads_harness(cx, vec![thread_row(1, 80, 80, true)]);
+    let page = (1..=80).map(|i| reply_in(1, i)).collect();
+    open_thread_view(&h, cx, 1, page, true);
+    scroll(cx, 800.);
+    activate(cx);
+    let marks = h.commands();
+    let [
+        Command::MarkRead {
+            chat, timestamp, ..
+        },
+    ] = marks.as_slice()
+    else {
+        panic!("one marker expected: {marks:?}")
+    };
+    assert_eq!(*chat, thread_chat(1));
+    assert!((1..80).contains(timestamp), "{timestamp}");
+
+    scroll(cx, -1_000_000.);
+    cx.run_until_parked();
+    assert_eq!(h.commands(), [mark_reply(80)]);
+}
+
+#[gpui::test]
+fn a_thread_opened_again_is_reported_again(cx: &mut TestAppContext) {
+    // Its first report may have been refused; the core drops the ones it already took.
+    let (h, cx) = threads_harness(cx, vec![thread_row(1, 20, 1, false)]);
+    open_thread_view(&h, cx, 1, vec![reply_in(1, 1)], true);
+    activate(cx);
+    assert_eq!(h.commands(), [mark_reply(1)]);
+    h.store.update(cx, |s, cx| s.close_thread(cx));
+    cx.run_until_parked();
+    h.commands();
+    h.store.update(cx, |s, cx| s.select_thread(tid(1), cx));
+    h.feed(cx, [history(&tid(1).0, vec![reply_in(1, 1)], true)]);
+    assert!(h.commands().contains(&mark_reply(1)));
 }
 
 #[gpui::test]

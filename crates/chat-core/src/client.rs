@@ -223,6 +223,11 @@ enum Input {
         timestamp: MessageTs,
         result: Result<Option<MessagePreview>, BackendError>,
     },
+    /// The read report of a thread's reply `timestamp` failed.
+    ThreadReadFailed {
+        thread: ThreadId,
+        timestamp: MessageTs,
+    },
     History(HistoryFetch),
     /// History requests that ended without answering: `.0` of them never posted a result.
     HistoryAbandoned(usize),
@@ -495,6 +500,16 @@ struct Engine<B> {
     /// Own replies the server accepted without saying when: the page or the echo that brings one
     /// counts it.
     own_untimed: Vec<PayloadId>,
+    /// How far threads were read here, until the server's list says the same. In memory only: a
+    /// report lost with a restart leaves the thread unread, as it is on the server.
+    read_floors: HashMap<ThreadId, ReadFloor>,
+}
+
+/// A read position of a thread the server's list does not hold yet.
+struct ReadFloor {
+    timestamp: MessageTs,
+    /// How many replies are read.
+    seq: i64,
 }
 
 fn post(tx: &Sender<Input>, input: Input) {
@@ -995,6 +1010,7 @@ impl<B: Backend> Engine<B> {
             threads_unlisted: HashSet::new(),
             own_replies: Vec::new(),
             own_untimed: Vec::new(),
+            read_floors: HashMap::new(),
         }
     }
 
@@ -1071,6 +1087,9 @@ impl<B: Backend> Engine<B> {
                 timestamp,
                 result,
             } => self.handle_pin_preview(chat, timestamp, result),
+            Input::ThreadReadFailed { thread, timestamp } => {
+                self.thread_read_failed(thread, timestamp)
+            }
             Input::History(fetch) => self.handle_history(fetch),
             Input::HistoryAbandoned(count) => {
                 self.history_out = self.history_out.saturating_sub(count);
@@ -1481,6 +1500,7 @@ impl<B: Backend> Engine<B> {
         self.threads_unlisted.clear();
         self.own_replies.clear();
         self.own_untimed.clear();
+        self.read_floors.clear();
         self.profile_inflight = false;
         self.creation_inflight = false;
         self.creation_unverified = false;
@@ -1497,7 +1517,7 @@ impl<B: Backend> Engine<B> {
         if self.threads_requested {
             let cached = self.db(self.cache.threads()).unwrap_or_default();
             if !cached.is_empty() {
-                self.emit(ClientEvent::Threads(cached));
+                self.emit_threads(cached);
             }
         }
     }
@@ -2192,7 +2212,7 @@ impl<B: Backend> Engine<B> {
         self.threads_requested = true;
         let cached = self.db(self.cache.threads()).unwrap_or_default();
         if !cached.is_empty() {
-            self.emit(ClientEvent::Threads(cached));
+            self.emit_threads(cached);
         } else if !self.is_online() {
             match self.phase {
                 // A connection is being made: its answer, or its failure, tells the list.
@@ -2271,6 +2291,10 @@ impl<B: Backend> Engine<B> {
         let ThreadList { mut rows, complete } = list;
         for row in &mut rows {
             self.add_own_replies(&row.id, &mut row.replies, &mut row.last_ts);
+            let floor = self.read_floors.get(&row.id);
+            if floor.is_some_and(|floor| row.last_seen_seq >= floor.seq) {
+                self.read_floors.remove(&row.id);
+            }
         }
         let listed: HashSet<&ThreadId> = rows.iter().map(|row| &row.id).collect();
         let missed: Vec<ThreadId> = covers
@@ -2295,10 +2319,75 @@ impl<B: Backend> Engine<B> {
             (Some(cached), false) => Some(overlay_threads(cached, rows, complete, open.as_ref())),
             (None, _) => complete.then_some(rows),
         };
-        self.emit(match shown {
-            Some(shown) => ClientEvent::Threads(shown),
-            None => ClientEvent::ThreadsFailed,
-        });
+        match shown {
+            Some(shown) => self.emit_threads(shown),
+            None => self.emit(ClientEvent::ThreadsFailed),
+        }
+    }
+
+    fn emit_threads(&self, mut rows: Vec<ThreadSummary>) {
+        for row in &mut rows {
+            row.unread = self.shown_unread(row);
+        }
+        self.emit(ClientEvent::Threads(rows));
+    }
+
+    fn emit_thread(&self, mut row: ThreadSummary) {
+        row.unread = self.shown_unread(&row);
+        self.emit(ClientEvent::ThreadUpdated(row));
+    }
+
+    /// The unread number of `row` as shown: the server's, or the replies after the position read here
+    /// when those are fewer; the account's own replies are not among them.
+    fn shown_unread(&self, row: &ThreadSummary) -> u32 {
+        let Some(floor) = self.read_floors.get(&row.id) else {
+            return row.unread;
+        };
+        let after = self
+            .db(self
+                .cache
+                .newer_than(&ChatId(row.id.0.clone()), Some(floor.timestamp)))
+            .unwrap_or_default();
+        let own = after.iter().filter(|m| m.outgoing).count() as i64;
+        let unread = i64::from(row.replies) - floor.seq - own;
+        row.unread
+            .min(u32::try_from(unread.max(0)).unwrap_or(u32::MAX))
+    }
+
+    /// Reply `timestamp`, the `seq`-th of the thread, was seen here: its row counts only the replies
+    /// after it from now on.
+    fn read_thread(&mut self, thread: ThreadId, timestamp: MessageTs, seq: i64) {
+        let row = self.db(self.cache.thread(&thread)).flatten();
+        let before = row.as_ref().map(|row| self.shown_unread(row));
+        // The newest reply leaves nothing unread, whatever its number says.
+        let seq = match &row {
+            Some(row) if timestamp >= row.last_ts => seq.max(row.replies.into()),
+            _ => seq,
+        };
+        self.read_floors
+            .insert(thread, ReadFloor { timestamp, seq });
+        if let Some(row) = row
+            && before != Some(self.shown_unread(&row))
+        {
+            self.emit_thread(row);
+        }
+    }
+
+    /// The server did not take the report of `timestamp`: unless a newer one followed, the thread shows
+    /// the server's number again and the reply can be reported once more.
+    fn thread_read_failed(&mut self, thread: ThreadId, timestamp: MessageTs) {
+        if self
+            .read_floors
+            .get(&thread)
+            .is_none_or(|floor| floor.timestamp != timestamp)
+        {
+            return;
+        }
+        self.read_floors.remove(&thread);
+        self.read_marks.remove(&ChatId(thread.0.clone()));
+        if let Some(row) = self.db(self.cache.thread(&thread)).flatten() {
+            self.emit_thread(row);
+        }
     }
 
     /// A reply of a thread the cached list does not hold: the list is read once for it, unless a
@@ -2358,7 +2447,7 @@ impl<B: Backend> Engine<B> {
         }
         row.last_ts = message.timestamp;
         self.db(self.cache.upsert_thread(&row));
-        self.emit(ClientEvent::ThreadUpdated(row));
+        self.emit_thread(row);
     }
 
     /// Counts a new live reply on the cached parent message (design D7), from the later of what the
@@ -3648,7 +3737,9 @@ impl<B: Backend> Engine<B> {
             return;
         }
         self.read_marks.insert(chat.clone(), timestamp);
-        if let Some(mut summary) = self.db(self.cache.chat(&chat)).flatten() {
+        if is_thread_id(&chat.0) {
+            self.read_thread(ThreadId(chat.0.clone()), timestamp, seq);
+        } else if let Some(mut summary) = self.db(self.cache.chat(&chat)).flatten() {
             let newest = summary
                 .last_message
                 .as_ref()
@@ -3667,10 +3758,15 @@ impl<B: Backend> Engine<B> {
     }
 
     fn send_read_marker(&self, chat: ChatId, timestamp: MessageTs, seq: i64) {
-        let backend = self.backend.clone();
+        let (backend, inputs) = (self.backend.clone(), self.inputs.clone());
         tokio::spawn(async move {
             if let Err(error) = backend.mark_seen(&chat, timestamp, seq).await {
-                tracing::warn!(chat = %chat.0, %error, "read marker failed");
+                let (name, error) = history_failure(&chat, &error);
+                tracing::warn!(chat = name, error, "read marker failed");
+                if is_thread_id(&chat.0) {
+                    let thread = ThreadId(chat.0);
+                    post(&inputs, Input::ThreadReadFailed { thread, timestamp });
+                }
             }
         });
     }
@@ -4267,8 +4363,8 @@ impl<B: Backend> Engine<B> {
     }
 }
 
-/// What the log says about a failed history read. For a thread its id is not logged, and neither is
-/// the error's text, which may quote the request.
+/// What the log says about a failed history read or read report. For a thread its id is not logged,
+/// and neither is the error's text, which may quote the request.
 fn history_failure<'a>(chat: &'a ChatId, error: &BackendError) -> (&'a str, String) {
     if is_thread_id(&chat.0) {
         return ("a thread", error_kind(error).to_string());

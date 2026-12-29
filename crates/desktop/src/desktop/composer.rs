@@ -276,6 +276,8 @@ impl Desktop {
             return;
         };
         let placeholder = if is_thread_id(&chat.0) {
+            // A refused report makes the thread unread again; opening it reports what is seen anew.
+            self.compose.marked.remove(&chat);
             REPLY_PLACEHOLDER
         } else {
             MESSAGE_PLACEHOLDER
@@ -908,10 +910,6 @@ impl Desktop {
         };
         // Drained even when unused, so a frame's report never outlives it.
         let rows = std::mem::take(&mut *open.rows.borrow_mut());
-        // A thread is read only in this version: looking at it reports nothing.
-        if is_thread_id(&open.chat.0) {
-            return;
-        }
         if !window.is_window_active() || self.blocked(cx) {
             return;
         }

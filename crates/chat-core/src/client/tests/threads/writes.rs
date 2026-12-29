@@ -323,6 +323,164 @@ fn a_refused_reply_stays_failed_counts_nothing_and_goes_out_again_only_on_retry(
     assert_eq!(counts(&h), ((4, 2, 200), brief(4, 200)));
 }
 
+// -- read position (D5) ----------------------------------------------------------------------------
+
+/// Reports reply `seq` of thread 1 as read; reply `seq` has timestamp `seq * 10`.
+fn mark(h: &Harness, seq: i64) {
+    h.client.send(Command::MarkRead {
+        chat: key(1),
+        timestamp: seq * 10,
+        seq,
+    });
+}
+
+/// Thread 1 with ten replies, none of them read.
+fn ten_unread() -> ThreadSummary {
+    thread(1, 100, 10, 10)
+}
+
+/// The unread number of the next `ThreadUpdated`.
+fn shown_unread(h: &Harness) -> u32 {
+    match h.next("the row", is_row) {
+        ClientEvent::ThreadUpdated(row) => row.unread,
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn reading_a_part_of_a_thread_leaves_the_rest_unread_and_the_parent_chat_as_it_was() {
+    let h = started(vec![ten_unread()], vec![]);
+    let chats = h.cache().chats().unwrap();
+    mark(&h, 7);
+    assert_eq!(shown_unread(&h), 3);
+    mark(&h, 7);
+    mark(&h, 5);
+    mark(&h, 10);
+    assert_eq!(shown_unread(&h), 0);
+    h.quiet();
+    assert_eq!(
+        h.fake.calls(),
+        [Call::Seen(key(1), 70, 7), Call::Seen(key(1), 100, 10)],
+        "each position is reported once, for the thread"
+    );
+    assert_eq!(h.cache().chats().unwrap(), chats);
+}
+
+#[test]
+fn a_list_older_than_the_report_leaves_the_thread_read_and_a_newer_reply_is_unread() {
+    let h = started(vec![ten_unread()], vec![]);
+    mark(&h, 10);
+    assert_eq!(shown_unread(&h), 0);
+
+    answer(&h, vec![ten_unread()], true);
+    load(&h);
+    assert_eq!(list(&h)[0].unread, 0, "the cached rows");
+    assert_eq!(list(&h)[0].unread, 0, "the older answer");
+
+    let mut next = reply(1, 110, "new");
+    next.seq = Some(11);
+    push(&h, next);
+    assert_eq!(shown_unread(&h), 1);
+}
+
+#[test]
+fn once_the_server_knows_the_position_its_numbers_are_shown() {
+    let h = started(vec![ten_unread()], vec![]);
+    mark(&h, 7);
+    assert_eq!(shown_unread(&h), 3);
+    answer(&h, vec![thread(1, 100, 10, 3)], true);
+    load(&h);
+    list(&h);
+    assert_eq!(list(&h)[0].unread, 3);
+    // Marked unread elsewhere since.
+    answer(&h, vec![thread(1, 100, 10, 5)], true);
+    load(&h);
+    list(&h);
+    assert_eq!(list(&h)[0].unread, 5);
+}
+
+#[test]
+fn a_failed_report_makes_the_thread_unread_again_and_can_be_repeated() {
+    let h = started(vec![ten_unread()], vec![]);
+    h.fake
+        .state()
+        .write_results
+        .push_back(Err(rejected("no", true)));
+    mark(&h, 10);
+    assert_eq!(shown_unread(&h), 0);
+    assert_eq!(shown_unread(&h), 10);
+    mark(&h, 10);
+    assert_eq!(shown_unread(&h), 0);
+    h.quiet();
+    assert_eq!(h.fake.calls().len(), 2);
+}
+
+#[test]
+fn a_thread_read_offline_is_reported_once_after_the_connection_returns() {
+    let h = started_offline(vec![ten_unread()]);
+    mark(&h, 7);
+    mark(&h, 10);
+    assert_eq!((shown_unread(&h), shown_unread(&h)), (3, 0));
+    h.quiet();
+    assert!(h.fake.calls().is_empty());
+
+    h.fake.state().bootstrap_errors.clear();
+    h.wait_for("the report", |s| !s.calls.is_empty());
+    h.quiet();
+    assert_eq!(h.fake.calls(), [Call::Seen(key(1), 100, 10)]);
+}
+
+#[test]
+fn a_restart_before_the_report_shows_the_thread_unread_as_the_server_has_it() {
+    let h = started_offline(vec![ten_unread()]);
+    mark(&h, 10);
+    assert_eq!(shown_unread(&h), 0);
+    let Harness {
+        dir,
+        client,
+        events,
+        fake: _,
+    } = h;
+    drop((client, events));
+    std::thread::sleep(Duration::from_millis(50));
+
+    let h = start_in(
+        dir,
+        |s, _| {
+            s.chats = vec![chat(THREAD_PARENT, Some(5), None)];
+            s.threads_results.push_back(Ok(ThreadList {
+                rows: vec![ten_unread()],
+                complete: true,
+            }));
+        },
+        50,
+    );
+    h.online();
+    load(&h);
+    assert_eq!(list(&h)[0].unread, 10);
+    assert_eq!(list(&h)[0].unread, 10);
+}
+
+#[test]
+fn an_own_reply_after_the_read_position_is_not_unread() {
+    // Two of ten replies are unread; reply 9 is read, before or after the user's own reply 11.
+    for reply_first in [false, true] {
+        let h = started(vec![thread(1, 100, 10, 2)], vec![]);
+        accept(&h, Some(200));
+        if reply_first {
+            send_reply(&h, "mine");
+            assert_eq!(shown_unread(&h), 2);
+            mark(&h, 9);
+            assert_eq!(shown_unread(&h), 1);
+        } else {
+            mark(&h, 9);
+            assert_eq!(shown_unread(&h), 1);
+            send_reply(&h, "mine");
+            assert_eq!(shown_unread(&h), 1);
+        }
+    }
+}
+
 // -- edits, deletions and reactions (D1) -------------------------------------------------------------
 
 /// An online client with the user's own reply 150 of thread 1 cached.
