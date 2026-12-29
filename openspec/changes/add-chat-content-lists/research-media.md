@@ -1,12 +1,12 @@
 # Research: media, files and links of a chat (`get_media_messages`)
 
-## R-app-media (3.3, partial, 2026-12-27)
+## R-app-media (3.3, partial, 2026-12-27; completed 2026-12-29)
 
 Guarded macOS release, isolated cache. Opened the panel, saw file download controls, switched to Links and back. No original downloaded, no account write sent. No user-designated chat or approved download. The title sweep, 20-chat retry measurement, chat-kind matrix and forwarded-file timestamp comparison remain unverified live.
 
 ### Second run (2026-12-29, `738ec08`, `bt-vm`, reads only)
 
-**Method.** App checks used a release build with throwaway changes, not committed: at start it picked one chat that fits the case and showed only that chat, and it logged booleans and counts. For the forwarded file it also reduced the Files tab to that one row. The interface was driven by real clicks. No original was downloaded; no outgoing push was logged.
+**Method.** App checks used a release build with throwaway changes, not committed: at start it picked one chat that fits the case and showed only that chat, and it logged booleans and counts. For the forwarded file it also reduced the Files tab to that one row. The interface was driven by real clicks. No outgoing push was logged by the app.
 
 - **Titles** (`bt-probe media <chat> links`, first pages of all 122 chats): 466 of 1458 addresses have a title, 32 %, against 31 % in 0.4. No sign that matching by `url` loses titles.
 - **503** (the same probe sweep, not 20 tabs opened by hand in the app; the request is the same and neither side retries by itself): 8 of 122 first pages answered 503 (7 %; 15 % in 0.4), all 8 in the 95 chats that have links. The first repeat answered in 7 of 8; none stayed failed.
@@ -14,7 +14,7 @@ Guarded macOS release, isolated cache. Opened the panel, saw file download contr
 - **Chat kinds:** the row «Медиа, файлы и ссылки» is there for a group, a private chat and a channel; Files and Links opened in each.
 - **Paging:** the links of the group (2 pages) and of the private chat (15 pages) were scrolled to the last page. The channel had one page.
 - **Forwarded file:** listed in Files with the time of the forwarding message: a message of this chat has exactly that timestamp, the original's timestamp differs, and the row showed the forwarding time.
-- **Open:** the download of one small file, which needs the user's approval of that file.
+- **Download:** done with the user's approval. The self chat has no files, so the user approved sending one 71-byte text file from a second account to the account under test (one write, by the web client, not by the app). The row's download control saved the file to `~/Downloads`; size and SHA-256 equal the sent file; the row then offered «Показать в Finder». The local copies were removed; the message stays in the chat. No outgoing push was logged by the app.
 
 ## R-app-grid (4.2, partial, 2026-12-27; completed 2026-12-29)
 
