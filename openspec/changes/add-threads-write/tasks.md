@@ -25,7 +25,7 @@ Tasks marked `[approval]` write to the account. Each needs the user's approval f
 
 ## 3. Unit B: read marker
 
-- [ ] 3.1 chat-core: `mark_read` for a thread id (D5), offline deferral, the floor in memory. Tests: an older list answer, a restart before the report, a rejected report. The parent chat's row is unchanged
+- [ ] 3.1 chat-core: `mark_read` for a thread id (D5), offline deferral, the floor in memory. Tests: reply 7 of 10 seen leaves 3 unread and the mark, reply 10 clears it; an older list answer, a restart before the report, a rejected report. The parent chat's row is unchanged
 - [ ] 3.2 desktop: `check_read` reports replies and never the parent row; the number of «Треды» follows. Tests: focused, unfocused, scrolled up, muted thread
 - [ ] 3.3 Workspace checks, code review
 - [ ] 3.4 `[approval]` App check: open one unread test thread; it is read here and in the web client
