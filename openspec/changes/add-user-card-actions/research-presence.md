@@ -139,9 +139,16 @@ Watch totals: 14 sockets, 140 replies, all `LastSeen`, all with the same key set
 
 The dot itself was not read from the screenshots; it is drawn from the same state as the line and is covered by the GPUI tests.
 
-## R-gate (unit R, inside the combined gate)
+## R-gate (2026-12-29, after the live check)
 
-CombinedGate28 on `409c8a5` (`research-card-layout.md`): 2325 tests each on macOS and Linux, builds, formatting and the Windows check passed. After `main` was merged in, nothing outside `openspec/` differs from `409c8a5`, so the cargo checks were not repeated. `openspec validate --all --strict` passed on the merged tree.
+The units were first merged (`d621545`) on CombinedGate28, which ran before the live check. That broke the rule "a unit's live app check runs before its gate", so the gate was run again on `main` after it.
+
+- `17726e8` in `bt-vm`: formatting, build without warnings, 2325 tests, nine baseline Clippy warnings.
+- Review of the whole diff (PostLiveGate29) found one defect: a repeated heartbeat push discarded the outstanding renewal, so a newer reply was lost and the card could go offline too early. Fixed in `f3dfe5c` with a test that fails without the fix.
+- `f3dfe5c` in `bt-vm`: the same checks passed with 2326 tests; PostLiveGate29 approved the whole diff with the fix.
+- Not repeated for the fix: the live check, the Linux and the Windows runs. The last Linux and Windows runs are CombinedGate28 on `409c8a5`.
+
+**Open question for the user.** With trace logging switched on, raw frames, including presence, go to the log file, as `diagnostic-log` requires for pushes. This conflicts with "Presence SHALL be kept in memory only". The default level logs neither.
 
 ## Amendments
 

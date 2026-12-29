@@ -137,7 +137,7 @@ Presence is not a registry read: the heartbeat of another person arrives as a **
   - **Owns:** `research-presence.md` (section "R-app" and "R-gate"), nothing else.
   - **Depends:** 2.4 on the integration branch; the live slot; the user toggles their state in the web client during the check (needs-user); `BT_WRITE_ONLY_CHAT` set to an id that matches no chat.
   - **Done when:** booleans recorded (dot and line follow the expiry timer and any observed server signal; closing the card stops updates); the unit gate (see the Precondition) is recorded; the Integrator merged unit R (merge commit) and recorded the hash.
-  - **Done (2026-12-29):** `research-presence.md` "R-app" and "R-gate". Units R, G and C are on `main` in one merge, `d621545`.
+  - **Done (2026-12-29):** `research-presence.md` "R-app" and "R-gate". Units R, G and C are on `main` in one merge, `d621545`; the gate was repeated after the live check and its one finding fixed in `f3dfe5c`.
 
 ## 3. Common chats [unit G, gated by 0.4, 0.6]
 
