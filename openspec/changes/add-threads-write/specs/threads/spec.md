@@ -66,12 +66,17 @@ A sent reply SHALL offer reply, quote, reaction, copy and, for the user's own re
 - **THEN** only read actions are offered and nothing is sent
 
 ### Requirement: Seen replies are marked read
-The client SHALL report the newest reply visible in an open thread as read under the conditions `read-markers` sets for a chat. When the newest reply of the thread is reported, the thread's unread mark SHALL clear at once and the number of «Треды» SHALL drop by its unread replies if the thread is not muted. The parent message SHALL NOT be reported, and the parent chat's read position SHALL NOT change.
+The client SHALL report the newest reply visible in an open thread as read under the conditions `read-markers` sets for a chat. The thread's unread number SHALL become the number of replies after the reported one, at once, and its mark SHALL clear only at zero; the number of «Треды» SHALL follow if the thread is not muted. The parent message SHALL NOT be reported, and the parent chat's read position SHALL NOT change.
 
 #### Scenario: Open an unread thread
 - **GIVEN** a thread that is not muted, with five unread replies
 - **WHEN** the user opens it in the focused window and its newest reply is visible
 - **THEN** the unread mark disappears and the number of «Треды» drops by five
+
+#### Scenario: Read part of a thread
+- **GIVEN** a thread that is not muted, with ten replies, none of them read
+- **WHEN** reply 7 is the newest one the user has seen
+- **THEN** the thread keeps its unread mark with 3 unread replies and the number of «Треды» drops by seven; the mark clears once reply 10 is seen
 
 #### Scenario: Open a muted unread thread
 - **WHEN** the user reads a muted thread to its newest reply
