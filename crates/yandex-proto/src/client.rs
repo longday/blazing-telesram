@@ -11,7 +11,9 @@ use crate::bucket::{
 };
 use crate::common_chats::{CommonChat, parse_common_chats};
 use crate::error::ProtoError;
-use crate::manage::{CreatedChat, ManageError, ManageRequest, created_chat_id, parse_created_chat};
+use crate::manage::{
+    CreatedChat, ManageError, ManageRequest, check_chat_texts, created_chat_id, parse_created_chat,
+};
 use crate::media::{MediaClient, MediaConfig, MediaTarget};
 use crate::media_list::{MediaPage, parse_media_list};
 use crate::net::HttpSettings;
@@ -22,8 +24,8 @@ use crate::rights::{Rights, parse_member_rights};
 use crate::search::{InChatReply, SearchReply, parse_in_chat};
 use crate::session::Session;
 use crate::wire::{
-    DEFAULT_EXCLUDED_NAMESPACES, WireChat, WireHistory, WireMembers, WireOwnStatus, WireProfile,
-    WireReactors, WireThread, WireUser, WireUserCard, WireUserStatus, parse_members,
+    DEFAULT_EXCLUDED_NAMESPACES, WireChat, WireChatKind, WireHistory, WireMembers, WireOwnStatus,
+    WireProfile, WireReactors, WireThread, WireUser, WireUserCard, WireUserStatus, parse_members,
     parse_own_status, parse_profile, parse_reactors, parse_status_subscription, parse_threads,
     parse_user_card,
 };
@@ -68,6 +70,21 @@ impl std::fmt::Debug for MuteWritten {
         f.debug_struct("MuteWritten")
             .field("before", &self.before)
             .finish_non_exhaustive()
+    }
+}
+
+/// What [`Client::edit_chat_info`] sent a write on top of, and what the server answered.
+pub struct ChatInfoWritten {
+    /// The chat entry as the one read before the write returned it.
+    pub before: WireChat,
+    /// The reply's `data` (the web client reads it as the chat's record).
+    pub reply: Json,
+}
+
+impl std::fmt::Debug for ChatInfoWritten {
+    /// Both hold the chat's texts: neither is shown.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChatInfoWritten").finish_non_exhaustive()
     }
 }
 
@@ -584,6 +601,40 @@ impl Client {
         Ok(parse_member_rights(&self.registry.manage(&request).await?))
     }
 
+    /// Changes the title and/or the description of the group `chat` (`None`: that text stays):
+    /// one read of the chat list, then one CSRF-guarded `set_chat_info` built from the entry
+    /// just read, which gives the text that stays and the version. Never repeated and never
+    /// re-read after a refusal, not even for `object_version_is_mismatch`: the caller decides.
+    /// `Ok(None)` is an edit that differs from that entry in nothing: no write was sent.
+    /// `ManageError::NotSent` also stands for a text [`check_chat_texts`] refuses (before the
+    /// read), a failed read, and an entry that is missing, is no group, carries no version or
+    /// does not give the account the `change` right. A refused or lost write is `Rejected` or
+    /// `Unknown`.
+    pub async fn edit_chat_info(
+        &self,
+        chat: &str,
+        title: Option<&str>,
+        description: Option<&str>,
+    ) -> Result<Option<ChatInfoWritten>, ManageError> {
+        check_chat_texts(title, description).map_err(ManageError::NotSent)?;
+        let before = self.listed_chat(chat).await?;
+        let Some(request) = chat_info_change(&before, title, description)? else {
+            return Ok(None);
+        };
+        let reply = self.registry.manage(&request).await?;
+        Ok(Some(ChatInfoWritten { before, reply }))
+    }
+
+    /// The entry of `chat` in one fresh read of the chat list, for a change built from it.
+    async fn listed_chat(&self, chat: &str) -> Result<WireChat, ManageError> {
+        self.chat_list()
+            .await
+            .map_err(ManageError::NotSent)?
+            .into_iter()
+            .find(|entry| entry.id == chat)
+            .ok_or_else(|| not_allowed("the chat is not in the list"))
+    }
+
     pub async fn fetch_media(&self, target: &MediaTarget) -> Result<Vec<u8>, ProtoError> {
         self.media.fetch(target).await
     }
@@ -603,6 +654,45 @@ impl Client {
     pub fn watch_chats(&self, chats: Vec<String>) {
         self.xiva.watch_chats(chats);
     }
+}
+
+/// A change the client itself refuses: nothing was sent.
+fn not_allowed(reason: &str) -> ManageError {
+    ManageError::NotSent(ProtoError::Protocol(reason.to_owned()))
+}
+
+/// The `set_chat_info` that gives the group `entry` the wanted texts and repeats the others from
+/// it; `None` when nothing differs.
+fn chat_info_change(
+    entry: &WireChat,
+    title: Option<&str>,
+    description: Option<&str>,
+) -> Result<Option<ManageRequest>, ManageError> {
+    if entry.kind != WireChatKind::Group {
+        return Err(not_allowed("the chat is not a group"));
+    }
+    if !entry.rights.is_some_and(|rights| rights.change) {
+        return Err(not_allowed("no right to change the chat"));
+    }
+    let version = entry
+        .version
+        .ok_or_else(|| not_allowed("the chat has no version"))?;
+    let old_title = entry.title.as_deref();
+    let old_description = entry.description.as_deref().unwrap_or_default();
+    if title.is_none_or(|title| Some(title) == old_title)
+        && description.is_none_or(|text| text == old_description)
+    {
+        return Ok(None);
+    }
+    let name = title
+        .or(old_title)
+        .ok_or_else(|| not_allowed("the chat has no title to keep"))?;
+    Ok(Some(ManageRequest::SetChatInfo {
+        chat: entry.id.clone(),
+        version,
+        name: name.to_owned(),
+        description: description.unwrap_or(old_description).to_owned(),
+    }))
 }
 
 /// The typed form of a thread-list or parent-lookup answer. A body that is not an object (an
@@ -1539,8 +1629,26 @@ mod tests {
         }
     }
 
+    /// The frames a scripted socket was sent: method and body.
+    type SentFrames = Arc<Mutex<Vec<(String, Json)>>>;
+
     /// A connected client whose socket answers with `replies` in order.
-    async fn client_with_replies(replies: Vec<Json>) -> (Client, Arc<Mutex<Vec<(String, Json)>>>) {
+    async fn client_with_replies(replies: Vec<Json>) -> (Client, SentFrames) {
+        client_with(replies, ClientConfig::production()).await
+    }
+
+    /// [`client_with_replies`] whose registry is the stub at `base`.
+    async fn client_with_replies_and_registry(
+        replies: Vec<Json>,
+        base: &str,
+    ) -> (Client, SentFrames) {
+        let mut config = ClientConfig::production();
+        config.registry.api_url = format!("{base}/api/");
+        config.registry.csrf_url = format!("{base}/csrf/");
+        client_with(replies, config).await
+    }
+
+    async fn client_with(replies: Vec<Json>, config: ClientConfig) -> (Client, SentFrames) {
         let (echo, incoming) = mpsc::unbounded_channel();
         echo.send(SocketEvent::Text(
             json!({ "operation": "subscribed", "subscription-id": "s1" }).to_string(),
@@ -1564,11 +1672,215 @@ mod tests {
         let (client, mut events) = Client::start_with(
             ScriptedConnector(Mutex::new(Some(socket))),
             &session,
-            ClientConfig::production(),
+            config,
         )
         .unwrap();
         while !matches!(events.recv().await, Some(XivaEvent::Connected { .. })) {}
         (client, sent)
+    }
+
+    /// Entries of the synthetic list: a group the account may change and leave, one it may only
+    /// leave, one without `MyRole`, a channel it may change and leave, a private chat.
+    const GROUP: &str = "0/0/aaaaaaaa-0000-4000-8000-000000000001";
+    const MEMBER_GROUP: &str = "0/0/aaaaaaaa-0000-4000-8000-000000000002";
+    const NO_ROLE_GROUP: &str = "0/0/aaaaaaaa-0000-4000-8000-000000000003";
+    const CHANNEL: &str = "1/0/aaaaaaaa-0000-4000-8000-000000000004";
+    const PRIVATE: &str =
+        "00000000-0000-4000-8000-000000000002_00000000-0000-4000-8000-000000000001";
+
+    fn rights_list() -> Json {
+        serde_json::from_str(include_str!("../tests/fixtures/synthetic-chat-rights.json")).unwrap()
+    }
+
+    fn set_chat_info_body(version: i64, name: &str, description: &str) -> String {
+        ManageRequest::SetChatInfo {
+            chat: GROUP.into(),
+            version,
+            name: name.into(),
+            description: description.into(),
+        }
+        .registry_body()
+    }
+
+    /// One list read and one write per edit: the field the caller did not change is repeated from
+    /// the entry just read, an absent description as an empty one.
+    #[tokio::test]
+    async fn an_edit_repeats_the_unchanged_field_of_the_fresh_entry() {
+        use crate::registry::stub::{json_response, serve};
+        let mut bare = rights_list();
+        bare["Chats"][0]["ChatInfo"]
+            .as_object_mut()
+            .unwrap()
+            .remove("Description");
+        let cases = [
+            (
+                rights_list(),
+                Some("New"),
+                None,
+                ("New", "Synthetic description"),
+            ),
+            (bare, Some("New"), None, ("New", "")),
+            (
+                rights_list(),
+                None,
+                Some("Other"),
+                ("Synthetic group", "Other"),
+            ),
+            (rights_list(), None, Some(""), ("Synthetic group", "")),
+            (rights_list(), Some("New"), Some("Other"), ("New", "Other")),
+        ];
+        for (list, title, description, (name, text)) in cases {
+            let (base, seen) = serve(vec![
+                csrf_ok(),
+                json_response(
+                    "200 OK",
+                    r#"{"status":"ok","data":{"chat_id":"x","version":8}}"#,
+                ),
+            ]);
+            let (client, sent) = client_with_replies_and_registry(vec![list], &base).await;
+            let written = client
+                .edit_chat_info(GROUP, title, description)
+                .await
+                .unwrap()
+                .expect("a changed field is sent");
+            assert_eq!(written.before.version, Some(7));
+            assert_eq!(written.reply["version"], 8);
+            assert_eq!(sent.lock().unwrap().len(), 1, "one read");
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 2, "a token and one write");
+            assert!(seen[1].to_lowercase().contains("x-csrf-token: t0k"));
+            let body = set_chat_info_body(7, name, text);
+            assert!(seen[1].contains(&body), "{body}: {}", seen[1]);
+        }
+    }
+
+    /// The dialog was opened on an older entry: the write carries the user's title and the
+    /// description and version of the entry read at send time. A refusal is returned as it is,
+    /// with no second read and no second write.
+    #[tokio::test]
+    async fn an_edit_takes_the_other_field_and_the_version_at_send_time_and_is_never_repeated() {
+        use crate::registry::stub::{json_response, serve};
+        let mut fresh = rights_list();
+        fresh["Chats"][0]["ChatInfo"]["Description"] = json!("Changed by another person");
+        fresh["Chats"][0]["ChatInfo"]["Version"] = json!(9);
+        let (base, seen) = serve(vec![
+            csrf_ok(),
+            json_response(
+                "200 OK",
+                r#"{"status":"error","data":{"code":"object_version_is_mismatch"}}"#,
+            ),
+        ]);
+        let (client, sent) =
+            client_with_replies_and_registry(vec![rights_list(), fresh], &base).await;
+        let shown = client.chat_list().await.unwrap();
+        assert_eq!(
+            (shown[0].version, shown[0].description.as_deref()),
+            (Some(7), Some("Synthetic description"))
+        );
+
+        let error = client
+            .edit_chat_info(GROUP, Some("New"), None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, ManageError::Rejected(ProtoError::Protocol(text)) if text == "set_chat_info failed: object_version_is_mismatch"),
+            "{error:?}"
+        );
+        assert_eq!(sent.lock().unwrap().len(), 2, "no read after the refusal");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "no second write");
+        let body = set_chat_info_body(9, "New", "Changed by another person");
+        assert!(seen[1].contains(&body), "{}", seen[1]);
+    }
+
+    /// The limits count characters, not bytes, and are checked before the list is read.
+    #[tokio::test]
+    async fn an_edit_with_a_blank_or_overlong_text_is_refused_before_any_request() {
+        use crate::manage::{MAX_CHAT_DESCRIPTION, MAX_CHAT_TITLE};
+        use crate::registry::stub::{json_response, serve};
+        let (base, seen) = serve(vec![
+            csrf_ok(),
+            json_response("200 OK", r#"{"status":"ok"}"#),
+        ]);
+        let (client, sent) = client_with_replies_and_registry(vec![rights_list()], &base).await;
+        let title = "\u{44f}".repeat(MAX_CHAT_TITLE);
+        let description = "\u{44f}".repeat(MAX_CHAT_DESCRIPTION);
+        let long_title = format!("{title}x");
+        let long_description = format!("{description}x");
+        for (title, description) in [
+            (Some(""), None),
+            (Some(" \t"), Some("D")),
+            (Some(long_title.as_str()), None),
+            (None, Some(long_description.as_str())),
+        ] {
+            assert!(matches!(
+                client.edit_chat_info(GROUP, title, description).await,
+                Err(ManageError::NotSent(ProtoError::Protocol(_)))
+            ));
+        }
+        assert!(sent.lock().unwrap().is_empty() && seen.lock().unwrap().is_empty());
+        assert!(matches!(
+            client
+                .edit_chat_info(GROUP, Some(&title), Some(&description))
+                .await,
+            Ok(Some(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_edit_that_changes_nothing_sends_nothing() {
+        use crate::registry::stub::serve;
+        let edits = [
+            (Some("Synthetic group"), None),
+            (None, Some("Synthetic description")),
+            (Some("Synthetic group"), Some("Synthetic description")),
+            (None, None),
+        ];
+        let (base, seen) = serve(vec![]);
+        let (client, sent) =
+            client_with_replies_and_registry(vec![rights_list(); edits.len()], &base).await;
+        for (title, description) in edits {
+            assert!(matches!(
+                client.edit_chat_info(GROUP, title, description).await,
+                Ok(None)
+            ));
+        }
+        assert_eq!(sent.lock().unwrap().len(), edits.len());
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    /// Without the right, the version or the entry itself, and for a channel or a private chat,
+    /// nothing is sent. A failed list read sends nothing either.
+    #[tokio::test]
+    async fn an_edit_the_fresh_entry_does_not_allow_sends_nothing() {
+        use crate::registry::stub::serve;
+        let mut no_version = rights_list();
+        no_version["Chats"][0]["ChatInfo"]
+            .as_object_mut()
+            .unwrap()
+            .remove("Version");
+        let cases = [
+            (rights_list(), "0/0/not-listed"),
+            (no_version, GROUP),
+            (rights_list(), MEMBER_GROUP),
+            (rights_list(), NO_ROLE_GROUP),
+            (rights_list(), CHANNEL),
+            (rights_list(), PRIVATE),
+            (json!({ "Status": 4 }), GROUP),
+        ];
+        let (base, seen) = serve(vec![]);
+        for (list, chat) in cases {
+            let (client, sent) = client_with_replies_and_registry(vec![list], &base).await;
+            assert!(
+                matches!(
+                    client.edit_chat_info(chat, Some("New"), None).await,
+                    Err(ManageError::NotSent(ProtoError::Protocol(_)))
+                ),
+                "{chat}"
+            );
+            assert_eq!(sent.lock().unwrap().len(), 1, "{chat}");
+        }
+        assert!(seen.lock().unwrap().is_empty());
     }
 
     #[tokio::test(start_paused = true)]

@@ -3216,6 +3216,9 @@ pub(crate) mod tests {
             last_message: Some(wire(WireBody::Text("hey".into()), Relation::None, "me")),
             pinned: None,
             pin_action_ts: None,
+            rights: None,
+            version: None,
+            description: None,
             raw: serde_json::Value::Null,
         };
         let s = summary(&chat, "me", &users);
@@ -3284,6 +3287,9 @@ pub(crate) mod tests {
             last_message: None,
             pinned: None,
             pin_action_ts: None,
+            rights: None,
+            version: None,
+            description: None,
             raw: serde_json::Value::Null,
         }
     }
@@ -3480,6 +3486,9 @@ pub(crate) mod tests {
                 last_message: Some(wire(wire_body.clone(), Relation::None, "u1")),
                 pinned: None,
                 pin_action_ts: None,
+                rights: None,
+                version: None,
+                description: None,
                 raw: serde_json::Value::Null,
             };
             let preview = summary(&chat, "me", &HashMap::new()).last_message.unwrap();
@@ -4055,6 +4064,9 @@ pub(crate) mod tests {
             last_message: None,
             pinned: None,
             pin_action_ts: None,
+            rights: None,
+            version: None,
+            description: None,
             raw: serde_json::Value::Null,
         };
         let users = HashMap::from([user("u1", "Ann")]);
@@ -4654,6 +4666,9 @@ pub(crate) mod tests {
             last_message: None,
             pinned: None,
             pin_action_ts: None,
+            rights: None,
+            version: None,
+            description: None,
             raw: serde_json::Value::Null,
         };
         let users = HashMap::new();
@@ -4685,6 +4700,9 @@ pub(crate) mod tests {
             last_message: None,
             pinned,
             pin_action_ts,
+            rights: None,
+            version: None,
+            description: None,
             raw: serde_json::Value::Null,
         };
         let users = HashMap::new();

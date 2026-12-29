@@ -29,8 +29,8 @@ use yandex_proto::session::{Identity, Session, SessionCookie};
 const GUID: &str = "c9a71201-70b5-992e-61f2-b27e2d3fc8fb";
 const OTHER_CHAT: &str = "0/0/some-other-chat";
 const THREAD: &str = "100/0/00000000-0000-4000-8000-0000000000c1_1784000000001001";
-/// The chat `THREAD` hangs on: a limit that names it does not allow a write to the thread.
-const THREAD_PARENT: &str = "0/0/00000000-0000-4000-8000-0000000000c1";
+/// The chat `THREAD` hangs on: a limit that names one does not allow a write to the other.
+const CHAT: &str = "0/0/00000000-0000-4000-8000-0000000000c1";
 
 const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 /// Everything allowed except network access, which is allowed to loopback only. The later rule
@@ -606,9 +606,9 @@ fn send_reply_usage_errors_exit_with_code_2_before_the_guard_or_a_connection() {
     }
 }
 
-/// The writes that go out only when the limit names their target, each addressed to a thread.
-fn strict_writes() -> Vec<Vec<&'static str>> {
-    vec![
+/// The writes that go out only when the limit names their target, each with that target.
+fn strict_writes() -> Vec<(&'static str, Vec<&'static str>)> {
+    let threads = [
         vec!["thread-join", THREAD, "--confirm-write"],
         vec!["thread-leave", THREAD, "--confirm-write"],
         vec!["send-to", THREAD, "hello"],
@@ -617,7 +617,24 @@ fn strict_writes() -> Vec<Vec<&'static str>> {
         vec!["react-in", THREAD, "5", "remove"],
         vec!["delete", THREAD, "5"],
         vec!["seen", THREAD, "5", "--seq", "3"],
-    ]
+    ];
+    let chats = [
+        vec!["edit-chat", CHAT, "--title", "New", "--confirm-write"],
+        vec![
+            "edit-chat",
+            CHAT,
+            "--confirm-write",
+            "--description",
+            "",
+            "--title",
+            "New",
+        ],
+    ];
+    threads
+        .into_iter()
+        .map(|args| (THREAD, args))
+        .chain(chats.into_iter().map(|args| (CHAT, args)))
+        .collect()
 }
 
 #[test]
@@ -625,11 +642,13 @@ fn strict_writes_are_refused_unless_the_limit_names_the_exact_target() {
     if !sandbox_ready() {
         return;
     }
-    for args in &strict_writes() {
+    for (target, args) in &strict_writes() {
         for with_session in [false, true] {
             probe_with_limit(args, None, with_session).assert_refused(args, "it is not set");
-            for limit in [OTHER_CHAT, THREAD_PARENT] {
-                probe(args, limit, with_session).assert_refused(args, "nothing was sent");
+            for limit in [OTHER_CHAT, THREAD, CHAT] {
+                if limit != *target {
+                    probe(args, limit, with_session).assert_refused(args, "nothing was sent");
+                }
             }
             for blank in ["", "  "] {
                 probe(args, blank, with_session).assert_refused(args, "set but empty");
@@ -643,10 +662,10 @@ fn strict_writes_pass_the_guard_when_the_limit_names_their_target() {
     if !sandbox_ready() {
         return;
     }
-    for args in &strict_writes() {
+    for (target, args) in &strict_writes() {
         // No stored session: a command that passed the guard stops at loading it (exit 1, not the
         // guard's 2), before any connection is made.
-        let run = probe(args, THREAD, false);
+        let run = probe(args, target, false);
         let stderr = run.stderr();
         assert_eq!(run.output.status.code(), Some(1), "{args:?}: {stderr}");
         assert!(
@@ -682,6 +701,35 @@ fn thread_join_and_leave_without_the_flag_print_the_plan_and_send_nothing() {
     }
 }
 
+/// The plan names the request and the fields, never the chat or the texts, and even a limit that
+/// names the chat does not replace the flag.
+#[test]
+fn a_chat_change_without_the_flag_prints_the_plan_and_sends_nothing() {
+    if !sandbox_ready() {
+        return;
+    }
+    let commands: [(&[&str], &[&str]); 1] = [(
+        &["edit-chat", CHAT, "--title", "SENTINEL-TITLE"],
+        &["set_chat_info", "title", "--confirm-write"],
+    )];
+    for (args, needles) in commands {
+        for limit in [None, Some(CHAT)] {
+            let run = probe_with_limit(args, limit, true);
+            let stderr = run.stderr();
+            assert_eq!(run.output.status.code(), Some(2), "{stderr}");
+            assert!(stderr.contains("nothing was sent"), "{stderr}");
+            for needle in needles {
+                assert!(stderr.contains(needle), "{needle}: {stderr}");
+            }
+            for absent in [CHAT, "SENTINEL", "usage: bt-probe"] {
+                assert!(!stderr.contains(absent), "{absent}: {stderr}");
+            }
+            assert!(run.output.stdout.is_empty());
+            assert_eq!(run.connections, 0);
+        }
+    }
+}
+
 #[test]
 fn strict_write_usage_errors_exit_with_code_2_before_the_guard_or_a_connection() {
     if !sandbox_ready() {
@@ -691,7 +739,7 @@ fn strict_write_usage_errors_exit_with_code_2_before_the_guard_or_a_connection()
         vec!["thread-join"],
         vec!["thread-leave", " ", "--confirm-write"],
         // An ordinary chat is not a thread.
-        vec!["thread-leave", THREAD_PARENT, "--confirm-write"],
+        vec!["thread-leave", CHAT, "--confirm-write"],
         vec!["thread-join", THREAD, "--confirm-create"],
         vec!["thread-join", THREAD, "--confirm-write", "--confirm-write"],
         vec!["send-to", THREAD],
@@ -701,6 +749,11 @@ fn strict_write_usage_errors_exit_with_code_2_before_the_guard_or_a_connection()
         vec!["react-in", THREAD, "5"],
         vec!["react-in", THREAD, "x", "100101"],
         vec!["react-in", THREAD, "5", "0"],
+        // A thread is not a chat with settings, whatever the limit names.
+        vec!["edit-chat", THREAD, "--title", "New", "--confirm-write"],
+        vec!["edit-chat", CHAT, "--confirm-write"],
+        vec!["edit-chat", CHAT, "--title", " ", "--confirm-write"],
+        vec!["edit-chat", CHAT, "--title", "New", "--confirm-leave"],
     ];
     for args in &commands {
         let run = probe(args, THREAD, true);
@@ -889,7 +942,7 @@ fn thread_usage_errors_exit_with_code_2_before_the_session_or_a_connection() {
         vec!["thread-rights", "x"],
         vec!["thread-counters"],
         // An ordinary chat is not a thread.
-        vec!["thread-counters", THREAD_PARENT],
+        vec!["thread-counters", CHAT],
         vec!["thread-counters", THREAD, "extra"],
         vec!["thread-derived", "refused", "x"],
         vec!["thread-derived", "other", "1"],

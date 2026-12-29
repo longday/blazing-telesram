@@ -1,0 +1,41 @@
+{
+  "Chats": [
+    {
+      "ChatId": "0/0/aaaaaaaa-0000-4000-8000-000000000001",
+      "ChatInfo": { "Name": "Synthetic group", "Description": "Synthetic description", "Version": 7 },
+      "MyRole": { "Role": 2, "Rights": 30, "Version": 7 },
+      "LastTsMcs": 1784000000000006
+    },
+    {
+      "ChatId": "0/0/aaaaaaaa-0000-4000-8000-000000000002",
+      "ChatInfo": { "Name": "Synthetic member group", "Version": 3 },
+      "MyRole": { "Role": 1, "Rights": 14, "Version": 3 },
+      "LastTsMcs": 1784000000000005
+    },
+    {
+      "ChatId": "0/0/aaaaaaaa-0000-4000-8000-000000000003",
+      "ChatInfo": { "Name": "Synthetic group without a role", "Version": 4 },
+      "LastTsMcs": 1784000000000004
+    },
+    {
+      "ChatId": "1/0/aaaaaaaa-0000-4000-8000-000000000004",
+      "ChatInfo": { "Name": "Synthetic channel", "Version": 12 },
+      "MyRole": { "Rights": 22, "Version": 5 },
+      "LastTsMcs": 1784000000000003
+    },
+    {
+      "ChatId": "00000000-0000-4000-8000-000000000002_00000000-0000-4000-8000-000000000001",
+      "PrivateChatInfo": { "Version": 9 },
+      "PartnerInfo": { "Guid": "00000000-0000-4000-8000-000000000002", "DisplayName": "Synthetic Anna" },
+      "MyRole": { "Role": 1, "Rights": 12, "Version": 9 },
+      "LastTsMcs": 1784000000000002
+    },
+    {
+      "ChatId": "00000000-0000-4000-8000-000000000001_00000000-0000-4000-8000-000000000001",
+      "PrivateChatInfo": { "Version": 2 },
+      "PartnerInfo": { "Guid": "00000000-0000-4000-8000-000000000001", "DisplayName": "Synthetic Self" },
+      "MyRole": { "Role": 1, "Rights": 12, "Version": 2 },
+      "LastTsMcs": 1784000000000001
+    }
+  ]
+}

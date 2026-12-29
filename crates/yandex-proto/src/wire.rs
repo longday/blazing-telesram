@@ -335,6 +335,15 @@ pub struct WireChat {
     /// `PinnedMessageInfo.LastActionTsMcs` when positive, also when `pinned` is `None` (an
     /// unpin snapshot keeps its action time).
     pub pin_action_ts: Option<Micros>,
+    /// `MyRole.Rights`: what the account may do in the chat, `None` when absent (the server has
+    /// not told: nothing may be offered on it).
+    pub rights: Option<Rights>,
+    /// `ChatInfo.Version`: the version a change of the chat must name. Never `MyRole.Version`
+    /// (the relation's own, another number on channels) nor a private chat's
+    /// `PrivateChatInfo.Version`, so a private chat has `None`.
+    pub version: Option<i64>,
+    /// `ChatInfo.Description`, `None` when absent or empty.
+    pub description: Option<String>,
     pub last_message: Option<WireMessage>,
     /// The chat entry without its `Messages`.
     pub raw: Json,
@@ -912,6 +921,11 @@ pub fn parse_server_message(raw: &Json, chat_hint: Option<&str>) -> Result<WireM
     })
 }
 
+/// `MyRole.Rights` of a chat or thread list entry.
+fn my_rights(entry: &Json) -> Option<Rights> {
+    int_field(present(entry, "MyRole")?, "Rights").map(Rights::from_mask)
+}
+
 fn parse_chat(entry: &Json) -> Option<WireChat> {
     let id = string(entry, "ChatId")?;
     // Per-chat failure (`Status` != 0): the row has no usable metadata.
@@ -972,6 +986,9 @@ fn parse_chat(entry: &Json) -> Option<WireChat> {
     Some(WireChat {
         pinned,
         pin_action_ts,
+        rights: my_rights(entry),
+        version: info.and_then(|i| int_field(i, "Version")),
+        description: info.and_then(|i| string(i, "Description")),
         kind,
         title,
         avatar_id,
@@ -1082,9 +1099,7 @@ fn parse_thread(entry: &Json) -> Option<WireThread> {
         last_seq,
         last_seen_seq: int_field(entry, "LastSeenByMeSeqNo").unwrap_or(0),
         muted: entry.get("Muted").and_then(Json::as_bool).unwrap_or(false),
-        rights: present(entry, "MyRole")
-            .and_then(|role| int_field(role, "Rights"))
-            .map(Rights::from_mask),
+        rights: my_rights(entry),
         parent: parent.and_then(|p| parse_server_message(p, None).ok()),
         parent_state: parent.and_then(thread_state),
     })

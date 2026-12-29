@@ -3,10 +3,10 @@
 //! Like [`crate::request::ReadRequest`] for reads, [`ManageRequest`] is the only way to build a
 //! mutation: there is no "call any method" entry point, and every wire method it can produce
 //! is listed in [`MANAGE_METHODS`], which is disjoint from [`crate::request::ALLOWED_METHODS`]
-//! (so a mutation cannot be built through the read path). It holds the creation of a chat and
-//! the account's own subscription to a thread; other chat management (`change_chat_members`,
-//! `change_chat_role`, `change_chat_admins`, `leave`, `invite`, `invite_renew`, `set_chat_info`,
-//! `create_token`) is deliberately not representable.
+//! (so a mutation cannot be built through the read path). It holds the creation of a chat, the
+//! change of a group's title and description, and the account's own subscription to a thread;
+//! other chat management (`change_chat_members`, `change_chat_role`, `change_chat_admins`,
+//! `leave`, `invite`, `invite_renew`, `create_token`) is deliberately not representable.
 //!
 //! Every mutation is CSRF-guarded and is sent at most once: the caller learns from
 //! [`ManageError`] whether a repeat could duplicate the result.
@@ -16,17 +16,38 @@ use serde_json::{Value as Json, json};
 use crate::error::ProtoError;
 
 /// Every method name `ManageRequest` can put on the wire, sorted.
-pub const MANAGE_METHODS: [&str; 4] = [
+pub const MANAGE_METHODS: [&str; 5] = [
     "create_chat",
     "create_private_chat",
     "join_to_thread",
     "leave_thread",
+    "set_chat_info",
 ];
 
 /// The longest chat title (group or channel) the web client lets a user type (`maxChatTitle` of
 /// the page's server config); `create-chat` and `create-channel` of the probe refuse a longer one
 /// instead of sending it.
 pub const MAX_CHAT_TITLE: usize = 250;
+
+/// The longest chat description, in characters, the web client lets a user type
+/// (`maxChatDescription` of the page's server config).
+pub const MAX_CHAT_DESCRIPTION: usize = 500;
+
+/// Whether a chat may be given these texts (`None`: that text is not changed): the title is not
+/// blank and neither is longer than its limit, counted in characters. The error names no text.
+pub fn check_chat_texts(title: Option<&str>, description: Option<&str>) -> Result<(), ProtoError> {
+    let longer = |text: &str, limit: usize| text.chars().nth(limit).is_some();
+    let refusal = if title.is_some_and(|title| title.trim().is_empty()) {
+        "the title is blank"
+    } else if title.is_some_and(|title| longer(title, MAX_CHAT_TITLE)) {
+        "the title is too long"
+    } else if description.is_some_and(|text| longer(text, MAX_CHAT_DESCRIPTION)) {
+        "the description is too long"
+    } else {
+        return Ok(());
+    };
+    Err(ProtoError::Protocol(refusal.into()))
+}
 
 /// The `is_public` of a channel creation: `true`, the value the web client's wizard starts with and
 /// never changes for a channel; the live creation of task 2.2 answered with a public channel and an
@@ -53,6 +74,16 @@ pub enum ManageRequest {
     JoinThread { thread: String },
     /// Unsubscribes the account from a thread; the same standing as [`ManageRequest::JoinThread`].
     LeaveThread { thread: String },
+    /// Sets the title and the description of a group, over the version of the chat the caller
+    /// read. Both texts always go out, so the caller repeats the one it does not change. The
+    /// access flag (`public`) and the `alias` are never sent: the chat list does not carry them,
+    /// so there is no value to repeat. Read from the web client's code, not confirmed live yet.
+    SetChatInfo {
+        chat: String,
+        version: i64,
+        name: String,
+        description: String,
+    },
 }
 
 impl ManageRequest {
@@ -63,6 +94,7 @@ impl ManageRequest {
             Self::CreateChannel { .. } => "create_chat",
             Self::JoinThread { .. } => "join_to_thread",
             Self::LeaveThread { .. } => "leave_thread",
+            Self::SetChatInfo { .. } => "set_chat_info",
         }
     }
 
@@ -96,6 +128,18 @@ impl ManageRequest {
             Self::JoinThread { thread } | Self::LeaveThread { thread } => {
                 json!({ "thread_id": thread })
             }
+            Self::SetChatInfo {
+                chat,
+                version,
+                name,
+                description,
+            } => json!({
+                "chat_id": chat,
+                "version": version,
+                "name": name,
+                "description": description,
+                "channel": false,
+            }),
         };
         json!({ "method": self.method(), "params": params }).to_string()
     }
@@ -105,7 +149,8 @@ impl ManageRequest {
 /// chat, so the classes say whether the server may have acted.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ManageError {
-    /// Nothing left the client: the CSRF exchange failed or the connection could not be opened.
+    /// The mutation did not leave the client: the CSRF exchange failed, the connection could not
+    /// be opened, or the read or the check before it refused.
     #[error("not sent: {0}")]
     NotSent(ProtoError),
     /// The server answered and did not act (expired session, or a reply whose `status` is not
@@ -186,6 +231,12 @@ mod tests {
             ManageRequest::LeaveThread {
                 thread: "100/0/t_1".into(),
             },
+            ManageRequest::SetChatInfo {
+                chat: "0/0/c".into(),
+                version: 7,
+                name: "T".into(),
+                description: "D".into(),
+            },
         ];
         for request in &all {
             match request {
@@ -193,7 +244,8 @@ mod tests {
                 | ManageRequest::CreateChat { .. }
                 | ManageRequest::CreateChannel { .. }
                 | ManageRequest::JoinThread { .. }
-                | ManageRequest::LeaveThread { .. } => {}
+                | ManageRequest::LeaveThread { .. }
+                | ManageRequest::SetChatInfo { .. } => {}
             }
         }
         all
@@ -294,7 +346,6 @@ mod tests {
             "leave",
             "invite",
             "invite_renew",
-            "set_chat_info",
             "create_token",
         ] {
             assert!(
@@ -308,6 +359,29 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Both texts always go out; the access flag and the alias never do, because the chat list
+    /// does not carry them.
+    #[test]
+    fn set_chat_info_carries_both_texts_and_no_access_flag() {
+        let request = ManageRequest::SetChatInfo {
+            chat: "0/0/c".into(),
+            version: 7,
+            name: "Q \"1\"".into(),
+            description: String::new(),
+        };
+        let body: Json = serde_json::from_str(&request.registry_body()).unwrap();
+        assert_eq!(
+            body,
+            json!({ "method": "set_chat_info", "params": {
+                "chat_id": "0/0/c",
+                "version": 7,
+                "name": "Q \"1\"",
+                "description": "",
+                "channel": false,
+            }})
+        );
     }
 
     #[test]
@@ -415,7 +489,7 @@ mod tests {
     }
 
     #[test]
-    fn the_method_list_is_sorted_and_holds_the_creations_and_the_thread_subscription() {
+    fn the_method_list_is_sorted_and_exact() {
         let mut sorted = MANAGE_METHODS;
         sorted.sort();
         assert_eq!(sorted, MANAGE_METHODS);
@@ -425,7 +499,8 @@ mod tests {
                 "create_chat",
                 "create_private_chat",
                 "join_to_thread",
-                "leave_thread"
+                "leave_thread",
+                "set_chat_info"
             ]
         );
     }

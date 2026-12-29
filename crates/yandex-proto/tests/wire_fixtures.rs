@@ -96,6 +96,7 @@ fn fixtures_hold_no_credentials() {
         "media-files",
         "media-links",
         "buckets-saved-statuses",
+        "chat-rights",
     ]
     .map(|n| format!("synthetic-{n}"));
     for name in research
@@ -1345,6 +1346,69 @@ fn thread_fixtures_hold_no_credentials() {
     }
 }
 
+/// The rights, the version and the description of a chat entry. The version is the chat's own
+/// (`ChatInfo.Version`): the relation's (`MyRole.Version`, another number on the channel) and a
+/// private chat's (`PrivateChatInfo.Version`) are never taken for it.
+#[test]
+fn a_chat_entry_carries_its_rights_version_and_description() {
+    let chats = parse_chat_list(
+        &fixture("synthetic-chat-rights.json"),
+        &DEFAULT_EXCLUDED_NAMESPACES,
+    )
+    .unwrap();
+    let entry = |title: &str| {
+        let chat = chats
+            .iter()
+            .find(|chat| chat.title.as_deref() == Some(title))
+            .unwrap_or_else(|| panic!("no entry {title}"));
+        (
+            chat.rights.map(|rights| (rights.leave, rights.change)),
+            chat.version,
+            chat.description.as_deref(),
+        )
+    };
+    assert_eq!(
+        entry("Synthetic group"),
+        (Some((true, true)), Some(7), Some("Synthetic description"))
+    );
+    assert_eq!(
+        entry("Synthetic member group"),
+        (Some((true, false)), Some(3), None)
+    );
+    assert_eq!(
+        entry("Synthetic group without a role"),
+        (None, Some(4), None)
+    );
+    assert_eq!(
+        entry("Synthetic channel"),
+        (Some((true, true)), Some(12), None)
+    );
+    assert_eq!(entry("Synthetic Anna"), (Some((false, false)), None, None));
+    assert_eq!(entry("Synthetic Self"), (Some((false, false)), None, None));
+}
+
+/// `leave` is bit 1 and `change` is bit 4, in the mask and by name.
+#[test]
+fn the_leave_and_change_rights_are_bits_one_and_four() {
+    let none = Rights::default();
+    let leave = Rights {
+        leave: true,
+        ..none
+    };
+    let change = Rights {
+        change: true,
+        ..none
+    };
+    assert_eq!(Rights::from_mask(1 << 1), leave);
+    assert_eq!(Rights::from_mask(1 << 4), change);
+    assert_eq!(Rights::from_mask(!(1 << 4)).change, none.change);
+    assert_eq!(Rights::from_mask(!(1 << 1)).leave, none.leave);
+    assert_eq!(
+        parse_member_rights(&serde_json::json!({ "chat_member": { "rights": ["change"] } })),
+        Some(change)
+    );
+}
+
 /// The answer to a thread subscription: `{chat_member}` with the rights as names.
 #[test]
 fn the_rights_after_a_thread_subscription_are_read_from_the_member() {
@@ -1356,10 +1420,10 @@ fn the_rights_after_a_thread_subscription_are_read_from_the_member() {
             "rights": ["leave", "read", "write", "write_to_thread"], "role": "member", "version": 1,
         })),
         Some(Rights {
-            join: false,
             leave: true,
             write: true,
             write_to_thread: true,
+            ..Rights::default()
         })
     );
     // An empty list says "no rights"; anything but a list of names says nothing.
@@ -1443,7 +1507,7 @@ fn a_thread_entry_without_parent_seen_position_or_mute_flag() {
     assert!(!bare.muted);
 }
 
-/// `MyRole.Rights` is a mask: `join` is bit 0, `leave` bit 1, `write` bit 3 and
+/// `MyRole.Rights` is a mask: `join` is bit 0, `leave` bit 1, `write` bit 3, `change` bit 4 and
 /// `write_to_thread` bit 15. Every other bit is ignored, and an entry that does not say is unknown.
 #[test]
 fn a_thread_entry_carries_the_accounts_rights_when_it_states_them() {
@@ -1477,7 +1541,7 @@ fn a_thread_entry_carries_the_accounts_rights_when_it_states_them() {
             ..none
         })
     );
-    assert_eq!(mask(!(1 | 1 << 1 | 1 << 3 | 1 << 15)), Some(none));
+    assert_eq!(mask(!(1 | 1 << 1 | 1 << 3 | 1 << 4 | 1 << 15)), Some(none));
     for odd in [
         serde_json::json!(null),
         serde_json::json!({}),
@@ -1519,6 +1583,7 @@ fn the_rights_of_one_chat_are_read_from_its_relation() {
             join: false,
             leave: true,
             write: true,
+            change: true,
             write_to_thread: true,
         })
     );

@@ -6985,6 +6985,9 @@ fn adapted_private_chats(
                 last_message: None,
                 pinned: None,
                 pin_action_ts: None,
+                rights: None,
+                version: None,
+                description: None,
                 raw: serde_json::Value::Null,
             };
             crate::yandex_backend::summary(&wire, "me", &users)
