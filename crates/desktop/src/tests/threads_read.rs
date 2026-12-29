@@ -1263,6 +1263,42 @@ fn a_history_answer_without_the_parent_leaves_its_open_unlisted_thread_as_it_was
     );
 }
 
+/// The chat's own copy must say what the core's cache says: a click on a reaction is decided there.
+#[gpui::test]
+fn a_parent_kept_for_a_thread_says_nothing_once_the_thread_is_left(cx: &mut TestAppContext) {
+    type Leave = fn(&mut ChatStore, &mut Context<ChatStore>);
+    let ways: [Leave; 2] = [|s, cx| s.close_thread(cx), |s, cx| s.select(chat_g(), cx)];
+    let (h, cx) = threads_harness(cx, vec![]);
+    open_group(&h, cx);
+    let bare = threaded(PARENT_TS, 4);
+    let mut liked = bare.clone();
+    liked.reactions = reactions_of(&[(LIKE, 1)], Some(LIKE));
+    let page = |messages| {
+        let ClientEvent::History(mut chunk) = history("g", messages, false) else {
+            unreachable!()
+        };
+        chunk.replaces = Some((None, None));
+        ClientEvent::History(chunk)
+    };
+    for leave in ways {
+        h.feed(cx, [page(vec![liked.clone()])]);
+        h.store
+            .update(cx, |s, cx| s.select_thread(thread_of(PARENT_TS), cx));
+        h.feed(cx, [page(vec![text("g", PARENT_TS + 50)])]);
+        h.store.update(cx, leave);
+
+        h.feed(cx, [page(vec![bare.clone()])]);
+        let edited = Message {
+            edited: true,
+            ..bare.clone()
+        };
+        h.feed(cx, [ClientEvent::MessageUpserted(edited.clone())]);
+        h.store.read_with(cx, |s, _| {
+            assert_eq!(s.timeline(&chat_g()).unwrap().messages, [edited]);
+        });
+    }
+}
+
 #[gpui::test]
 fn a_raised_count_changes_the_message_and_leaves_its_authors_typing(cx: &mut TestAppContext) {
     let (h, cx) = open_threaded_chat(cx);

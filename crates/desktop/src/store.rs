@@ -1230,6 +1230,7 @@ impl ChatStore {
         // Any choice of the user ends the wait for a created chat.
         self.pending_open = None;
         let thread_open = self.selected_thread.take().is_some();
+        self.evicted_parent = None;
         if self.selected.as_ref() == Some(&chat) && !thread_open {
             return;
         }
@@ -1550,6 +1551,7 @@ impl ChatStore {
         if self.selected_thread.take().is_none() {
             return;
         }
+        self.evicted_parent = None;
         self.send(match self.selected.clone() {
             Some(chat) => Command::OpenChat(chat),
             None => Command::CloseThread,
