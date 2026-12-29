@@ -478,9 +478,8 @@ mod tests {
                 "{method} is a manage call"
             );
         }
-        // The read side holds reads only and the manage list is the creation pair.
+        // The bucket read stays on the read side.
         assert!(ALLOWED_METHODS.contains(&"get_buckets"));
-        assert_eq!(MANAGE_METHODS, ["create_chat", "create_private_chat"]);
     }
 
     #[test]

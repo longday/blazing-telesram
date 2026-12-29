@@ -18,6 +18,7 @@ use crate::net::HttpSettings;
 use crate::presence::{WirePresence, parse_presence};
 use crate::registry::RegistryClient;
 use crate::request::{HISTORY_CHUNK, MediaKind, ReadRequest, SEARCH_LIMIT, SearchEntity};
+use crate::rights::{Rights, parse_member_rights};
 use crate::search::{InChatReply, SearchReply, parse_in_chat};
 use crate::session::Session;
 use crate::wire::{
@@ -469,6 +470,16 @@ impl Client {
             .await
     }
 
+    /// Registry `data` of the `get_chats_info` read of one chat or thread, for
+    /// `bt-probe thread-rights`.
+    pub async fn chat_info_raw(&self, chat: &str) -> Result<Json, ProtoError> {
+        self.registry
+            .execute(&ReadRequest::ChatInfo {
+                chat: chat.to_owned(),
+            })
+            .await
+    }
+
     /// One page of up to `limit` members of a **group** chat (`get_chat_members`): the first page
     /// when `guid_offset` is `None`, else the users after that guid. The server sends no paging
     /// marker, so a page shorter than `limit` is the last. Private chats, the self chat and
@@ -553,6 +564,24 @@ impl Client {
             title: title.to_owned(),
         };
         Ok(parse_created_chat(&self.registry.manage(&request).await?))
+    }
+
+    /// Subscribes the account to `thread`: one CSRF-guarded registry mutation, sent at most once
+    /// and never retried. `Ok` holds the account's rights in the thread after the change, `None`
+    /// when the answer does not say (it is a success all the same).
+    pub async fn join_thread(&self, thread: &str) -> Result<Option<Rights>, ManageError> {
+        let request = ManageRequest::JoinThread {
+            thread: thread.to_owned(),
+        };
+        Ok(parse_member_rights(&self.registry.manage(&request).await?))
+    }
+
+    /// Unsubscribes the account from `thread`; same rules as [`Client::join_thread`].
+    pub async fn leave_thread(&self, thread: &str) -> Result<Option<Rights>, ManageError> {
+        let request = ManageRequest::LeaveThread {
+            thread: thread.to_owned(),
+        };
+        Ok(parse_member_rights(&self.registry.manage(&request).await?))
     }
 
     pub async fn fetch_media(&self, target: &MediaTarget) -> Result<Vec<u8>, ProtoError> {
@@ -1143,6 +1172,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn one_chats_info_is_read_without_csrf() {
+        use crate::registry::stub::{json_response, serve};
+        let (base, seen) = serve(vec![json_response(
+            "200 OK",
+            r#"{"status":"ok","data":{"chats":[{"chat_id":"t","relations":{"rights":["join"]}}]}}"#,
+        )]);
+        let data = client_with_registry(&base)
+            .await
+            .chat_info_raw("t")
+            .await
+            .unwrap();
+        assert!(crate::rights::parse_chat_rights(&data, "t").unwrap().join);
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].contains(r#""method":"get_chats_info""#));
+        assert!(!requests[0].to_lowercase().contains("x-csrf-token"));
+    }
+
+    #[tokio::test]
     async fn members_sends_the_paged_body_and_parses_the_live_group_page() {
         use crate::registry::stub::{json_response, serve};
         use crate::wire::WireMemberRole;
@@ -1353,6 +1401,86 @@ mod tests {
             client.create_channel("T").await,
             Err(ManageError::Unknown(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn a_thread_is_joined_and_left_with_one_guarded_request_each() {
+        use crate::registry::stub::{json_response, serve};
+        let (base, seen) = serve(vec![
+            csrf_ok(),
+            json_response(
+                "200 OK",
+                r#"{"status":"ok","data":{"chat_member":{"rights":["leave","read","write"],"role":"member","version":2}}}"#,
+            ),
+            csrf_ok(),
+            json_response(
+                "200 OK",
+                r#"{"status":"ok","data":{"chat_member":{"rights":["join","read"],"role":"none","version":3}}}"#,
+            ),
+        ]);
+        let client = client_with_registry(&base).await;
+        let thread = "100/0/c_1784000000001001";
+        assert_eq!(
+            client.join_thread(thread).await,
+            Ok(Some(Rights {
+                leave: true,
+                write: true,
+                ..Rights::default()
+            }))
+        );
+        assert_eq!(
+            client.leave_thread(thread).await,
+            Ok(Some(Rights {
+                join: true,
+                ..Rights::default()
+            }))
+        );
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 4, "a token and one request each");
+        for (request, method) in [(&seen[1], "join_to_thread"), (&seen[3], "leave_thread")] {
+            assert!(request.to_lowercase().contains("x-csrf-token: t0k"));
+            let body = format!(r#"{{"method":"{method}","params":{{"thread_id":"{thread}"}}}}"#);
+            assert!(request.contains(&body), "{request}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_answer_to_a_join_is_a_success_and_a_failure_is_not_repeated() {
+        use crate::registry::stub::{json_response, serve};
+        let (base, seen) = serve(vec![
+            csrf_ok(),
+            json_response("200 OK", r#"{"status":"ok"}"#),
+            csrf_ok(),
+            json_response(
+                "200 OK",
+                r#"{"status":"ok","data":{"chat_member":{"rights":7}}}"#,
+            ),
+            csrf_ok(),
+            json_response(
+                "200 OK",
+                r#"{"status":"error","data":{"code":"no_permission"}}"#,
+            ),
+            csrf_ok(),
+            json_response("503 Service Unavailable", "{}"),
+            json_response("503 Service Unavailable", "{}"),
+        ]);
+        let client = client_with_registry(&base).await;
+        assert_eq!(client.join_thread("t").await, Ok(None));
+        assert_eq!(client.leave_thread("t").await, Ok(None));
+        assert!(matches!(
+            client.join_thread("t").await,
+            Err(ManageError::Rejected(_))
+        ));
+        assert!(matches!(
+            client.leave_thread("t").await,
+            Err(ManageError::Unknown(_))
+        ));
+        // No token, so nothing was sent.
+        assert!(matches!(
+            client.join_thread("t").await,
+            Err(ManageError::NotSent(_))
+        ));
+        assert_eq!(seen.lock().unwrap().len(), 9);
     }
 
     /// A socket that answers each request with the next scripted body (echoing its `RequestId`)

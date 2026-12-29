@@ -14,6 +14,7 @@ mod net;
 pub mod presence;
 pub mod registry;
 pub mod request;
+pub mod rights;
 pub mod runtime;
 pub mod search;
 pub mod session;

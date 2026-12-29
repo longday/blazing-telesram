@@ -3,9 +3,10 @@
 //! Like [`crate::request::ReadRequest`] for reads, [`ManageRequest`] is the only way to build a
 //! mutation: there is no "call any method" entry point, and every wire method it can produce
 //! is listed in [`MANAGE_METHODS`], which is disjoint from [`crate::request::ALLOWED_METHODS`]
-//! (so a mutation cannot be built through the read path). Chat management beyond creation
-//! (`change_chat_members`, `change_chat_role`, `change_chat_admins`, `leave`, `invite`,
-//! `invite_renew`, `set_chat_info`, `create_token`) is deliberately not representable.
+//! (so a mutation cannot be built through the read path). It holds the creation of a chat and
+//! the account's own subscription to a thread; other chat management (`change_chat_members`,
+//! `change_chat_role`, `change_chat_admins`, `leave`, `invite`, `invite_renew`, `set_chat_info`,
+//! `create_token`) is deliberately not representable.
 //!
 //! Every mutation is CSRF-guarded and is sent at most once: the caller learns from
 //! [`ManageError`] whether a repeat could duplicate the result.
@@ -15,7 +16,12 @@ use serde_json::{Value as Json, json};
 use crate::error::ProtoError;
 
 /// Every method name `ManageRequest` can put on the wire, sorted.
-pub const MANAGE_METHODS: [&str; 2] = ["create_chat", "create_private_chat"];
+pub const MANAGE_METHODS: [&str; 4] = [
+    "create_chat",
+    "create_private_chat",
+    "join_to_thread",
+    "leave_thread",
+];
 
 /// The longest chat title (group or channel) the web client lets a user type (`maxChatTitle` of
 /// the page's server config); `create-chat` and `create-channel` of the probe refuse a longer one
@@ -42,6 +48,11 @@ pub enum ManageRequest {
     /// acceptance of this body is confirmed by the one live creation of task 2.2, not before.
     /// Same wire method as [`ManageRequest::CreateChat`], so `MANAGE_METHODS` is unchanged.
     CreateChannel { title: String },
+    /// Subscribes the account to a thread, named by the thread's own id. Read from the web
+    /// client's code, not confirmed live yet.
+    JoinThread { thread: String },
+    /// Unsubscribes the account from a thread; the same standing as [`ManageRequest::JoinThread`].
+    LeaveThread { thread: String },
 }
 
 impl ManageRequest {
@@ -50,6 +61,8 @@ impl ManageRequest {
             Self::CreatePrivateChat { .. } => "create_private_chat",
             Self::CreateChat { .. } => "create_chat",
             Self::CreateChannel { .. } => "create_chat",
+            Self::JoinThread { .. } => "join_to_thread",
+            Self::LeaveThread { .. } => "leave_thread",
         }
     }
 
@@ -80,6 +93,9 @@ impl ManageRequest {
                 "channel": true,
                 "is_public": CHANNEL_IS_PUBLIC,
             }),
+            Self::JoinThread { thread } | Self::LeaveThread { thread } => {
+                json!({ "thread_id": thread })
+            }
         };
         json!({ "method": self.method(), "params": params }).to_string()
     }
@@ -164,12 +180,20 @@ mod tests {
                 users: vec!["g-1".into()],
             },
             ManageRequest::CreateChannel { title: "T".into() },
+            ManageRequest::JoinThread {
+                thread: "100/0/t_1".into(),
+            },
+            ManageRequest::LeaveThread {
+                thread: "100/0/t_1".into(),
+            },
         ];
         for request in &all {
             match request {
                 ManageRequest::CreatePrivateChat { .. }
                 | ManageRequest::CreateChat { .. }
-                | ManageRequest::CreateChannel { .. } => {}
+                | ManageRequest::CreateChannel { .. }
+                | ManageRequest::JoinThread { .. }
+                | ManageRequest::LeaveThread { .. } => {}
             }
         }
         all
@@ -287,6 +311,31 @@ mod tests {
     }
 
     #[test]
+    fn a_thread_subscription_names_the_thread_and_nothing_else() {
+        let thread = "100/0/c_1784000000001001";
+        for (request, method) in [
+            (
+                ManageRequest::JoinThread {
+                    thread: thread.into(),
+                },
+                "join_to_thread",
+            ),
+            (
+                ManageRequest::LeaveThread {
+                    thread: thread.into(),
+                },
+                "leave_thread",
+            ),
+        ] {
+            let body: Json = serde_json::from_str(&request.registry_body()).unwrap();
+            assert_eq!(
+                body,
+                json!({ "method": method, "params": { "thread_id": thread } })
+            );
+        }
+    }
+
+    #[test]
     fn create_private_chat_has_the_documented_body() {
         let request = ManageRequest::CreatePrivateChat { guid: "g-1".into() };
         let body: Json = serde_json::from_str(&request.registry_body()).unwrap();
@@ -366,11 +415,19 @@ mod tests {
     }
 
     #[test]
-    fn the_method_list_is_sorted_and_holds_both_creations() {
+    fn the_method_list_is_sorted_and_holds_the_creations_and_the_thread_subscription() {
         let mut sorted = MANAGE_METHODS;
         sorted.sort();
         assert_eq!(sorted, MANAGE_METHODS);
-        assert_eq!(MANAGE_METHODS, ["create_chat", "create_private_chat"]);
+        assert_eq!(
+            MANAGE_METHODS,
+            [
+                "create_chat",
+                "create_private_chat",
+                "join_to_thread",
+                "leave_thread"
+            ]
+        );
     }
 
     #[test]

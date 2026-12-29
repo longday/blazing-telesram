@@ -13,6 +13,7 @@ use serde_json::Value as Json;
 
 use crate::error::ProtoError;
 use crate::presence::{WirePresence, presence_push};
+use crate::rights::Rights;
 use crate::write::{Availability, CustomStatus, Notifications};
 
 /// Server timestamp in microseconds (16 digits, fits `i64` and JSON numbers exactly).
@@ -382,6 +383,8 @@ pub struct WireThread {
     pub last_seen_seq: i64,
     /// `Muted`; absent reads as `false`, the rule `parse_chat` applies (not live evidence).
     pub muted: bool,
+    /// `MyRole.Rights`: what the account may do in the thread, `None` when absent.
+    pub rights: Option<Rights>,
     /// `ThreadParentMessage` through the message parser, when it is on the entry and parses.
     /// It names its own chat (`Plain.ChatId`, the parent chat), never the thread's id: a parent
     /// that names none is `None`.
@@ -1079,6 +1082,9 @@ fn parse_thread(entry: &Json) -> Option<WireThread> {
         last_seq,
         last_seen_seq: int_field(entry, "LastSeenByMeSeqNo").unwrap_or(0),
         muted: entry.get("Muted").and_then(Json::as_bool).unwrap_or(false),
+        rights: present(entry, "MyRole")
+            .and_then(|role| int_field(role, "Rights"))
+            .map(Rights::from_mask),
         parent: parent.and_then(|p| parse_server_message(p, None).ok()),
         parent_state: parent.and_then(thread_state),
     })

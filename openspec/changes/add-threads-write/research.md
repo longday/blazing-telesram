@@ -52,4 +52,6 @@ Read only, no approval needed: **L0**, which existing read returns the account's
 - A listed thread's entry has `MyRole.Rights`, an integer mask in the order of the bundle's right list: `join` bit 0, `leave` bit 1, `write` bit 3, `write_to_thread` bit 15.
 - A thread's history answer has no `MyRole` (`add-threads-read` research-live R6), so an unlisted thread needs another read.
 - The web client reads one chat with registry `get_chats_info {chat_id, supported_features, dont_fill_chat_members}` without CSRF; the relation carries `rights` as a list of names. The method is on this repository's allowlist, today only in its `common_with` form.
-- Live half: `bt-probe thread-rights` (task 1.2).
+- Live half (2026-12-30, `bt-probe thread-rights`, reads only). All 308 entries of the thread list had `MyRole.Rights`; every mask had `leave` and none had `join`. So being in the list and being subscribed coincided for this account.
+- Live: `get_chats_info` with a thread's id answered with the record of the **parent chat** (3 listed threads and 1 unlisted). Its `rights` is a list of names on the record itself, and it describes the chat, not the thread. Asked without `supported_features`; not tried with it.
+- Outcome: the relation is known for a listed thread and, per the bundle, from the answer of `join_to_thread` or `leave_thread` (L4 checks it). No read found gives it for an unlisted thread. Design D7 therefore stops unit C (4.2 to 4.5) for the user's decision.
