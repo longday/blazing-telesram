@@ -3,6 +3,8 @@
 //! is merged into the cache and pruned by a complete answer alone. The cache is a real
 //! (temporary) one; the backend is the fake of the parent module.
 
+mod writes;
+
 use super::*;
 use crate::fixtures::{THREAD_PARENT, thread, thread_id};
 use tokio::sync::Notify;

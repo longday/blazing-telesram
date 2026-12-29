@@ -1982,13 +1982,13 @@ fn is_own(wire: &WireMessage, me: &str) -> bool {
     wire.from.as_ref().and_then(|f| f.guid.as_deref()) == Some(me)
 }
 
-/// `PayloadId`s of the account's own messages: a send that reached the server shows up here
-/// even when its confirmation and echo were lost.
-fn own_payloads(messages: &[WireMessage], me: &str) -> Vec<PayloadId> {
+/// `PayloadId`s and timestamps of the account's own messages: a send that reached the server
+/// shows up here even when its confirmation and echo were lost.
+fn own_payloads(messages: &[WireMessage], me: &str) -> Vec<(PayloadId, MessageTs)> {
     messages
         .iter()
         .filter(|m| is_own(m, me))
-        .filter_map(|m| m.payload_id.clone().map(PayloadId))
+        .filter_map(|m| Some((PayloadId(m.payload_id.clone()?), m.timestamp)))
         .collect()
 }
 
@@ -2819,21 +2819,22 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn history_reports_the_payload_ids_of_own_messages_only() {
-        let with_payload = |from: &str, payload: Option<&str>| {
+    fn history_reports_the_payload_ids_and_times_of_own_messages_only() {
+        let with_payload = |from: &str, timestamp, payload: Option<&str>| {
             let mut m = wire(WireBody::Text("x".into()), Relation::None, from);
+            m.timestamp = timestamp;
             m.payload_id = payload.map(Into::into);
             m
         };
         let messages = [
-            with_payload("me", Some("p-1")),
-            with_payload("u1", Some("p-2")),
-            with_payload("me", None),
-            with_payload("me", Some("p-3")),
+            with_payload("me", 11, Some("p-1")),
+            with_payload("u1", 12, Some("p-2")),
+            with_payload("me", 13, None),
+            with_payload("me", 14, Some("p-3")),
         ];
         assert_eq!(
             own_payloads(&messages, "me"),
-            [PayloadId("p-1".into()), PayloadId("p-3".into())]
+            [(PayloadId("p-1".into()), 11), (PayloadId("p-3".into()), 14)]
         );
         assert!(own_payloads(&[], "me").is_empty());
     }

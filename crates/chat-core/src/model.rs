@@ -580,10 +580,10 @@ pub struct HistoryChunk {
     pub messages: Vec<Message>,
     pub reached_start: bool,
     pub replaces: Option<(Option<MessageTs>, Option<MessageTs>)>,
-    /// `PayloadId`s carried by own messages of this chunk; a matching outbox entry was
-    /// delivered even if its confirmation and echo were lost.
+    /// `PayloadId`s carried by own messages of this chunk, with the messages' timestamps; a
+    /// matching outbox entry was delivered even if its confirmation and echo were lost.
     #[serde(default)]
-    pub payloads: Vec<PayloadId>,
+    pub payloads: Vec<(PayloadId, MessageTs)>,
 }
 
 /// Why a download did not produce a file; closed on purpose, the UI words each case once.

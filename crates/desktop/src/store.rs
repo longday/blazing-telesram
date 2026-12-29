@@ -2679,7 +2679,7 @@ impl ChatStore {
         }
         // A send whose confirmation and echo were lost is told apart by its payload: its server copy
         // arrives in this chunk, so the local one goes.
-        for payload in &chunk.payloads {
+        for (payload, _) in &chunk.payloads {
             self.settle(&chunk.chat, payload, cx);
         }
         let parent = self
