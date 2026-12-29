@@ -52,6 +52,7 @@ fn tags(events: &[ClientEvent]) -> Vec<&'static str> {
             ClientEvent::ChatUpdated(_) => Some("chat row"),
             ClientEvent::Incoming { .. } => Some("incoming"),
             ClientEvent::ReactionsChanged { .. } => Some("reactions"),
+            ClientEvent::ThreadBriefChanged { .. } => Some("brief"),
             ClientEvent::MessageDeleted { .. } => Some("deleted"),
             _ => None,
         })
@@ -1315,4 +1316,221 @@ fn a_failed_history_read_logs_neither_a_threads_id_nor_its_error_text() {
         history_failure(&id(THREAD_PARENT), &error),
         (THREAD_PARENT, error.to_string())
     );
+}
+
+// -- the count on the parent message (D7) ----------------------------------------------------------
+
+/// The timestamp of the parent message of thread 1.
+const PARENT_TS: MessageTs = 1_700_000_000_000_001;
+
+fn brief(replies: u32, last_ts: MessageTs) -> Option<ThreadBrief> {
+    Some(ThreadBrief { replies, last_ts })
+}
+
+/// The parent message of thread 1 in its chat.
+fn parent(thread: Option<ThreadBrief>) -> Message {
+    Message {
+        thread,
+        ..msg(THREAD_PARENT, PARENT_TS, "parent")
+    }
+}
+
+fn cached_parent(h: &Harness) -> Message {
+    h.cache()
+        .message(&id(THREAD_PARENT), PARENT_TS)
+        .unwrap()
+        .unwrap()
+}
+
+/// An online client whose cache holds the parent message of thread 1 with `thread`.
+fn started_with_parent(thread: Option<ThreadBrief>) -> Harness {
+    let h = started(vec![], vec![]);
+    push(&h, parent(thread));
+    settle(&h);
+    assert_eq!(cached_parent(&h).thread, thread);
+    h
+}
+
+/// The thread states of the parent the engine announced for live replies.
+fn briefs(events: &[ClientEvent]) -> Vec<Option<ThreadBrief>> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            ClientEvent::ThreadBriefChanged {
+                chat,
+                timestamp: PARENT_TS,
+                thread,
+            } if *chat == id(THREAD_PARENT) => Some(Some(*thread)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The parent copies the engine announced.
+fn parents(events: &[ClientEvent]) -> Vec<Message> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            ClientEvent::MessageUpserted(m) if m.timestamp == PARENT_TS => Some(m.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_live_reply_raises_the_cached_parent_and_leaves_the_chat_row_alone() {
+    let h = started_with_parent(brief(3, 100));
+    let rows_before = h.cache().chats().unwrap();
+
+    push(&h, reply(1, 200, "one"));
+
+    // No row of the list holds the thread: the parent moves all the same. The list is read for it,
+    // whenever the answer comes.
+    let seen = settle(&h);
+    let mut shown = tags(&seen);
+    shown.retain(|tag| *tag != "list");
+    assert_eq!(shown, ["message", "brief"], "{seen:?}");
+    assert_eq!(briefs(&seen), [brief(4, 200)]);
+    assert_eq!(cached_parent(&h), parent(brief(4, 200)));
+    assert_eq!(h.cache().chats().unwrap(), rows_before);
+
+    // By its own sequence number when it has one, never down.
+    for (ts, seq, expected) in [(300, 9, brief(9, 300)), (400, 2, brief(9, 400))] {
+        let mut numbered = reply(1, ts, "numbered");
+        numbered.seq = Some(seq);
+        push(&h, numbered);
+        assert_eq!(briefs(&settle(&h)), [expected]);
+        assert_eq!(cached_parent(&h).thread, expected);
+    }
+}
+
+#[test]
+fn the_first_live_reply_gives_the_parent_its_thread() {
+    let h = started_with_parent(None);
+    push(&h, reply(1, 200, "one"));
+    assert_eq!(briefs(&settle(&h)), [brief(1, 200)]);
+    assert_eq!(cached_parent(&h).thread, brief(1, 200));
+}
+
+#[test]
+fn a_repeat_an_edit_a_deletion_and_a_late_reply_do_not_raise_the_parent() {
+    let h = started_with_parent(brief(3, 150));
+    push(&h, reply(1, 200, "one"));
+    assert_eq!(briefs(&settle(&h)).len(), 1);
+
+    push(&h, reply(1, 200, "one"));
+    let mut edited = reply(1, 250, "unseen");
+    edited.edited = true;
+    push(&h, edited);
+    let mut deleted = reply(1, 260, "");
+    deleted.body = MessageBody::Deleted;
+    push(&h, deleted);
+    push(&h, reply(1, 120, "late"));
+
+    let seen = settle(&h);
+    assert!(briefs(&seen).is_empty(), "{seen:?}");
+    assert_eq!(cached_parent(&h).thread, brief(4, 200));
+}
+
+#[test]
+fn the_parent_counts_from_the_threads_row_when_the_row_knows_more() {
+    let h = started(vec![thread(1, 300, 5, 0)], vec![]);
+    push(&h, parent(brief(3, 100)));
+    settle(&h);
+
+    // Older than the row's last reply: counted by the list already.
+    push(&h, reply(1, 200, "late"));
+    assert!(briefs(&settle(&h)).is_empty());
+    assert_eq!(cached_parent(&h).thread, brief(3, 100));
+
+    push(&h, reply(1, 400, "new"));
+    assert_eq!(briefs(&settle(&h)), [brief(6, 400)]);
+    assert_eq!(h.cache().thread(&th(1)).unwrap().unwrap().replies, 6);
+}
+
+#[test]
+fn during_the_reconnect_reload_only_a_numbered_reply_raises_the_parent() {
+    let h = started_with_parent(brief(3, 100));
+    // The reconnect reads the chat's history again.
+    h.fake
+        .set_history(THREAD_PARENT, vec![parent(brief(3, 100))]);
+    let gate = Arc::new(Notify::new());
+    h.fake.state().chat_list_gates.push_back(gate.clone());
+    h.fake.push(LiveEvent::Reconnected);
+    h.wait_for("the reload", |s| s.chat_list_waiting == 1);
+
+    push(&h, reply(1, 200, "unnumbered"));
+    settle(&h);
+    assert_eq!(cached_parent(&h).thread, brief(3, 100));
+    let mut numbered = reply(1, 300, "numbered");
+    numbered.seq = Some(5);
+    push(&h, numbered);
+    settle(&h);
+    assert_eq!(cached_parent(&h).thread, brief(5, 300));
+    gate.notify_one();
+}
+
+#[test]
+fn an_edit_push_without_a_thread_state_keeps_the_count() {
+    let h = started_with_parent(brief(3, 100));
+    let mut edited = parent(None);
+    edited.body = MessageBody::Text("parent, edited".into());
+    edited.edited = true;
+
+    push(&h, edited);
+
+    let shown = parents(&settle(&h));
+    assert_eq!(shown.len(), 1);
+    for copy in [&shown[0], &cached_parent(&h)] {
+        assert_eq!(copy.body, MessageBody::Text("parent, edited".into()));
+        assert_eq!(copy.thread, brief(3, 100));
+    }
+}
+
+#[test]
+fn a_history_page_raises_the_count_and_never_lowers_it() {
+    let h = started_with_parent(brief(3, 100));
+    for (i, (server, expected)) in [
+        (None, brief(3, 100)),
+        (brief(2, 90), brief(3, 100)),
+        (brief(5, 400), brief(5, 400)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        h.fake.set_history(THREAD_PARENT, vec![parent(server)]);
+        h.client.send(Command::OpenChat(id(THREAD_PARENT)));
+        h.wait_for("the page", |s| {
+            s.history_calls
+                .iter()
+                .filter(|c| c.0 == id(THREAD_PARENT))
+                .count()
+                > i
+        });
+        h.quiet();
+        assert_eq!(cached_parent(&h).thread, expected, "{server:?}");
+    }
+}
+
+#[test]
+fn an_edit_during_a_history_request_keeps_the_count_the_page_brought() {
+    let h = started(vec![], vec![]);
+    let gate = Arc::new(Notify::new());
+    h.fake.state().history_gate = Some(gate.clone());
+    h.fake
+        .set_history(THREAD_PARENT, vec![parent(brief(3, 100))]);
+    h.client.send(Command::OpenChat(id(THREAD_PARENT)));
+    h.wait_for("the page", |s| !s.history_calls.is_empty());
+    // The cache holds nothing, so only the replay can bring the edit and the count together.
+    let mut edited = parent(None);
+    edited.edited = true;
+    push(&h, edited.clone());
+    settle(&h);
+    gate.notify_one();
+
+    let chunk = h.history("the raced page");
+
+    assert!(chunk.messages[0].edited);
+    assert_eq!(chunk.messages[0].thread, brief(3, 100));
+    assert_eq!(cached_parent(&h).thread, brief(3, 100));
 }

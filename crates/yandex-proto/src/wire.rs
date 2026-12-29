@@ -309,6 +309,8 @@ pub struct WireMessage {
     pub relation: Relation,
     /// `Some` when any of `Reactions`, `ReactionsVersion`, `RecentUserReactions` is present.
     pub reactions: Option<WireReactions>,
+    /// `ServerMessageInfo.ThreadState`: the thread that hangs from this message.
+    pub thread_state: Option<WireThreadState>,
     /// The `ServerMessage` object as received, for the cache's raw column.
     pub raw: Json,
 }
@@ -902,6 +904,7 @@ pub fn parse_server_message(raw: &Json, chat_hint: Option<&str>) -> Result<WireM
             && plain.is_some_and(|p| p.get("IsImportant").and_then(Json::as_bool) == Some(true)),
         relation,
         reactions: reactions(raw),
+        thread_state: thread_state(raw),
         raw: raw.clone(),
     })
 }
@@ -1046,10 +1049,10 @@ pub fn parse_history(body: &Json, chat: &str, limit: u32) -> Result<WireHistory,
     })
 }
 
-/// `ServerMessageInfo.ThreadState` of a parent message object: `Some` for an object (an omitted
+/// `ServerMessageInfo.ThreadState` of a message object: `Some` for an object (an omitted
 /// key is 0), `None` when there is none or it is not an object.
-fn thread_state(parent: &Json) -> Option<WireThreadState> {
-    let state = present(present(parent, "ServerMessageInfo")?, "ThreadState")?;
+fn thread_state(message: &Json) -> Option<WireThreadState> {
+    let state = present(present(message, "ServerMessageInfo")?, "ThreadState")?;
     state.is_object().then(|| WireThreadState {
         last_seq_no: int_field(state, "LastSeqNo").unwrap_or(0),
         last_ts_mcs: int_field(state, "LastTsMcs").unwrap_or(0),
@@ -3674,6 +3677,26 @@ mod tests {
             ]
         );
         assert!(rows.iter().all(|r| r.parent.is_some()));
+    }
+
+    #[test]
+    fn a_message_row_carries_its_thread_state_when_the_server_sends_one() {
+        let row = parent_with(json!({ "LastSeqNo": 4, "LastTsMcs": 77 }));
+        let state = |raw: &serde_json::Value| parse_server_message(raw, None).unwrap().thread_state;
+        assert_eq!(
+            state(&row),
+            Some(WireThreadState {
+                last_seq_no: 4,
+                last_ts_mcs: 77
+            })
+        );
+        let mut bare = row;
+        bare["ServerMessageInfo"]
+            .as_object_mut()
+            .unwrap()
+            .remove("ThreadState");
+        assert_eq!(state(&bare), None);
+        assert_eq!(state(&parent_with(json!("replies"))), None);
     }
 
     #[test]

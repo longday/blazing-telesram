@@ -9,7 +9,8 @@ use bt_chat_core::model::{
     MediaKind, MediaListItem, MediaRef, MediaTab, Message, MessageBody, MessageHit, MessagePreview,
     MessageTs, Notifications, OwnStatus, PayloadId, PinnedMessage, Presence, Profile, Reactor,
     ReactorsPage, ReplyTarget, SavedStatus, SearchFailure, SearchHits, SearchId, StatusChange,
-    ThreadFilter, ThreadId, ThreadSummary, UserCard, UserId,
+    ThreadBrief, ThreadFilter, ThreadId, ThreadRef, ThreadSummary, UserCard, UserId,
+    parse_thread_id,
 };
 use bt_chat_core::reactions::{ReactionCode, Reactions};
 use gpui::{Context, EventEmitter, Task};
@@ -716,6 +717,10 @@ pub struct ChatStore {
     /// replaces the chat in it; `selected` stays the user's chat and is opened again when the
     /// thread closes.
     selected_thread: Option<ThreadId>,
+    /// The open thread's parent, once a history answer has dropped it from its chat's timeline: the
+    /// thread stays open and goes on showing it as last known. The core's cache dropped it as well,
+    /// so until an edit or a history page brings it back no count or reaction change arrives for it.
+    evicted_parent: Option<Message>,
 }
 
 impl EventEmitter<StoreEvent> for ChatStore {}
@@ -767,6 +772,7 @@ impl ChatStore {
             refresh_timer: None,
             threads: ThreadsState::default(),
             selected_thread: None,
+            evicted_parent: None,
         }
     }
 
@@ -799,6 +805,7 @@ impl ChatStore {
         self.typing.clear();
         self.threads = ThreadsState::default();
         self.selected_thread = None;
+        self.evicted_parent = None;
     }
 
     pub fn apply(&mut self, event: ClientEvent, cx: &mut Context<Self>) {
@@ -849,6 +856,11 @@ impl ChatStore {
                 self.set_reactions(&chat, timestamp, reactions, cx);
                 self.reactions_changed(&chat, timestamp, version, cx);
             }
+            ClientEvent::ThreadBriefChanged {
+                chat,
+                timestamp,
+                thread,
+            } => self.set_thread_brief(&chat, timestamp, thread, cx),
             ClientEvent::MessageDeleted { chat, timestamp } => {
                 self.delete(&chat, timestamp, cx);
                 self.reactors_gone(&chat, timestamp, cx);
@@ -1218,6 +1230,7 @@ impl ChatStore {
         // Any choice of the user ends the wait for a created chat.
         self.pending_open = None;
         let thread_open = self.selected_thread.take().is_some();
+        self.evicted_parent = None;
         if self.selected.as_ref() == Some(&chat) && !thread_open {
             return;
         }
@@ -1455,6 +1468,68 @@ impl ChatStore {
         self.selected_thread.as_ref()
     }
 
+    /// The parent chat and message of the open thread: from the thread's row, or, when the list does not
+    /// hold it (a thread opened from its message), from the parent chat's loaded messages, where a deleted
+    /// one is kept as its placeholder.
+    pub fn thread_parent(&self) -> Option<(ChatId, &Message)> {
+        let id = self.selected_thread.as_ref()?;
+        let row = self.threads.rows.iter().find(|row| &row.id == id);
+        if let Some(row) = row
+            && let Some(parent) = &row.parent
+        {
+            return Some((row.parent_chat.clone(), parent));
+        }
+        let ThreadRef { parent, parent_ts } = parse_thread_id(&id.0)?;
+        let message = self.loaded_message(&parent, parent_ts).or_else(|| {
+            self.evicted_parent
+                .as_ref()
+                .filter(|m| m.chat == parent && m.timestamp == parent_ts)
+        })?;
+        Some((parent, message))
+    }
+
+    fn loaded_message(&self, chat: &ChatId, ts: MessageTs) -> Option<&Message> {
+        let messages = &self.timelines.get(chat)?.messages;
+        let at = messages.binary_search_by_key(&ts, |m| m.timestamp).ok()?;
+        Some(&messages[at])
+    }
+
+    /// Applies a change of the message `(chat, ts)` to the kept copy of the open thread's parent.
+    fn change_evicted_parent(
+        &mut self,
+        chat: &ChatId,
+        ts: MessageTs,
+        change: impl FnOnce(&mut Message),
+        cx: &mut Context<Self>,
+    ) {
+        let Some(parent) = self
+            .evicted_parent
+            .as_mut()
+            .filter(|m| m.chat == *chat && m.timestamp == ts)
+        else {
+            return;
+        };
+        change(parent);
+        cx.emit(StoreEvent::Timeline {
+            chat: chat.clone(),
+            change: TimelineChange::Delta {
+                prepended: 0,
+                appended: 0,
+                touched: vec![],
+            },
+        });
+    }
+
+    /// The parent chat's name and the reply count of the open thread, from the same places.
+    pub fn thread_title(&self) -> Option<(&str, u32)> {
+        let id = self.selected_thread.as_ref()?;
+        if let Some(row) = self.threads.rows.iter().find(|row| &row.id == id) {
+            return Some((&row.parent_chat_title, row.replies));
+        }
+        let (chat, message) = self.thread_parent()?;
+        Some((&self.chat(&chat)?.title, message.thread.as_ref()?.replies))
+    }
+
     /// Opens a thread: the core answers with its newest page, as for a chat. Never marks
     /// anything as read. Older pages are `load_older` of the thread's id as a chat id.
     pub fn select_thread(&mut self, thread: ThreadId, cx: &mut Context<Self>) {
@@ -1464,6 +1539,7 @@ impl ChatStore {
             return;
         }
         self.selected_thread = Some(thread.clone());
+        self.evicted_parent = None;
         self.send(Command::OpenThread(thread));
         self.want_thread_media();
         cx.notify();
@@ -1475,6 +1551,7 @@ impl ChatStore {
         if self.selected_thread.take().is_none() {
             return;
         }
+        self.evicted_parent = None;
         self.send(match self.selected.clone() {
             Some(chat) => Command::OpenChat(chat),
             None => Command::CloseThread,
@@ -2588,10 +2665,7 @@ impl ChatStore {
     /// Thumbnails of the open thread's parent message, which is held by the thread's row and so is
     /// never part of a history chunk. Each is requested once, like every other.
     fn want_thread_media(&mut self) {
-        let parent = (self.selected_thread.as_ref())
-            .and_then(|id| self.threads.rows.iter().find(|row| &row.id == id))
-            .and_then(|row| row.parent.clone());
-        if let Some(parent) = parent {
+        if let Some(parent) = self.thread_parent().map(|(_, m)| m.clone()) {
             self.want_message_media(&parent);
         }
     }
@@ -2608,6 +2682,10 @@ impl ChatStore {
         for payload in &chunk.payloads {
             self.settle(&chunk.chat, payload, cx);
         }
+        let parent = self
+            .thread_parent()
+            .filter(|(chat, _)| *chat == chunk.chat)
+            .map(|(_, message)| message.clone());
         let timeline = self.timelines.entry(chunk.chat.clone()).or_default();
         let older_page = std::mem::take(&mut timeline.loading_older);
         // A page without messages cannot make progress; treat it as the start so loading stops.
@@ -2634,13 +2712,19 @@ impl ChatStore {
             TimelineChange::Reset
         };
         timeline.loaded = true;
+        if let Some(parent) = parent {
+            self.evicted_parent = self
+                .loaded_message(&parent.chat, parent.timestamp)
+                .is_none()
+                .then_some(parent);
+        }
         cx.emit(StoreEvent::Timeline {
             chat: chunk.chat,
             change,
         });
     }
 
-    fn upsert(&mut self, message: Message, cx: &mut Context<Self>) {
+    fn upsert(&mut self, mut message: Message, cx: &mut Context<Self>) {
         if message.body == MessageBody::Deleted {
             self.remove_media_message(&message.chat, message.timestamp);
         }
@@ -2648,6 +2732,16 @@ impl ChatStore {
         if message.delivery == Delivery::Sent {
             self.typing_stopped(&message.chat, &message.author);
         }
+        // The core's cache dropped the message too, so the copy may lack what was known of it.
+        self.change_evicted_parent(
+            &message.chat.clone(),
+            message.timestamp,
+            |parent| {
+                message.inherit_known(parent);
+                *parent = message.clone();
+            },
+            cx,
+        );
         let Some(timeline) = self.timelines.get_mut(&message.chat).filter(|t| t.loaded) else {
             return;
         };
@@ -2706,6 +2800,7 @@ impl ChatStore {
 
     fn delete(&mut self, chat: &ChatId, ts: MessageTs, cx: &mut Context<Self>) {
         self.remove_media_message(chat, ts);
+        self.change_evicted_parent(chat, ts, mark_deleted, cx);
         let Some(timeline) = self.timelines.get_mut(chat) else {
             return;
         };
@@ -2716,9 +2811,7 @@ impl ChatStore {
         if message.body == MessageBody::Deleted {
             return;
         }
-        message.body = MessageBody::Deleted;
-        message.reply_to = None;
-        message.forwarded_from = None;
+        mark_deleted(message);
         cx.emit(StoreEvent::Timeline {
             chat: chat.clone(),
             change: TimelineChange::Delta {
@@ -2738,6 +2831,7 @@ impl ChatStore {
         reactions: Reactions,
         cx: &mut Context<Self>,
     ) {
+        self.change_evicted_parent(chat, ts, |m| m.reactions = reactions.clone(), cx);
         let Some(timeline) = self.timelines.get_mut(chat).filter(|t| t.loaded) else {
             return;
         };
@@ -2758,6 +2852,44 @@ impl ChatStore {
             },
         });
     }
+
+    /// Replaces the thread state of a loaded message in place, as `set_reactions` does for reactions.
+    fn set_thread_brief(
+        &mut self,
+        chat: &ChatId,
+        ts: MessageTs,
+        thread: ThreadBrief,
+        cx: &mut Context<Self>,
+    ) {
+        self.change_evicted_parent(
+            chat,
+            ts,
+            |m| m.thread = ThreadBrief::latest(m.thread, Some(thread)),
+            cx,
+        );
+        let Some(timeline) = self.timelines.get_mut(chat).filter(|t| t.loaded) else {
+            return;
+        };
+        let Ok(i) = timeline.messages.binary_search_by_key(&ts, |m| m.timestamp) else {
+            return;
+        };
+        timeline.messages[i].thread = Some(thread);
+        cx.emit(StoreEvent::Timeline {
+            chat: chat.clone(),
+            change: TimelineChange::Delta {
+                prepended: 0,
+                appended: 0,
+                touched: vec![i],
+            },
+        });
+    }
+}
+
+/// Turns a message into the placeholder of a deleted one.
+fn mark_deleted(message: &mut Message) {
+    message.body = MessageBody::Deleted;
+    message.reply_to = None;
+    message.forwarded_from = None;
 }
 
 /// The failure of a list whose message was deleted: the one state a change of reactions cannot mend.
@@ -2905,6 +3037,7 @@ mod tests {
             reactions: Default::default(),
             important: false,
             seq: None,
+            thread: None,
         }
     }
 
@@ -6528,6 +6661,7 @@ mod tests {
                 reactions: Default::default(),
                 important: false,
                 seq: None,
+                thread: None,
             }
         }
 
@@ -6744,6 +6878,7 @@ mod tests {
                 reactions: Default::default(),
                 important: false,
                 seq: None,
+                thread: None,
             }
         }
 

@@ -451,13 +451,12 @@ impl Desktop {
         self.open.as_ref().is_some_and(|o| is_thread_id(&o.chat.0))
     }
 
-    /// The open thread's parent chat and parent message, when the thread's row holds the message. The
+    /// The open thread's parent chat and parent message, when they are known (`ChatStore::thread_parent`). The
     /// parent is no row of the thread's timeline, so everything that looks a message up asks here too.
     pub(crate) fn thread_parent(&self, cx: &App) -> Option<(ChatId, Message)> {
         let store = self.store.read(cx);
-        let id = store.selected_thread()?;
-        let row = store.threads().rows.iter().find(|row| &row.id == id)?;
-        Some((row.parent_chat.clone(), row.parent.clone()?))
+        let (chat, message) = store.thread_parent()?;
+        Some((chat, message.clone()))
     }
 
     /// Whether `chat` is the open conversation or, in a thread, the chat of its parent message.
@@ -502,7 +501,7 @@ impl Desktop {
         self.store.update(cx, |store, cx| store.load_threads(cx));
     }
 
-    /// A row of the thread list: opens the thread in the chat pane; ignored while something covers the chat.
+    /// A row of the thread list or the reply count of a message: opens the thread in the chat pane; ignored while something covers the chat.
     pub(crate) fn open_thread(&mut self, thread: ThreadId, cx: &mut Context<Self>) {
         if self.blocked(cx) {
             return;
@@ -1575,21 +1574,27 @@ impl Desktop {
     }
 
     /// The sound never outlives its bubble: stops the player when the message it plays is no longer
-    /// in the timeline of `chat` or has turned into the deleted placeholder.
+    /// in the timeline of `chat` (nor the parent of the open thread) or has turned into the deleted placeholder.
     fn stop_gone_voice(&mut self, chat: &ChatId, change: &TimelineChange, cx: &mut Context<Self>) {
         if matches!(change, TimelineChange::Status) {
             return;
         }
-        let Some(key) = self
-            .player
-            .read(cx)
-            .active()
-            .filter(|key| &key.chat == chat)
-            .cloned()
-        else {
+        let Some(key) = self.player.read(cx).active().cloned() else {
             return;
         };
-        let present = self.store.read(cx).timeline(chat).is_some_and(|t| {
+        // The parent above an open thread plays under the thread's id but lives in its own chat.
+        let parent = self
+            .thread_parent(cx)
+            .filter(|_| self.open.as_ref().is_some_and(|o| o.chat == key.chat));
+        if &key.chat != chat && parent.as_ref().is_none_or(|(home, _)| home != chat) {
+            return;
+        }
+        if parent.is_some_and(|(_, m)| {
+            m.timestamp == key.timestamp && !matches!(m.body, MessageBody::Deleted)
+        }) {
+            return;
+        }
+        let present = self.store.read(cx).timeline(&key.chat).is_some_and(|t| {
             t.messages
                 .binary_search_by_key(&key.timestamp, |m| m.timestamp)
                 .is_ok_and(|i| !matches!(t.messages[i].body, MessageBody::Deleted))
@@ -2340,12 +2345,12 @@ impl Desktop {
         let empty = timeline.is_some_and(|t| t.loaded && t.messages.is_empty());
         let loading_older = timeline.is_some_and(|t| t.loading_older);
         let in_thread = thread.is_some();
-        // The title of an open thread and its parent message, both from the list the store holds.
-        let thread_head = thread.as_ref().map(|id| {
-            let row = store.threads().rows.iter().find(|row| &row.id == id);
+        // The title of an open thread and its parent message: from the list the store holds, or from the
+        // parent chat when the list lacks the thread.
+        let thread_head = in_thread.then(|| {
             (
-                threads::header_title(row),
-                row.and_then(|row| row.parent.clone()),
+                threads::header_title(store.thread_title()),
+                store.thread_parent().map(|(_, message)| message.clone()),
             )
         });
         // Whether the empty page is known to be the whole thread, and whether the connection can

@@ -178,6 +178,27 @@ pub fn thread_id_of(parent: &ChatId, parent_ts: MessageTs) -> Option<ThreadId> {
     (derived.parent == *parent).then_some(ThreadId(id))
 }
 
+/// What a chat message says about the thread that hangs from it. Both numbers only grow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadBrief {
+    pub replies: u32,
+    /// Timestamp of the thread's newest reply.
+    pub last_ts: MessageTs,
+}
+
+impl ThreadBrief {
+    /// The later of two states of one thread, number by number; an absent one says nothing.
+    pub fn latest(a: Option<Self>, b: Option<Self>) -> Option<Self> {
+        match (a, b) {
+            (Some(a), Some(b)) => Some(Self {
+                replies: a.replies.max(b.replies),
+                last_ts: a.last_ts.max(b.last_ts),
+            }),
+            (a, b) => a.or(b),
+        }
+    }
+}
+
 /// One row of the thread list. `parent` is `None` while the parent message is unknown (not
 /// inline in the entry, or deleted). `unread` and `replies` come from the server's list and move
 /// only by the engine's arrival accounting between two reads.
@@ -533,16 +554,20 @@ pub struct Message {
     /// and for an own message built locally after a send, until a history or push copy arrives.
     #[serde(default)]
     pub seq: Option<i64>,
+    /// The thread of this message; `None` without replies and for a row cached before it was kept.
+    #[serde(default)]
+    pub thread: Option<ThreadBrief>,
 }
 
 impl Message {
-    /// Merges this copy's reactions into the cached ones (`Reactions::merge`): a copy that
-    /// carries none (an edit push, a history row without reactions), is older, or has no version
-    /// leaves the known state as it is.
-    pub fn inherit_reactions(&mut self, cached: &Message) {
+    /// Merges what this copy says about reactions (`Reactions::merge`) and the thread
+    /// (`ThreadBrief::latest`) into the cached state: a copy that carries none (an edit push, a
+    /// bare history row) or is older leaves the known state as it is.
+    pub fn inherit_known(&mut self, cached: &Message) {
         let mut merged = cached.reactions.clone();
         merged.merge(&self.reactions);
         self.reactions = merged;
+        self.thread = ThreadBrief::latest(cached.thread, self.thread);
     }
 }
 
@@ -808,6 +833,13 @@ pub enum ClientEvent {
         chat: ChatId,
         timestamp: MessageTs,
         reactions: Reactions,
+    },
+    /// A new live reply raised the thread state of a cached message. Like `ReactionsChanged` it
+    /// carries no message body: it must not look like a new or edited message.
+    ThreadBriefChanged {
+        chat: ChatId,
+        timestamp: MessageTs,
+        thread: ThreadBrief,
     },
     MessageDeleted {
         chat: ChatId,
@@ -1595,10 +1627,10 @@ mod tests {
     }
 
     #[test]
-    fn inherit_reactions_merges_the_incoming_copy_into_the_cached_state() {
+    fn inherit_known_merges_the_incoming_copy_into_the_cached_state() {
         let cached = reacted(&[(1, 2)], Some(1), Some(4));
         let mut bare = crate::fixtures::msg("0/0/c", 1, "edited");
-        bare.inherit_reactions(&cached);
+        bare.inherit_known(&cached);
         assert_eq!(bare.reactions, cached.reactions);
 
         // A copy without a version never overrides a versioned state; neither does an older or
@@ -1609,17 +1641,17 @@ mod tests {
             reacted(&[(2, 1)], None, Some(4)),
         ] {
             let mut copy = stale;
-            copy.inherit_reactions(&cached);
+            copy.inherit_known(&cached);
             assert_eq!(copy.reactions, cached.reactions);
         }
         let mut newer = reacted(&[(1, 3)], None, Some(5));
-        newer.inherit_reactions(&cached);
+        newer.inherit_known(&cached);
         assert_eq!(
             newer.reactions,
             reacted(&[(1, 3)], Some(1), Some(5)).reactions
         );
         let mut emptied = reacted(&[], None, Some(5));
-        emptied.inherit_reactions(&cached);
+        emptied.inherit_known(&cached);
         assert_eq!(emptied.reactions, reacted(&[], None, Some(5)).reactions);
     }
 

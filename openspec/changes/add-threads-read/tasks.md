@@ -247,26 +247,26 @@ One signed-in live slot at a time (rule 5). In order: 2.1, 2.2, the live part of
 
 ## 4. Reply count on a message [unit B]
 
-- [ ] 4.1 [static] `ThreadState` on messages
+- [x] 4.1 [static] `ThreadState` on messages
   - **Owns:** `crates/yandex-proto/src/wire.rs` (`WireMessage.thread_state`), `crates/yandex-proto/src/bin/bt-probe.rs` (the `WireMessage` struct literal near line 2119 gets the new field), `crates/chat-core/src/model.rs` (`Message.thread`), `crates/chat-core/src/fixtures.rs` (the `Message` struct literal near line 26 gets the new field), `crates/chat-core/src/cache.rs` (none: serde default), `crates/chat-core/src/client.rs` (bump on a thread reply), `crates/desktop/src/yandex_backend.rs` (mapping). **Boundary:** adding a field breaks every struct literal of `Message` and `WireMessage`; the compiler finds them (`cargo build --workspace --all-targets`), and this task owns the fix of each one in a file nobody else is holding (the two named above are the known ones; test modules inside owned files included); a literal in a file another task holds waits for that task (rule 1) or is rewritten to `..Default::default()`/the fixture helper in a separate, earlier commit by the owner.
   - **Depends:** unit A merged into `main` (these files); 2.2 answered for the list's parent messages only (R6 (d): no parent chat's history was read), so whether a chat's own history rows carry `ThreadState` is first seen by 4.4 and this task builds from a synthetic fixture of the observed keys.
   - **Tests (red first):** (a) a history row with `ThreadState` (`LastSeqNo`, `LastTsMcs`; 3.1's `WireThreadState`) parses to `replies` and `last_ts`; a row without it has `thread: None`; (b) a cache row written before this change loads with `thread: None`; (c) a live thread reply raises the cached parent message's `replies` and emits the normal message-changed event for it, while the parent chat's `chat_state` and preview are unchanged; (d) an edit of the parent message keeps its `thread` count (a push without `ThreadState` must not erase it, as reactions are merged).
   - **Verify (VM):** `cargo test --workspace`, fmt, build 0 warnings, clippy no new warning.
   - **Done when:** (a)-(d) green; (a), (c), (d) red before.
 
-- [ ] 4.2 [static] The «N ответов» chip and opening from it
+- [x] 4.2 [static] The «N ответов» chip and opening from it
   - **Owns:** `crates/desktop/src/timeline.rs` (the chip row), `crates/desktop/src/desktop.rs` (open a thread from a message), `crates/desktop/src/tests.rs`.
   - **Depends:** 4.1; unit A on `main` (it owns `timeline.rs` and `desktop/composer.rs` first; this task only adds the chip row and the open-thread action, and leaves the read-only guard of 3.4 as it is).
   - **Tests (red first):** (a) a message with `thread.replies = 4` shows `reply-count-<ts>` reading «4 ответа» under it, a message without a thread shows none; (b) clicking it opens `thread-view` of `thread_id_of(chat, ts)`; (c) when the thread is not in the list the view still opens (read-only) and shows the placeholder for no replies instead of an error when the server says the thread is empty; (d) clicking it sends no write.
   - **Verify (VM):** as 4.1.
   - **Done when:** (a)-(d) green; (a), (b) red before.
 
-- [ ] 4.3 Gate B on `integ/add-threads-read-b`
+- [x] 4.3 Gate B on `integ/add-threads-read-b`
   - **Owns:** `research-gate.md` (section "Gate B").
   - **Do:** the commands of 3.6 on the unit B branch.
   - **Done when:** green; totals recorded.
 
-- [ ] 4.4 [live, reads only] App check B
+- [x] 4.4 [live, reads only] App check B
   - **Owns:** `research-live.md` (section "App check B").
   - **Depends:** 4.3; the live slot.
   - **Do:** a chat with a message that has replies shows the count under it, equal to the thread's own count; the chip opens the thread; for the namespace case of 2.2 the open works or shows the stated fallback.

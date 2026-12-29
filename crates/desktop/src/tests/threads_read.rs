@@ -186,15 +186,11 @@ fn a_row_shows_the_chat_the_time_the_parent_and_the_reply_count() {
 #[test]
 fn the_view_header_names_the_parent_chat_and_counts_the_replies() {
     use crate::threads::header_title;
-    let mut row = thread_row(1, 10, 0, false);
-    row.parent_chat_title = "Команда".into();
-    row.replies = 2;
-    assert_eq!(header_title(Some(&row)), "Тред · Команда · 2 ответа");
     assert_eq!(
-        header_title(None),
-        "Тред",
-        "a thread that is not in the list yet"
+        header_title(Some(("Команда", 2))),
+        "Тред · Команда · 2 ответа"
     );
+    assert_eq!(header_title(None), "Тред", "nothing tells them yet");
 }
 
 #[gpui::test]
@@ -970,5 +966,376 @@ fn a_deleted_reply_turns_its_open_reactors_list_into_message_gone(cx: &mut TestA
         })
     );
     pass(cx, REACTORS_REFRESH_DELAY * 2);
+    assert!(h.commands().is_empty());
+}
+
+// ---- 4.2 the reply count under a message ----
+
+/// A timestamp a thread id can hold (16 digits).
+const PARENT_TS: i64 = 1_700_000_000_000_002;
+
+/// Message `i` of the chat "g" with a thread of `replies`.
+fn threaded(i: i64, replies: u32) -> Message {
+    let mut m = text("g", i);
+    m.thread = Some(ThreadBrief {
+        replies,
+        last_ts: ts(i + 1),
+    });
+    m
+}
+
+fn chip(i: i64) -> &'static str {
+    Box::leak(format!("reply-count-{}", ts(i)).into_boxed_str())
+}
+
+/// The thread of message `i` of the chat "g".
+fn thread_of(i: i64) -> ThreadId {
+    thread_id_of(&chat_g(), ts(i)).unwrap()
+}
+
+/// The chat "g" open with message 1 without a thread and message `PARENT_TS` with four replies.
+fn open_threaded_chat(cx: &mut TestAppContext) -> (Harness, &mut VisualTestContext) {
+    let (h, cx) = threads_harness(cx, vec![]);
+    open_group(&h, cx);
+    h.feed(
+        cx,
+        [history(
+            "g",
+            vec![text("g", 1), threaded(PARENT_TS, 4)],
+            true,
+        )],
+    );
+    h.commands();
+    (h, cx)
+}
+
+#[test]
+fn the_count_under_a_message_is_its_threads_reply_count() {
+    use crate::timeline::reply_count;
+    assert_eq!(
+        reply_count(&threaded(PARENT_TS, 4)),
+        Some((thread_of(PARENT_TS), "4 ответа".to_string()))
+    );
+    assert_eq!(reply_count(&threaded(PARENT_TS, 0)), None);
+    assert_eq!(reply_count(&text("g", 1)), None);
+}
+
+#[gpui::test]
+fn a_message_with_a_thread_shows_its_reply_count_and_one_without_shows_none(
+    cx: &mut TestAppContext,
+) {
+    let (_h, cx) = open_threaded_chat(cx);
+    assert!(shown(cx, chip(PARENT_TS)));
+    assert!(!shown(cx, chip(1)));
+}
+
+#[gpui::test]
+fn the_reply_count_opens_the_thread_with_the_message_as_its_parent(cx: &mut TestAppContext) {
+    let (h, cx) = open_threaded_chat(cx);
+    click(cx, chip(PARENT_TS));
+    assert_eq!(
+        h.commands(),
+        [Command::OpenThread(thread_of(PARENT_TS))],
+        "one read and no write"
+    );
+    let id = thread_of(PARENT_TS).0;
+    h.feed(cx, [history(&id, vec![text(&id, 5)], true)]);
+
+    // The list holds no row of the thread: the message that was clicked stands in.
+    assert!(shown(cx, "thread-view") && shown(cx, "thread-readonly-notice"));
+    assert!(shown(cx, "thread-parent") && !shown(cx, "thread-parent-missing"));
+    assert!(shown(cx, msg!(5)));
+    right_click(cx, msg!(1_700_000_000_000_002));
+    assert_eq!(shown_menu_entries(cx), ["menu-copy"]);
+
+    click(cx, "menu-copy");
+    click(cx, "thread-close");
+    assert_eq!(h.commands(), [Command::OpenChat(chat_g())]);
+}
+
+/// The chat is never painted here: `debug_bounds` entries are never removed.
+#[gpui::test]
+fn the_parent_in_its_own_thread_has_no_reply_count(cx: &mut TestAppContext) {
+    let mut row = thread_row(1, 20, 0, false);
+    row.parent = Some(threaded(PARENT_TS, 4));
+    let (h, cx) = threads_harness(cx, vec![row]);
+    open_thread_view(&h, cx, 1, vec![reply_in(1, 1)], true);
+    assert!(shown(cx, "thread-parent") && shown(cx, msg!(1_700_000_000_000_002)));
+    assert!(!shown(cx, chip(PARENT_TS)), "the thread is open already");
+}
+
+#[gpui::test]
+fn an_unlisted_thread_that_the_server_says_is_empty_shows_the_no_replies_notice(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = open_threaded_chat(cx);
+    click(cx, chip(PARENT_TS));
+    h.feed(cx, [history(&thread_of(PARENT_TS).0, vec![], true)]);
+    assert!(shown(cx, "thread-view") && shown(cx, "timeline-empty"));
+    assert!(shown(cx, "thread-parent"));
+}
+
+fn delete_parent() -> ClientEvent {
+    ClientEvent::MessageDeleted {
+        chat: chat_g(),
+        timestamp: ts(PARENT_TS),
+    }
+}
+
+#[gpui::test]
+fn deleting_the_parent_of_an_open_unlisted_thread_keeps_its_title_and_its_place(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = open_threaded_chat(cx);
+    click(cx, chip(PARENT_TS));
+    h.feed(cx, [history(&thread_of(PARENT_TS).0, vec![], true)]);
+    let title = |h: &Harness, cx: &mut VisualTestContext| {
+        h.store.read_with(cx, |s, _| {
+            s.thread_title().map(|(chat, n)| (chat.to_owned(), n))
+        })
+    };
+    assert_eq!(title(&h, cx), Some(("Команда".into(), 4)));
+
+    h.feed(cx, [delete_parent()]);
+    assert_eq!(title(&h, cx), Some(("Команда".into(), 4)));
+    h.store.read_with(cx, |s, _| {
+        let (chat, parent) = s.thread_parent().unwrap();
+        assert_eq!((chat, &parent.body), (chat_g(), &MessageBody::Deleted));
+    });
+    assert!(
+        !shown(cx, "thread-parent-missing"),
+        "the chat's placeholder stands"
+    );
+}
+
+#[gpui::test]
+fn deleting_the_parent_of_an_open_unlisted_thread_turns_its_reactors_list_into_message_gone(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = threads_harness(cx, vec![]);
+    open_group(&h, cx);
+    let mut liked = threaded(PARENT_TS, 4);
+    liked.reactions = reactions_of(&[(LIKE, 2)], None);
+    h.feed(cx, [history("g", vec![liked], true)]);
+    click(cx, chip(PARENT_TS));
+    h.feed(cx, [history(&thread_of(PARENT_TS).0, vec![], true)]);
+    right_click(cx, msg!(1_700_000_000_000_002));
+    click(cx, "menu-reactors");
+    assert!(reactors_state(&h, cx).is_some());
+
+    h.feed(cx, [delete_parent()]);
+    assert_eq!(
+        reactors_state(&h, cx),
+        Some(ReactorsState::Failed {
+            reason: MESSAGE_GONE.into(),
+            offline: false
+        })
+    );
+}
+
+#[gpui::test]
+fn the_voice_of_a_threads_parent_plays_on_under_a_reply_and_stops_with_its_deletion(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = threads_harness(cx, vec![]);
+    h.fake.open_returns(Ok(FOURTEEN));
+    h.feed(cx, [ClientEvent::Connection(ConnectionState::Online)]);
+    open_group(&h, cx);
+    let mut parent = voice_message(PARENT_TS, "vf", Some("v.ogg"));
+    parent.thread = threaded(PARENT_TS, 4).thread;
+    h.feed(cx, [history("g", vec![parent], true)]);
+    let dir = tempfile::tempdir().unwrap();
+    playback_arrives(&h, cx, &dir, "vf");
+    click(cx, chip(PARENT_TS));
+    let id = thread_of(PARENT_TS);
+    h.feed(cx, [history(&id.0, vec![text(&id.0, 5)], true)]);
+    let phase = |h: &Harness, cx: &mut VisualTestContext| {
+        let key = crate::player::VoiceKey {
+            chat: ChatId(thread_of(PARENT_TS).0),
+            timestamp: ts(PARENT_TS),
+        };
+        h.desktop
+            .read_with(cx, |d, cx| d.player.read(cx).voice(&key).phase)
+    };
+    click(cx, msg!(1_700_000_000_000_002, "voice-toggle"));
+    assert_eq!(phase(&h, cx), VoicePhase::Playing);
+
+    h.feed(
+        cx,
+        [ClientEvent::ThreadMessage {
+            thread: id.clone(),
+            message: text(&id.0, 6),
+        }],
+    );
+    assert_eq!(
+        phase(&h, cx),
+        VoicePhase::Playing,
+        "a reply changes nothing"
+    );
+
+    h.feed(cx, [delete_parent()]);
+    assert_eq!(phase(&h, cx), VoicePhase::Idle);
+}
+
+#[gpui::test]
+fn a_history_answer_without_the_parent_leaves_its_open_unlisted_thread_as_it_was(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = threads_harness(cx, vec![]);
+    h.fake.open_returns(Ok(FOURTEEN));
+    h.feed(cx, [ClientEvent::Connection(ConnectionState::Online)]);
+    open_group(&h, cx);
+    let mut parent = voice_message(PARENT_TS, "vf", Some("v.ogg"));
+    parent.thread = threaded(PARENT_TS, 4).thread;
+    parent.reactions = reactions_of(&[(LIKE, 2)], None);
+    h.feed(cx, [history("g", vec![parent.clone()], true)]);
+    let dir = tempfile::tempdir().unwrap();
+    playback_arrives(&h, cx, &dir, "vf");
+    click(cx, chip(PARENT_TS));
+    h.feed(cx, [history(&thread_of(PARENT_TS).0, vec![], true)]);
+    click(cx, msg!(1_700_000_000_000_002, "voice-toggle"));
+
+    let state = |h: &Harness, cx: &mut VisualTestContext| {
+        let key = crate::player::VoiceKey {
+            chat: ChatId(thread_of(PARENT_TS).0),
+            timestamp: ts(PARENT_TS),
+        };
+        let phase = h
+            .desktop
+            .read_with(cx, |d, cx| d.player.read(cx).voice(&key).phase);
+        let title = h.store.read_with(cx, |s, _| {
+            s.thread_title().map(|(chat, n)| (chat.to_owned(), n))
+        });
+        (phase, title)
+    };
+    let ClientEvent::History(mut chunk) = history("g", vec![text("g", PARENT_TS + 50)], false)
+    else {
+        unreachable!()
+    };
+    chunk.replaces = Some((None, None));
+    h.feed(cx, [ClientEvent::History(chunk)]);
+    assert!(h.store.read_with(cx, |s, _| {
+        s.timeline(&chat_g()).unwrap().messages.len() == 1 && s.thread_parent().is_some()
+    }));
+    assert_eq!(
+        state(&h, cx),
+        (VoicePhase::Playing, Some(("Команда".into(), 4)))
+    );
+
+    // An edit push repeats neither the thread state nor the reactions.
+    let edited = Message {
+        edited: true,
+        thread: None,
+        reactions: Reactions::default(),
+        ..parent.clone()
+    };
+    h.feed(cx, [ClientEvent::MessageUpserted(edited)]);
+    h.store.read_with(cx, |s, _| {
+        let (_, shown) = s.thread_parent().unwrap();
+        assert!(shown.edited);
+        assert_eq!(shown.reactions, parent.reactions);
+    });
+    assert_eq!(
+        state(&h, cx),
+        (VoicePhase::Playing, Some(("Команда".into(), 4)))
+    );
+
+    // The edit put the message back into the core's cache: later changes arrive again.
+    h.feed(
+        cx,
+        [ClientEvent::ThreadBriefChanged {
+            chat: chat_g(),
+            timestamp: ts(PARENT_TS),
+            thread: ThreadBrief {
+                replies: 5,
+                last_ts: ts(PARENT_TS + 9),
+            },
+        }],
+    );
+    assert_eq!(
+        state(&h, cx),
+        (VoicePhase::Playing, Some(("Команда".into(), 5)))
+    );
+    h.feed(cx, [delete_parent()]);
+    assert_eq!(
+        state(&h, cx),
+        (VoicePhase::Idle, Some(("Команда".into(), 5)))
+    );
+}
+
+/// The chat's own copy must say what the core's cache says: a click on a reaction is decided there.
+#[gpui::test]
+fn a_parent_kept_for_a_thread_says_nothing_once_the_thread_is_left(cx: &mut TestAppContext) {
+    type Leave = fn(&mut ChatStore, &mut Context<ChatStore>);
+    let ways: [Leave; 2] = [|s, cx| s.close_thread(cx), |s, cx| s.select(chat_g(), cx)];
+    let (h, cx) = threads_harness(cx, vec![]);
+    open_group(&h, cx);
+    let bare = threaded(PARENT_TS, 4);
+    let mut liked = bare.clone();
+    liked.reactions = reactions_of(&[(LIKE, 1)], Some(LIKE));
+    let page = |messages| {
+        let ClientEvent::History(mut chunk) = history("g", messages, false) else {
+            unreachable!()
+        };
+        chunk.replaces = Some((None, None));
+        ClientEvent::History(chunk)
+    };
+    for leave in ways {
+        h.feed(cx, [page(vec![liked.clone()])]);
+        h.store
+            .update(cx, |s, cx| s.select_thread(thread_of(PARENT_TS), cx));
+        h.feed(cx, [page(vec![text("g", PARENT_TS + 50)])]);
+        h.store.update(cx, leave);
+
+        h.feed(cx, [page(vec![bare.clone()])]);
+        let edited = Message {
+            edited: true,
+            ..bare.clone()
+        };
+        h.feed(cx, [ClientEvent::MessageUpserted(edited.clone())]);
+        h.store.read_with(cx, |s, _| {
+            assert_eq!(s.timeline(&chat_g()).unwrap().messages, [edited]);
+        });
+    }
+}
+
+#[gpui::test]
+fn a_raised_count_changes_the_message_and_leaves_its_authors_typing(cx: &mut TestAppContext) {
+    let (h, cx) = open_threaded_chat(cx);
+    let author = threaded(PARENT_TS, 4).author;
+    let typing = typing_event(cx, "g", &author.0, Some("Алиса"), 5);
+    h.feed(cx, [typing]);
+    h.feed(
+        cx,
+        [ClientEvent::ThreadBriefChanged {
+            chat: chat_g(),
+            timestamp: ts(PARENT_TS),
+            thread: ThreadBrief {
+                replies: 5,
+                last_ts: ts(PARENT_TS + 9),
+            },
+        }],
+    );
+    h.store.read_with(cx, |s, _| {
+        let messages = &s.timeline(&chat_g()).unwrap().messages;
+        assert_eq!(messages[1].thread.unwrap().replies, 5);
+    });
+    assert_eq!(typing_text(&h, cx, "g"), Some("Алиса печатает…".into()));
+}
+
+#[gpui::test]
+fn a_primary_modifier_click_on_the_reply_count_selects_the_message_and_opens_nothing(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = open_threaded_chat(cx);
+    let b = bounds(cx, chip(PARENT_TS)).unwrap();
+    cx.simulate_click(b.center(), Modifiers::secondary_key());
+    assert!(shown(cx, "selection-bar"));
+    assert!(h.commands().is_empty());
+
+    // In message mode the row takes the click: the mark goes off, no thread opens.
+    let b = bounds(cx, chip(PARENT_TS)).unwrap();
+    cx.simulate_click(b.center(), Modifiers::none());
+    assert!(!shown(cx, "thread-view"));
     assert!(h.commands().is_empty());
 }

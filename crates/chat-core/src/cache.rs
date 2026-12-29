@@ -830,6 +830,26 @@ mod tests {
     }
 
     #[test]
+    fn a_row_written_before_threads_were_kept_loads_without_one_and_is_not_lost() {
+        let cache = Cache::open_in_memory().unwrap();
+        let mut json: serde_json::Value =
+            serde_json::from_str(&encode(&msg("a", 1, "old"))).unwrap();
+        assert!(
+            json.as_object_mut().unwrap().remove("thread").is_some(),
+            "the field is serialized today"
+        );
+        cache
+            .conn
+            .execute(
+                "INSERT INTO messages (chat, ts, json) VALUES ('a', 1, ?1)",
+                [json.to_string()],
+            )
+            .unwrap();
+        let loaded = cache.message(&id("a"), 1).unwrap().unwrap();
+        assert_eq!((loaded.thread, texts_of(&loaded)), (None, "old".to_owned()));
+    }
+
+    #[test]
     fn a_seq_survives_the_cache() {
         let cache = Cache::open_in_memory().unwrap();
         let with_seq = Message {

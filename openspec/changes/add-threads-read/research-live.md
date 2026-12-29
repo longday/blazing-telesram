@@ -351,3 +351,19 @@ How the app authenticates, for the record: an incognito sign-in page of the Tele
 Optional, to settle sum against count (Q16): one reply from the administrator's web client into a thread of the app's account that already has one unread reply. That is a **write by a second party and needs the user's approval**; nothing is sent from the app.
 
 Pending: **user, route B** (the one-time sign-in in a new isolated profile); the optional reply above (**approval**). Routes C and D are not to be used.
+
+## App check B (task 4.4)
+
+Run: 2026-12-29, `bt-vm`, the VM's own session, main session, reads only. The debug build of `integ/add-threads-read-b` `e95a1db`, `BT_LOG=debug`, `BT_WRITE_ONLY_CHAT` set to an id that matches no chat. Screenshots deleted. No ids, names, times or texts below.
+
+| Item | Result |
+|------|--------|
+| `ThreadState` in a chat's own history (R6 (d)) | **yes**: `bt-probe thread-history <chat> --keys` over the 30 newest chats: 27 answered, 21 of them carry `ServerMessageInfo.ThreadState` with exactly `LastSeqNo` and `LastTsMcs` (20 groups or channels, 1 private chat); 3 reads failed, not looked into |
+| the count under a message | **yes**: the test group's three parents show 4, 3 and 3 replies; a message without a thread shows nothing |
+| equal to the thread's own count | **yes**: 47 cached messages have a thread that the list also holds, 47 of 47 counts are equal; the first test thread was opened and shows 4 replies |
+| the count opens the thread | **yes**, 3 of 3, read-only: a listed thread of a group, an unlisted one of a group (namespace 0, 1 reply) and an unlisted one of a channel (namespace 1, 17 replies). The unlisted ones show the clicked message as the parent, and the header names the chat and the count |
+| threads the list does not hold | 221 of the 268 cached messages with a thread, so opening from the message is the only way to them |
+| namespace case of 2.2 | **not reachable**: every thread parent in the cache is in namespace 0 or 1 or in a private chat |
+| writes | none sent: `history` 48, `subscribe` 7, `whoami` 1, registry `get_users_data` 11, `search` 2, `get_buckets` 1; 3 `seen` stopped by the guard (opening chats with unread messages) |
+
+The first connection timed out after 30 s on its first `history` and the app reconnected by itself 11 s later. A live reply raising the count under its parent was not run (a write by a second party); the engine tests of 4.1 cover it.

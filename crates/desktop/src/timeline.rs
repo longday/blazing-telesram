@@ -3,7 +3,7 @@
 use crate::desktop::{Desktop, PickState};
 use crate::format::{
     Clock, avatar_color, call_row_text, clock_time, day_key, day_label, duration_label,
-    duration_size_line, fit_thumbnail, human_size,
+    duration_size_line, fit_thumbnail, human_size, replies_label,
 };
 use crate::player::{PlayFailure, Player, VoiceKey, VoicePhase, VoiceView, failure_label};
 use crate::selection::{Pos, eligible, fragment_quote, snap};
@@ -15,7 +15,7 @@ use crate::widgets::{Ellipsis, avatar};
 use crate::yandex_backend::is_video_name;
 use bt_chat_core::model::{
     ChatId, ChatKind, ConnectionState, Delivery, DownloadFailure, GalleryItem, MediaRef, Message,
-    MessageBody, MessageTs, ReplyQuote,
+    MessageBody, MessageTs, ReplyQuote, ThreadId, thread_id_of,
 };
 use bt_chat_core::reactions::{NEUTRAL_GLYPH, ReactionCount, emoji};
 use gpui::{prelude::*, *};
@@ -443,6 +443,7 @@ fn bubble(ctx: &RowContext, store: &ChatStore, cx: &App, m: &Message, show_name:
         .child(body(ctx, store, cx, m))
         .when_some(failure(ctx, m), |d, failure| d.child(failure))
         .when_some(reaction_chips(ctx, m), |d, chips| d.child(chips))
+        .when_some(reply_count_chip(ctx, m), |d, chip| d.child(chip))
         .child(
             div()
                 .justify_end()
@@ -580,6 +581,47 @@ fn reaction_chips(ctx: &RowContext, m: &Message) -> Option<Div> {
             .gap(px(4.))
             .pt(px(2.))
             .children(chips),
+    )
+}
+
+/// The thread of a message and its count as written under it, «4 ответа»; `None` without replies.
+pub(crate) fn reply_count(m: &Message) -> Option<(ThreadId, String)> {
+    let replies = m.thread.as_ref().filter(|t| t.replies > 0)?.replies;
+    Some((thread_id_of(&m.chat, m.timestamp)?, replies_label(replies)))
+}
+
+/// The reply count under a message of a chat; a click opens the thread. A thread's own view has none:
+/// its parent's thread is the one that is open. Debug selector: `reply-count-{ts}`.
+fn reply_count_chip(ctx: &RowContext, m: &Message) -> Option<Div> {
+    if ctx.read_only {
+        return None;
+    }
+    let (thread, label) = reply_count(m)?;
+    let (ts, desktop) = (m.timestamp, ctx.desktop.clone());
+    Some(
+        div().flex().pt(px(2.)).child(
+            div()
+                .id(SharedString::from(format!("reply-count-{ts}")))
+                .debug_selector(move || format!("reply-count-{ts}"))
+                .px(px(8.))
+                .py(px(2.))
+                .rounded_full()
+                .bg(rgb(REACTION_CHIP))
+                .text_size(px(13.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(ACCENT))
+                .cursor_pointer()
+                .child(label)
+                .on_click(move |event, _, cx| {
+                    // The primary modifier marks the message instead.
+                    if event.modifiers().secondary() {
+                        return;
+                    }
+                    desktop
+                        .update(cx, |desktop, cx| desktop.open_thread(thread.clone(), cx))
+                        .ok();
+                }),
+        ),
     )
 }
 
@@ -1825,6 +1867,7 @@ mod tests {
             reactions: Default::default(),
             important,
             seq: None,
+            thread: None,
         }
     }
 
