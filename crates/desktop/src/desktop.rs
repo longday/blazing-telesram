@@ -397,11 +397,34 @@ impl Desktop {
         if self.blocked(cx) {
             return;
         }
-        self.info = Some(chat.clone());
-        self.info_view = InfoView::Root;
-        self.store
-            .update(cx, |store, cx| store.load_members(chat, cx));
-        cx.notify();
+        self.show_info(chat, InfoView::Root, cx);
+    }
+
+    fn show_info(&mut self, chat: ChatId, view: InfoView, cx: &mut Context<Self>) {
+        if self.info.is_none() {
+            self.info = Some(chat.clone());
+            self.store
+                .update(cx, |store, cx| store.load_members(chat, cx));
+        }
+        self.set_info_view(view, cx);
+    }
+
+    /// A content row on the user card targets the person's chat, not necessarily the open one.
+    pub(crate) fn open_chat_panel_at(
+        &mut self,
+        chat: ChatId,
+        view: InfoView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_user_card(cx);
+        self.select(chat.clone(), cx);
+        // Let the store observer switch the timeline and dismiss the previous chat's panel first.
+        cx.defer_in(window, move |this, _, cx| {
+            if this.open.as_ref().is_some_and(|open| open.chat == chat) && !this.blocked(cx) {
+                this.show_info(chat, view, cx);
+            }
+        });
     }
 
     pub(crate) fn close_info(&mut self, cx: &mut Context<Self>) {
@@ -642,6 +665,26 @@ impl Desktop {
         let store = self.store.read(cx);
         if store.session() != SessionState::Active || store.user_card_state().is_none() {
             self.close_user_card(cx);
+        }
+    }
+
+    pub(crate) fn open_common_chat(
+        &mut self,
+        generation: u64,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let store = self.store.read(cx);
+        if !self.user_card || store.user_card_state().map(|v| v.generation) != Some(generation) {
+            return;
+        }
+        let Some(item) = store.common_chats().get(index) else {
+            return;
+        };
+        if store.chat(&item.chat).is_some() {
+            let chat = item.chat.clone();
+            self.close_user_card(cx);
+            self.select(chat, cx);
         }
     }
 

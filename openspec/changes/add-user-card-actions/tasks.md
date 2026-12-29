@@ -8,7 +8,7 @@ Rules every task follows (DEPENDENCIES.md): one owner per file at task granulari
 
 - `Presence { Online { last_seen: i64, until: i64 }, LastSeen(i64), Unknown }` in microseconds. `Backend::subscribe_presence(&UserId)` reads one sample. `Command::SubscribePresence { user, request }` → `ClientEvent::PersonPresence { user, request: Some(request), presence }`; `PushEvent::Presence { user, presence }` → `LiveEvent::PersonPresence { user, presence }` → the same client event with `request: None`. `ChatStore` owns renewal and expiry while the card is open. No outbound heartbeat or unsubscribe.
 - `ReadRequest::CommonChats { guid }` with `CommonChat { chat, title, avatar }`; the card details gain a card-scoped list. `Command::LoadCommonChats { user, request }` → `ClientEvent::CommonChats { user, request, items }`; `Backend::common_chats(&UserId)` returns `Result<Vec<CommonChat>, BackendError>`. Reuse the loaded card token. Errors give no rows.
-- Selectors: `user-card-header`, `user-card-scroll`, `user-card-presence`, `user-card-dot`, `user-card-common`, `user-card-common-row`, `user-card-row-media`, `user-card-row-important`; the existing ones keep their names.
+- Selectors: `user-card-header`, `user-card-scroll`, `user-card-presence`, `user-card-dot`, `user-card-common`, `user-card-common-<index>`, `user-card-row-media`, `user-card-row-important`; the existing ones keep their names.
 - `Desktop::open_chat_panel_at(chat, view: InfoView)` (unit C).
 
 ## Precondition: files held by other work
@@ -114,19 +114,19 @@ Presence is not a registry read: the heartbeat of another person arrives as a **
   - **Done (2.1):** `ReadRequest::SubscribePresence { guid }` (method `subscribe`, already allowlisted, so the exact list is unchanged; the three subscribe forms share one envelope helper); `presence.rs` with `WirePresence { Online, LastSeen(micros), Unknown }` and `parse_presence` (reads both `LastMessage` and `LastMessages[]`; online while the reply's clock is before the heartbeat time plus `OnlineUntil` seconds, one minute by default; the person's own entries only); `Client::subscribe_presence` and `subscribe_presence_raw`; `bt-probe presence <guid> | --partner <private chat id> [--seconds <n>]`; the xiva `push ignored` debug line now names the key paths (names only) of an undecoded push, and the probe turns that on for its run. The reply shape is **not** live-confirmed: the fixture `synthetic-presence-subscribe-reply.json` is synthetic and 0.3 decides the key, the unit of `OnlineUntil` and what a person who hides presence answers. `WirePresence::Online` does not carry the end of the window: 2.2/2.3 add it if the card needs a countdown.
   - **Merged (2026-12-02):** `main` `8794d2e` (`--no-ff` from `uca/p21` `e323fd0`); gate on the merged tree 1162 + 381 + 9 + 350 + 189 + 32 + 32, build 0 warnings, clippy 9, fmt clean, validate 34/34; 0.3 runs next in the live slot, after CCL 0.3 and 0.4.
 
-- [ ] 2.2 Decode and forward the presence push (proto)
+- [x] 2.2 Decode and forward the presence push (proto)
   - **Owns:** proto `presence.rs` (keep both heartbeat timestamps in `WirePresence::Online`), `client.rs` (tests), `bin/bt-probe.rs` (shape and watch), `crates/yandex-proto/src/wire.rs` (`PushEvent::Presence` and its branch in `decode_push`, before the `Ignored` fall-through; the doc of `PushEvent::Ignored` that says «Presence and other events» is corrected), `crates/yandex-proto/src/xiva.rs` (`push_kind` gets `"Presence"` and never the person's id; the push loop forwards the decoded event as `XivaEvent::Push` instead of dropping it; the log line carries the kind only; the `Ignored` count in the existing tests that expect a heartbeat to be dropped is updated, not deleted), `tests/wire_fixtures.rs` (the sanitised heartbeat push fixture).
   - **Depends:** 0.5; 2.1 on `main`; MENU unit C and any other claim on `wire.rs` / `xiva.rs` merged or absent.
   - **Tests (red first):** check the exact default and explicit online deadlines and watch only the requested sender; a heartbeat push fixture decodes to `Presence { user, presence }` and no longer to `Ignored` (fails today: it is `Ignored`); a heartbeat without a person id is `Ignored`; the xiva push loop forwards it (a test next to the existing ones that feed frames through the loop) and logs its kind without any id; every other push kind decodes as before (the existing tests stay green).
   - **Done when:** green. It does **not** merge alone: the new variant forces arms in `push_kind` (here) and in the adapter's exhaustive match (2.3), so 2.2, 2.3, 2.4 are one merge unit and compile together.
 
-- [ ] 2.3 The app side: routing, engine, state, store, dot and line
+- [x] 2.3 The app side: routing, engine, state, store, dot and line
   - **Owns:** `crates/desktop/src/yandex_backend.rs` (the arm for `XivaEvent::Push(PushEvent::Presence {..})` in the exhaustive match of `subscribe`, mapping it to `LiveEvent::PersonPresence`; the read-only subscription for a person), `crates/chat-core/src/backend.rs` (`LiveEvent::PersonPresence`, the `Backend` method), `client.rs` (+ `client/tests/`), `model.rs`, `fixtures.rs`, `crates/desktop/src/store.rs`, `user_card.rs`, `desktop.rs`, `tests.rs`.
   - **Depends:** 2.2 (on the same integration branch); 0.5; unit A merged.
   - **Tests (red first):** loading an eligible card starts a subscription, renewed every 50 s; the online window expires locally without a push; online shows `user-card-dot` and «В сети»; offline with a time shows the last-seen text and no dot; no presence shows nothing; an update replaces the state; an update for another person is discarded; closing the card, signing out and opening another card end the subscription (cancel local timers, no unsubscribe on the wire); a card of the current user and of a deleted account sends no subscription; nothing is written to the offline cache or the log (counts and outcomes only); offline sends nothing and draws nothing; the adapter's match has an arm for the variant (the build fails without it).
   - **Done when:** green.
 
-- [ ] 2.4 The end-to-end heartbeat test
+- [x] 2.4 The end-to-end heartbeat test
   - **Owns:** `crates/desktop/src/yandex_backend.rs` (its `#[cfg(test)]` module, the adapter test next to the existing push tests), `crates/desktop/src/tests.rs` (a section `// ---- card presence end to end (UCA 2.4) ----`).
   - **Depends:** 2.3.
   - **Do:** feed the sanitised heartbeat push frame of 2.2 through `decode_push`, the xiva loop's forwarding, the adapter and the store; with a card open for that person the card state shows «В сети»; the same frame for another person changes nothing; after the card closes the same frame changes nothing.
@@ -145,26 +145,26 @@ Presence is not a registry read: the heartbeat of another person arrives as a **
   - **Tests (red first):** the body has the person's id under `common_with` and no other filter; the exact-list test; the parser yields `(chat, title, avatar)` and keeps the order; an item without a chat id is dropped.
   - **Done when:** green; merged alone; then 0.4 runs.
 
-- [ ] 3.2 The app side: engine, state, store, section
+- [x] 3.2 The app side: engine, state, store, section
   - **Owns:** `backend.rs`, `client.rs`, `model.rs`, `fixtures.rs`, `store.rs`, `yandex_backend.rs`, `user_card.rs`, `desktop.rs`, `tests.rs`.
   - **Depends:** 3.1 on `main`; 0.6 (which applies 0.4); unit R merged or split off.
   - **Tests (red first):** the request is sent once after the details loaded and never before; two chats show «Общие чаты» with the number two and two rows; none shows no section; count only returned groups in a mixed group/channel/private reply, without «+»; a row of a chat in the loaded list closes the card and opens the chat; a row of a chat not in the list opens nothing; the section is absent for the current user and a deleted account; a reply for another person is discarded; nothing is cached; failure shows no section and no error line (optional text); offline sends nothing.
   - **Done when:** green.
 
-- [ ] 3.3 [live] App check of common chats
+- [x] 3.3 [live] App check of common chats
   - **Owns:** `research-common.md` (section "R-app"), nothing else.
   - **Depends:** 3.2 merged; the live slot.
   - **Done when:** booleans recorded.
 
 ## 4. Content rows [unit C]
 
-- [ ] 4.1 «Медиа, файлы и ссылки» and «Важные сообщения» on the card
+- [x] 4.1 «Медиа, файлы и ссылки» and «Важные сообщения» on the card
   - **Owns:** `user_card.rs`, `desktop.rs` (`open_chat_panel_at`), `info_panel.rs` (the entry that sets the view), `tests.rs`.
   - **Depends:** `restructure-chat-info-panel` unit P merged; `add-chat-content-lists` units I and M each merged or split off (a row exists only for a merged list; with both split off this unit has nothing to add and is dropped by 6.2).
   - **Tests (red first), for the lists that exist when this task starts (merged, not split off):** a person with a private chat in the list gets the row of each existing list and **no row for a list that is not available** (asserted absent: `user-card-row-media` is absent if the media list is not merged or was split off, `user-card-row-important` likewise); choosing a present row closes the card, opens that chat and shows its destination (`media-view` on «Файлы», or `important-list`); a person without a private chat gets no row; the current user's card and a deleted account get none; the card draws no list of its own. If only one list survives the tests cover that one and the absence of the other; if neither survives this task is dropped by 6.2.
   - **Done when:** green.
 
-- [ ] 4.2 [live] App check of the card rows
+- [x] 4.2 [live] App check of the card rows
   - **Owns:** `research-card-layout.md` (section "R-rows"), nothing else.
   - **Depends:** 4.1 merged; the live slot.
   - **Done when:** booleans recorded.

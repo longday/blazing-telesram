@@ -4,11 +4,12 @@ use crate::format::{Clock, day_key};
 use async_channel::{Receiver, Sender};
 use bt_chat_core::client::REACTORS_PAGE;
 use bt_chat_core::model::{
-    Availability, ChatId, ChatKind, ChatMembers, ChatSummary, ClientEvent, Command,
+    Availability, ChatId, ChatKind, ChatMembers, ChatSummary, ClientEvent, Command, CommonChat,
     ConnectionState, Delivery, DownloadFailure, Draft, GalleryItem, HistoryChunk, MediaFailure,
     MediaKind, MediaListItem, MediaRef, MediaTab, Message, MessageBody, MessageHit, MessagePreview,
-    MessageTs, Notifications, OwnStatus, PayloadId, PinnedMessage, Profile, Reactor, ReactorsPage,
-    ReplyTarget, SavedStatus, SearchFailure, SearchHits, SearchId, StatusChange, UserCard, UserId,
+    MessageTs, Notifications, OwnStatus, PayloadId, PinnedMessage, Presence, Profile, Reactor,
+    ReactorsPage, ReplyTarget, SavedStatus, SearchFailure, SearchHits, SearchId, StatusChange,
+    UserCard, UserId,
 };
 use bt_chat_core::reactions::{ReactionCode, Reactions};
 use gpui::{Context, EventEmitter, Task};
@@ -283,6 +284,24 @@ pub struct UserCardView {
     pub seed: UserCardSeed,
     pub state: UserCardState,
     pub generation: u64,
+}
+
+/// Lives only while the open card is eligible. Dropping it cancels both local timers;
+/// the server subscription lapses on its own.
+struct CardActivity {
+    /// None until the first answer, including an empty answer on failure.
+    common_chats: Option<Vec<CommonChat>>,
+    request: Option<u64>,
+    sample: Presence,
+    _renewal: Task<()>,
+    tick: Option<Task<()>>,
+}
+
+fn heartbeat_time(sample: Presence) -> Option<i64> {
+    match sample {
+        Presence::Online { last_seen, .. } | Presence::LastSeen(last_seen) => Some(last_seen),
+        Presence::Unknown => None,
+    }
 }
 
 /// The debounce of the open list's refresh as pure state, so tests drive it without a clock. Each
@@ -621,6 +640,7 @@ pub struct ChatStore {
     reactors: Option<ReactorsView>,
     /// The open user card.
     user_card: Option<UserCardView>,
+    card_activity: Option<CardActivity>,
     /// Shared by reactor, user card and media reads; never reset by close, reopen or sign-out.
     next_request: u64,
     /// When the open list is read again after a change of its message's reactions.
@@ -672,6 +692,7 @@ impl ChatStore {
             pending_open: None,
             reactors: None,
             user_card: None,
+            card_activity: None,
             next_request: 0,
             refresh: RefreshSchedule::default(),
             refresh_timer: None,
@@ -698,6 +719,7 @@ impl ChatStore {
         self.status = StatusControl::default();
         self.reactors = None;
         self.user_card = None;
+        self.card_activity = None;
         self.cancel_refresh();
         self.creation = None;
         self.creating = None;
@@ -785,6 +807,7 @@ impl ChatStore {
                     self.status.server_offset_ms = 0;
                     self.status.saved.clear();
                     self.status.expiry = None;
+                    self.card_activity = None;
                 }
                 self.connection = state;
                 if reconnected {
@@ -801,6 +824,7 @@ impl ChatStore {
             }
             ClientEvent::SessionExpired => {
                 self.status = StatusControl::default();
+                self.card_activity = None;
                 self.session = SessionState::Expired;
                 self.creation = None;
                 self.creating = None;
@@ -942,6 +966,7 @@ impl ChatStore {
                     if let Some(server) = server_time_micros {
                         self.status.server_offset_ms =
                             server / 1000 - self.status.clock.now_us() / 1000;
+                        self.schedule_presence_tick(cx);
                     }
                     self.status.state.receive(status);
                     self.status.schedule_expiry(cx);
@@ -987,6 +1012,34 @@ impl ChatStore {
                 reason,
                 offline,
             } => self.fail_reactors(&chat, timestamp, request, reason, offline, cx),
+            ClientEvent::PersonPresence {
+                user,
+                request,
+                presence,
+            } => {
+                self.apply_presence(&user, request, presence, cx);
+                return;
+            }
+            ClientEvent::CommonChats {
+                user,
+                request,
+                items,
+            } => {
+                let (Some(activity), Some(view)) = (&mut self.card_activity, &self.user_card)
+                else {
+                    return;
+                };
+                if view.seed.user != user
+                    || view.generation != request
+                    || activity.common_chats.is_some()
+                {
+                    return;
+                }
+                for avatar in items.iter().filter_map(|item| item.avatar.as_ref()) {
+                    self.media.want_media(avatar, &self.commands);
+                }
+                activity.common_chats = Some(items);
+            }
             ClientEvent::UserCard { request, card } => {
                 self.finish_user_card(&card.user.clone(), request, UserCardState::Ready(card), cx)
             }
@@ -1105,6 +1158,7 @@ impl ChatStore {
     }
 
     pub fn sign_out(&mut self) {
+        self.card_activity = None;
         self.send(Command::SignOut);
     }
 
@@ -1724,6 +1778,7 @@ impl ChatStore {
     /// Closes the card and forgets it; answers still on the way are dropped when they arrive.
     pub fn close_user_card(&mut self, cx: &mut Context<Self>) {
         if self.user_card.take().is_some() {
+            self.card_activity = None;
             cx.emit(StoreEvent::UserCard);
             cx.notify();
         }
@@ -1735,6 +1790,7 @@ impl ChatStore {
 
     /// Sends a `LoadUserCard` for the open card with a fresh token.
     fn request_user_card(&mut self, cx: &mut Context<Self>) {
+        self.card_activity = None;
         let Some(view) = self.user_card.as_mut() else {
             return;
         };
@@ -1767,9 +1823,135 @@ impl ChatStore {
             UserCardState::Ready(card) => card.avatar.clone(),
             _ => None,
         };
+        let eligible = matches!(&outcome, UserCardState::Ready(card) if !card.me && !card.deleted)
+            && self.connection == ConnectionState::Online
+            && self.session == SessionState::Active;
         view.state = outcome;
         self.want_media(avatar.as_ref());
+        if eligible {
+            let renewal = cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_secs(50))
+                        .await;
+                    if this.update(cx, |s, _| s.renew_presence()).is_err() {
+                        break;
+                    }
+                }
+            });
+            self.card_activity = Some(CardActivity {
+                common_chats: None,
+                request: None,
+                sample: Presence::Unknown,
+                _renewal: renewal,
+                tick: None,
+            });
+            self.renew_presence();
+            self.send(Command::LoadCommonChats {
+                user: user.clone(),
+                request,
+            });
+        }
         cx.emit(StoreEvent::UserCard);
+    }
+
+    pub(crate) fn common_chats(&self) -> &[CommonChat] {
+        self.card_activity
+            .as_ref()
+            .and_then(|activity| activity.common_chats.as_deref())
+            .unwrap_or_default()
+    }
+
+    fn renew_presence(&mut self) {
+        let (Some(watch), Some(view)) = (&mut self.card_activity, &self.user_card) else {
+            return;
+        };
+        self.next_request += 1;
+        watch.request = Some(self.next_request);
+        let user = view.seed.user.clone();
+        self.send(Command::SubscribePresence {
+            user,
+            request: self.next_request,
+        });
+    }
+
+    fn apply_presence(
+        &mut self,
+        user: &UserId,
+        request: Option<u64>,
+        sample: Presence,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(watch), Some(view)) = (&mut self.card_activity, &self.user_card) else {
+            return;
+        };
+        if view.seed.user != *user || (request.is_some() && request != watch.request) {
+            return;
+        }
+        if let (Some(old), Some(new)) = (heartbeat_time(watch.sample), heartbeat_time(sample))
+            && new < old
+        {
+            return;
+        }
+        // A fresh push also supersedes the outstanding read, even an empty reply.
+        watch.request = None;
+        if watch.sample == sample {
+            return;
+        }
+        watch.sample = sample;
+        self.schedule_presence_tick(cx);
+        cx.notify();
+    }
+
+    /// Expire at the heartbeat deadline, then refresh the relative time at minute boundaries.
+    fn schedule_presence_tick(&mut self, cx: &mut Context<Self>) {
+        let now = self.presence_now();
+        let Some(watch) = self.card_activity.as_mut() else {
+            return;
+        };
+        watch.tick = None;
+        let delay = match watch.sample {
+            Presence::Online { until, .. } if until > now => until - now,
+            Presence::Online { last_seen, .. } | Presence::LastSeen(last_seen) => {
+                60_000_000 - now.saturating_sub(last_seen).rem_euclid(60_000_000)
+            }
+            Presence::Unknown => return,
+        };
+        let timer = cx
+            .background_executor()
+            .timer(Duration::from_micros(delay as u64));
+        watch.tick = Some(cx.spawn(async move |this, cx| {
+            timer.await;
+            this.update(cx, |s, cx| {
+                s.schedule_presence_tick(cx);
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_presence_clock(&mut self, clock: Clock) {
+        self.status.clock = clock;
+    }
+
+    pub(crate) fn presence_now(&self) -> i64 {
+        self.status
+            .clock
+            .now_us()
+            .saturating_add(self.status.server_offset_ms.saturating_mul(1000))
+    }
+
+    pub(crate) fn card_presence(&self) -> Presence {
+        let Some(watch) = &self.card_activity else {
+            return Presence::Unknown;
+        };
+        match watch.sample {
+            Presence::Online { last_seen, until } if until <= self.presence_now() => {
+                Presence::LastSeen(last_seen)
+            }
+            sample => sample,
+        }
     }
 
     /// Opens the list of the people who reacted to `(chat, timestamp)` and asks for its first page.
