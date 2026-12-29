@@ -38,6 +38,7 @@ pub fn msg(chat: &str, ts: MessageTs, text: &str) -> Message {
         reactions: Default::default(),
         important: false,
         seq: None,
+        thread: None,
     }
 }
 

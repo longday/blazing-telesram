@@ -571,11 +571,13 @@ fn replay_live(
             LiveChange::Upsert { message, supplied } if in_range(message.timestamp) => {
                 match messages.binary_search_by_key(&message.timestamp, |m| m.timestamp) {
                     Ok(i) => {
-                        // The row's reactions are what the snapshot and the changes replayed so
-                        // far established; the copy adds only what it said itself.
+                        // The row's reactions and thread are what the snapshot and the changes
+                        // replayed so far established; the copy adds only what it said itself.
                         let mut replacement = message.clone();
                         replacement.reactions = std::mem::take(&mut messages[i].reactions);
                         replacement.reactions.merge(supplied);
+                        replacement.thread =
+                            ThreadBrief::latest(messages[i].thread, replacement.thread);
                         messages[i] = replacement;
                     }
                     Err(i) => messages.insert(i, message.clone()),
@@ -1531,7 +1533,7 @@ impl<B: Backend> Engine<B> {
                     .and_then(|row| row.last_message.map(|p| p.timestamp));
                 match cached {
                     Some(cached) => {
-                        message.inherit_reactions(&cached);
+                        message.inherit_known(&cached);
                         // The server stamps `LastEditTimestamp` on a flag-only change too (a mark
                         // or a clear repeats the whole message, observed live, research Q4): the
                         // content (text, quote, forward) is the same, so it is not an edit and
@@ -2255,14 +2257,15 @@ impl<B: Backend> Engine<B> {
             thread: thread.clone(),
             message: message.clone(),
         });
+        let arrived =
+            !was_cached && !message.edited && !matches!(message.body, MessageBody::Deleted);
+        if arrived {
+            self.raise_parent(&thread, &message);
+        }
         let Some(mut row) = self.db(self.cache.thread(&thread)).flatten() else {
             return self.thread_unknown(thread);
         };
-        let new = !was_cached
-            && !message.edited
-            && !matches!(message.body, MessageBody::Deleted)
-            && !self.incoming_hold
-            && message.timestamp > row.last_ts;
+        let new = arrived && !self.incoming_hold && message.timestamp > row.last_ts;
         if !new {
             return;
         }
@@ -2282,6 +2285,33 @@ impl<B: Backend> Engine<B> {
         row.last_ts = message.timestamp;
         self.db(self.cache.upsert_thread(&row));
         self.emit(ClientEvent::ThreadUpdated(row));
+    }
+
+    /// Counts a new live reply on the cached parent message (design D7); the parent's chat row is
+    /// not touched. A reply without a sequence number is not counted while the reconnect's reload
+    /// settles: the history page may already count it.
+    fn raise_parent(&mut self, thread: &ThreadId, reply: &Message) {
+        let Some(ThreadRef { parent, parent_ts }) = parse_thread_id(&thread.0) else {
+            return;
+        };
+        let Some(mut message) = self.db(self.cache.message(&parent, parent_ts)).flatten() else {
+            return;
+        };
+        let (replies, last_ts) = message.thread.map_or((0, 0), |t| (t.replies, t.last_ts));
+        if reply.timestamp <= last_ts {
+            return;
+        }
+        let replies = match reply.seq.and_then(|seq| u32::try_from(seq).ok()) {
+            Some(seq) => replies.max(seq),
+            None if self.incoming_hold => return,
+            None => replies.saturating_add(1),
+        };
+        message.thread = Some(ThreadBrief {
+            replies,
+            last_ts: reply.timestamp,
+        });
+        self.db(self.cache.upsert_message(&message));
+        self.emit(ClientEvent::MessageUpserted(message));
     }
 
     // -- sending --------------------------------------------------------------------------
@@ -2366,6 +2396,7 @@ impl<B: Backend> Engine<B> {
             reactions: Default::default(),
             important: false,
             seq: None,
+            thread: None,
         }
     }
 
@@ -3813,7 +3844,7 @@ impl<B: Backend> Engine<B> {
             .collect();
         for message in &mut chunk.messages {
             if let Ok(i) = cached.binary_search_by_key(&message.timestamp, |m| m.timestamp) {
-                message.inherit_reactions(&cached[i]);
+                message.inherit_known(&cached[i]);
             }
         }
         for dropped in &cached {

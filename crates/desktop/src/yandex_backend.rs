@@ -2075,6 +2075,12 @@ fn message(wire: &WireMessage, me: &str, users: &HashMap<String, WireUser>) -> M
             .unwrap_or_default(),
         important: wire.important,
         seq: wire.seq_no,
+        thread: (wire.thread_state)
+            .filter(|state| state.last_seq_no > 0)
+            .map(|state| ThreadBrief {
+                replies: u32::try_from(state.last_seq_no).unwrap_or(u32::MAX),
+                last_ts: state.last_ts_mcs,
+            }),
     };
     match &wire.relation {
         Relation::None => {}
@@ -2181,7 +2187,9 @@ pub(crate) mod tests {
     use serde_json::json;
     use yandex_proto::frame::{IncomingFrame, RequestFrame};
     use yandex_proto::search::{WireSearchChat, WireSearchMessage, WireSearchUser};
-    use yandex_proto::wire::{WireForwarded, WireReactionCount, WireReactor, WireRef};
+    use yandex_proto::wire::{
+        WireForwarded, WireReactionCount, WireReactor, WireRef, WireThreadState,
+    };
     use yandex_proto::xiva::{ConnectError, Connector, Socket, SocketEvent, Target};
 
     fn wire(body: WireBody, relation: Relation, from: &str) -> WireMessage {
@@ -2201,6 +2209,7 @@ pub(crate) mod tests {
             important: false,
             relation,
             reactions: None,
+            thread_state: None,
             raw: serde_json::Value::Null,
         }
     }
@@ -2342,6 +2351,29 @@ pub(crate) mod tests {
         assert_eq!((m.timestamp, m.seq), (41, Some(7)));
         row.seq_no = None;
         assert_eq!(message(&row, "me", &HashMap::new()).seq, None);
+    }
+
+    #[test]
+    fn the_message_carries_a_thread_only_when_its_wire_row_counts_replies() {
+        let mut row = wire(WireBody::Text("hi".into()), Relation::None, "u1");
+        let thread = |row: &WireMessage| message(row, "me", &HashMap::new()).thread;
+        assert_eq!(thread(&row), None);
+        for (last_seq_no, expected) in [
+            (3, Some(3)),
+            (0, None),
+            (-1, None),
+            (i64::MAX, Some(u32::MAX)),
+        ] {
+            row.thread_state = Some(WireThreadState {
+                last_seq_no,
+                last_ts_mcs: 77,
+            });
+            let expected = expected.map(|replies| ThreadBrief {
+                replies,
+                last_ts: 77,
+            });
+            assert_eq!(thread(&row), expected, "{last_seq_no}");
+        }
     }
 
     #[test]

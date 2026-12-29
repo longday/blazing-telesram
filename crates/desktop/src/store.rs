@@ -2905,6 +2905,7 @@ mod tests {
             reactions: Default::default(),
             important: false,
             seq: None,
+            thread: None,
         }
     }
 
@@ -6528,6 +6529,7 @@ mod tests {
                 reactions: Default::default(),
                 important: false,
                 seq: None,
+                thread: None,
             }
         }
 
@@ -6744,6 +6746,7 @@ mod tests {
                 reactions: Default::default(),
                 important: false,
                 seq: None,
+                thread: None,
             }
         }
 

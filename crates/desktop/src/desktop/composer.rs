@@ -1329,6 +1329,7 @@ mod tests {
             reactions: Default::default(),
             important: false,
             seq: None,
+            thread: None,
         }
     }
 

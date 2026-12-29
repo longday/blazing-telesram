@@ -550,6 +550,7 @@ pub(crate) mod fixtures {
             reactions: Default::default(),
             important: false,
             seq: None,
+            thread: None,
         }
     }
 

@@ -5145,6 +5145,7 @@ mod tests {
             important: false,
             relation,
             reactions: None,
+            thread_state: None,
             raw: serde_json::Value::Null,
         }
     }

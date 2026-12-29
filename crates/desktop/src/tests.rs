@@ -111,6 +111,7 @@ fn message(chat: &str, i: i64, author: &str, outgoing: bool, body: MessageBody) 
         reactions: Default::default(),
         important: false,
         seq: Some(seq_of(i)),
+        thread: None,
     }
 }
 
