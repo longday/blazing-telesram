@@ -37,7 +37,7 @@ The card SHALL have a header with the title «Пользователь» and a c
 - **THEN** the card shows no scrollbar
 
 ### Requirement: Presence
-The card SHALL show whether the person is online, with a dot on the avatar and the line «В сети», or last-seen text formatted from the server heartbeat, only when the server's presence for that person says so and only while the card is open. When the server gives no presence, or the person is the current user or a deleted account, the card SHALL show nothing for it and SHALL NOT guess it from other data. Presence SHALL be kept in memory only and forgotten with the card.
+The card SHALL show whether the person is online, with a dot on the avatar and the line «В сети», or last-seen text formatted from the server heartbeat, only when the server says so and only while the card is open. When the server gives no presence, or the person is the current user or a deleted account, the card SHALL show nothing for it and SHALL NOT guess it from other data. Presence SHALL be kept in memory only, except in opt-in trace logs, and forgotten with the card.
 
 #### Scenario: Person online
 - **GIVEN** the server reports the person as online
@@ -66,6 +66,11 @@ The card SHALL show whether the person is online, with a dot on the avatar and t
 #### Scenario: Closed card
 - **WHEN** the card closes
 - **THEN** the presence is forgotten and no update for it is processed
+
+#### Scenario: Presence in the diagnostic log
+- **WHEN** a presence reply or push arrives
+- **THEN** records at `debug` and above contain neither the person's id nor the time
+- **AND** the raw frame is recorded only when the user turned on `trace` for the protocol component, as `diagnostic-log` says
 
 ### Requirement: Common chats
 Once the details have loaded, the card SHALL show «Общие чаты» with the number of shared groups in the response and a row for each, with its avatar and title, as the server lists them. A row SHALL open that chat when it is in the loaded chat list and otherwise SHALL be shown without opening anything. The section SHALL NOT be shown for the current user, a deleted account, or when the server gives none.

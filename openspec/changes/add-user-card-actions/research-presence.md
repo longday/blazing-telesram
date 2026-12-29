@@ -148,7 +148,7 @@ The units were first merged (`d621545`) on CombinedGate28, which ran before the 
 - `f3dfe5c` in `bt-vm`: the same checks passed with 2326 tests; PostLiveGate29 approved the whole diff with the fix.
 - Not repeated for the fix: the live check, the Linux and the Windows runs. The last Linux and Windows runs are CombinedGate28 on `409c8a5`.
 
-**Open question for the user.** With trace logging switched on, raw frames, including presence, go to the log file, as `diagnostic-log` requires for pushes. This conflicts with "Presence SHALL be kept in memory only". The default level logs neither.
+**Decided by the user (2026-12-29).** With trace logging switched on, raw frames, including presence, go to the log file, as `diagnostic-log` requires. The code stays; the requirement "Presence" now names this exception. The default level logs neither.
 
 ## Amendments
 
