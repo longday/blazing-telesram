@@ -42,11 +42,11 @@ A thread is addressed by its own id, derived from the parent chat and message (`
 
 ## Migration Plan
 
-Units A, B, C, D in order, each merged on its own. Rollback is a revert: the cache layout does not change.
+Units A, B, C, D in order, each merged on its own. Code that needs no live write may be prepared on the branch `threads/write-app` before its gate; it is merged into `main` only after the gate has passed. Rollback is a revert: the cache layout does not change.
 
 ## Decisions for the user
 
-They have a recommended answer, used above. Changing one changes the listed unit only; confirm before that unit starts.
+Accepted as recommended on 2026-12-30: the user was given the three recommended answers and then asked for autonomous work. Changing one changes the listed unit only.
 
 1. Scope of unit A: replies with edit, delete and reactions (recommended), or replies alone.
 2. Seeing a thread marks it read, as a chat does (recommended), or only an explicit «Отметить прочитанным» does (unit B).

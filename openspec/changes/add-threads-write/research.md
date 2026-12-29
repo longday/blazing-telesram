@@ -47,4 +47,9 @@ The server's answer where threads are not allowed stays unknown: it would take a
 
 `bt-probe` cannot run L1, L2, L3 and L5 today: `send-reply` needs a message of the target chat to answer, edit and reaction work in the self chat only, and no command prints a thread's read position.
 
-Read only, no approval needed: **L0**, which existing read returns the account's relation (`JOIN`, `LEAVE`) to a thread, listed and unlisted.
+Read only, no approval needed: **L0**, which existing read returns the account's relation (`JOIN`, `LEAVE`) to a thread, listed and unlisted. Static half (2026-12-30):
+
+- A listed thread's entry has `MyRole.Rights`, an integer mask in the order of the bundle's right list: `join` bit 0, `leave` bit 1, `write` bit 3, `write_to_thread` bit 15.
+- A thread's history answer has no `MyRole` (`add-threads-read` research-live R6), so an unlisted thread needs another read.
+- The web client reads one chat with registry `get_chats_info {chat_id, supported_features, dont_fill_chat_members}` without CSRF; the relation carries `rights` as a list of names. The method is on this repository's allowlist, today only in its `common_with` form.
+- Live half: `bt-probe thread-rights` (task 1.2).
