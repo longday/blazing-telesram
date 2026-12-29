@@ -261,7 +261,7 @@ One signed-in live slot at a time (rule 5). In order: 2.1, 2.2, the live part of
   - **Verify (VM):** as 4.1.
   - **Done when:** (a)-(d) green; (a), (b) red before.
 
-- [ ] 4.3 Gate B on `integ/add-threads-read-b`
+- [x] 4.3 Gate B on `integ/add-threads-read-b`
   - **Owns:** `research-gate.md` (section "Gate B").
   - **Do:** the commands of 3.6 on the unit B branch.
   - **Done when:** green; totals recorded.

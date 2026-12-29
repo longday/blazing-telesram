@@ -48,3 +48,27 @@ Static: `openspec validate --all --strict` 34 passed; no `allow(` added; `ALLOWE
 5. A thread-shaped chat row of the cache was shown at start-up.
 
 The log test checks the values handed to the log line, not the written log. `2a0c623` does not compile (two hunks were left out); `1af973e` completes it. **Not repeated live:** the five fixes were made after App check A, fourth run (`46d298a` was the last build run on the account).
+
+## Gate B (2026-12-30)
+
+Task 4.3, main session. Tree gated: `integ/add-threads-read-b` `ea93b1f` (from `main` `12c89b5`). A `git archive` of that commit in `~/bt/src-Thr30`, the same commands and environment as Gate A.
+
+| Check | macOS (`bt-vm`) | Linux (`bt-vm-linux`) |
+|---|---|---|
+| fmt, build | clean, 0 warnings | clean, 0 warnings |
+| `cargo test --workspace` (desktop / chat-core / platform / yandex-proto lib / `bt-probe` / `probe_write_guard` / `wire_fixtures`) | **1343 / 474 / 9 / 386 / 192 / 33 / 49** = 2486, 0 failed | **1340 (1 ignored) / 474 / 12 / 386 / 192 / 33 / 49** = 2486, 0 failed |
+| clippy | 0 errors, the 9 baseline warnings | 0 errors, 9 warnings |
+| `cargo xwin check` | 0 errors, 0 warnings | not run (macOS only) |
+
+Static: `openspec validate --all --strict` 34 passed; no `allow(` added; `request.rs`, `write.rs`, `manage.rs` and `xiva.rs` are untouched; no `join_to_thread`, `leave_thread` or `ThreadsChanged` added.
+
+**Review** (`ThreadsGateB`, from `e95a1db`): correct at `ea93b1f` after four rounds of fixes. Each behaviour fix but the typing one has a test shown to fail without it:
+
+1. A late reply raised a parent whose thread row already counted it: the count starts from the later of the message and the row.
+2. Deleting the parent of an open unlisted thread took away its header and its reactors list and left its voice playing; a new reply stopped that voice.
+3. A raised count was sent as a whole message and ended the author's typing notice: it is now `ThreadBriefChanged`, without a body (the test pins the new event; the old path is gone).
+4. A history answer that drops the parent from its chat took it from the open thread: the last known copy stands in, is merged into on an edit and is forgotten when the thread is left.
+
+Accepted: while the dropped parent is not read again, its count and reactions stand still and its reactors list cannot be read (design D7).
+
+**Not repeated live:** the fixes were made after App check B (`e95a1db` was the last build run on the account).
