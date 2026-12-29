@@ -4,7 +4,7 @@ use yandex_proto::manage::{created_chat_id, parse_created_chat};
 use yandex_proto::media_list::{MediaItem, parse_media_list};
 use yandex_proto::presence::{WirePresence, parse_presence};
 use yandex_proto::request::{MediaKind, SearchEntity};
-use yandex_proto::rights::{Rights, parse_member_rights};
+use yandex_proto::rights::{Rights, parse_chat_rights, parse_member_rights};
 use yandex_proto::search::{parse_in_chat, parse_search};
 use yandex_proto::wire::{
     DEFAULT_EXCLUDED_NAMESPACES, PushEvent, ReactionAction, Relation, THREAD_LIST_LIMIT, WireBody,
@@ -1441,6 +1441,102 @@ fn a_thread_entry_without_parent_seen_position_or_mute_flag() {
     assert_eq!((bare.last_seq, bare.last_seen_seq), (2, 0));
     assert_eq!(bare.last_ts, 1_784_000_000_004_002);
     assert!(!bare.muted);
+}
+
+/// `MyRole.Rights` is a mask: `join` is bit 0, `leave` bit 1, `write` bit 3 and
+/// `write_to_thread` bit 15. Every other bit is ignored, and an entry that does not say is unknown.
+#[test]
+fn a_thread_entry_carries_the_accounts_rights_when_it_states_them() {
+    let rights = |role: serde_json::Value| {
+        let mut body = fixture("threads-list.json");
+        body["Chats"][0]["MyRole"] = role;
+        parse_threads(&body).0[0].rights
+    };
+    let mask = |mask: i64| rights(serde_json::json!({ "Role": 1, "Rights": mask }));
+    let none = Rights::default();
+    assert_eq!(mask(0), Some(none));
+    assert_eq!(mask(1), Some(Rights { join: true, ..none }));
+    assert_eq!(
+        mask(1 << 1),
+        Some(Rights {
+            leave: true,
+            ..none
+        })
+    );
+    assert_eq!(
+        mask(1 << 3),
+        Some(Rights {
+            write: true,
+            ..none
+        })
+    );
+    assert_eq!(
+        mask(1 << 15),
+        Some(Rights {
+            write_to_thread: true,
+            ..none
+        })
+    );
+    assert_eq!(mask(!(1 | 1 << 1 | 1 << 3 | 1 << 15)), Some(none));
+    for odd in [
+        serde_json::json!(null),
+        serde_json::json!({}),
+        serde_json::json!({ "Rights": null }),
+        serde_json::json!({ "Rights": ["leave"] }),
+        serde_json::json!(3),
+    ] {
+        assert_eq!(rights(odd.clone()), None, "{odd}");
+    }
+}
+
+/// The one-chat `get_chats_info` answer names the rights in the relation, or on the record.
+#[test]
+fn the_rights_of_one_chat_are_read_from_its_relation() {
+    let relation = serde_json::json!({ "rights": ["join", "read"], "role": "none", "version": 1 });
+    let joinable = Some(Rights {
+        join: true,
+        ..Rights::default()
+    });
+    let first = |record: serde_json::Value| {
+        parse_chat_rights(&serde_json::json!({ "chats": [record] }), THREAD)
+    };
+    assert_eq!(
+        first(serde_json::json!({ "chat_id": THREAD, "relations": relation })),
+        joinable
+    );
+    assert_eq!(
+        first(serde_json::json!({ "chat_member": relation })),
+        joinable
+    );
+    // `create_chat` and `search` put the names on the record: the same reading, on a live capture.
+    let group = fixture("live-create-chat.json")["data"].clone();
+    assert_eq!(
+        parse_chat_rights(
+            &serde_json::json!({ "chats": [group] }),
+            group["chat_id"].as_str().unwrap()
+        ),
+        Some(Rights {
+            join: false,
+            leave: true,
+            write: true,
+            write_to_thread: true,
+        })
+    );
+    // Another chat's record, a record that does not say and an empty or odd answer are unknown.
+    assert_eq!(
+        first(serde_json::json!({ "chat_id": "0/0/other", "relations": relation })),
+        None
+    );
+    assert_eq!(first(serde_json::json!({ "relations": [] })), None);
+    assert_eq!(first(serde_json::json!("x")), None);
+    for odd in [
+        serde_json::json!({ "chats": [] }),
+        serde_json::json!({ "chats": {} }),
+        serde_json::json!({}),
+        serde_json::json!(null),
+    ] {
+        assert_eq!(parse_chat_rights(&odd, THREAD), None, "{odd}");
+    }
 }
 
 /// A malformed entry never fails the list and is counted, so the adapter can call the list

@@ -76,6 +76,7 @@ bt-probe threads [--keys] [--min-ts <micros> | --since-newest | --after-newest] 
 bt-probe thread-parents <id>...                                # the parent messages of the listed threads
 bt-probe thread-history <id> | --thread <n> [--before <micros> | --next-page | --to-end] [--limit <n>] [--keys]   # one history page of a thread (its id is the chat id; --thread takes a list position, --next-page reads the second page, --to-end pages until an empty one; counts and booleans only)
 bt-probe thread-derived refused|no-thread <n>                  # one read of a thread id derived inside the command (never printed)
+bt-probe thread-rights                                         # the account's rights in the first 3 listed threads and one unlisted one it finds itself: the list's mask against get_chats_info, booleans and key paths only
 ```
 
 The output is `entries=<n>` and one `path<TAB>kinds` line per key path of the reply.

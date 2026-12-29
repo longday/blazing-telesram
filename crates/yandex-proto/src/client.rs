@@ -470,6 +470,16 @@ impl Client {
             .await
     }
 
+    /// Registry `data` of the `get_chats_info` read of one chat or thread, for
+    /// `bt-probe thread-rights`.
+    pub async fn chat_info_raw(&self, chat: &str) -> Result<Json, ProtoError> {
+        self.registry
+            .execute(&ReadRequest::ChatInfo {
+                chat: chat.to_owned(),
+            })
+            .await
+    }
+
     /// One page of up to `limit` members of a **group** chat (`get_chat_members`): the first page
     /// when `guid_offset` is `None`, else the users after that guid. The server sends no paging
     /// marker, so a page shorter than `limit` is the last. Private chats, the self chat and
@@ -1158,6 +1168,25 @@ mod tests {
         let requests = seen.lock().unwrap();
         assert_eq!(requests.len(), 1);
         assert!(requests[0].contains(r#""common_with":"g1""#));
+        assert!(!requests[0].to_lowercase().contains("x-csrf-token"));
+    }
+
+    #[tokio::test]
+    async fn one_chats_info_is_read_without_csrf() {
+        use crate::registry::stub::{json_response, serve};
+        let (base, seen) = serve(vec![json_response(
+            "200 OK",
+            r#"{"status":"ok","data":{"chats":[{"chat_id":"t","relations":{"rights":["join"]}}]}}"#,
+        )]);
+        let data = client_with_registry(&base)
+            .await
+            .chat_info_raw("t")
+            .await
+            .unwrap();
+        assert!(crate::rights::parse_chat_rights(&data, "t").unwrap().join);
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].contains(r#""method":"get_chats_info""#));
         assert!(!requests[0].to_lowercase().contains("x-csrf-token"));
     }
 

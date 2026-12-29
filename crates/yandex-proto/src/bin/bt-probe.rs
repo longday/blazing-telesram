@@ -11,6 +11,9 @@
 //! so no write guard applies); they print key paths, value kinds, counts and yes/no words only,
 //! never a value or an id: what a later read needs (the newest `LastTsMcs`, a thread, the oldest
 //! message time of a page) is chained inside the command.
+//! `thread-rights` is a read too (the thread list, history pages and registry `get_chats_info`):
+//! it compares what the two sources say of the account's rights in a few threads it picks itself,
+//! as booleans and key paths, and its log stops at `debug` like that of `search-chat`.
 //! `buckets` is a read too (registry `get_buckets`, no write guard) and prints counts, bucket
 //! names, key paths and value kinds only, never a value.
 //! `search-chat` is a read too (registry `search` of the messages of one chat, no write guard) and
@@ -74,14 +77,14 @@ use yandex_proto::request::{
     HISTORY_CHUNK, IN_CHAT_SEARCH_LIMIT, MEDIA_PAGE, MEMBERS_PAGE, MediaKind, REACTORS_PAGE,
     SEARCH_LIMIT, SearchEntity,
 };
-use yandex_proto::rights::Rights;
+use yandex_proto::rights::{Rights, parse_chat_rights};
 use yandex_proto::runtime::RuntimeDir;
 use yandex_proto::search::{InChatReply, SearchSet};
 use yandex_proto::session::Session;
 use yandex_proto::wire::{
     DEFAULT_EXCLUDED_NAMESPACES, PushEvent, Relation, WireBody, WireChat, WireChatKind, WireFile,
     WireMessage, WireSavedStatus, WireUserStatus, check_status, parse_saved_statuses,
-    without_refusal_reason,
+    parse_threads, without_refusal_reason,
 };
 use yandex_proto::write::{
     Availability, Committed, CustomStatus, Notifications, ReactionChange, ReplyRef, StatusChange,
@@ -111,6 +114,7 @@ const USAGE: &str = "usage: bt-probe me | chats [--keys] | history <chat> [--bef
        bt-probe thread-parents <id>...
        bt-probe thread-history <id> | --thread <n> [--before <micros> | --next-page | --to-end] [--limit <n>] [--keys]
        bt-probe thread-derived refused|no-thread <n>
+       bt-probe thread-rights
        bt-probe user-keys <guid> | --partner <private chat id> [--whoami] [--unknown]
        bt-probe buckets [--keys]
        bt-probe create-private <guid> --confirm-create
@@ -154,6 +158,7 @@ threads, thread-parents and thread-history are read-only (socket history reads, 
 threads --since-newest, threads --after-newest and thread-history --next-page / --to-end chain the values the live reads need and print none of them: --since-newest reads the list, then again with MinTimestamp set to the newest LastTsMcs of the first answer (--after-newest: that value plus one, the web client's resync cursor), and prints both key reports and `-- compare first=<n> second=<n> fewer=<true|false>`; thread-history --thread <n> reads the list and takes the thread at 0-based position <n> of the server's order (no id is typed or printed). Every page it reads is followed by `page order: messages=<n> descending=<true|false|unknown> ascending=<true|false|unknown>` (whether the rows run newest first or oldest first). --next-page reads a second page with the exclusive cursor set to the oldest message time of the first page and prints both key reports and `-- pages first=<n> second=<n> overlap=<true|false|unknown> second-older=<true|false|unknown|->` (a message count per page; overlap is whether a time appears on both pages; second-older is whether every time of the second page is older than every time of the first, `-` when a page is empty). --to-end (not with --before or --next-page) prints the first page's key report, then keeps reading with the cursor set to the oldest time of the previous page until a page comes back empty, and prints `-- paging pages=<n> messages=<n> end-reached=<yes|no> stopped=<empty-page|no-progress|no-time|page-cap> short-page-before-end=<bool> descending=<true|false|unknown> older-across-pages=<true|false|unknown> overlap=<true|false|unknown>` (no-progress: a page did not move the cursor; no-time: a page had a row without a time, so paging stops there; page-cap: 200 pages). A row without a time never makes a property true: the times that exist decide what they can (a contradiction is false, a shared time is an overlap) and what they cannot decide prints `unknown`. A history page whose chat entry carries a refusal status exits 1 with the refusal class (`refused status <n> <NAME>`, never the server's reason), whatever the envelope says. threads also prints `thread ids: shaped=<n> other=<n> parent-hidden=<yes|no>`: how many entry ids have the thread shape (a leading 1xx segment, a numeric namespace and a 16-digit tail), how many do not, and whether the parent of any thread lies in a namespace the chat list hides (5, 15, 95); counts and a word, never ids
 chats --keys also prints `thread ids: shaped=<n> other=<n> parent-hidden=<yes|no>` for the ids of the ordinary chat list (the same counts as above), after the key report
 thread-derived is read-only (a history read, BT_WRITE_ONLY_CHAT does not apply) and reads one thread id built inside the command, never typed or printed: `refused <n>` takes the thread at position <n> among the account's listed threads whose parent namespace has a digit other than 0 and 1 (the namespace the web client's radix-2 derivation refuses), checks that deriving the id again from its parent by radix 10 gives the same id (`derivation-matches=<true|false>`) and reads it; `no-thread <n>` takes the chat at position <n> among the chats whose newest message has a derivable thread id that the account's thread list does not name and whose message does not carry ThreadState.LastSeqNo above 0 (a message with replies has a thread even when the list does not name it). The candidates whose message says LastSeqNo is 0 come first, then those whose message says nothing usable about it; `thread-state: known=<n> unknown=<n>` counts the two. It derives the id by radix 10 and reads it only when the chosen candidate's message says LastSeqNo is 0; otherwise it prints `answer: unknown` and reads nothing. It prints `candidates=<n>` and `answer: <words>`, one of: `answers with data messages=<n>`, `answers without messages`, `refused status <n> <NAME>` (also when only the chat entry of the reply carries the status), `refused (other protocol error)`, `network error`, `other error`, `unknown` (the thread state of the chosen candidate is not known) or `unavailable` (no candidate at all, exit 0); the server's reason is never printed
+thread-rights is read-only (BT_WRITE_ONLY_CHAT does not apply): for the first 3 listed threads and one thread the list does not name but whose parent message counts replies (looked for in the newest messages, then in the newest page of the first 20 chats) it prints the account's rights join, leave, write and write-to-thread from the list's mask and from registry get_chats_info, whether the two agree (true, false or unknown), and the key paths of the relation in the get_chats_info record. A refusal prints its class only. No id, name, time or text is printed, and its log stops at debug
 buckets is read-only (one registry get_buckets for every bucket, so BT_WRITE_ONLY_CHAT does not apply) and prints shapes, never values: `get_buckets buckets=<n>` (the number of buckets), `buckets: <names>` (the bucket names, sorted, each a plain word or <other>), for custom_user_statuses and preferences whether the bucket is present (and, for the saved statuses, `statuses=<n>` how many entries it holds, `parsed=<n>` how many the app's reader returns and `skipped=<n>` how many it leaves out: an entry with a blank text, no emoji, an availability or notification mode that is not a known number, or past the fifth; `-` when the reply is not one the reader accepts), then the key paths and value kinds of the reply's envelope and, for each of those two buckets, one `path<TAB>kinds` line per key path (kinds: string, number, bool, object, array[n], null; array elements merged under `path[]`; a map key that is not a plain field name prints as <key>). Any other bucket is named and nothing more: its keys may be ids. No text, emoji, name or id is printed; --keys is accepted and changes nothing
 status-watch is read-only (a socket subscribe to the statuses of the account's own guid, so BT_WRITE_ONLY_CHAT does not apply): it keeps the connection for --seconds <n> (1 to 3600, default 30), subscribing again every 50 s because a subscription lives 60 s, and prints per subscription `subscribe <k> entries=<n>` and one `status own=<bool> availability=<default|away|busy|dnd> notifications=<on|off> duration=<bool> custom=<bool> set-at=<bool>` line per entry: kinds and booleans only, never a guid, text, emoji or time. The transport decodes status pushes, but this command prints only subscription replies.
 presence is read-only (a socket subscribe to the presence of one person, body type HEARTBEAT, so BT_WRITE_ONLY_CHAT does not apply; the heartbeat as a request does not exist and nothing is sent from the account): <guid> names the person, or --partner <private chat id> takes the partner of the private chat `<partner>_<own>` (the own part must be the signed-in account), so that no guid is typed or printed. It subscribes once and prints `subscribe <k> presence=<online|last-seen|unknown>` (no time) and one `path<TAB>kinds` line per key path of the reply (kinds: string, number, bool, object, array[n], null; a map key that is not a plain field name prints as <key>): which keys the answer has, whether a time and an OnlineUntil are given. A server refusal prints `subscribe <k> refused: <status>` and the run goes on. --seconds <n> (1 to 3600) keeps the connection that long and subscribes again every 50 s, because a subscription lives 60 s, so that the pushes that follow can be seen: the command prints `push presence=online` for each heartbeat from that person. The transport logs only the kind of a decoded push and the key paths of an ignored push (names only, never a value) at debug, which this command turns on for the transport whatever BT_LOG says. Its log never goes to trace; no name, id, time or text reaches the output
@@ -177,6 +182,7 @@ fn counts_only(args: &[&str]) -> bool {
             | ["presence", ..]
             | ["common-chats", ..]
             | ["saved-status-set", ..]
+            | ["thread-rights", ..]
     )
 }
 
@@ -359,6 +365,7 @@ fn main() -> ExitCode {
             Some(args) => block_on(thread_derived(args)),
             None => return usage(),
         },
+        ["thread-rights"] => block_on(thread_rights()),
         ["buckets", flags @ ..] => {
             if buckets_args(flags) {
                 block_on(buckets())
@@ -2902,6 +2909,136 @@ async fn thread_derived(args: ThreadDerivedArgs) -> Result<(), Failure> {
     Ok(())
 }
 
+/// How many listed threads `thread-rights` reads.
+const RIGHTS_LISTED: usize = 3;
+
+/// How many chats `thread-rights` pages through at most to find a thread the list does not name.
+const RIGHTS_CHATS: usize = 20;
+
+/// The thread of the newest of `messages` (oldest first) of `chat` that counts replies and whose
+/// thread is not `listed`.
+fn unlisted_thread(
+    chat: &str,
+    messages: &[WireMessage],
+    listed: &BTreeSet<&str>,
+) -> Option<String> {
+    messages
+        .iter()
+        .rev()
+        .filter(|message| message_thread_state(&message.raw) == Some(true))
+        .filter_map(|message| derived_thread_id(chat, message.timestamp))
+        .find(|id| !listed.contains(id.as_str()))
+}
+
+/// Looks for an unlisted thread in the chats' newest messages, then in their newest pages. A chat
+/// whose page the server refuses is passed over.
+async fn find_unlisted_thread(
+    client: &Client,
+    listed: &BTreeSet<&str>,
+) -> Result<Option<String>, Failure> {
+    let chats = client.chat_list().await.map_err(fail)?;
+    let newest = chats.iter().find_map(|chat| {
+        let message = chat.last_message.as_ref()?;
+        unlisted_thread(&chat.id, std::slice::from_ref(message), listed)
+    });
+    if newest.is_some() {
+        return Ok(newest);
+    }
+    for chat in chats.iter().take(RIGHTS_CHATS) {
+        let page = match client.history(&chat.id, None).await {
+            Ok(page) => page,
+            Err(ProtoError::Protocol(_)) => continue,
+            Err(e) => return Err(fail(e)),
+        };
+        let found = unlisted_thread(&chat.id, &page.messages, listed);
+        if found.is_some() {
+            return Ok(found);
+        }
+    }
+    Ok(None)
+}
+
+/// What the two sources say of the account's rights in `thread`: booleans and key paths. `mask`
+/// is the list entry's (`None` when it has none or the thread is not listed), `answer` the
+/// `get_chats_info` data.
+fn rights_lines(
+    thread: &str,
+    listed: bool,
+    mask: Option<Rights>,
+    answer: &Result<serde_json::Value, ProtoError>,
+) -> Vec<String> {
+    let words = |rights: Option<Rights>| rights.map_or_else(|| "unknown".to_owned(), rights_words);
+    let mut lines = vec![
+        format!("listed={listed}"),
+        format!("list mask: {}", words(mask)),
+    ];
+    let data = match answer {
+        Ok(data) => data,
+        Err(e) => {
+            lines.push(format!("get_chats_info: refused ({})", error_class(e)));
+            return lines;
+        }
+    };
+    let info = parse_chat_rights(data, thread);
+    lines.push(format!("get_chats_info: {}", words(info)));
+    let agree = mask.zip(info).map(|(mask, info)| mask == info);
+    lines.push(format!(
+        "agree={}",
+        agree.map_or_else(|| "unknown".to_owned(), |agree| agree.to_string())
+    ));
+    lines.extend(relation_shape(data).lines());
+    lines
+}
+
+/// The key paths of the relation in the first record of a `get_chats_info` answer. A record
+/// without one shows its top-level keys, an answer without a record its own.
+fn relation_shape(data: &serde_json::Value) -> Shape {
+    let Some(record) = data.pointer("/chats/0") else {
+        return top_level_shape(data);
+    };
+    let mut shape = Shape::scrubbed();
+    for key in ["relations", "chat_member", "rights", "role", "role_version"] {
+        if let Some(value) = record.get(key) {
+            shape.add(&format!("chats[0].{key}"), value);
+        }
+    }
+    if shape.kinds.is_empty() {
+        return top_level_shape(record);
+    }
+    shape
+}
+
+/// Reads the account's rights in a few threads from both sources (`rights_lines`).
+async fn thread_rights() -> Result<(), Failure> {
+    let (client, _events, _) = connect_silent(&load_session()?, ClientConfig::production()).await?;
+    let list = client
+        .threads_raw(None, false, false, false, 0)
+        .await
+        .map_err(fail)?;
+    // Every id of the answer, also of an entry the row parser refuses.
+    let listed: BTreeSet<&str> = entry_ids(&list).into_iter().collect();
+    println!("listed threads={}", listed.len());
+    let (rows, _) = parse_threads(&list);
+    let mut picked: Vec<(String, bool, Option<Rights>)> = rows
+        .into_iter()
+        .take(RIGHTS_LISTED)
+        .map(|row| (row.id, true, row.rights))
+        .collect();
+    match find_unlisted_thread(&client, &listed).await? {
+        Some(id) => picked.push((id, false, None)),
+        None => println!("unlisted thread: none found"),
+    }
+    for (n, (id, listed, mask)) in picked.iter().enumerate() {
+        let answer = client.chat_info_raw(id).await;
+        if let Err(e @ ProtoError::SessionExpired) = answer {
+            return Err(fail(e));
+        }
+        println!("-- thread {}", n + 1);
+        print_lines(&rights_lines(id, *listed, *mask, &answer));
+    }
+    Ok(())
+}
+
 /// The arguments after `buckets`: none, or `--keys` once (the form the task names; the output is
 /// always the key report). Anything else is a usage error.
 fn buckets_args(flags: &[&str]) -> bool {
@@ -3428,7 +3565,7 @@ async fn saved_status_set(plan: SavedStatusPlan) -> Result<(), Failure> {
         Err(SavedStatusError::Write(_)) => return Err((1, "saved list not changed".into())),
     };
     println!("set_bucket accepted before={count}");
-    for line in bucket_reply_envelope(&reply).lines() {
+    for line in top_level_shape(&reply).lines() {
         println!("{line}");
     }
     let (new_version, after) = read_saved_list(&client).await.map_err(|_| {
@@ -3607,7 +3744,7 @@ fn mute_sent_report(
     let kept = before
         .get(plan.chat)
         .is_some_and(|entry| entry.mute_mentions);
-    let envelope = bucket_reply_envelope(reply);
+    let envelope = top_level_shape(reply);
     let record = parse_chat_mutings(reply).ok();
     let mut lines = vec![
         muting_line("chat_mutings before:", before, plan.chat),
@@ -3625,7 +3762,8 @@ fn mute_sent_report(
     lines
 }
 
-fn bucket_reply_envelope(reply: &serde_json::Value) -> Shape {
+/// The top-level keys of a reply and the kinds of their values, nothing below them.
+fn top_level_shape(reply: &serde_json::Value) -> Shape {
     let mut envelope = Shape::scrubbed();
     match reply {
         serde_json::Value::Object(map) => {
@@ -7643,6 +7781,7 @@ mod search_chat_log_tests {
         assert!(counts_only(&["saved-status-set", "add"]));
         assert!(counts_only(&["media", "0/0/c", "files"]));
         assert!(counts_only(&["media"]));
+        assert!(counts_only(&["thread-rights"]));
         for other in [&[][..], &["search", "q"], &["history", "0/0/c"], &["me"]] {
             assert!(!counts_only(other), "{other:?}");
         }
@@ -9146,6 +9285,106 @@ mod thread_chain_tests {
                 "-- paging pages=3 messages=6 end-reached=yes stopped=empty-page \
               short-page-before-end=false descending=false older-across-pages=false overlap=true"
             ]
+        );
+    }
+
+    /// A message of `chat` whose thread holds `replies` messages.
+    fn parent_message(chat: &str, timestamp: i64, replies: i64) -> WireMessage {
+        yandex_proto::wire::parse_server_message(
+            &json!({
+                "ClientMessage": { "Plain": { "ChatId": chat, "Text": { "MessageText": "MARKER" } } },
+                "ServerMessageInfo": {
+                    "Timestamp": timestamp,
+                    "ThreadState": { "LastSeqNo": replies },
+                },
+            }),
+            None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn the_unlisted_thread_is_the_newest_with_replies_that_the_list_does_not_name() {
+        let page = [
+            parent_message("0/0/c", OLDER, 2),
+            parent_message("0/0/c", NEWEST, 3),
+            parent_message("0/0/c", NEWEST + 1, 0),
+        ];
+        let newest = format!("100/0/c_{NEWEST}");
+        let older = format!("100/0/c_{OLDER}");
+        let pick =
+            |listed: &[&str]| unlisted_thread("0/0/c", &page, &listed.iter().copied().collect());
+        assert_eq!(pick(&[]), Some(newest.clone()));
+        assert_eq!(pick(&[&newest]), Some(older.clone()));
+        assert_eq!(pick(&[&newest, &older]), None);
+    }
+
+    #[test]
+    fn the_rights_report_compares_both_sources_and_prints_no_id_or_value() {
+        let id = format!("100/0/MARKER_{NEWEST}");
+        let mask = Some(Rights::from_mask(1 << 1 | 1 << 3));
+        let answer = |names: serde_json::Value| {
+            Ok(json!({ "chats": [{
+                "chat_id": id,
+                "name": "MARKER",
+                "relations": { "rights": names, "role": "MARKER", "version": 4242, "0/0/MARKER": 1 },
+            }] }))
+        };
+        let same = rights_lines(
+            &id,
+            true,
+            mask,
+            &answer(json!(["leave", "write", "MARKER"])),
+        );
+        assert_eq!(
+            same,
+            [
+                "listed=true",
+                "list mask: join=false leave=true write=true write-to-thread=false",
+                "get_chats_info: join=false leave=true write=true write-to-thread=false",
+                "agree=true",
+                "chats[0].relations\tobject",
+                "chats[0].relations.<key>\tnumber",
+                "chats[0].relations.rights\tarray[3]",
+                "chats[0].relations.rights[]\tstring",
+                "chats[0].relations.role\tstring",
+                "chats[0].relations.version\tnumber",
+            ]
+        );
+        assert_no_value(&same.join("\n"));
+        let differs = rights_lines(&id, true, mask, &answer(json!(["join"])));
+        assert_eq!(differs[3], "agree=false");
+        // An unlisted thread has no mask to agree with.
+        let unlisted = rights_lines(&id, false, None, &answer(json!(["join"])));
+        assert_eq!(unlisted[..2], ["listed=false", "list mask: unknown"]);
+        assert_eq!(unlisted[3], "agree=unknown");
+    }
+
+    #[test]
+    fn a_rights_answer_without_a_relation_shows_its_keys_and_a_refusal_its_class() {
+        let bare = Ok(json!({ "chats": [{ "chat_id": "MARKER", "name": "MARKER" }] }));
+        assert_eq!(
+            rights_lines("100/0/x", false, None, &bare)[2..],
+            [
+                "get_chats_info: unknown",
+                "agree=unknown",
+                "chat_id\tstring",
+                "name\tstring"
+            ]
+        );
+        let empty = Ok(json!({ "chats": [] }));
+        assert_eq!(
+            rights_lines("100/0/x", false, None, &empty).last().unwrap(),
+            "chats\tarray[0]"
+        );
+        let refused = Err(ProtoError::Protocol(
+            "get_chats_info failed: MARKER".to_owned(),
+        ));
+        assert_eq!(
+            rights_lines("100/0/x", false, None, &refused)
+                .last()
+                .unwrap(),
+            "get_chats_info: refused (protocol)"
         );
     }
 
