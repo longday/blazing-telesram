@@ -1178,6 +1178,73 @@ fn the_voice_of_a_threads_parent_plays_on_under_a_reply_and_stops_with_its_delet
 }
 
 #[gpui::test]
+fn a_history_answer_without_the_parent_leaves_its_open_unlisted_thread_as_it_was(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = threads_harness(cx, vec![]);
+    h.fake.open_returns(Ok(FOURTEEN));
+    h.feed(cx, [ClientEvent::Connection(ConnectionState::Online)]);
+    open_group(&h, cx);
+    let mut parent = voice_message(PARENT_TS, "vf", Some("v.ogg"));
+    parent.thread = threaded(PARENT_TS, 4).thread;
+    h.feed(cx, [history("g", vec![parent], true)]);
+    let dir = tempfile::tempdir().unwrap();
+    playback_arrives(&h, cx, &dir, "vf");
+    click(cx, chip(PARENT_TS));
+    h.feed(cx, [history(&thread_of(PARENT_TS).0, vec![], true)]);
+    click(cx, msg!(1_700_000_000_000_002, "voice-toggle"));
+
+    let state = |h: &Harness, cx: &mut VisualTestContext| {
+        let key = crate::player::VoiceKey {
+            chat: ChatId(thread_of(PARENT_TS).0),
+            timestamp: ts(PARENT_TS),
+        };
+        let phase = h
+            .desktop
+            .read_with(cx, |d, cx| d.player.read(cx).voice(&key).phase);
+        let title = h.store.read_with(cx, |s, _| {
+            s.thread_title().map(|(chat, n)| (chat.to_owned(), n))
+        });
+        (phase, title)
+    };
+    let ClientEvent::History(mut chunk) = history("g", vec![text("g", PARENT_TS + 50)], false)
+    else {
+        unreachable!()
+    };
+    chunk.replaces = Some((None, None));
+    h.feed(cx, [ClientEvent::History(chunk)]);
+    assert!(h.store.read_with(cx, |s, _| {
+        s.timeline(&chat_g()).unwrap().messages.len() == 1 && s.thread_parent().is_some()
+    }));
+    assert_eq!(
+        state(&h, cx),
+        (VoicePhase::Playing, Some(("Команда".into(), 4)))
+    );
+
+    // Later changes of the message still reach the thread.
+    h.feed(
+        cx,
+        [ClientEvent::ThreadBriefChanged {
+            chat: chat_g(),
+            timestamp: ts(PARENT_TS),
+            thread: ThreadBrief {
+                replies: 5,
+                last_ts: ts(PARENT_TS + 9),
+            },
+        }],
+    );
+    assert_eq!(
+        state(&h, cx),
+        (VoicePhase::Playing, Some(("Команда".into(), 5)))
+    );
+    h.feed(cx, [delete_parent()]);
+    assert_eq!(
+        state(&h, cx),
+        (VoicePhase::Idle, Some(("Команда".into(), 5)))
+    );
+}
+
+#[gpui::test]
 fn a_raised_count_changes_the_message_and_leaves_its_authors_typing(cx: &mut TestAppContext) {
     let (h, cx) = open_threaded_chat(cx);
     let author = threaded(PARENT_TS, 4).author;

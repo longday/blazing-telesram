@@ -717,6 +717,9 @@ pub struct ChatStore {
     /// replaces the chat in it; `selected` stays the user's chat and is opened again when the
     /// thread closes.
     selected_thread: Option<ThreadId>,
+    /// The open thread's parent, once a history answer has dropped it from its chat's timeline: the
+    /// thread stays open and goes on showing it.
+    evicted_parent: Option<Message>,
 }
 
 impl EventEmitter<StoreEvent> for ChatStore {}
@@ -768,6 +771,7 @@ impl ChatStore {
             refresh_timer: None,
             threads: ThreadsState::default(),
             selected_thread: None,
+            evicted_parent: None,
         }
     }
 
@@ -800,6 +804,7 @@ impl ChatStore {
         self.typing.clear();
         self.threads = ThreadsState::default();
         self.selected_thread = None;
+        self.evicted_parent = None;
     }
 
     pub fn apply(&mut self, event: ClientEvent, cx: &mut Context<Self>) {
@@ -1473,11 +1478,44 @@ impl ChatStore {
             return Some((row.parent_chat.clone(), parent));
         }
         let ThreadRef { parent, parent_ts } = parse_thread_id(&id.0)?;
-        let messages = &self.timelines.get(&parent)?.messages;
-        let at = messages
-            .binary_search_by_key(&parent_ts, |m| m.timestamp)
-            .ok()?;
-        Some((parent, &messages[at]))
+        let message = self.loaded_message(&parent, parent_ts).or_else(|| {
+            self.evicted_parent
+                .as_ref()
+                .filter(|m| m.chat == parent && m.timestamp == parent_ts)
+        })?;
+        Some((parent, message))
+    }
+
+    fn loaded_message(&self, chat: &ChatId, ts: MessageTs) -> Option<&Message> {
+        let messages = &self.timelines.get(chat)?.messages;
+        let at = messages.binary_search_by_key(&ts, |m| m.timestamp).ok()?;
+        Some(&messages[at])
+    }
+
+    /// Applies a change of the message `(chat, ts)` to the kept copy of the open thread's parent.
+    fn change_evicted_parent(
+        &mut self,
+        chat: &ChatId,
+        ts: MessageTs,
+        change: impl FnOnce(&mut Message),
+        cx: &mut Context<Self>,
+    ) {
+        let Some(parent) = self
+            .evicted_parent
+            .as_mut()
+            .filter(|m| m.chat == *chat && m.timestamp == ts)
+        else {
+            return;
+        };
+        change(parent);
+        cx.emit(StoreEvent::Timeline {
+            chat: chat.clone(),
+            change: TimelineChange::Delta {
+                prepended: 0,
+                appended: 0,
+                touched: vec![],
+            },
+        });
     }
 
     /// The parent chat's name and the reply count of the open thread, from the same places.
@@ -1499,6 +1537,7 @@ impl ChatStore {
             return;
         }
         self.selected_thread = Some(thread.clone());
+        self.evicted_parent = None;
         self.send(Command::OpenThread(thread));
         self.want_thread_media();
         cx.notify();
@@ -2640,6 +2679,10 @@ impl ChatStore {
         for payload in &chunk.payloads {
             self.settle(&chunk.chat, payload, cx);
         }
+        let parent = self
+            .thread_parent()
+            .filter(|(chat, _)| *chat == chunk.chat)
+            .map(|(_, message)| message.clone());
         let timeline = self.timelines.entry(chunk.chat.clone()).or_default();
         let older_page = std::mem::take(&mut timeline.loading_older);
         // A page without messages cannot make progress; treat it as the start so loading stops.
@@ -2666,6 +2709,12 @@ impl ChatStore {
             TimelineChange::Reset
         };
         timeline.loaded = true;
+        if let Some(parent) = parent {
+            self.evicted_parent = self
+                .loaded_message(&parent.chat, parent.timestamp)
+                .is_none()
+                .then_some(parent);
+        }
         cx.emit(StoreEvent::Timeline {
             chat: chunk.chat,
             change,
@@ -2680,6 +2729,12 @@ impl ChatStore {
         if message.delivery == Delivery::Sent {
             self.typing_stopped(&message.chat, &message.author);
         }
+        self.change_evicted_parent(
+            &message.chat,
+            message.timestamp,
+            |parent| *parent = message.clone(),
+            cx,
+        );
         let Some(timeline) = self.timelines.get_mut(&message.chat).filter(|t| t.loaded) else {
             return;
         };
@@ -2738,6 +2793,7 @@ impl ChatStore {
 
     fn delete(&mut self, chat: &ChatId, ts: MessageTs, cx: &mut Context<Self>) {
         self.remove_media_message(chat, ts);
+        self.change_evicted_parent(chat, ts, mark_deleted, cx);
         let Some(timeline) = self.timelines.get_mut(chat) else {
             return;
         };
@@ -2748,9 +2804,7 @@ impl ChatStore {
         if message.body == MessageBody::Deleted {
             return;
         }
-        message.body = MessageBody::Deleted;
-        message.reply_to = None;
-        message.forwarded_from = None;
+        mark_deleted(message);
         cx.emit(StoreEvent::Timeline {
             chat: chat.clone(),
             change: TimelineChange::Delta {
@@ -2770,6 +2824,7 @@ impl ChatStore {
         reactions: Reactions,
         cx: &mut Context<Self>,
     ) {
+        self.change_evicted_parent(chat, ts, |m| m.reactions = reactions.clone(), cx);
         let Some(timeline) = self.timelines.get_mut(chat).filter(|t| t.loaded) else {
             return;
         };
@@ -2799,6 +2854,7 @@ impl ChatStore {
         thread: ThreadBrief,
         cx: &mut Context<Self>,
     ) {
+        self.change_evicted_parent(chat, ts, |m| m.thread = Some(thread), cx);
         let Some(timeline) = self.timelines.get_mut(chat).filter(|t| t.loaded) else {
             return;
         };
@@ -2815,6 +2871,13 @@ impl ChatStore {
             },
         });
     }
+}
+
+/// Turns a message into the placeholder of a deleted one.
+fn mark_deleted(message: &mut Message) {
+    message.body = MessageBody::Deleted;
+    message.reply_to = None;
+    message.forwarded_from = None;
 }
 
 /// The failure of a list whose message was deleted: the one state a change of reactions cannot mend.
