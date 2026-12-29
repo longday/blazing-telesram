@@ -3,7 +3,7 @@
 ## ADDED Requirements
 
 ### Requirement: Threads entry above the filters
-The sidebar SHALL show a «Треды» entry between the search row and the kind filters. The entry SHALL show the number of unread threads (see `threads`) and SHALL open the thread list in place of the chat list; leaving the list SHALL show the chat list again with its filter unchanged.
+The sidebar SHALL show a «Треды» entry between the search row and the kind filters. The entry SHALL show the number of unread replies in threads (see `threads`) and SHALL open the thread list in place of the chat list; leaving the list SHALL show the chat list again with its filter unchanged.
 
 #### Scenario: Entry position
 - **WHEN** the sidebar is shown

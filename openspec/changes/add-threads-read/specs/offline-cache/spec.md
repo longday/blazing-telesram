@@ -15,6 +15,11 @@ The cache SHALL keep the thread list (with the parent message and parent chat na
 - **WHEN** the user opens it offline
 - **THEN** the cached parent message and replies are shown
 
+#### Scenario: Offline thread never loaded
+- **GIVEN** a thread of the cached list that was never opened online
+- **WHEN** the user opens it offline
+- **THEN** the view says its replies are unavailable without a connection and does not say that the thread has no replies; once the connection returns the replies are loaded and shown
+
 #### Scenario: Chat history is not touched
 - **GIVEN** a chat whose history is cached up to a point
 - **WHEN** a thread of one of its messages is loaded

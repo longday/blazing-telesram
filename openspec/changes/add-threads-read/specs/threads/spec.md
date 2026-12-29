@@ -22,15 +22,25 @@ The client SHALL show the threads of the account in a list opened from the «Т�
 - **WHEN** a thread receives a newer reply than the thread above it
 - **THEN** its row moves above that thread
 
-#### Scenario: Answer at the server's limit
-- **GIVEN** the server's answer holds 300 threads, the most it was seen to return, and the cache holds a thread that the answer does not mention
+#### Scenario: Response of 300 or more threads
+- **GIVEN** the server's response holds 300 or more threads (300 was the size of every response seen until one of 302, so the size is not a proven cap), and the cache holds a thread that the response does not mention
 - **WHEN** the list is shown
-- **THEN** every thread of the answer is listed and the cached thread stays in the list with its last known state; threads beyond the server's limit are not listed
+- **THEN** every returned thread is listed, and cached threads absent from the response remain listed with their last-known state (a response of that size is not known to be the whole list, so nothing is removed from the cache)
 
-#### Scenario: Answer below the limit
-- **GIVEN** the server's answer holds fewer than 300 threads and every entry was read, and the cache holds a thread that the answer does not mention
+#### Scenario: Response below 300 threads
+- **GIVEN** the server's response holds fewer than 300 threads, every entry was read, no row was dropped and any required parent lookup succeeded, and the cache holds a thread that the response does not mention
 - **WHEN** the list is shown
-- **THEN** that thread is no longer listed
+- **THEN** that thread is no longer listed and its cached replies are removed (unless it is the open thread)
+
+#### Scenario: Response with an entry that could not be read
+- **GIVEN** the server's response holds fewer than 300 threads but one entry could not be read, a row was dropped or the parent lookup failed, and the cache holds a thread that the response does not mention
+- **WHEN** the list is shown
+- **THEN** every returned thread is listed and the cached thread remains listed with its last-known state
+
+#### Scenario: Back arrow of the list
+- **GIVEN** a thread is open and the thread list is shown
+- **WHEN** the user uses the back arrow in the list header
+- **THEN** the chat list is shown and the thread view is closed (the chat that was open before the thread comes back)
 
 ### Requirement: Thread list states and filter
 The thread list SHALL show an empty state when the account has no threads, a loading state until the first list is known, an error state with a retry when the first load fails, and a «Непрочитанные» filter that keeps only threads with unread replies. Typing in the search field SHALL filter the rows locally by parent chat name, parent author and parent text.
@@ -74,6 +84,16 @@ Opening a thread SHALL show, in the main area, a header naming the parent chat a
 - **WHEN** the user closes the thread view
 - **THEN** the thread list is shown again
 
+#### Scenario: Thread never loaded, opened offline
+- **GIVEN** a thread that was never loaded and the client is offline
+- **WHEN** the user opens it from the list
+- **THEN** a notice that its replies are unavailable without a connection is shown («Ответы недоступны без сети»), not «Ответов пока нет», whatever reply count its row shows
+
+#### Scenario: Thread known to have no replies
+- **GIVEN** a thread whose cached page reaches the start of the thread and holds no replies
+- **WHEN** the thread is opened, online or offline
+- **THEN** «Ответов пока нет» is shown
+
 ### Requirement: Thread view is read only
 In this version the thread view SHALL NOT allow any change: it SHALL show a notice in place of the message field, SHALL NOT send a read marker, and its messages SHALL NOT offer reply, reaction, edit, delete, forward or pin actions.
 
@@ -95,22 +115,22 @@ In this version the thread view SHALL NOT allow any change: it SHALL show a noti
 - **THEN** nothing is sent and the reaction is unchanged
 
 ### Requirement: Thread unread state
-A thread SHALL be unread when its newest reply number is greater than the number the account has read up to. The sidebar entry SHALL show the number of unread threads that are not muted and SHALL hide the number at zero; a muted thread keeps its unread mark in the list. A thread is muted when the server's entry says so; an entry without that flag is not muted.
+A thread SHALL be unread when its newest reply number is greater than the number the account has read up to. The sidebar entry SHALL show the sum of the unread replies of the threads that are not muted and SHALL hide the number at zero; a muted thread keeps its unread mark in the list. A thread is muted when the server's entry says so; an entry without that flag is not muted.
 
-#### Scenario: Count of threads, not replies
+#### Scenario: Count of replies, not threads
 - **GIVEN** two threads, one with five unread replies and one with one
 - **WHEN** the sidebar is shown
-- **THEN** the «Треды» entry shows 2
+- **THEN** the «Треды» entry shows 6
 
 #### Scenario: Muted thread
-- **GIVEN** two unread threads, one of them muted
+- **GIVEN** two threads with one unread reply each, one of them muted
 - **WHEN** the sidebar is shown
 - **THEN** the «Треды» entry shows 1 and the muted thread's row still shows its unread mark
 
 #### Scenario: No mute flag
 - **GIVEN** an unread thread whose entry carries no mute flag
 - **WHEN** the sidebar is shown
-- **THEN** the thread is counted in the entry's number
+- **THEN** its unread replies are counted in the entry's number
 
 #### Scenario: Nothing unread
 - **WHEN** no thread has unread replies
