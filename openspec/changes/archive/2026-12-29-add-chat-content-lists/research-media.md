@@ -1,10 +1,23 @@
 # Research: media, files and links of a chat (`get_media_messages`)
 
-## R-app-media (3.3, partial, 2026-12-27)
+## R-app-media (3.3, partial, 2026-12-27; completed 2026-12-29)
 
 Guarded macOS release, isolated cache. Opened the panel, saw file download controls, switched to Links and back. No original downloaded, no account write sent. No user-designated chat or approved download. The title sweep, 20-chat retry measurement, chat-kind matrix and forwarded-file timestamp comparison remain unverified live.
 
-## R-app-grid (4.2, partial, 2026-12-27)
+### Second run (2026-12-29, `738ec08`, `bt-vm`, reads only)
+
+**Method.** App checks used a release build with throwaway changes, not committed: at start it picked one chat that fits the case and showed only that chat, and it logged booleans and counts. For the forwarded file it also reduced the Files tab to that one row. The interface was driven by real clicks. No outgoing push was logged by the app.
+
+- **Titles** (`bt-probe media <chat> links`, first pages of all 122 chats): 466 of 1458 addresses have a title, 32 %, against 31 % in 0.4. No sign that matching by `url` loses titles.
+- **503 in the app** (the measurement 3.3 asks for; a separate throwaway build that only narrowed the chat list and logged request outcomes): Links was opened by clicks in 72 chats. 61 have a recorded outcome, 55 of them with links. 2 of the 61 first pages answered 503 (3 %); both showed the error with «Повторить», and the first click loaded the list in both. The other 11 chats are left out: the script matched rows to its log by position and the order on screen differed. A repeat on 3 of those rows showed the requests being sent and answered.
+- **503 in the probe** (first pages of all 122 chats): 8 answered 503 (7 %; 15 % in 0.4); the first repeat answered in 7 of 8, none stayed failed. Together the first retry worked in 9 of 10. The probe never retries by itself, and neither does the app.
+- **Retry on an older page, in the app:** seen once; one click loaded the page.
+- **Chat kinds:** the row «Медиа, файлы и ссылки» is there for a group, a private chat and a channel; Files and Links opened in each.
+- **Paging:** the links of the group (2 pages) and of the private chat (15 pages) were scrolled to the last page. The channel had one page.
+- **Forwarded file:** listed in Files with the time of the forwarding message: a message of this chat has exactly that timestamp, the original's timestamp differs, and the row showed the forwarding time.
+- **Download:** done with the user's approval. The self chat has no files, so the user approved sending one 71-byte text file from a second account to the account under test (one write, by the web client, not by the app). The row's download control saved the file to `~/Downloads`; size and SHA-256 equal the sent file; the row then offered «Показать в Finder». The local copies were removed; the message stays in the chat. No outgoing push was logged by the app.
+
+## R-app-grid (4.2, partial, 2026-12-27; completed 2026-12-29)
 
 The grid showed thumbnails and a count badge. Scrolling to the end caused another media request. A three-picture album opened; each position showed image detail, and Escape returned to the grid. Another album advanced to its second position but the image check there was inconclusive. One media fetch returned 403 during the run; not linked to a particular image. No media-list request failed. No outgoing writes observed.
 
@@ -15,7 +28,18 @@ The app check did not establish which messages were outside loaded history, forw
 - Eight pages, 18 two-picture messages. Of 36 thumbnails, 34 decoded with ImageIO; one first and one second thumbnail returned HTTP 404 again on a second read. No HTTP 403 in this sample.
 - In the instrumented app, the second position of a pair initially had no preview and no completed fetch. It acquired a preview after one successful fetch, including closing and reopening the pair while waiting.
 - In another chat the app received HTTP 403 for a forwarded single-picture cover. Matching the failed thumbnail to the media response in memory and repeating that same thumbnail request gave HTTP 403 again. No original was requested. This was not the pair's second image. The earlier run retained no identifiers for cross-run matching.
-- The outside-history and video checks and successful opening of a forwarded image remain unconfirmed live.
+- The outside-history and video checks and successful opening of a forwarded image were unconfirmed live here; see the next run.
+
+### Second run (2026-12-29, same method as R-app-media's second run)
+
+For the album and the forwarded picture the grid was reduced to that one message, chosen so that its thumbnails were readable.
+
+- **Album outside loaded history:** the viewer opened a two-picture message that was not in the loaded timeline; both pictures had their image. Reopening worked.
+- **Forwarded picture:** listed, opened, its image was there.
+- **Video:** in a chat with 13 video files (recognised by file extension) in Files, none of their messages was among the 27 grid items of the first page.
+- **Closing:** Escape closed the viewer and returned to the grid.
+
+With the thumbnails, count badge and paging of the first run, every check of 4.2 is recorded. Known limit: the server refuses some thumbnails (403, 404 above); those stay placeholders.
 
 Notes of the change `add-chat-content-lists` (CCL) for units M (files and links) and G (the picture grid), and for the important list (see the finding below). One writer at a time per section: **R-bundle** is task 0.2 (static, below); R-media-live is 0.4 (after 3.1), R-app-media 3.3, R-app-grid 4.2. The sister note is `research-search.md` (in-chat `search`); the method, the build and the file list are recorded there once and are not repeated: **build 3.7.5, files under `https://yastatic.net/s3/chat-static/telemessenger/_/3.7.5/web/`, read on 2026-11-30, anonymous and cookie-less, nothing called** (see "Method" in `research-search.md`). No code is reproduced; names of wire methods, keys, i18n keys and module roles only.
 
