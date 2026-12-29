@@ -1,10 +1,10 @@
-//! The thread list of the sidebar and the parts of the read-only thread view (add-threads-read, unit A).
+//! The thread list of the sidebar and the parts of the thread view that a chat has not.
 //!
 //! What the list shows is a pure function of the store's `ThreadsState`, the query and the filter
 //! (`list_body`, `row_text`); the rows are built on demand for the visible range. The view itself is the
 //! chat pane with a thread's messages in the timeline (they are the store's timeline under the thread's id),
-//! a header, the parent message above the replies and a notice in place of the composer. Nothing here
-//! sends anything but the requests that read: the list and the thread.
+//! a header and the parent message above the replies. Nothing here sends anything but the requests that
+//! read: the list and the thread.
 
 use crate::desktop::Desktop;
 use crate::format::{Clock, chat_time, one_line, replies_label};
@@ -439,22 +439,4 @@ pub(crate) fn parent_block(row: Option<Div>) -> AnyElement {
             .child("Исходное сообщение недоступно")
             .into_any_element(),
     }
-}
-
-/// The notice in place of the message field. Debug selector: `thread-readonly-notice`.
-pub(crate) fn readonly_notice() -> AnyElement {
-    div()
-        .debug_selector(|| "thread-readonly-notice".into())
-        .flex_none()
-        .px(px(16.))
-        .py(px(14.))
-        .flex()
-        .justify_center()
-        .bg(rgb(PANEL))
-        .border_t_1()
-        .border_color(rgb(DIVIDER))
-        .text_size(px(13.))
-        .text_color(rgb(MUTED))
-        .child("Ответы в тредах пока недоступны")
-        .into_any_element()
 }

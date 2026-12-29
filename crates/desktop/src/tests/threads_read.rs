@@ -1,4 +1,4 @@
-//! The thread list and the read-only thread view (THREADS 3.4).
+//! The thread list and the thread view (THREADS 3.4, add-threads-write).
 
 use super::*;
 
@@ -395,7 +395,7 @@ fn a_row_opens_its_thread_and_the_close_control_leaves_it(cx: &mut TestAppContex
 }
 
 #[gpui::test]
-fn a_thread_shows_its_parent_above_the_replies_and_a_notice_in_place_of_the_composer(
+fn a_thread_shows_its_parent_above_the_replies_and_a_composer_that_asks_for_a_reply(
     cx: &mut TestAppContext,
 ) {
     let (h, cx) = threads_harness(cx, vec![thread_row(1, 20, 0, false)]);
@@ -408,9 +408,18 @@ fn a_thread_shows_its_parent_above_the_replies_and_a_notice_in_place_of_the_comp
     assert!(y(cx, "thread-header-title") < y(cx, "thread-parent"));
     assert!(y(cx, "thread-parent") < y(cx, msg!(1)));
     assert!(y(cx, msg!(1)) < y(cx, msg!(2)));
-    assert!(shown(cx, "thread-readonly-notice"));
-    assert!(y(cx, msg!(2)) < y(cx, "thread-readonly-notice"));
-    assert!(!shown(cx, "composer") && !shown(cx, "composer-send"));
+    assert!(shown(cx, "composer-send"));
+    assert!(y(cx, msg!(2)) < y(cx, "composer"));
+    assert_eq!(placeholder(&h, cx), "Ответ...");
+
+    h.store.update(cx, |s, cx| s.select(chat_g(), cx));
+    cx.run_until_parked();
+    assert_eq!(placeholder(&h, cx), "Написать сообщение…");
+}
+
+fn placeholder(h: &Harness, cx: &mut VisualTestContext) -> String {
+    h.desktop
+        .read_with(cx, |d, cx| d.composer_input().read(cx).placeholder().into())
 }
 
 #[gpui::test]
@@ -423,7 +432,7 @@ fn a_thread_whose_parent_is_unknown_shows_a_placeholder_in_its_place(cx: &mut Te
 }
 
 #[gpui::test]
-fn the_menu_of_a_thread_message_offers_only_what_reads(cx: &mut TestAppContext) {
+fn the_menu_of_a_reply_offers_all_but_message_mode(cx: &mut TestAppContext) {
     let (h, cx) = threads_harness(cx, vec![thread_row(1, 20, 0, false)]);
     let mut liked = reply_in(1, 1);
     liked.reactions = reactions_of(&[(LIKE, 2)], None);
@@ -431,29 +440,48 @@ fn the_menu_of_a_thread_message_offers_only_what_reads(cx: &mut TestAppContext) 
 
     right_click(cx, msg!(1));
     assert!(shown(cx, "message-menu"));
-    assert_eq!(shown_menu_entries(cx), ["menu-reactors", "menu-copy"]);
+    assert_eq!(
+        shown_menu_entries(cx),
+        ["menu-reactions", "menu-reactors", "menu-reply", "menu-copy"]
+    );
 }
 
 #[gpui::test]
-fn the_menu_of_an_own_thread_message_has_no_edit_and_no_delete(cx: &mut TestAppContext) {
+fn the_menu_of_an_own_reply_adds_edit_and_delete(cx: &mut TestAppContext) {
     let (h, cx) = threads_harness(cx, vec![thread_row(1, 20, 0, false)]);
     open_thread_view(&h, cx, 1, vec![own(&tid(1).0, 1, "мой ответ")], true);
 
     right_click(cx, msg!(1));
     assert!(shown(cx, "message-menu"));
-    assert_eq!(shown_menu_entries(cx), ["menu-copy"]);
+    assert_eq!(
+        shown_menu_entries(cx),
+        [
+            "menu-reactions",
+            "menu-reply",
+            "menu-copy",
+            "menu-edit",
+            "menu-delete"
+        ]
+    );
 }
 
 #[gpui::test]
-fn a_reaction_chip_of_a_thread_message_is_not_a_control(cx: &mut TestAppContext) {
+fn a_click_on_a_reaction_of_a_reply_toggles_it_in_the_thread(cx: &mut TestAppContext) {
     let (h, cx) = threads_harness(cx, vec![thread_row(1, 20, 0, false)]);
     let mut liked = reply_in(1, 1);
     liked.reactions = reactions_of(&[(LIKE, 2)], Some(LIKE));
     open_thread_view(&h, cx, 1, vec![liked], true);
 
-    assert!(shown(cx, msg!(1, "reaction-100102")), "the chip is shown");
     click(cx, msg!(1, "reaction-100102"));
-    assert!(h.commands().is_empty(), "and sends nothing");
+    assert_eq!(h.commands(), [toggle_in_thread(1, LIKE)]);
+}
+
+fn toggle_in_thread(i: i64, code: i64) -> Command {
+    Command::ToggleReaction {
+        chat: thread_chat(1),
+        timestamp: ts(i),
+        code: ReactionCode(code),
+    }
 }
 
 #[gpui::test]
@@ -563,24 +591,24 @@ fn a_reply_to_a_thread_changes_neither_the_open_chat_nor_the_chat_list(cx: &mut 
 }
 
 #[gpui::test]
-fn the_dispatch_of_every_write_is_refused_in_a_thread(cx: &mut TestAppContext) {
-    let (h, cx) = threads_harness(cx, vec![thread_row(1, 20, 0, false)]);
-    open_thread_view(
-        &h,
-        cx,
-        1,
-        vec![reply_in(1, 1), own(&tid(1).0, 2, "мой ответ")],
-        true,
-    );
+fn message_mode_and_writes_to_the_parent_are_refused_in_a_thread(cx: &mut TestAppContext) {
+    let mut row = thread_row(1, 20, 0, false);
+    let parent = row.parent.as_mut().unwrap();
+    parent.outgoing = true;
+    parent.reactions = reactions_of(&[(LIKE, 2)], None);
+    let (h, cx) = threads_harness(cx, vec![row]);
+    open_thread_view(&h, cx, 1, vec![reply_in(1, 1)], true);
 
+    right_click(cx, msg!(901));
+    assert_eq!(shown_menu_entries(cx), ["menu-reactors", "menu-copy"]);
+    cx.simulate_keystrokes("escape");
+    click(cx, msg!(901, "reaction-100102"));
     cx.update(|window, app| {
         h.desktop.update(app, |d, cx| {
-            d.toggle_reaction(thread_chat(1), ts(1), ReactionCode(LIKE), cx);
-            d.start_reply(ts(1), window, cx);
-            d.start_edit(ts(2), cx);
+            d.toggle_reaction(thread_chat(1), ts(901), ReactionCode(LIKE), cx);
+            d.start_reply(ts(901), window, cx);
+            d.start_edit(ts(901), cx);
             d.enter_mode(thread_chat(1), ts(1), window, cx);
-            d.delete_pending = vec![(thread_chat(1), ts(2))];
-            d.confirm_delete(cx);
         })
     });
     cx.run_until_parked();
@@ -588,30 +616,161 @@ fn the_dispatch_of_every_write_is_refused_in_a_thread(cx: &mut TestAppContext) {
     assert!(h.commands().is_empty(), "no command reached the core");
     assert_eq!(composer_reply(&h, cx), None);
     assert_eq!(h.desktop.read_with(cx, |d, _| d.composer_editing()), None);
-    assert_eq!(composer_text(&h, cx), "");
     assert!(!h.desktop.read_with(cx, |d, cx| d.in_mode(cx)));
 }
 
+/// The two drafts of a chat and of its thread: each composer shows its own, and Enter sends it there.
 #[gpui::test]
-fn a_draft_typed_in_a_chat_is_not_sent_into_a_thread_opened_after_it(cx: &mut TestAppContext) {
+fn a_chat_and_its_thread_keep_their_own_drafts(cx: &mut TestAppContext) {
     let (h, cx) = threads_harness(cx, vec![thread_row(1, 20, 0, false)]);
     open_group(&h, cx);
-    cx.update(|_, app| {
-        h.desktop.update(app, |d, cx| {
-            d.composer_input()
-                .update(cx, |input, cx| input.set_text("привет", cx))
-        })
-    });
+    cx.simulate_input("для чата");
     open_thread_list(&h, cx);
     click(cx, "thread-row-0");
     h.feed(cx, [history(&tid(1).0, vec![reply_in(1, 1)], true)]);
-    assert!(shown(cx, "thread-view"));
+    assert_eq!(composer_text(&h, cx), "", "the chat's text stays there");
     h.commands();
 
-    cx.update(|_, app| h.desktop.update(app, |d, cx| d.submit(cx)));
-    cx.run_until_parked();
+    cx.simulate_input("для треда");
+    assert!(h.commands().is_empty(), "typing in a thread sends nothing");
+    click(cx, "thread-close");
+    let saved = |chat, text: &str| {
+        Command::SaveDraft(Draft {
+            chat,
+            text: text.into(),
+            reply_to: None,
+        })
+    };
+    let commands = h.commands();
+    assert!(
+        commands.contains(&saved(thread_chat(1), "для треда")),
+        "{commands:?}"
+    );
+    assert_eq!(composer_text(&h, cx), "для чата");
+    h.store.read_with(cx, |s, _| {
+        let of_chat = s.draft(&chat_g()).map(|d| d.text.as_str());
+        assert_eq!(of_chat, Some("для чата"), "what the chat list shows");
+    });
 
-    assert!(h.commands().is_empty(), "nothing is sent from a thread");
+    click(cx, "thread-row-0");
+    assert_eq!(composer_text(&h, cx), "для треда");
+    h.commands();
+    cx.simulate_keystrokes("enter");
+    assert_eq!(
+        h.commands(),
+        [Command::Send {
+            chat: thread_chat(1),
+            text: "для треда".into(),
+            reply_to: None,
+        }]
+    );
+}
+
+#[gpui::test]
+fn a_reply_is_shown_as_pending_and_then_once_as_sent(cx: &mut TestAppContext) {
+    let (h, cx) = threads_harness(cx, vec![thread_row(1, 20, 0, false)]);
+    open_with(&h, cx, vec![text("g", 1)]);
+    open_thread_view(&h, cx, 1, vec![reply_in(1, 1)], true);
+    let shown_replies = |h: &Harness, cx: &mut VisualTestContext| {
+        h.store.read_with(cx, |s, _| {
+            let messages = &s.timeline(&thread_chat(1)).unwrap().messages;
+            messages.iter().map(|m| m.timestamp).collect::<Vec<_>>()
+        })
+    };
+
+    let mine = pending(&tid(1).0, 9, "p1", "мой ответ");
+    h.feed(cx, [ClientEvent::MessageUpserted(mine)]);
+    assert!(shown(cx, msg!(9)));
+    assert_eq!(shown_replies(&h, cx), [ts(1), ts(9)]);
+
+    h.feed(
+        cx,
+        [
+            ClientEvent::PendingSettled {
+                chat: thread_chat(1),
+                payload: PayloadId("p1".into()),
+            },
+            live_reply(own(&tid(1).0, 7, "мой ответ")),
+            live_reply(own(&tid(1).0, 7, "мой ответ")),
+        ],
+    );
+    assert_eq!(shown_replies(&h, cx), [ts(1), ts(7)]);
+    assert_eq!(stamps(&h, cx), [1], "the chat gains no message");
+}
+
+#[gpui::test]
+fn a_reply_can_be_quoted_edited_and_deleted_from_its_menu(cx: &mut TestAppContext) {
+    let (h, cx) = threads_harness(cx, vec![thread_row(1, 20, 0, false)]);
+    let replies = vec![reply_in(1, 1), own(&tid(1).0, 2, "старый")];
+    open_thread_view(&h, cx, 1, replies, true);
+
+    right_click(cx, msg!(1));
+    click(cx, "menu-reply");
+    cx.simulate_input("ответ");
+    cx.simulate_keystrokes("enter");
+    let commands = h.commands();
+    let [
+        Command::Send {
+            chat,
+            text,
+            reply_to: Some(target),
+        },
+    ] = commands.as_slice()
+    else {
+        panic!("one reply expected: {commands:?}")
+    };
+    assert_eq!((chat, text.as_str()), (&thread_chat(1), "ответ"));
+    assert_eq!(target.timestamp, ts(1));
+
+    right_click(cx, msg!(2));
+    click(cx, "menu-edit");
+    cx.simulate_keystrokes("secondary-a");
+    cx.simulate_input("новый");
+    cx.simulate_keystrokes("enter");
+    right_click(cx, msg!(2));
+    click(cx, "menu-delete");
+    click(cx, "confirm-delete");
+    assert_eq!(
+        h.commands(),
+        [
+            Command::Edit {
+                chat: thread_chat(1),
+                timestamp: ts(2),
+                text: "новый".into(),
+            },
+            Command::Delete {
+                chat: thread_chat(1),
+                timestamp: ts(2),
+            }
+        ]
+    );
+}
+
+#[gpui::test]
+fn a_reaction_is_chosen_for_a_reply_from_its_menu(cx: &mut TestAppContext) {
+    let (h, cx) = threads_harness(cx, vec![thread_row(1, 20, 0, false)]);
+    open_thread_view(&h, cx, 1, vec![reply_in(1, 1)], true);
+    right_click(cx, msg!(1));
+    click(cx, "menu-reaction-100101");
+    assert_eq!(h.commands(), [toggle_in_thread(1, 100101)]);
+}
+
+#[gpui::test]
+fn a_reply_that_could_not_be_stored_comes_back_to_the_threads_composer(cx: &mut TestAppContext) {
+    let (h, cx) = threads_harness(cx, vec![thread_row(1, 20, 0, false)]);
+    open_thread_view(&h, cx, 1, vec![reply_in(1, 1)], true);
+    h.feed(
+        cx,
+        [ClientEvent::SendRefused {
+            draft: Draft {
+                chat: thread_chat(1),
+                text: "мой ответ".into(),
+                reply_to: None,
+            },
+            reason: "диск переполнен".into(),
+        }],
+    );
+    assert_eq!(composer_text(&h, cx), "мой ответ");
 }
 
 // ---- review findings ----
@@ -1042,7 +1201,7 @@ fn the_reply_count_opens_the_thread_with_the_message_as_its_parent(cx: &mut Test
     h.feed(cx, [history(&id, vec![text(&id, 5)], true)]);
 
     // The list holds no row of the thread: the message that was clicked stands in.
-    assert!(shown(cx, "thread-view") && shown(cx, "thread-readonly-notice"));
+    assert!(shown(cx, "thread-view") && shown(cx, "composer"));
     assert!(shown(cx, "thread-parent") && !shown(cx, "thread-parent-missing"));
     assert!(shown(cx, msg!(5)));
     right_click(cx, msg!(1_700_000_000_000_002));

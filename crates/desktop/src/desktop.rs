@@ -369,7 +369,7 @@ impl Desktop {
     fn place_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let covered = self.blocked(cx);
         self.covered = covered;
-        if !covered && self.open.is_some() && !self.thread_open() && !self.in_mode(cx) {
+        if !covered && self.open.is_some() && !self.in_mode(cx) {
             window.focus(&self.compose.input.focus_handle(cx));
         } else if let Some(dialog) = self.new_chat.as_ref() {
             window.focus(&dialog.first_field().focus_handle(cx));
@@ -446,7 +446,7 @@ impl Desktop {
         }
     }
 
-    /// Whether a thread is the open conversation: its view has no composer and nothing in it writes.
+    /// Whether a thread is the open conversation.
     pub(crate) fn thread_open(&self) -> bool {
         self.open.as_ref().is_some_and(|o| is_thread_id(&o.chat.0))
     }
@@ -2410,7 +2410,7 @@ impl Desktop {
             rows,
             texts: self.texts.clone(),
             picking: self.picking.clone(),
-            read_only: in_thread,
+            in_thread,
         };
         let parent = thread_head.as_ref().map(|(_, parent)| {
             threads::parent_block(
@@ -2635,11 +2635,7 @@ impl Desktop {
             .children(pinned_bar)
             .children(parent)
             .child(div().flex_1().min_h_0().child(content))
-            .child(if in_thread {
-                threads::readonly_notice()
-            } else {
-                self.composer_view(cx).into_any_element()
-            })
+            .child(self.composer_view(cx))
             .into_any_element()
     }
 }

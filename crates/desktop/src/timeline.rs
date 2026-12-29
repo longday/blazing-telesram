@@ -106,9 +106,9 @@ pub struct RowContext {
     pub rows: RowBounds,
     pub texts: TextLayouts,
     pub picking: Entity<PickState>,
-    /// The rows belong to a thread's view: no control of a message writes (a reaction chip is not a control,
-    /// a primary-modifier click does not enter message mode) and every author is named, as in a group.
-    pub read_only: bool,
+    /// The rows belong to a thread's view: every author is named, as in a group, no message counts its
+    /// replies, and a primary-modifier click does not enter message mode.
+    pub in_thread: bool,
 }
 
 /// Renders message `ix` of the context's chat; pure in the store so it can run inside list callbacks.
@@ -122,7 +122,7 @@ pub fn message_row(ctx: &RowContext, ix: usize, cx: &App) -> AnyElement {
     };
     let prev = ix.checked_sub(1).map(|i| &messages[i]);
     let next = messages.get(ix + 1);
-    let kind = if ctx.read_only {
+    let kind = if ctx.in_thread {
         Some(ChatKind::Group)
     } else {
         store.chat(chat).map(|c| c.kind)
@@ -382,7 +382,7 @@ pub fn parent_row(ctx: &RowContext, m: &Message, cx: &App) -> Div {
 fn bubble(ctx: &RowContext, store: &ChatStore, cx: &App, m: &Message, show_name: bool) -> Div {
     let ts = m.timestamp;
     let (desktop, chat) = (ctx.desktop.clone(), ctx.chat.clone());
-    let markable = eligible(m) && !ctx.read_only;
+    let markable = eligible(m) && !ctx.in_thread;
     div()
         .on_mouse_down(MouseButton::Right, move |event, _, cx| {
             desktop
@@ -525,7 +525,8 @@ fn failure(ctx: &RowContext, m: &Message) -> Option<Div> {
 
 /// The reaction chips of a sent, non-deleted message: a wrapping row below the body. A chip shows the
 /// type's emoji (the neutral glyph for a code outside the table) and its count, the account's own
-/// type is highlighted, and a left click toggles that type. Debug selectors: `msg-{ts}-reaction-{code}`.
+/// type is highlighted, and a left click toggles that type; the chips of a thread's parent, a message of
+/// another chat, take no click. Debug selectors: `msg-{ts}-reaction-{code}`.
 fn reaction_chips(ctx: &RowContext, m: &Message) -> Option<Div> {
     if !matches!(m.delivery, Delivery::Sent)
         || matches!(m.body, MessageBody::Deleted)
@@ -533,7 +534,7 @@ fn reaction_chips(ctx: &RowContext, m: &Message) -> Option<Div> {
     {
         return None;
     }
-    let (ts, read_only) = (m.timestamp, ctx.read_only);
+    let (ts, writable) = (m.timestamp, m.chat == ctx.chat);
     let chips = m
         .reactions
         .counts
@@ -551,7 +552,7 @@ fn reaction_chips(ctx: &RowContext, m: &Message) -> Option<Div> {
                 .py(px(2.))
                 .rounded_full()
                 .bg(rgb(if own { REACTION_OWN } else { REACTION_CHIP }))
-                .when(!read_only, |d| d.cursor_pointer())
+                .when(writable, |d| d.cursor_pointer())
                 .child(
                     div()
                         .text_size(px(14.))
@@ -564,7 +565,7 @@ fn reaction_chips(ctx: &RowContext, m: &Message) -> Option<Div> {
                         .text_color(rgb(INK))
                         .child(count.to_string()),
                 )
-                .when(!read_only, |d| {
+                .when(writable, |d| {
                     d.on_click(move |_, _, cx| {
                         desktop
                             .update(cx, |desktop, cx| {
@@ -593,7 +594,7 @@ pub(crate) fn reply_count(m: &Message) -> Option<(ThreadId, String)> {
 /// The reply count under a message of a chat; a click opens the thread. A thread's own view has none:
 /// its parent's thread is the one that is open. Debug selector: `reply-count-{ts}`.
 fn reply_count_chip(ctx: &RowContext, m: &Message) -> Option<Div> {
-    if ctx.read_only {
+    if ctx.in_thread {
         return None;
     }
     let (thread, label) = reply_count(m)?;
