@@ -11,6 +11,7 @@ use crate::timeline::fragment_lines;
 use crate::widgets::{Ellipsis, Icon, button, icon};
 use bt_chat_core::model::{
     ChatId, Delivery, Draft, Message, MessageBody, MessageTs, ReplyTarget, is_thread_id,
+    thread_id_of,
 };
 use bt_chat_core::reactions::{KNOWN, ReactionCode};
 use gpui::{prelude::*, *};
@@ -79,6 +80,7 @@ enum MenuAction {
     Reactors,
     Quote,
     Reply,
+    Discuss,
     Copy,
     Select,
     Edit,
@@ -91,6 +93,7 @@ impl MenuAction {
             Self::Reactors => "menu-reactors",
             Self::Quote => "menu-quote",
             Self::Reply => "menu-reply",
+            Self::Discuss => "menu-discuss",
             Self::Copy => "menu-copy",
             Self::Select => "menu-select",
             Self::Edit => "menu-edit",
@@ -98,10 +101,10 @@ impl MenuAction {
         }
     }
 
-    /// The line icon of the entry; «Кто отреагировал» has none (the entry keeps the icon's room).
+    /// The line icon of the entry; one without an icon keeps its room.
     fn icon(self) -> Option<Icon> {
         match self {
-            Self::Reactors | Self::Quote => None,
+            Self::Reactors | Self::Quote | Self::Discuss => None,
             Self::Reply => Some(Icon::Reply),
             Self::Copy => Some(Icon::Copy),
             Self::Select => None,
@@ -116,6 +119,7 @@ impl MenuAction {
             Self::Reactors => "Кто отреагировал",
             Self::Quote => "Цитировать",
             Self::Reply => "Ответить",
+            Self::Discuss => "Обсудить",
             Self::Copy if picked => "Скопировать выделенное",
             Self::Copy => "Скопировать текст",
             Self::Select => "Выбрать",
@@ -148,6 +152,10 @@ fn menu_actions(m: &Message, quotable: bool) -> Vec<MenuAction> {
             actions.push(MenuAction::Quote);
         }
         actions.push(MenuAction::Reply);
+    }
+    // No thread can be named for a message of a thread.
+    if eligible(m) && thread_id_of(&m.chat, m.timestamp).is_some() {
+        actions.push(MenuAction::Discuss);
     }
     if copy_text(m).is_some() {
         actions.push(MenuAction::Copy);
@@ -832,6 +840,11 @@ impl Desktop {
                 }
             }
             MenuAction::Reply => self.start_reply(menu.timestamp, window, cx),
+            MenuAction::Discuss => {
+                if let Some(thread) = thread_id_of(&menu.chat, menu.timestamp) {
+                    self.open_thread(thread, cx);
+                }
+            }
             MenuAction::Copy => {
                 let text = self.selection_copy(menu.timestamp, cx).or_else(|| {
                     let message = self.find_message(menu.timestamp, cx)?;

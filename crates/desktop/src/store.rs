@@ -1530,6 +1530,16 @@ impl ChatStore {
         Some((&self.chat(&chat)?.title, message.thread.as_ref()?.replies))
     }
 
+    /// Whether nobody has answered in the open thread as far as is known here: the list lacks it, and its
+    /// parent message counts no reply.
+    pub fn thread_unstarted(&self) -> bool {
+        let listed = |id| self.threads.rows.iter().any(|row| &row.id == id);
+        !self.selected_thread.as_ref().is_some_and(listed)
+            && self
+                .thread_parent()
+                .is_some_and(|(_, m)| m.thread.is_none_or(|t| t.replies == 0))
+    }
+
     /// Opens a thread: the core answers with its newest page, as for a chat. Never marks
     /// anything as read. Older pages are `load_older` of the thread's id as a chat id.
     pub fn select_thread(&mut self, thread: ThreadId, cx: &mut Context<Self>) {

@@ -1296,26 +1296,13 @@ impl<B: Backend> Engine<B> {
     /// The user opened `chat` (or a thread: its id stands in the chat's place): the cache first,
     /// then the newest page from the server.
     fn open(&mut self, chat: ChatId) {
-        let limit = self.config.history_limit;
-        let cached = self
-            .db(self.cache.history(&chat, None, limit))
-            .map(|chunk| self.with_outbox(chunk));
+        let cached = self.cached_newest(&chat);
         self.open_chat = Some(chat.clone());
         self.backend.watch(Some(&chat));
         let fetch = self.is_online();
         // With a fetch coming, an empty cache is not worth an (empty) event.
-        match cached {
-            Some(chunk) if !fetch || !chunk.messages.is_empty() => {
-                self.emit(ClientEvent::History(chunk))
-            }
-            None if !fetch => self.emit(ClientEvent::History(HistoryChunk {
-                chat: chat.clone(),
-                messages: Vec::new(),
-                reached_start: false,
-                replaces: None,
-                payloads: Vec::new(),
-            })),
-            _ => {}
+        if !fetch || !cached.messages.is_empty() {
+            self.emit(ClientEvent::History(cached));
         }
         self.resolve_pin_preview(&chat, false);
         if fetch {
@@ -1323,18 +1310,27 @@ impl<B: Backend> Engine<B> {
         }
     }
 
+    /// The newest cached page of `chat` with its unconfirmed messages.
+    fn cached_newest(&self, chat: &ChatId) -> HistoryChunk {
+        self.with_outbox(self.cached_page(chat, None))
+    }
+
     fn emit_cached_older(&mut self, chat: ChatId, before: MessageTs) {
+        let chunk = self.cached_page(&chat, Some(before));
+        self.emit(ClientEvent::History(chunk));
+    }
+
+    /// A page of the cache; an empty one when the cache cannot be read.
+    fn cached_page(&self, chat: &ChatId, before: Option<MessageTs>) -> HistoryChunk {
         let limit = self.config.history_limit;
-        let chunk = self
-            .db(self.cache.history(&chat, Some(before), limit))
-            .unwrap_or(HistoryChunk {
-                chat,
+        self.db(self.cache.history(chat, before, limit))
+            .unwrap_or_else(|| HistoryChunk {
+                chat: chat.clone(),
                 messages: Vec::new(),
                 reached_start: false,
                 replaces: None,
                 payloads: Vec::new(),
-            });
-        self.emit(ClientEvent::History(chunk));
+            })
     }
 
     // -- connection lifecycle -------------------------------------------------------------
@@ -3917,6 +3913,11 @@ impl<B: Backend> Engine<B> {
                 // Paging must always answer, or the UI would wait forever for the chunk.
                 if let Some(before) = fetch.before {
                     self.emit_cached_older(fetch.chat, before);
+                } else if is_thread_id(&fetch.chat.0) {
+                    // A thread nobody has answered yet may have no page at all, and its view drops
+                    // every message until it gets one, the first reply too.
+                    let page = self.cached_newest(&fetch.chat);
+                    self.emit(ClientEvent::History(page));
                 }
             }
         }
@@ -4471,6 +4472,8 @@ mod tests {
         history_gate: Option<Arc<tokio::sync::Notify>>,
         /// `PayloadId`s the server's history reports for a chat's own messages.
         history_payloads: HashMap<ChatId, Vec<(PayloadId, MessageTs)>>,
+        /// Chats whose history the server refuses to read.
+        history_missing: HashSet<ChatId>,
         /// Every write, in order.
         calls: Vec<Call>,
         /// Answers of `send_text`, then `Ok(Some(SERVER_TS))`.
@@ -4662,6 +4665,9 @@ mod tests {
             let (chunk, gate) = {
                 let mut s = self.state();
                 s.history_calls.push((chat.clone(), before, limit));
+                if s.history_missing.contains(chat) {
+                    return Err(BackendError::NotFound);
+                }
                 let older: Vec<Message> = s
                     .history
                     .get(chat)

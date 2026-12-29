@@ -2353,6 +2353,9 @@ impl Desktop {
                 store.thread_parent().map(|(_, message)| message.clone()),
             )
         });
+        // A message without a thread opened to be discussed: there is no page to wait for.
+        let unstarted =
+            in_thread && timeline.is_none_or(|t| t.messages.is_empty()) && store.thread_unstarted();
         // Whether the empty page is known to be the whole thread, and whether the connection can
         // still deliver one.
         let start_known = timeline.is_some_and(|t| t.reached_start);
@@ -2419,7 +2422,9 @@ impl Desktop {
                     .map(|message| timeline::parent_row(&ctx, message, cx)),
             )
         });
-        let content = if !loaded {
+        let content = if unstarted {
+            centered("thread-start", "Начало обсуждения")
+        } else if !loaded {
             centered("timeline-loading-initial", "Загрузка сообщений…")
         } else if empty {
             let (selector, text) = if in_thread {

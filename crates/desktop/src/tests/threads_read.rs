@@ -79,11 +79,12 @@ fn open_thread_view(
     h.commands();
 }
 
-const MENU_ENTRIES: [&str; 8] = [
+const MENU_ENTRIES: [&str; 9] = [
     "menu-reactions",
     "menu-reactors",
     "menu-quote",
     "menu-reply",
+    "menu-discuss",
     "menu-copy",
     "menu-select",
     "menu-edit",
@@ -577,6 +578,27 @@ fn a_reply_below_the_view_is_not_reported_until_it_is_scrolled_to(cx: &mut TestA
     scroll(cx, -1_000_000.);
     cx.run_until_parked();
     assert_eq!(h.commands(), [mark_reply(80)]);
+}
+
+#[gpui::test]
+fn the_number_of_the_entry_follows_what_is_read_in_threads_that_are_not_muted(
+    cx: &mut TestAppContext,
+) {
+    let rows = vec![thread_row(1, 20, 5, false), thread_row(2, 30, 4, true)];
+    let (h, cx) = threads_harness(cx, rows);
+    let total =
+        |cx: &mut VisualTestContext| h.store.read_with(cx, |s, _| s.threads().unread_total());
+    assert_eq!(total(cx), 5);
+    let read = |n, unread, muted| {
+        let row = thread_row(n, 20, 5, muted);
+        ClientEvent::ThreadUpdated(ThreadSummary { unread, ..row })
+    };
+    h.feed(cx, [read(2, 0, true)]);
+    assert_eq!(total(cx), 5);
+    h.feed(cx, [read(1, 3, false)]);
+    assert_eq!(total(cx), 3);
+    h.feed(cx, [read(1, 0, false)]);
+    assert_eq!(total(cx), 0);
 }
 
 #[gpui::test]
@@ -1274,6 +1296,107 @@ fn an_unlisted_thread_that_the_server_says_is_empty_shows_the_no_replies_notice(
     h.feed(cx, [history(&thread_of(PARENT_TS).0, vec![], true)]);
     assert!(shown(cx, "thread-view") && shown(cx, "timeline-empty"));
     assert!(shown(cx, "thread-parent"));
+}
+
+// ---- «Обсудить» (add-threads-write D8, D9) ----
+
+/// The chat "g" with `message` alone.
+fn open_chat_with(cx: &mut TestAppContext, message: Message) -> (Harness, &mut VisualTestContext) {
+    let (h, cx) = threads_harness(cx, vec![]);
+    open_with(&h, cx, vec![message]);
+    (h, cx)
+}
+
+#[gpui::test]
+fn discuss_opens_an_empty_thread_and_sends_nothing(cx: &mut TestAppContext) {
+    let (h, cx) = open_chat_with(cx, text("g", PARENT_TS));
+    right_click(cx, msg!(1_700_000_000_000_002));
+    assert_eq!(
+        shown_menu_entries(cx),
+        [
+            "menu-reactions",
+            "menu-reply",
+            "menu-discuss",
+            "menu-copy",
+            "menu-select"
+        ]
+    );
+    click(cx, "menu-discuss");
+    assert_eq!(h.commands(), [Command::OpenThread(thread_of(PARENT_TS))]);
+    assert!(shown(cx, "thread-start"), "before any answer of the server");
+    assert!(shown(cx, "thread-parent") && shown(cx, "composer"));
+
+    // What the core sends when there is no page to read or the thread is empty, then the first reply.
+    let id = thread_of(PARENT_TS).0;
+    h.feed(
+        cx,
+        [
+            history(&id, vec![], false),
+            ClientEvent::Connection(ConnectionState::Offline),
+        ],
+    );
+    assert!(!shown(cx, "thread-unavailable"));
+    h.feed(cx, [history(&id, vec![], true)]);
+    assert!(!shown(cx, "timeline-empty"));
+    cx.simulate_input("первый");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(
+        h.commands(),
+        [Command::Send {
+            chat: ChatId(id.clone()),
+            text: "первый".into(),
+            reply_to: None,
+        }]
+    );
+    let first = failed(&id, 9, "p1", "первый", "нет прав");
+    h.feed(cx, [ClientEvent::MessageUpserted(first)]);
+    assert!(shown(cx, msg!(9)) && shown(cx, msg!(9, "retry")));
+
+    click(cx, "thread-close");
+    assert_eq!(h.commands(), [Command::OpenChat(chat_g())]);
+    assert!(!shown(cx, chip(PARENT_TS)), "no reply is counted");
+}
+
+#[gpui::test]
+fn discuss_on_a_message_with_replies_opens_its_thread(cx: &mut TestAppContext) {
+    let (h, cx) = open_threaded_chat(cx);
+    right_click(cx, msg!(1_700_000_000_000_002));
+    click(cx, "menu-discuss");
+    assert_eq!(h.commands(), [Command::OpenThread(thread_of(PARENT_TS))]);
+    assert!(!shown(cx, "thread-start"));
+}
+
+#[gpui::test]
+fn discuss_is_not_offered_where_no_thread_can_be_started(cx: &mut TestAppContext) {
+    let deleted = message("g", PARENT_TS, "me", true, MessageBody::Deleted);
+    for m in [
+        text("g", 1),
+        pending("g", PARENT_TS, "p1", "жду"),
+        failed("g", PARENT_TS, "p2", "не вышло", "нет прав"),
+        deleted,
+    ] {
+        let selector = if m.timestamp == ts(1) {
+            msg!(1)
+        } else {
+            msg!(1_700_000_000_000_002)
+        };
+        let what = format!("{:?}", m.delivery);
+        let (_h, cx) = open_chat_with(cx, m);
+        right_click(cx, selector);
+        assert!(!shown(cx, "menu-discuss"), "{what}");
+    }
+
+    let mut row = thread_row(1, 20, 0, false);
+    row.parent = Some(threaded(PARENT_TS, 1));
+    let (h, cx) = threads_harness(cx, vec![row]);
+    let reply = text(&tid(1).0, PARENT_TS + 5);
+    open_thread_view(&h, cx, 1, vec![reply], true);
+    for selector in [msg!(1_700_000_000_000_007), msg!(1_700_000_000_000_002)] {
+        right_click(cx, selector);
+        assert!(shown(cx, "menu-copy"));
+        assert!(!shown(cx, "menu-discuss"), "{selector}");
+        cx.simulate_keystrokes("escape");
+    }
 }
 
 fn delete_parent() -> ClientEvent {

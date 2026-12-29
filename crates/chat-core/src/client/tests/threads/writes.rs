@@ -481,6 +481,60 @@ fn an_own_reply_after_the_read_position_is_not_unread() {
     }
 }
 
+// -- the first reply (D8) --------------------------------------------------------------------------
+
+/// Thread 1 opened from its parent, a message nobody has answered; the server has no such thread.
+fn started_in_a_missing_thread() -> Harness {
+    let h = started(vec![], vec![]);
+    push(&h, parent(None));
+    settle(&h);
+    h.fake.state().history_missing.insert(key(1));
+    h.client.send(Command::OpenThread(th(1)));
+    let page = h.history("an empty page");
+    assert_eq!((page.chat, page.messages), (key(1), vec![]));
+    h
+}
+
+#[test]
+fn opening_a_thread_that_does_not_exist_writes_nothing() {
+    let h = started_in_a_missing_thread();
+    h.client.send(Command::CloseThread);
+    h.quiet();
+    assert!(h.fake.calls().is_empty());
+    assert_eq!(cached_parent(&h).thread, None);
+}
+
+#[test]
+fn the_first_reply_gives_the_parent_its_count_and_asks_for_the_list() {
+    let h = started_in_a_missing_thread();
+    accept(&h, Some(200));
+    answer(&h, vec![thread(1, 200, 1, 0)], true);
+    send_reply(&h, "first");
+    let listed = list(&h);
+    assert_eq!((ids(&listed), listed[0].replies), (thread_ids(&[1]), 1));
+    h.quiet();
+    assert_eq!(cached_parent(&h).thread, brief(1, 200));
+    assert_eq!(h.fake.calls().len(), 1);
+}
+
+#[test]
+fn a_refused_first_reply_leaves_the_parent_without_a_count() {
+    let h = started_in_a_missing_thread();
+    h.fake
+        .state()
+        .send_results
+        .push_back(Err(rejected("threads are off", true)));
+    send_reply(&h, "first");
+    h.upserted("the pending reply");
+    let failed = h.upserted("the failed reply");
+    assert!(
+        matches!(&failed.delivery, Delivery::Failed { reason, .. } if reason == "threads are off")
+    );
+    h.quiet();
+    assert_eq!(cached_parent(&h).thread, None);
+    assert_eq!(h.fake.calls().len(), 1);
+}
+
 // -- edits, deletions and reactions (D1) -------------------------------------------------------------
 
 /// An online client with the user's own reply 150 of thread 1 cached.
