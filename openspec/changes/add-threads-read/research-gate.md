@@ -25,3 +25,26 @@ Against the sync commit `3c6cbb1` (macOS 1187 / 423 / 9 / 334 / 183 / 30 / 38, `
 - No `Incoming` produced for a thread id: 3.2 (d) (`client::tests::threads`) is in the green chat-core suite; no thread-write path reachable: 3.4 (m), (n) (`tests::threads_read`) are in the green desktop suite.
 
 **Result:** every line is green on both platforms. 3.7 (live app check) is next, after UCA 0.3 releases the live slot.
+
+## Gate A, repeated after the live check (2026-12-29)
+
+Main session. Tree gated: integ `1af973e` (`main` `54ee083` is merged in, `7ef8feb`; the number fix `46d298a`; the review fixes `2a0c623` and `1af973e`). A `git archive` of that commit in `~/bt/src-Thr30`, the same commands and environment as above.
+
+| Check | macOS (`bt-vm`) | Linux (`bt-vm-linux`) |
+|---|---|---|
+| fmt, build | clean, 0 warnings | clean, 0 warnings |
+| `cargo test --workspace` (desktop / chat-core / platform / yandex-proto lib / `bt-probe` / `probe_write_guard` / `wire_fixtures`) | **1330 / 465 / 9 / 385 / 192 / 33 / 49** = 2463, 0 failed | **1327 (1 ignored) / 465 / 12 / 385 / 192 / 33 / 49** = 2463, 0 failed |
+| clippy | 0 errors, the 9 baseline warnings | 0 errors, 9 warnings |
+| `cargo xwin check` | 0 errors, 0 warnings | not run (macOS only) |
+
+Static: `openspec validate --all --strict` 34 passed; no `allow(` added; `ALLOWED_METHODS` equals `main`'s; `join_to_thread`, `leave_thread` and `ThreadsChanged` occur nowhere under `crates`.
+
+**Review** (`ThreadsGate30`, `origin/main...46d298a`): incorrect, five findings; correct at `1af973e`. Each fix has a test that failed before it:
+
+1. A failed history read logged the id of a thread: for a thread neither the id nor the error text is logged.
+2. A thread closed with no chat selected stayed open in the engine (watched, reloaded, exempt from pruning): `CloseThread`.
+3. Global search could offer a thread as a chat, or a message by a thread's id: both are filtered.
+4. The open reactors list of a reply ignored a live reaction change and a deletion.
+5. A thread-shaped chat row of the cache was shown at start-up.
+
+The log test checks the values handed to the log line, not the written log. `2a0c623` does not compile (two hunks were left out); `1af973e` completes it. **Not repeated live:** the five fixes were made after App check A, fourth run (`46d298a` was the last build run on the account).
