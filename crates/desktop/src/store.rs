@@ -718,7 +718,8 @@ pub struct ChatStore {
     /// thread closes.
     selected_thread: Option<ThreadId>,
     /// The open thread's parent, once a history answer has dropped it from its chat's timeline: the
-    /// thread stays open and goes on showing it.
+    /// thread stays open and goes on showing it as last known. The core's cache dropped it as well,
+    /// so until an edit or a history page brings it back no count or reaction change arrives for it.
     evicted_parent: Option<Message>,
 }
 
@@ -2721,7 +2722,7 @@ impl ChatStore {
         });
     }
 
-    fn upsert(&mut self, message: Message, cx: &mut Context<Self>) {
+    fn upsert(&mut self, mut message: Message, cx: &mut Context<Self>) {
         if message.body == MessageBody::Deleted {
             self.remove_media_message(&message.chat, message.timestamp);
         }
@@ -2729,10 +2730,14 @@ impl ChatStore {
         if message.delivery == Delivery::Sent {
             self.typing_stopped(&message.chat, &message.author);
         }
+        // The core's cache dropped the message too, so the copy may lack what was known of it.
         self.change_evicted_parent(
-            &message.chat,
+            &message.chat.clone(),
             message.timestamp,
-            |parent| *parent = message.clone(),
+            |parent| {
+                message.inherit_known(parent);
+                *parent = message.clone();
+            },
             cx,
         );
         let Some(timeline) = self.timelines.get_mut(&message.chat).filter(|t| t.loaded) else {
@@ -2854,7 +2859,12 @@ impl ChatStore {
         thread: ThreadBrief,
         cx: &mut Context<Self>,
     ) {
-        self.change_evicted_parent(chat, ts, |m| m.thread = Some(thread), cx);
+        self.change_evicted_parent(
+            chat,
+            ts,
+            |m| m.thread = ThreadBrief::latest(m.thread, Some(thread)),
+            cx,
+        );
         let Some(timeline) = self.timelines.get_mut(chat).filter(|t| t.loaded) else {
             return;
         };

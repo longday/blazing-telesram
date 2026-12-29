@@ -1187,7 +1187,8 @@ fn a_history_answer_without_the_parent_leaves_its_open_unlisted_thread_as_it_was
     open_group(&h, cx);
     let mut parent = voice_message(PARENT_TS, "vf", Some("v.ogg"));
     parent.thread = threaded(PARENT_TS, 4).thread;
-    h.feed(cx, [history("g", vec![parent], true)]);
+    parent.reactions = reactions_of(&[(LIKE, 2)], None);
+    h.feed(cx, [history("g", vec![parent.clone()], true)]);
     let dir = tempfile::tempdir().unwrap();
     playback_arrives(&h, cx, &dir, "vf");
     click(cx, chip(PARENT_TS));
@@ -1221,7 +1222,25 @@ fn a_history_answer_without_the_parent_leaves_its_open_unlisted_thread_as_it_was
         (VoicePhase::Playing, Some(("Команда".into(), 4)))
     );
 
-    // Later changes of the message still reach the thread.
+    // An edit push repeats neither the thread state nor the reactions.
+    let edited = Message {
+        edited: true,
+        thread: None,
+        reactions: Reactions::default(),
+        ..parent.clone()
+    };
+    h.feed(cx, [ClientEvent::MessageUpserted(edited)]);
+    h.store.read_with(cx, |s, _| {
+        let (_, shown) = s.thread_parent().unwrap();
+        assert!(shown.edited);
+        assert_eq!(shown.reactions, parent.reactions);
+    });
+    assert_eq!(
+        state(&h, cx),
+        (VoicePhase::Playing, Some(("Команда".into(), 4)))
+    );
+
+    // The edit put the message back into the core's cache: later changes arrive again.
     h.feed(
         cx,
         [ClientEvent::ThreadBriefChanged {
