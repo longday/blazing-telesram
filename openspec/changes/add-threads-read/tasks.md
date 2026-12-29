@@ -266,7 +266,7 @@ One signed-in live slot at a time (rule 5). In order: 2.1, 2.2, the live part of
   - **Do:** the commands of 3.6 on the unit B branch.
   - **Done when:** green; totals recorded.
 
-- [ ] 4.4 [live, reads only] App check B
+- [x] 4.4 [live, reads only] App check B
   - **Owns:** `research-live.md` (section "App check B").
   - **Depends:** 4.3; the live slot.
   - **Do:** a chat with a message that has replies shows the count under it, equal to the thread's own count; the chip opens the thread; for the namespace case of 2.2 the open works or shows the stated fallback.

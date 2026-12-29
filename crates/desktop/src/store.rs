@@ -9,7 +9,8 @@ use bt_chat_core::model::{
     MediaKind, MediaListItem, MediaRef, MediaTab, Message, MessageBody, MessageHit, MessagePreview,
     MessageTs, Notifications, OwnStatus, PayloadId, PinnedMessage, Presence, Profile, Reactor,
     ReactorsPage, ReplyTarget, SavedStatus, SearchFailure, SearchHits, SearchId, StatusChange,
-    ThreadFilter, ThreadId, ThreadRef, ThreadSummary, UserCard, UserId, parse_thread_id,
+    ThreadBrief, ThreadFilter, ThreadId, ThreadRef, ThreadSummary, UserCard, UserId,
+    parse_thread_id,
 };
 use bt_chat_core::reactions::{ReactionCode, Reactions};
 use gpui::{Context, EventEmitter, Task};
@@ -849,6 +850,11 @@ impl ChatStore {
                 self.set_reactions(&chat, timestamp, reactions, cx);
                 self.reactions_changed(&chat, timestamp, version, cx);
             }
+            ClientEvent::ThreadBriefChanged {
+                chat,
+                timestamp,
+                thread,
+            } => self.set_thread_brief(&chat, timestamp, thread, cx),
             ClientEvent::MessageDeleted { chat, timestamp } => {
                 self.delete(&chat, timestamp, cx);
                 self.reactors_gone(&chat, timestamp, cx);
@@ -1456,7 +1462,8 @@ impl ChatStore {
     }
 
     /// The parent chat and message of the open thread: from the thread's row, or, when the list does not
-    /// hold it (a thread opened from its message), from the parent chat's loaded messages.
+    /// hold it (a thread opened from its message), from the parent chat's loaded messages, where a deleted
+    /// one is kept as its placeholder.
     pub fn thread_parent(&self) -> Option<(ChatId, &Message)> {
         let id = self.selected_thread.as_ref()?;
         let row = self.threads.rows.iter().find(|row| &row.id == id);
@@ -1470,8 +1477,17 @@ impl ChatStore {
         let at = messages
             .binary_search_by_key(&parent_ts, |m| m.timestamp)
             .ok()?;
-        let message = &messages[at];
-        (message.body != MessageBody::Deleted).then_some((parent, message))
+        Some((parent, &messages[at]))
+    }
+
+    /// The parent chat's name and the reply count of the open thread, from the same places.
+    pub fn thread_title(&self) -> Option<(&str, u32)> {
+        let id = self.selected_thread.as_ref()?;
+        if let Some(row) = self.threads.rows.iter().find(|row| &row.id == id) {
+            return Some((&row.parent_chat_title, row.replies));
+        }
+        let (chat, message) = self.thread_parent()?;
+        Some((&self.chat(&chat)?.title, message.thread.as_ref()?.replies))
     }
 
     /// Opens a thread: the core answers with its newest page, as for a chat. Never marks
@@ -2765,6 +2781,31 @@ impl ChatStore {
             return;
         }
         message.reactions = reactions;
+        cx.emit(StoreEvent::Timeline {
+            chat: chat.clone(),
+            change: TimelineChange::Delta {
+                prepended: 0,
+                appended: 0,
+                touched: vec![i],
+            },
+        });
+    }
+
+    /// Replaces the thread state of a loaded message in place, as `set_reactions` does for reactions.
+    fn set_thread_brief(
+        &mut self,
+        chat: &ChatId,
+        ts: MessageTs,
+        thread: ThreadBrief,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(timeline) = self.timelines.get_mut(chat).filter(|t| t.loaded) else {
+            return;
+        };
+        let Ok(i) = timeline.messages.binary_search_by_key(&ts, |m| m.timestamp) else {
+            return;
+        };
+        timeline.messages[i].thread = Some(thread);
         cx.emit(StoreEvent::Timeline {
             chat: chat.clone(),
             change: TimelineChange::Delta {

@@ -52,6 +52,7 @@ fn tags(events: &[ClientEvent]) -> Vec<&'static str> {
             ClientEvent::ChatUpdated(_) => Some("chat row"),
             ClientEvent::Incoming { .. } => Some("incoming"),
             ClientEvent::ReactionsChanged { .. } => Some("reactions"),
+            ClientEvent::ThreadBriefChanged { .. } => Some("brief"),
             ClientEvent::MessageDeleted { .. } => Some("deleted"),
             _ => None,
         })
@@ -1350,6 +1351,21 @@ fn started_with_parent(thread: Option<ThreadBrief>) -> Harness {
     h
 }
 
+/// The thread states of the parent the engine announced for live replies.
+fn briefs(events: &[ClientEvent]) -> Vec<Option<ThreadBrief>> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            ClientEvent::ThreadBriefChanged {
+                chat,
+                timestamp: PARENT_TS,
+                thread,
+            } if *chat == id(THREAD_PARENT) => Some(Some(*thread)),
+            _ => None,
+        })
+        .collect()
+}
+
 /// The parent copies the engine announced.
 fn parents(events: &[ClientEvent]) -> Vec<Message> {
     events
@@ -1368,10 +1384,13 @@ fn a_live_reply_raises_the_cached_parent_and_leaves_the_chat_row_alone() {
 
     push(&h, reply(1, 200, "one"));
 
-    // No row of the list holds the thread: the parent moves all the same.
+    // No row of the list holds the thread: the parent moves all the same. The list is read for it,
+    // whenever the answer comes.
     let seen = settle(&h);
-    assert_eq!(tags(&seen), ["message", "chat message"], "{seen:?}");
-    assert_eq!(parents(&seen), [parent(brief(4, 200))]);
+    let mut shown = tags(&seen);
+    shown.retain(|tag| *tag != "list");
+    assert_eq!(shown, ["message", "brief"], "{seen:?}");
+    assert_eq!(briefs(&seen), [brief(4, 200)]);
     assert_eq!(cached_parent(&h), parent(brief(4, 200)));
     assert_eq!(h.cache().chats().unwrap(), rows_before);
 
@@ -1380,7 +1399,7 @@ fn a_live_reply_raises_the_cached_parent_and_leaves_the_chat_row_alone() {
         let mut numbered = reply(1, ts, "numbered");
         numbered.seq = Some(seq);
         push(&h, numbered);
-        assert_eq!(parents(&settle(&h)), [parent(expected)]);
+        assert_eq!(briefs(&settle(&h)), [expected]);
         assert_eq!(cached_parent(&h).thread, expected);
     }
 }
@@ -1389,7 +1408,7 @@ fn a_live_reply_raises_the_cached_parent_and_leaves_the_chat_row_alone() {
 fn the_first_live_reply_gives_the_parent_its_thread() {
     let h = started_with_parent(None);
     push(&h, reply(1, 200, "one"));
-    assert_eq!(parents(&settle(&h)), [parent(brief(1, 200))]);
+    assert_eq!(briefs(&settle(&h)), [brief(1, 200)]);
     assert_eq!(cached_parent(&h).thread, brief(1, 200));
 }
 
@@ -1397,7 +1416,7 @@ fn the_first_live_reply_gives_the_parent_its_thread() {
 fn a_repeat_an_edit_a_deletion_and_a_late_reply_do_not_raise_the_parent() {
     let h = started_with_parent(brief(3, 150));
     push(&h, reply(1, 200, "one"));
-    assert_eq!(parents(&settle(&h)).len(), 1);
+    assert_eq!(briefs(&settle(&h)).len(), 1);
 
     push(&h, reply(1, 200, "one"));
     let mut edited = reply(1, 250, "unseen");
@@ -1409,8 +1428,24 @@ fn a_repeat_an_edit_a_deletion_and_a_late_reply_do_not_raise_the_parent() {
     push(&h, reply(1, 120, "late"));
 
     let seen = settle(&h);
-    assert!(parents(&seen).is_empty(), "{seen:?}");
+    assert!(briefs(&seen).is_empty(), "{seen:?}");
     assert_eq!(cached_parent(&h).thread, brief(4, 200));
+}
+
+#[test]
+fn the_parent_counts_from_the_threads_row_when_the_row_knows_more() {
+    let h = started(vec![thread(1, 300, 5, 0)], vec![]);
+    push(&h, parent(brief(3, 100)));
+    settle(&h);
+
+    // Older than the row's last reply: counted by the list already.
+    push(&h, reply(1, 200, "late"));
+    assert!(briefs(&settle(&h)).is_empty());
+    assert_eq!(cached_parent(&h).thread, brief(3, 100));
+
+    push(&h, reply(1, 400, "new"));
+    assert_eq!(briefs(&settle(&h)), [brief(6, 400)]);
+    assert_eq!(h.cache().thread(&th(1)).unwrap().unwrap().replies, 6);
 }
 
 #[test]

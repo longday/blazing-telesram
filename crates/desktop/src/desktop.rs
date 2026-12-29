@@ -1574,21 +1574,27 @@ impl Desktop {
     }
 
     /// The sound never outlives its bubble: stops the player when the message it plays is no longer
-    /// in the timeline of `chat` or has turned into the deleted placeholder.
+    /// in the timeline of `chat` (nor the parent of the open thread) or has turned into the deleted placeholder.
     fn stop_gone_voice(&mut self, chat: &ChatId, change: &TimelineChange, cx: &mut Context<Self>) {
         if matches!(change, TimelineChange::Status) {
             return;
         }
-        let Some(key) = self
-            .player
-            .read(cx)
-            .active()
-            .filter(|key| &key.chat == chat)
-            .cloned()
-        else {
+        let Some(key) = self.player.read(cx).active().cloned() else {
             return;
         };
-        let present = self.store.read(cx).timeline(chat).is_some_and(|t| {
+        // The parent above an open thread plays under the thread's id but lives in its own chat.
+        let parent = self
+            .thread_parent(cx)
+            .filter(|_| self.open.as_ref().is_some_and(|o| o.chat == key.chat));
+        if &key.chat != chat && parent.as_ref().is_none_or(|(home, _)| home != chat) {
+            return;
+        }
+        if parent.is_some_and(|(_, m)| {
+            m.timestamp == key.timestamp && !matches!(m.body, MessageBody::Deleted)
+        }) {
+            return;
+        }
+        let present = self.store.read(cx).timeline(&key.chat).is_some_and(|t| {
             t.messages
                 .binary_search_by_key(&key.timestamp, |m| m.timestamp)
                 .is_ok_and(|i| !matches!(t.messages[i].body, MessageBody::Deleted))
@@ -2341,20 +2347,10 @@ impl Desktop {
         let in_thread = thread.is_some();
         // The title of an open thread and its parent message: from the list the store holds, or from the
         // parent chat when the list lacks the thread.
-        let thread_head = thread.as_ref().map(|id| {
-            let row = store.threads().rows.iter().find(|row| &row.id == id);
-            let parent = store.thread_parent();
-            let known = match (row, &parent) {
-                (Some(row), _) => Some((row.parent_chat_title.as_str(), row.replies)),
-                (None, Some((chat, message))) => store
-                    .chat(chat)
-                    .zip(message.thread.as_ref())
-                    .map(|(chat, thread)| (chat.title.as_str(), thread.replies)),
-                (None, None) => None,
-            };
+        let thread_head = in_thread.then(|| {
             (
-                threads::header_title(known),
-                parent.map(|(_, message)| message.clone()),
+                threads::header_title(store.thread_title()),
+                store.thread_parent().map(|(_, message)| message.clone()),
             )
         });
         // Whether the empty page is known to be the whole thread, and whether the connection can

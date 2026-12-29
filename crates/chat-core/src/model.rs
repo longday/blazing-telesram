@@ -834,6 +834,13 @@ pub enum ClientEvent {
         timestamp: MessageTs,
         reactions: Reactions,
     },
+    /// A new live reply raised the thread state of a cached message. Like `ReactionsChanged` it
+    /// carries no message body: it must not look like a new or edited message.
+    ThreadBriefChanged {
+        chat: ChatId,
+        timestamp: MessageTs,
+        thread: ThreadBrief,
+    },
     MessageDeleted {
         chat: ChatId,
         timestamp: MessageTs,

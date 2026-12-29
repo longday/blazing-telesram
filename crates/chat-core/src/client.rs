@@ -2259,10 +2259,11 @@ impl<B: Backend> Engine<B> {
         });
         let arrived =
             !was_cached && !message.edited && !matches!(message.body, MessageBody::Deleted);
+        let row = self.db(self.cache.thread(&thread)).flatten();
         if arrived {
-            self.raise_parent(&thread, &message);
+            self.raise_parent(&thread, row.as_ref(), &message);
         }
-        let Some(mut row) = self.db(self.cache.thread(&thread)).flatten() else {
+        let Some(mut row) = row else {
             return self.thread_unknown(thread);
         };
         let new = arrived && !self.incoming_hold && message.timestamp > row.last_ts;
@@ -2287,17 +2288,23 @@ impl<B: Backend> Engine<B> {
         self.emit(ClientEvent::ThreadUpdated(row));
     }
 
-    /// Counts a new live reply on the cached parent message (design D7); the parent's chat row is
-    /// not touched. A reply without a sequence number is not counted while the reconnect's reload
-    /// settles: the history page may already count it.
-    fn raise_parent(&mut self, thread: &ThreadId, reply: &Message) {
+    /// Counts a new live reply on the cached parent message (design D7), from the later of what the
+    /// message and the thread's `row` know; the parent's chat row is not touched. A reply without a
+    /// sequence number is not counted while the reconnect's reload settles: the history page may
+    /// already count it.
+    fn raise_parent(&mut self, thread: &ThreadId, row: Option<&ThreadSummary>, reply: &Message) {
         let Some(ThreadRef { parent, parent_ts }) = parse_thread_id(&thread.0) else {
             return;
         };
         let Some(mut message) = self.db(self.cache.message(&parent, parent_ts)).flatten() else {
             return;
         };
-        let (replies, last_ts) = message.thread.map_or((0, 0), |t| (t.replies, t.last_ts));
+        let listed = row.map(|row| ThreadBrief {
+            replies: row.replies,
+            last_ts: row.last_ts,
+        });
+        let (replies, last_ts) =
+            ThreadBrief::latest(message.thread, listed).map_or((0, 0), |t| (t.replies, t.last_ts));
         if reply.timestamp <= last_ts {
             return;
         }
@@ -2306,12 +2313,17 @@ impl<B: Backend> Engine<B> {
             None if self.incoming_hold => return,
             None => replies.saturating_add(1),
         };
-        message.thread = Some(ThreadBrief {
+        let brief = ThreadBrief {
             replies,
             last_ts: reply.timestamp,
-        });
+        };
+        message.thread = Some(brief);
         self.db(self.cache.upsert_message(&message));
-        self.emit(ClientEvent::MessageUpserted(message));
+        self.emit(ClientEvent::ThreadBriefChanged {
+            chat: parent,
+            timestamp: parent_ts,
+            thread: brief,
+        });
     }
 
     // -- sending --------------------------------------------------------------------------
