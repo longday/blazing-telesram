@@ -1453,6 +1453,34 @@ mod tests {
         assert_eq!(method, "history");
     }
 
+    /// `bt-probe listen --watch <thread>`: a thread is watched by its own id, and a reply in it
+    /// arrives as a message of that id.
+    #[tokio::test(start_paused = true)]
+    async fn a_watched_thread_is_subscribed_by_its_id_and_its_replies_arrive() {
+        let thread = "100/0/c_1784000000001001";
+        let connector = FakeConnector::default();
+        let mut server = connector.accept();
+        let (handle, mut events) = start(&connector);
+        next(&mut events).await;
+        handle.watch_chats(vec![thread.into()]);
+        yield_now().await;
+        server.subscribed("sub1");
+        next(&mut events).await;
+        let (_, method, body) = server.next_request().await;
+        assert_eq!(
+            (method.as_str(), &body["ChatId"]),
+            ("subscribe", &json!(thread))
+        );
+        server.push_frame(json!({
+            "ClientMessage": { "Plain": { "ChatId": thread, "Text": { "MessageText": "x" } } },
+            "ServerMessageInfo": { "Timestamp": 5 }
+        }));
+        let XivaEvent::Push(PushEvent::MessageUpserted(reply)) = next(&mut events).await else {
+            panic!()
+        };
+        assert_eq!((reply.chat.as_str(), reply.timestamp), (thread, 5));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn rejected_subscription_expires_the_session() {
         let connector = FakeConnector::default();

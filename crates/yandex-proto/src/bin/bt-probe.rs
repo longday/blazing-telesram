@@ -14,6 +14,8 @@
 //! `thread-rights` is a read too (the thread list, history pages and registry `get_chats_info`):
 //! it compares what the two sources say of the account's rights in a few threads it picks itself,
 //! as booleans and key paths, and its log stops at `debug` like that of `search-chat`.
+//! `thread-counters` is a read too: the counters of one thread and its parent chat and the
+//! thread's newest rows, numbers and booleans only.
 //! `buckets` is a read too (registry `get_buckets`, no write guard) and prints counts, bucket
 //! names, key paths and value kinds only, never a value.
 //! `search-chat` is a read too (registry `search` of the messages of one chat, no write guard) and
@@ -41,11 +43,12 @@
 //! `debug` like that of `search-chat`.
 //! Every command that sends a write (`send-self`, `send-reply`, `edit-self`, `delete-self`,
 //! `react-self`, `typing-self`, `seen`, `delete`, `typing`, `create-private`, `create-chat`,
-//! `create-channel`, `status-set`, `saved-status-set`, `mute`, `thread-join`, `thread-leave`) obeys
-//! `BT_WRITE_ONLY_CHAT` like the desktop app: set, it limits writes to the chat it names, and it
-//! refuses every creation. `send-reply`, `thread-join` and `thread-leave` are stricter: they
-//! refuse unless the variable is set and names their chat or thread. `thread-join` and
-//! `thread-leave` also send nothing without `--confirm-write`.
+//! `create-channel`, `status-set`, `saved-status-set`, `mute`, `send-to`, `edit-in`, `react-in`,
+//! `thread-join`, `thread-leave`) obeys `BT_WRITE_ONLY_CHAT` like the desktop app: set, it limits
+//! writes to the chat it names, and it refuses every creation. The writes to a named chat or
+//! thread (`send-reply`, `send-to`, `edit-in`, `react-in`, `delete`, `seen`, `thread-join`,
+//! `thread-leave`) are stricter: they refuse unless the variable is set and names their target.
+//! `thread-join` and `thread-leave` also send nothing without `--confirm-write`.
 //! Without `--quote` the reply of `send-reply` carries no quote (a whole-message reply), and
 //! `--quote` goes out verbatim, uncut, so it can exceed the 200 characters the old app sent; it
 //! exists for the live check of the quote limit, and only the private chat of that check is meant.
@@ -83,8 +86,8 @@ use yandex_proto::search::{InChatReply, SearchSet};
 use yandex_proto::session::Session;
 use yandex_proto::wire::{
     DEFAULT_EXCLUDED_NAMESPACES, PushEvent, Relation, WireBody, WireChat, WireChatKind, WireFile,
-    WireMessage, WireSavedStatus, WireUserStatus, check_status, parse_saved_statuses,
-    parse_threads, without_refusal_reason,
+    WireHistory, WireMessage, WireSavedStatus, WireThread, WireUserStatus, check_status,
+    parse_saved_statuses, parse_threads, without_refusal_reason,
 };
 use yandex_proto::write::{
     Availability, Committed, CustomStatus, Notifications, ReactionChange, ReplyRef, StatusChange,
@@ -99,6 +102,7 @@ use yandex_proto::{
 const USAGE: &str = "usage: bt-probe me | chats [--keys] | history <chat> [--before <micros>] | listen [--watch <chat>]
        bt-probe send-self <text> [--payload <id>] [--reply <micros>] [--chat <self chat>]
        bt-probe send-reply <chat> <text> --reply <micros> [--quote <text>]
+       bt-probe send-to <chat> <text> | edit-in <chat> <micros> <text> | react-in <chat> <micros> <code|remove>
        bt-probe edit-self <micros> <text> [--reply <micros>] [--important] [--chat <self chat>]
        bt-probe delete-self <micros> [--chat <self chat>]
        bt-probe react-self <micros> <code|remove> [--chat <self chat>]
@@ -115,6 +119,7 @@ const USAGE: &str = "usage: bt-probe me | chats [--keys] | history <chat> [--bef
        bt-probe thread-history <id> | --thread <n> [--before <micros> | --next-page | --to-end] [--limit <n>] [--keys]
        bt-probe thread-derived refused|no-thread <n>
        bt-probe thread-rights
+       bt-probe thread-counters <thread>
        bt-probe user-keys <guid> | --partner <private chat id> [--whoami] [--unknown]
        bt-probe buckets [--keys]
        bt-probe create-private <guid> --confirm-create
@@ -134,7 +139,8 @@ common-chats is read-only: registry get_chats_info with common_with only. Prints
 the *-self commands refuse any chat but the account's own self chat
 saved-status-set changes only the real account's saved list, never its current status. It appends a new entry with notifications on or removes that exact last entry at the version printed after add. It requires --confirm-bucket and an unset BT_WRITE_ONLY_CHAT before connecting. It sends one set_bucket, never retries, and checks the list by reading it back. No status text or emoji is printed or logged.
 seen reports the message with timestamp <micros> and its own sequence number <n> (both from one history row) as read: the server moves the chat's read position to it. A report without --seq is not accepted: a timestamp-only marker is answered DUPLICATE and moves nothing
-delete removes the message <micros> of <chat> (a write, guarded by BT_WRITE_ONLY_CHAT like seen; it exists to clean up disposable test messages). chat-counters is a read (BT_WRITE_ONLY_CHAT does not apply): it prints `unread` and the numeric and boolean top-level keys of the chat's list entry and of its ChatInfo / PrivateChatInfo object as `path<TAB>value`, then the 14 newest history rows as `msg<TAB>timestamp<TAB>seq<TAB>kind` (seq `-` when absent, kind the body's variant name); never a title, an id or a text
+send-to sends a text without a reply, edit-in rewrites the text of the account's own message <micros> (its reply and importance stay) and react-in sets the reaction <code> or removes the account's own, each in the named <chat>, which may be a thread id. They, delete, seen, send-reply, thread-join and thread-leave are refused with exit code 2 before any connection unless BT_WRITE_ONLY_CHAT is set and equals <chat>. listen --watch takes a thread id too and prints its pushes
+delete removes the message <micros> of <chat> (a write; it exists to clean up disposable test messages). chat-counters is a read (BT_WRITE_ONLY_CHAT does not apply): it prints `unread` and the numeric and boolean top-level keys of the chat's list entry and of its ChatInfo / PrivateChatInfo object as `path<TAB>value`, then the 14 newest history rows as `msg<TAB>timestamp<TAB>seq<TAB>kind` (seq `-` when absent, kind the body's variant name); never a title, an id or a text
 BT_WRITE_ONLY_CHAT limits every write command to the chat it names: a write to another chat, a set but empty value, and create-private / create-chat / create-channel (a new chat is never the named one) are refused with exit code 2 before any connection or request
 status-set changes the status the account's colleagues see, on the real account, once and never retried. <availability> is default (the plain «В сети»), away, busy or dnd («Не беспокоить», which also turns notifications off); --minutes <n> ends the status after n minutes (at least 1), --until-midnight at the next local midnight by the local UTC offset of now (the offset comes from `date +%z`; across a clock change the end can be an hour off), neither means no end. Without --confirm-status it prints what it would send and exits with code 2 without any request. With --confirm-status the BT_WRITE_ONLY_CHAT guard runs first: set to any value (even an id that matches no chat) it refuses the change with exit code 2 and no connection, because a status has no chat that could match it. It has no text or emoji option. It reads the acknowledgement itself and prints one line, ack status=<absent|1|8|9|other> message-info=<true|false> timestamp-mcs=<true|false>, no value from the reply; an absent Status and 9 are reported, not errors, and only other exits with code 1
 send-reply sends a text reply to the message <micros> of <chat> and is a write guarded by BT_WRITE_ONLY_CHAT: it is refused with exit code 2 unless the variable is set and equals <chat> (the chat is required and never defaulted). Without --quote the reply carries no quote (a whole-message reply: the reply refs only, no ForwardedMessageStyles key); the same holds for the --reply of send-self and edit-self. --quote is sent verbatim, uncut, may exceed 200 characters and need not be a substring of the original, so only the private chat of the live check is meant for it
@@ -159,6 +165,7 @@ threads --since-newest, threads --after-newest and thread-history --next-page / 
 chats --keys also prints `thread ids: shaped=<n> other=<n> parent-hidden=<yes|no>` for the ids of the ordinary chat list (the same counts as above), after the key report
 thread-derived is read-only (a history read, BT_WRITE_ONLY_CHAT does not apply) and reads one thread id built inside the command, never typed or printed: `refused <n>` takes the thread at position <n> among the account's listed threads whose parent namespace has a digit other than 0 and 1 (the namespace the web client's radix-2 derivation refuses), checks that deriving the id again from its parent by radix 10 gives the same id (`derivation-matches=<true|false>`) and reads it; `no-thread <n>` takes the chat at position <n> among the chats whose newest message has a derivable thread id that the account's thread list does not name and whose message does not carry ThreadState.LastSeqNo above 0 (a message with replies has a thread even when the list does not name it). The candidates whose message says LastSeqNo is 0 come first, then those whose message says nothing usable about it; `thread-state: known=<n> unknown=<n>` counts the two. It derives the id by radix 10 and reads it only when the chosen candidate's message says LastSeqNo is 0; otherwise it prints `answer: unknown` and reads nothing. It prints `candidates=<n>` and `answer: <words>`, one of: `answers with data messages=<n>`, `answers without messages`, `refused status <n> <NAME>` (also when only the chat entry of the reply carries the status), `refused (other protocol error)`, `network error`, `other error`, `unknown` (the thread state of the chosen candidate is not known) or `unavailable` (no candidate at all, exit 0); the server's reason is never printed
 thread-rights is read-only (BT_WRITE_ONLY_CHAT does not apply): for the first 3 listed threads and one thread the list does not name but whose parent message counts replies (looked for in the newest messages, then in the newest page of the first 20 chats) it prints the account's rights join, leave, write and write-to-thread from the list's mask and from registry get_chats_info, whether the two agree (true, false or unknown), and the key paths of the relation in the get_chats_info record. A refusal prints its class only. No id, name, time or text is printed, and its log stops at debug
+thread-counters is read-only (BT_WRITE_ONLY_CHAT does not apply): it prints `listed`, the replies, read-position, unread and muted of the thread's list row, `parent-listed`, parent-read-position and parent-unread of its parent chat, then the thread's 14 newest rows as chat-counters does. A thread or a parent the lists do not hold prints false and no numbers. Its log stops at debug
 buckets is read-only (one registry get_buckets for every bucket, so BT_WRITE_ONLY_CHAT does not apply) and prints shapes, never values: `get_buckets buckets=<n>` (the number of buckets), `buckets: <names>` (the bucket names, sorted, each a plain word or <other>), for custom_user_statuses and preferences whether the bucket is present (and, for the saved statuses, `statuses=<n>` how many entries it holds, `parsed=<n>` how many the app's reader returns and `skipped=<n>` how many it leaves out: an entry with a blank text, no emoji, an availability or notification mode that is not a known number, or past the fifth; `-` when the reply is not one the reader accepts), then the key paths and value kinds of the reply's envelope and, for each of those two buckets, one `path<TAB>kinds` line per key path (kinds: string, number, bool, object, array[n], null; array elements merged under `path[]`; a map key that is not a plain field name prints as <key>). Any other bucket is named and nothing more: its keys may be ids. No text, emoji, name or id is printed; --keys is accepted and changes nothing
 status-watch is read-only (a socket subscribe to the statuses of the account's own guid, so BT_WRITE_ONLY_CHAT does not apply): it keeps the connection for --seconds <n> (1 to 3600, default 30), subscribing again every 50 s because a subscription lives 60 s, and prints per subscription `subscribe <k> entries=<n>` and one `status own=<bool> availability=<default|away|busy|dnd> notifications=<on|off> duration=<bool> custom=<bool> set-at=<bool>` line per entry: kinds and booleans only, never a guid, text, emoji or time. The transport decodes status pushes, but this command prints only subscription replies.
 presence is read-only (a socket subscribe to the presence of one person, body type HEARTBEAT, so BT_WRITE_ONLY_CHAT does not apply; the heartbeat as a request does not exist and nothing is sent from the account): <guid> names the person, or --partner <private chat id> takes the partner of the private chat `<partner>_<own>` (the own part must be the signed-in account), so that no guid is typed or printed. It subscribes once and prints `subscribe <k> presence=<online|last-seen|unknown>` (no time) and one `path<TAB>kinds` line per key path of the reply (kinds: string, number, bool, object, array[n], null; a map key that is not a plain field name prints as <key>): which keys the answer has, whether a time and an OnlineUntil are given. A server refusal prints `subscribe <k> refused: <status>` and the run goes on. --seconds <n> (1 to 3600) keeps the connection that long and subscribes again every 50 s, because a subscription lives 60 s, so that the pushes that follow can be seen: the command prints `push presence=online` for each heartbeat from that person. The transport logs only the kind of a decoded push and the key paths of an ignored push (names only, never a value) at debug, which this command turns on for the transport whatever BT_LOG says. Its log never goes to trace; no name, id, time or text reaches the output
@@ -183,6 +190,7 @@ fn counts_only(args: &[&str]) -> bool {
             | ["common-chats", ..]
             | ["saved-status-set", ..]
             | ["thread-rights", ..]
+            | ["thread-counters", ..]
     )
 }
 
@@ -268,6 +276,23 @@ fn main() -> ExitCode {
             Some(flags) => block_on(send_reply(chat, text, flags)),
             None => return usage(),
         },
+        ["send-to", chat, text] => block_on(send_to(chat, text)),
+        ["edit-in", chat, ts, text] => match ts.parse() {
+            Ok(ts) => block_on(edit_in(chat, ts, text)),
+            Err(_) => return usage(),
+        },
+        ["react-in", chat, ts, change] => match (ts.parse(), reaction_change(change)) {
+            (Ok(ts), Some(change)) => block_on(write_named(
+                named_guard,
+                chat,
+                WriteRequest::Reaction {
+                    chat: (*chat).to_owned(),
+                    timestamp: ts,
+                    change,
+                },
+            )),
+            _ => return usage(),
+        },
         ["edit-self", ts, text, flags @ ..] => match (ts.parse(), edit_flags(flags)) {
             (Ok(ts), Some(flags)) => block_on(edit_self(ts, text, flags)),
             _ => return usage(),
@@ -297,6 +322,7 @@ fn main() -> ExitCode {
         },
         ["seen", chat, ts, "--seq", seq] => match (ts.parse(), seq.parse()) {
             (Ok(ts), Ok(seq)) => block_on(write_named(
+                named_guard,
                 chat,
                 WriteRequest::Seen {
                     chat: (*chat).to_owned(),
@@ -308,6 +334,7 @@ fn main() -> ExitCode {
         },
         ["delete", chat, ts] => match ts.parse() {
             Ok(ts) => block_on(write_named(
+                named_guard,
                 chat,
                 WriteRequest::Delete {
                     chat: (*chat).to_owned(),
@@ -318,6 +345,7 @@ fn main() -> ExitCode {
         },
         ["chat-counters", chat] => block_on(chat_counters(chat)),
         ["typing", chat] => block_on(write_named(
+            chat_write_guard,
             chat,
             WriteRequest::Typing {
                 chat: (*chat).to_owned(),
@@ -366,6 +394,10 @@ fn main() -> ExitCode {
             None => return usage(),
         },
         ["thread-rights"] => block_on(thread_rights()),
+        ["thread-counters", thread] => match thread_parts(thread) {
+            Some(parts) => block_on(thread_counters(thread, &parts.parent)),
+            None => return usage(),
+        },
         ["buckets", flags @ ..] => {
             if buckets_args(flags) {
                 block_on(buckets())
@@ -515,12 +547,28 @@ fn counter_lines(unread: u32, entry: &serde_json::Value, rows: &[CounterRow]) ->
             }
         }
     }
+    lines.extend(row_lines(rows));
+    lines
+}
+
+/// The newest `COUNTER_ROWS` rows, oldest first.
+fn row_lines(rows: &[CounterRow]) -> impl Iterator<Item = String> + '_ {
     let newest = rows.len().saturating_sub(COUNTER_ROWS);
-    lines.extend(rows[newest..].iter().map(|row| {
+    rows[newest..].iter().map(|row| {
         let seq = row.seq.map_or_else(|| "-".to_owned(), |s| s.to_string());
         format!("msg\t{}\t{seq}\t{}", row.timestamp, row.kind)
-    }));
-    lines
+    })
+}
+
+fn counter_rows(page: &WireHistory) -> Vec<CounterRow> {
+    page.messages
+        .iter()
+        .map(|m| CounterRow {
+            timestamp: m.timestamp,
+            seq: m.seq_no,
+            kind: body_kind(&m.body),
+        })
+        .collect()
 }
 
 /// Diagnostic read of one chat (`BT_WRITE_ONLY_CHAT` does not apply): the counters that decide its
@@ -537,16 +585,50 @@ async fn chat_counters(chat: &str) -> Result<(), Failure> {
         return Err((1, "the chat entry is not an object".to_owned()));
     }
     let page = client.history(chat, None).await.map_err(fail)?;
-    let rows: Vec<CounterRow> = page
-        .messages
-        .iter()
-        .map(|m| CounterRow {
-            timestamp: m.timestamp,
-            seq: m.seq_no,
-            kind: body_kind(&m.body),
-        })
-        .collect();
-    for line in counter_lines(entry.unread, &entry.raw, &rows) {
+    for line in counter_lines(entry.unread, &entry.raw, &counter_rows(&page)) {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+/// The counters of a thread's list row and of its parent chat's entry as `name<TAB>value` lines.
+/// `None` is a thread or a chat its list does not hold.
+fn thread_counter_lines(row: Option<&WireThread>, parent: Option<&WireChat>) -> Vec<String> {
+    let mut lines = vec![format!("listed\t{}", row.is_some())];
+    if let Some(row) = row {
+        lines.push(format!("replies\t{}", row.last_seq));
+        lines.push(format!("read-position\t{}", row.last_seen_seq));
+        lines.push(format!(
+            "unread\t{}",
+            (row.last_seq - row.last_seen_seq).max(0)
+        ));
+        lines.push(format!("muted\t{}", row.muted));
+    }
+    lines.push(format!("parent-listed\t{}", parent.is_some()));
+    if let Some(parent) = parent {
+        let position = parent
+            .raw
+            .get("LastSeenByMeSeqNo")
+            .and_then(json_micros)
+            .unwrap_or(0);
+        lines.push(format!("parent-read-position\t{position}"));
+        lines.push(format!("parent-unread\t{}", parent.unread));
+    }
+    lines
+}
+
+/// Diagnostic read of one thread and its parent chat (`thread_counter_lines`), then the thread's
+/// newest rows. The counters are printed first, so a refused history read does not hide them.
+async fn thread_counters(thread: &str, parent: &str) -> Result<(), Failure> {
+    let (client, _events, _) = connect_silent(&load_session()?, ClientConfig::production()).await?;
+    let (rows, _) = client.threads().await.map_err(fail)?;
+    let chats = client.chat_list().await.map_err(fail)?;
+    print_lines(&thread_counter_lines(
+        rows.iter().find(|row| row.id == thread),
+        chats.iter().find(|chat| chat.id == parent),
+    ));
+    let page = client.history(thread, None).await.map_err(fail)?;
+    for line in row_lines(&counter_rows(&page)) {
         println!("{line}");
     }
     Ok(())
@@ -768,6 +850,43 @@ async fn send_reply(chat: &str, text: &str, flags: ReplyArgs<'_>) -> Result<(), 
     Ok(())
 }
 
+/// A plain text without a reply into `chat`, a chat or a thread.
+async fn send_to(chat: &str, text: &str) -> Result<(), Failure> {
+    let allowed = write_only()?;
+    named_guard(allowed.as_deref(), chat).map_err(|e| (2, e))?;
+    let session = load_session()?;
+    let (client, _events) = connect(&session, ClientConfig::production()).await?;
+    let payload_id = uuid::Uuid::new_v4().to_string();
+    println!("payload: {payload_id}");
+    let request = WriteRequest::SendText {
+        chat: chat.to_owned(),
+        payload_id,
+        text: text.to_owned(),
+        reply: None,
+    };
+    print_committed(&client.push(request).await.map_err(fail)?);
+    Ok(())
+}
+
+/// Rewrites a message of `chat`. An edit replaces the whole message, so its reply and its
+/// importance go along.
+async fn edit_in(chat: &str, timestamp: i64, text: &str) -> Result<(), Failure> {
+    let allowed = write_only()?;
+    named_guard(allowed.as_deref(), chat).map_err(|e| (2, e))?;
+    let session = load_session()?;
+    let (client, _events) = connect(&session, ClientConfig::production()).await?;
+    let message = find_message(&client, chat, timestamp).await?;
+    let request = WriteRequest::Edit {
+        chat: chat.to_owned(),
+        timestamp,
+        text: text.to_owned(),
+        reply: stored_reply(&message).map_err(|e| (1, e))?,
+        important: message.important,
+    };
+    print_committed(&client.push(request).await.map_err(fail)?);
+    Ok(())
+}
+
 /// A message of the chat, from the page that ends with it (`before` is exclusive).
 async fn find_message(client: &Client, chat: &str, timestamp: i64) -> Result<WireMessage, Failure> {
     let page = client
@@ -777,7 +896,7 @@ async fn find_message(client: &Client, chat: &str, timestamp: i64) -> Result<Wir
     page.messages
         .into_iter()
         .find(|m| m.timestamp == timestamp)
-        .ok_or_else(|| (1, format!("no message {timestamp} in {chat}")))
+        .ok_or_else(|| (1, format!("no message {timestamp} in the chat")))
 }
 
 /// A new reply's target as the composer holds it for a whole-message reply: the timestamp of an
@@ -876,11 +995,15 @@ async fn write_self(
     Ok(())
 }
 
-/// Read marker or typing in any chat; the caller names the chat on purpose. Neither carries text.
-/// `chat` is the chat `request` is addressed to, for the `BT_WRITE_ONLY_CHAT` guard.
-async fn write_named(chat: &str, request: WriteRequest) -> Result<(), Failure> {
+/// One write into any chat or thread; the caller names it on purpose. `chat` is the chat
+/// `request` is addressed to, for `guard`: [`chat_write_guard`] or [`named_guard`].
+async fn write_named(
+    guard: fn(Option<&str>, &str) -> Result<(), String>,
+    chat: &str,
+    request: WriteRequest,
+) -> Result<(), Failure> {
     let allowed = write_only()?;
-    chat_write_guard(allowed.as_deref(), chat).map_err(|e| (2, e))?;
+    guard(allowed.as_deref(), chat).map_err(|e| (2, e))?;
     let session = load_session()?;
     let (client, _events) = connect(&session, ClientConfig::production()).await?;
     print_committed(&client.push(request).await.map_err(fail)?);
@@ -914,8 +1037,8 @@ fn write_only() -> Result<Option<String>, Failure> {
 
 /// A write into `chat` is allowed when no limit is set or the limit names that chat. A refusal
 /// names neither chat: a chat id is the account's data and stderr is logged. Every guarded write
-/// goes through here (`send-self`, `edit-self`, `delete-self`, `typing-self`, `react-self`,
-/// `seen`, `delete`, `typing`, `mute`, and the strict ones by way of [`named_guard`]).
+/// goes through here (the `*-self` commands, `typing`, `mute`, and the strict ones by way of
+/// [`named_guard`]).
 fn chat_write_guard(allowed: Option<&str>, chat: &str) -> Result<(), String> {
     match allowed {
         Some(allowed) if allowed != chat => Err(format!(
@@ -5334,6 +5457,56 @@ mod tests {
     }
 
     #[test]
+    fn thread_counters_show_the_thread_and_its_parent_and_no_text() {
+        let thread = serde_json::json!({ "Chats": [{
+            "ChatId": "SENTINEL",
+            "Title": "SENTINEL",
+            "LastTsMcs": 5,
+            "LastSeqNo": 9,
+            "LastSeenByMeSeqNo": 7,
+            "Muted": true,
+        }] });
+        let row = &parse_threads(&thread).0[0];
+        let parent = WireChat {
+            id: "SENTINEL".into(),
+            kind: WireChatKind::Group,
+            title: Some("SENTINEL".into()),
+            avatar_id: None,
+            partner_guid: None,
+            last_activity: None,
+            unread: 4,
+            muted: false,
+            pinned: None,
+            pin_action_ts: None,
+            last_message: None,
+            raw: serde_json::json!({ "ChatId": "SENTINEL", "LastSeenByMeSeqNo": 31 }),
+        };
+        assert_eq!(
+            thread_counter_lines(Some(row), Some(&parent)),
+            [
+                "listed\ttrue",
+                "replies\t9",
+                "read-position\t7",
+                "unread\t2",
+                "muted\ttrue",
+                "parent-listed\ttrue",
+                "parent-read-position\t31",
+                "parent-unread\t4",
+            ]
+        );
+        // A read position past the last reply is nothing unread.
+        let ahead = WireThread {
+            last_seen_seq: 12,
+            ..row.clone()
+        };
+        assert_eq!(thread_counter_lines(Some(&ahead), None)[3], "unread\t0");
+        assert_eq!(
+            thread_counter_lines(None, None),
+            ["listed\tfalse", "parent-listed\tfalse"]
+        );
+    }
+
+    #[test]
     fn counter_lines_keep_the_newest_rows_oldest_first_and_survive_a_non_object_entry() {
         let rows: Vec<CounterRow> = (1..=20)
             .map(|n| CounterRow {
@@ -7782,6 +7955,7 @@ mod search_chat_log_tests {
         assert!(counts_only(&["media", "0/0/c", "files"]));
         assert!(counts_only(&["media"]));
         assert!(counts_only(&["thread-rights"]));
+        assert!(counts_only(&["thread-counters", "100/0/c"]));
         for other in [&[][..], &["search", "q"], &["history", "0/0/c"], &["me"]] {
             assert!(!counts_only(other), "{other:?}");
         }

@@ -611,6 +611,12 @@ fn strict_writes() -> Vec<Vec<&'static str>> {
     vec![
         vec!["thread-join", THREAD, "--confirm-write"],
         vec!["thread-leave", THREAD, "--confirm-write"],
+        vec!["send-to", THREAD, "hello"],
+        vec!["edit-in", THREAD, "5", "hello"],
+        vec!["react-in", THREAD, "5", "100101"],
+        vec!["react-in", THREAD, "5", "remove"],
+        vec!["delete", THREAD, "5"],
+        vec!["seen", THREAD, "5", "--seq", "3"],
     ]
 }
 
@@ -688,6 +694,13 @@ fn strict_write_usage_errors_exit_with_code_2_before_the_guard_or_a_connection()
         vec!["thread-leave", THREAD_PARENT, "--confirm-write"],
         vec!["thread-join", THREAD, "--confirm-create"],
         vec!["thread-join", THREAD, "--confirm-write", "--confirm-write"],
+        vec!["send-to", THREAD],
+        vec!["send-to", THREAD, "hello", "--reply", "5"],
+        vec!["edit-in", THREAD, "5"],
+        vec!["edit-in", THREAD, "x", "hello"],
+        vec!["react-in", THREAD, "5"],
+        vec!["react-in", THREAD, "x", "100101"],
+        vec!["react-in", THREAD, "5", "0"],
     ];
     for args in &commands {
         let run = probe(args, THREAD, true);
@@ -775,7 +788,7 @@ fn the_thread_reads_are_not_gated_by_the_write_limit_and_send_nothing_without_a_
     let chat = own_chat();
     // Reads: a limit that names another chat does not refuse them (no `refusing`, no exit 2);
     // with no stored session each stops at loading it, before any connection or request.
-    let commands: [Vec<&str>; 14] = [
+    let commands: [Vec<&str>; 15] = [
         vec!["threads"],
         vec!["threads", "--keys", "--min-ts", "5", "--drop-parent"],
         vec!["threads", "--since-newest", "--drop-parent"],
@@ -816,6 +829,7 @@ fn the_thread_reads_are_not_gated_by_the_write_limit_and_send_nothing_without_a_
             "3",
         ],
         vec!["thread-rights"],
+        vec!["thread-counters", THREAD],
         vec!["thread-derived", "refused", "0"],
         vec!["thread-derived", "no-thread", "2"],
     ];
@@ -838,7 +852,7 @@ fn thread_usage_errors_exit_with_code_2_before_the_session_or_a_connection() {
         return;
     }
     let chat = own_chat();
-    let commands: [Vec<&str>; 22] = [
+    let commands: [Vec<&str>; 25] = [
         vec!["threads", "--min-ts", "x"],
         vec!["threads", "stray"],
         vec!["threads", "--since-newest", "--min-ts", "5"],
@@ -873,6 +887,10 @@ fn thread_usage_errors_exit_with_code_2_before_the_session_or_a_connection() {
         vec!["thread-history", "--thread", "1", "--to-end", "--next-page"],
         vec!["thread-derived"],
         vec!["thread-rights", "x"],
+        vec!["thread-counters"],
+        // An ordinary chat is not a thread.
+        vec!["thread-counters", THREAD_PARENT],
+        vec!["thread-counters", THREAD, "extra"],
         vec!["thread-derived", "refused", "x"],
         vec!["thread-derived", "other", "1"],
     ];
