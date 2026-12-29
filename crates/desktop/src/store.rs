@@ -71,11 +71,11 @@ pub struct ThreadsState {
 }
 
 impl ThreadsState {
-    /// The number of threads with unread replies that are not muted: what the sidebar entry
+    /// The unread replies of the threads that are not muted, summed: what the sidebar entry
     /// shows (a muted thread keeps its own unread mark but is not counted).
     pub fn unread_total(&self) -> u32 {
-        let count = (self.rows.iter()).filter(|row| row.unread > 0 && !row.muted);
-        u32::try_from(count.count()).unwrap_or(u32::MAX)
+        (self.rows.iter().filter(|row| !row.muted))
+            .fold(0, |total, row| total.saturating_add(row.unread))
     }
 
     /// Rows matching the filter and the query (case-insensitive substring of the parent chat's
@@ -7532,14 +7532,14 @@ mod tests {
         }
 
         #[test]
-        fn the_unread_total_counts_unmuted_threads_with_unread_replies() {
+        fn the_unread_total_sums_the_unread_replies_of_unmuted_threads() {
             let rows = vec![
                 row(1, 10, 2, false),
                 row(2, 20, 0, false),
                 row(3, 30, 5, true),
                 row(4, 40, 1, false),
             ];
-            assert_eq!(state(rows).unread_total(), 2);
+            assert_eq!(state(rows).unread_total(), 3);
             assert_eq!(state(vec![]).unread_total(), 0);
             assert_eq!(state(vec![row(1, 1, 9, true)]).unread_total(), 0);
             assert_eq!(state(vec![row(1, 1, 0, false)]).unread_total(), 0);
@@ -7890,7 +7890,7 @@ mod tests {
             assert!(rig.commands().is_empty(), "a chat list asks nothing");
             assert_eq!(
                 rig.store.read_with(cx, |s, _| s.threads().unread_total()),
-                1
+                2
             );
         }
 

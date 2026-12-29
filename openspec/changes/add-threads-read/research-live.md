@@ -298,6 +298,23 @@ Earlier runs wrote «plain binary: no Dock icon, badge not observable»; that wa
 - **Dock icon: present.** The Dock is visible (not hidden, no auto-hide setting in the VM); with the app stopped the Dock has no «exec» tile, and within 8 s of starting the binary a tile with the generic executable icon (green «exec» on black) and a running dot appears at the right end of the apps, and stays. A bare binary has no bundle icon, so the Dock shows the generic one, which looked like a system tile and was not recognised as the app's. No `dock badge unavailable` line in the session log (0 in the logs of the three runs and of this one); the `ChatChanged`, `push ignored` and `undecodable push` counts of this session are 0 too.
 - **Badge observed: none** on that tile (a zoomed screenshot of the Dock), with the entry «Треды» showing **2** (two threads with unread replies, unmuted by the app's rule) and the app's chat list showing counters on muted chats only. The account state in the app's cache at that moment: 0 unmuted chats with unread, 3 muted chats with unread counters 1, 12 and 1 (the earlier runs saw two muted counters, 1 and 2: the account's state moved on). That is what `alerts.rs` (header) and the design say: the badge sums the counters of the chats that are **not muted**, so two unread threads and muted counters give no badge. Observed, and equal to that expectation; it does not show that a badge appears at all (no unmuted unread chat existed to test the positive case), nor what a thread would do to it.
 
+### App check A, fourth run: the web client of the same account (3.7 (a), 2026-12-29)
+
+The user signed in once in a new isolated Orca profile (route B); the account equals the app's (compared by uid, not printed). Release build of the integration branch with `main` merged in (`7ef8feb`), plus a throwaway log of hashed ids, order and unread numbers. `BT_WRITE_ONLY_CHAT` matched no chat; no outgoing push. The web list was scrolled to its end (`hasNext` false) and read from the list component. It was not opened row by row, so nothing was marked read.
+
+| Item | Result |
+|---|---|
+| Server response | 308 entries (`--keys` and `--drop-parent`, before and after the web read) |
+| Web client's list | 308 |
+| App | 312 = the same 308, plus 4 rows kept only from the cache of 2026-12-25 |
+| Order | equal in all 308 positions; the 4 extra rows are the last ones |
+| The 4 extra rows | real threads 204 to 209 days old that still answer a history read; the server's list no longer holds them (its oldest entry is 204 days old). [INFERENCE] the server drops old threads from the list. The rule "a response of 300 or more never prunes" stays |
+| Number on «Треды», nothing unread | none in both |
+| Number with one thread holding 2 unread replies | web client **2**, app **1**: the web client sums replies (Q16) |
+| After the fix (`unread_total` sums replies) | app 2, web client 2 |
+
+For the last two rows the second account sent two replies from the web client into one thread of the test group, with the user's approval; nothing was sent by the app. The two replies reached the app live, one row update each. The absent-`Muted` assumption was not separated from an explicit `Muted: false`.
+
 ### Same-account comparison: routes (static, 2026-12-04)
 
 Static work only (agent Threads37Notes, from the report of agent Threads37Route): public web-client files, listings of the VM (names, sizes and counts, no cookie value) and Orca's tab and profile lists were read. Nothing was signed in, sent or run on the live slot; no id, name or text below. It records what the 3.7 (a) comparison with the web client of the app's own account can and cannot rest on, and the route that remains. 3.7 stays open.

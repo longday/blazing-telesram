@@ -114,7 +114,7 @@ pub(crate) fn empty_notice(
     }
 }
 
-/// The sidebar entry «Треды» with the number of threads that have unread replies, muted ones not counted;
+/// The sidebar entry «Треды» with the number of unread replies, muted threads not counted;
 /// no number at zero. Debug selectors: `sidebar-threads`, `sidebar-threads-badge`.
 pub(crate) fn entry(unread: u32, cx: &mut Context<Desktop>) -> Stateful<Div> {
     div()

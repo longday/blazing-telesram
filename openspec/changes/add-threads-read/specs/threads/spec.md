@@ -115,22 +115,22 @@ In this version the thread view SHALL NOT allow any change: it SHALL show a noti
 - **THEN** nothing is sent and the reaction is unchanged
 
 ### Requirement: Thread unread state
-A thread SHALL be unread when its newest reply number is greater than the number the account has read up to. The sidebar entry SHALL show the number of unread threads that are not muted and SHALL hide the number at zero; a muted thread keeps its unread mark in the list. A thread is muted when the server's entry says so; an entry without that flag is not muted.
+A thread SHALL be unread when its newest reply number is greater than the number the account has read up to. The sidebar entry SHALL show the sum of the unread replies of the threads that are not muted and SHALL hide the number at zero; a muted thread keeps its unread mark in the list. A thread is muted when the server's entry says so; an entry without that flag is not muted.
 
-#### Scenario: Count of threads, not replies
+#### Scenario: Count of replies, not threads
 - **GIVEN** two threads, one with five unread replies and one with one
 - **WHEN** the sidebar is shown
-- **THEN** the «Треды» entry shows 2
+- **THEN** the «Треды» entry shows 6
 
 #### Scenario: Muted thread
-- **GIVEN** two unread threads, one of them muted
+- **GIVEN** two threads with one unread reply each, one of them muted
 - **WHEN** the sidebar is shown
 - **THEN** the «Треды» entry shows 1 and the muted thread's row still shows its unread mark
 
 #### Scenario: No mute flag
 - **GIVEN** an unread thread whose entry carries no mute flag
 - **WHEN** the sidebar is shown
-- **THEN** the thread is counted in the entry's number
+- **THEN** its unread replies are counted in the entry's number
 
 #### Scenario: Nothing unread
 - **WHEN** no thread has unread replies
