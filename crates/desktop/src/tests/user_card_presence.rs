@@ -162,6 +162,29 @@ fn a_new_heartbeat_moves_the_deadline_but_not_the_renewal(cx: &mut TestAppContex
 }
 
 #[gpui::test]
+fn a_repeated_heartbeat_does_not_drop_the_renewal_reply(cx: &mut TestAppContext) {
+    let (h, cx) = online_with_people(cx);
+    h.store
+        .update(cx, |s, _| s.set_presence_clock(Clock::fixed(NOW, 0)));
+    let first = ready(&h, cx);
+    h.feed(cx, [sample("anna", Some(first), ONLINE)]);
+    pass(cx, Duration::from_secs(50));
+    let renewal = the_subscription(h.commands(), "anna");
+    let later = Presence::Online {
+        last_seen: NOW + 30_000_000,
+        until: NOW + 90_000_000,
+    };
+    h.feed(
+        cx,
+        [
+            sample("anna", None, ONLINE),
+            sample("anna", Some(renewal), later),
+        ],
+    );
+    assert_eq!(h.store.read_with(cx, |s, _| s.card_presence()), later);
+}
+
+#[gpui::test]
 fn replacing_the_card_then_signing_out_cancels_both_subscriptions(cx: &mut TestAppContext) {
     let (h, cx) = online_with_people(cx);
     let first = ready(&h, cx);

@@ -1893,11 +1893,12 @@ impl ChatStore {
         {
             return;
         }
-        // A fresh push also supersedes the outstanding read, even an empty reply.
-        watch.request = None;
+        // A repeated heartbeat brings nothing newer than the outstanding read may.
         if watch.sample == sample {
             return;
         }
+        // A fresh push also supersedes the outstanding read, even an empty reply.
+        watch.request = None;
         watch.sample = sample;
         self.schedule_presence_tick(cx);
         cx.notify();
