@@ -284,10 +284,11 @@ One signed-in live slot at a time (rule 5). In order: 2.1, 2.2, the live part of
   - **Depends:** 3.8 merged and 3.7 (a)-(d) recorded as yes.
   - **Do:** propose, as its own OpenSpec change with its own research and approvals: `join_to_thread`/`leave_thread` through `manage.rs` (they are markers `join`/`leave`; disjoint from `ALLOWED_METHODS`), the first reply (a `Plain` pushed to the derived thread id; research R2.15, **[notes]**, unverified), replies in an open thread, the read marker of a thread (R3.6), reactions and edits inside a thread, thread notifications and the Dock badge, mention marks, search in a thread, the mockup's right panel. Every write is a live **[approval]** to a named target, in a thread the user created for the purpose.
   - **Done when:** the change exists and validates; this change is untouched.
+  - **Not started, archived unticked (2026-12-30):** the write side is its own change, opened when the user asks for it; nothing of it belongs to this archive.
 
 ## 6. Archive
 
-- [ ] 6.1 Archive `add-threads-read`
+- [x] 6.1 Archive `add-threads-read`
   - **Owns:** `openspec/specs/**` (archive), `openspec/changes/archive/**`.
   - **Depends:** 3.8, 4.5.
   - **Do:** `openspec archive add-threads-read`; check that the new `threads` spec and the three added requirements in `chat-list`, `live-updates`, `offline-cache` exist; `openspec validate --all --strict`.
