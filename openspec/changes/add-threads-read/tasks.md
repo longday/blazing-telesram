@@ -239,10 +239,11 @@ One signed-in live slot at a time (rule 5). In order: 2.1, 2.2, the live part of
   - **Done when:** green; 3.6's gate is rerun and 3.7 (e) is repeated for the pushed addition (approval as in 3.7); skipped with the reason recorded when the pushes never reach the push channel or show no state-sync shape (2.3 was skipped, so 3.7 (e) is the only observation).
   - **Skipped (2026-12-29):** no thread state-sync push was seen in 3.7 (e) (third run: `push ignored` 0, `ChatChanged` 0).
 
-- [ ] 3.8 Merge unit A into `main`
+- [x] 3.8 Merge unit A into `main`
   - **Owns:** no file (git, Integrator).
   - **Depends:** 3.6, 3.7 (and 3.7b when it ran).
   - **Done when:** merged; the Integrator records the hash and the live result in `DEPENDENCIES.md`.
+  - **Done:** merged as `39b2c17` (2026-12-29).
 
 ## 4. Reply count on a message [unit B]
 

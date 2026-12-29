@@ -789,7 +789,9 @@ Open-question answers taken by default (the user may override; `proposal.md` "De
 
 ## Ready now
 
-2026-12-25: OS S + P and the guarded 3.1 probe merged `d83c034`; CCL S + I merged `d39d2d3`. Guarded checks recorded in `add-own-status/research-live.md` and `add-chat-content-lists/research-search.md`. OS 3.2 still requires separate approval; no saved-list write was made. CCL M and G followed on 2026-12-27 (`c75097f`, `f03df6f`). THREADS 3.7 still needs the same-account comparison before merging into `main`.
+2026-12-25: OS S + P and the guarded 3.1 probe merged `d83c034`; CCL S + I merged `d39d2d3`. Guarded checks recorded in `add-own-status/research-live.md` and `add-chat-content-lists/research-search.md`. OS 3.2 still requires separate approval; no saved-list write was made. CCL M and G followed on 2026-12-27 (`c75097f`, `f03df6f`). THREADS unit A followed on 2026-12-29 (next paragraph).
+
+**THREADS unit A is on `main` (2026-12-29): merge `39b2c17`** of `integ/add-threads-read` `ecc2851` (code `1af973e`); it supersedes the "parked", "partial" and "waits for THREADS unit A" lines below and in the THREADS section. Live result (3.7 (a), the web client of the same account): 308 threads in both, the app also keeps 4 old rows from its cache, the order is equal, the number on «Треды» sums unread replies in both. Gate: 2463 tests on macOS and on Linux, the Windows check clean, `ThreadsGate30` correct; the five review fixes were not run on the account (`add-threads-read/research-gate.md`). 3.7b is skipped. The integration branch and its worktree are removed, no file is held; **4.1 (unit B) can start from `main`**.
 
 **Order decision (Integrator, 2026-12-25; supersedes the file queues below).** Park THREADS A at `f7c0e6c` while 3.7 awaits the same-account comparison. No new THREADS edits or merge until it is resynchronised with `main`; its only open claim is for the comparison notes. Release the code files for CALL C, OS S and CCL S/I on `main`, one owner per file. CALL 2.1 and OS 1.3 have disjoint files. Resolve OS O1 as chosen by the user: a thin row under the header, above the filters. No account writes approved.
 
