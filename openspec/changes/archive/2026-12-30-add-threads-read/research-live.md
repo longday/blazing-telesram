@@ -367,3 +367,7 @@ Run: 2026-12-29, `bt-vm`, the VM's own session, main session, reads only. The de
 | writes | none sent: `history` 48, `subscribe` 7, `whoami` 1, registry `get_users_data` 11, `search` 2, `get_buckets` 1; 3 `seen` stopped by the guard (opening chats with unread messages) |
 
 The first connection timed out after 30 s on its first `history` and the app reconnected by itself 11 s later. A live reply raising the count under its parent was not run (a write by a second party); the engine tests of 4.1 cover it.
+
+## Re-check after the review fixes (2026-12-30, `main` at `c85a787`)
+
+Reads only: the app ran in the VM with `BT_WRITE_ONLY_CHAT` naming no chat. One thread outside the thread list, opened from its message: parent, its reaction and the header count were right; the menu offered only «Кто отреагировал» and «Скопировать текст», and the reactors list opened. After an outage of about 25 seconds with the thread open, the parent, the header and the reply were still there; closing returned the parent chat, with the sidebar unchanged. The one write attempted was the chat's own read marker, and the guard blocked it. Not checked, because each needs a write: a deleted parent, a parent dropped by a history answer, a live reply.
