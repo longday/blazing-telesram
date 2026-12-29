@@ -139,7 +139,7 @@ common-chats is read-only: registry get_chats_info with common_with only. Prints
 the *-self commands refuse any chat but the account's own self chat
 saved-status-set changes only the real account's saved list, never its current status. It appends a new entry with notifications on or removes that exact last entry at the version printed after add. It requires --confirm-bucket and an unset BT_WRITE_ONLY_CHAT before connecting. It sends one set_bucket, never retries, and checks the list by reading it back. No status text or emoji is printed or logged.
 seen reports the message with timestamp <micros> and its own sequence number <n> (both from one history row) as read: the server moves the chat's read position to it. A report without --seq is not accepted: a timestamp-only marker is answered DUPLICATE and moves nothing
-send-to sends a text without a reply, edit-in rewrites the text of the account's own message <micros> (its reply and importance stay) and react-in sets the reaction <code> or removes the account's own, each in the named <chat>, which may be a thread id. They, delete, seen, send-reply, thread-join and thread-leave are refused with exit code 2 before any connection unless BT_WRITE_ONLY_CHAT is set and equals <chat>. listen --watch takes a thread id too and prints its pushes
+send-to sends a text without a reply, edit-in rewrites the account's own text message <micros> (its reply and importance stay; a message with any other content is refused with exit code 1) and react-in sets the reaction <code> or removes the account's own, each in the named <chat>, which may be a thread id. They, delete, seen, send-reply, thread-join and thread-leave are refused with exit code 2 before any connection unless BT_WRITE_ONLY_CHAT is set and equals <chat>. listen --watch takes a thread id too and prints its pushes
 delete removes the message <micros> of <chat> (a write; it exists to clean up disposable test messages). chat-counters is a read (BT_WRITE_ONLY_CHAT does not apply): it prints `unread` and the numeric and boolean top-level keys of the chat's list entry and of its ChatInfo / PrivateChatInfo object as `path<TAB>value`, then the 14 newest history rows as `msg<TAB>timestamp<TAB>seq<TAB>kind` (seq `-` when absent, kind the body's variant name); never a title, an id or a text
 BT_WRITE_ONLY_CHAT limits every write command to the chat it names: a write to another chat, a set but empty value, and create-private / create-chat / create-channel (a new chat is never the named one) are refused with exit code 2 before any connection or request
 status-set changes the status the account's colleagues see, on the real account, once and never retried. <availability> is default (the plain «В сети»), away, busy or dnd («Не беспокоить», which also turns notifications off); --minutes <n> ends the status after n minutes (at least 1), --until-midnight at the next local midnight by the local UTC offset of now (the offset comes from `date +%z`; across a clock change the end can be an hour off), neither means no end. Without --confirm-status it prints what it would send and exits with code 2 without any request. With --confirm-status the BT_WRITE_ONLY_CHAT guard runs first: set to any value (even an id that matches no chat) it refuses the change with exit code 2 and no connection, because a status has no chat that could match it. It has no text or emoji option. It reads the acknowledgement itself and prints one line, ack status=<absent|1|8|9|other> message-info=<true|false> timestamp-mcs=<true|false>, no value from the reply; an absent Status and 9 are reported, not errors, and only other exits with code 1
@@ -868,21 +868,34 @@ async fn send_to(chat: &str, text: &str) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Rewrites a message of `chat`. An edit replaces the whole message, so its reply and its
-/// importance go along.
+/// The edit of `message` in `chat`. It replaces the whole message with a text, so the reply and
+/// the importance go along, and a message that is not a plain text is refused: the edit would
+/// drop its attachment.
+fn edit_request(chat: &str, message: &WireMessage, text: &str) -> Result<WriteRequest, String> {
+    let timestamp = message.timestamp;
+    if !matches!(message.body, WireBody::Text(_)) {
+        return Err(format!(
+            "message {timestamp} is not a plain text ({}); editing it would drop its content; nothing was sent",
+            body_kind(&message.body)
+        ));
+    }
+    Ok(WriteRequest::Edit {
+        chat: chat.to_owned(),
+        timestamp,
+        text: text.to_owned(),
+        reply: stored_reply(message)?,
+        important: message.important,
+    })
+}
+
+/// Rewrites a text message of `chat` ([`edit_request`]).
 async fn edit_in(chat: &str, timestamp: i64, text: &str) -> Result<(), Failure> {
     let allowed = write_only()?;
     named_guard(allowed.as_deref(), chat).map_err(|e| (2, e))?;
     let session = load_session()?;
     let (client, _events) = connect(&session, ClientConfig::production()).await?;
     let message = find_message(&client, chat, timestamp).await?;
-    let request = WriteRequest::Edit {
-        chat: chat.to_owned(),
-        timestamp,
-        text: text.to_owned(),
-        reply: stored_reply(&message).map_err(|e| (1, e))?,
-        important: message.important,
-    };
+    let request = edit_request(chat, &message, text).map_err(|e| (1, e))?;
     print_committed(&client.push(request).await.map_err(fail)?);
     Ok(())
 }
@@ -5524,6 +5537,52 @@ mod tests {
             counter_lines(3, &serde_json::Value::Null, &[]),
             ["unread\t3"]
         );
+    }
+
+    #[test]
+    fn edit_in_rewrites_a_text_with_its_importance_and_refuses_any_other_body() {
+        let mut original = message(Relation::None);
+        original.body = WireBody::Text("old".into());
+        original.important = true;
+        assert_eq!(
+            edit_request("t", &original, "new"),
+            Ok(WriteRequest::Edit {
+                chat: "t".into(),
+                timestamp: original.timestamp,
+                text: "new".into(),
+                reply: None,
+                important: true,
+            })
+        );
+        for body in [
+            WireBody::Other("SENTINEL".into()),
+            WireBody::System {
+                kind: "SENTINEL".into(),
+                text: Some("SENTINEL".into()),
+            },
+            WireBody::Deleted,
+            WireBody::Empty,
+        ] {
+            original.body = body;
+            let error = edit_request("t", &original, "new").unwrap_err();
+            assert!(error.contains("nothing was sent"), "{error}");
+            assert!(!error.contains("SENTINEL"), "{error}");
+        }
+        // An attachment, as the wire carries it.
+        let media = yandex_proto::wire::parse_server_message(
+            &serde_json::json!({
+                "ClientMessage": { "Plain": { "ChatId": "t", "MiscFile": {
+                    "FileInfo": { "Id2": "file/1", "Name": "SENTINEL", "Size": 5 },
+                } } },
+                "ServerMessageInfo": { "Timestamp": 5 },
+            }),
+            None,
+        )
+        .unwrap();
+        assert!(matches!(media.body, WireBody::File(_)), "{:?}", media.body);
+        let error = edit_request("t", &media, "new").unwrap_err();
+        assert!(error.contains("(file)"), "{error}");
+        assert!(!error.contains("SENTINEL"), "{error}");
     }
 
     fn message(relation: Relation) -> WireMessage {
