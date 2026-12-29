@@ -272,9 +272,10 @@ One signed-in live slot at a time (rule 5). In order: 2.1, 2.2, the live part of
   - **Do:** a chat with a message that has replies shows the count under it, equal to the thread's own count; the chip opens the thread; for the namespace case of 2.2 the open works or shows the stated fallback.
   - **Done when:** recorded as yes/no and counts; the live slot is released.
 
-- [ ] 4.5 Merge unit B into `main`
+- [x] 4.5 Merge unit B into `main`
   - **Owns:** no file (git, Integrator).
   - **Depends:** 4.3, 4.4.
+  - **Done:** merged as `49fc76d` (2026-12-30).
 
 ## 5. The write side is a separate change
 
