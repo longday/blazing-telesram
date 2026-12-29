@@ -1176,6 +1176,7 @@ impl<B: Backend> Engine<B> {
         match command {
             Command::OpenChat(chat) => self.open(chat),
             Command::OpenThread(thread) => self.open(ChatId(thread.0)),
+            Command::CloseThread => self.close_thread(),
             Command::LoadOlder { chat, before } => {
                 if self.is_online() {
                     self.spawn_history(chat, Some(before));
@@ -4106,6 +4107,15 @@ impl<B: Backend> Engine<B> {
         };
         self.emit(ClientEvent::DownloadFailed { media, reason });
     }
+}
+
+/// What the log says about a failed history read. For a thread its id is not logged, and neither is
+/// the error's text, which may quote the request.
+fn history_failure<'a>(chat: &'a ChatId, error: &BackendError) -> (&'a str, String) {
+    if is_thread_id(&chat.0) {
+        return ("a thread", error_kind(error).to_string());
+    }
+    (&chat.0, error.to_string())
 }
 
 /// Removes the rows that have a thread's id: a thread is no chat, whatever the list says.
