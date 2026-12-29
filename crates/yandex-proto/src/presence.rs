@@ -1,4 +1,4 @@
-//! Reply of the person-presence `subscribe` (`ReadRequest::SubscribePresence`, body type
+//! Pushes and replies of the person-presence `subscribe` (`ReadRequest::SubscribePresence`, body type
 //! `HEARTBEAT`): whether one person is online, or when they were last seen
 //! (`add-user-card-actions` unit R).
 //!
@@ -6,9 +6,8 @@
 //! message**, and the web client computes the rest (`research-presence.md` R-bundle, findings 8
 //! to 10): the heartbeat's `ServerMessageInfo.Timestamp` is the last-seen time, and the person
 //! is online while the clock is before that time plus the heartbeat's `OnlineUntil` seconds (one
-//! minute when it has none). The reply's key (`LastMessage` per the bundle, `LastMessages[]`
-//! like the status subscription's live reply) and whether the server answers at all for a person
-//! who hides their presence are task 0.3's to confirm, so both keys are read and a reply with
+//! minute when it has none). Read both `LastMessage` (observed) and `LastMessages[]`
+//! (as in a status subscription). A reply with
 //! no usable heartbeat is [`WirePresence::Unknown`], never an error. Decoding is tolerant, as in
 //! `wire.rs`: an entry that cannot be used is skipped. Nothing here is logged or printed.
 
@@ -21,11 +20,11 @@ use crate::wire::{Micros, check_status, int_field};
 /// client's default window of one minute.
 const DEFAULT_ONLINE_SECS: i64 = 60;
 
-/// What a person-presence reply says about the person.
+/// A person's presence from a subscription reply or a heartbeat push.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WirePresence {
-    /// The last heartbeat's window has not ended on the reply's clock.
-    Online,
+    /// Absolute heartbeat time and exclusive expiry, both in microseconds.
+    Online { last_seen: Micros, until: Micros },
     /// Offline: the time of the last heartbeat, in microseconds.
     LastSeen(Micros),
     /// No heartbeat of this person in the reply (no key, an empty list, only other people's or
@@ -48,27 +47,23 @@ pub fn parse_presence(
 ) -> Result<WirePresence, ProtoError> {
     check_status(body)?;
     let newest = messages(body)?
-        .into_iter()
-        .filter_map(|message| heartbeat_of(message, user))
-        .max_by_key(|(at, _)| *at);
+        .filter_map(heartbeat)
+        .filter(|beat| beat.author.is_none_or(|guid| guid == user))
+        .max_by_key(|beat| beat.last_seen);
     let now = int_field(body, "CurrentTime")
         .filter(|now| *now > 0)
         .unwrap_or(local_now_micros);
     Ok(match newest {
         None => WirePresence::Unknown,
-        Some((at, window_secs))
-            if now < at.saturating_add(window_secs.saturating_mul(1_000_000)) =>
-        {
-            WirePresence::Online
-        }
-        Some((at, _)) => WirePresence::LastSeen(at),
+        Some(beat) if now < beat.until => beat.online(),
+        Some(beat) => WirePresence::LastSeen(beat.last_seen),
     })
 }
 
 /// The messages a reply carries: the bundle's single `LastMessage` and the `LastMessages` list of
 /// the live status subscription. Entries that are not objects are skipped; a `LastMessages` that
 /// is neither absent, null nor a list is a protocol error (the reply is not what was asked for).
-fn messages(body: &Json) -> Result<Vec<&Json>, ProtoError> {
+fn messages(body: &Json) -> Result<impl Iterator<Item = &Json>, ProtoError> {
     let single = body.get("LastMessage").filter(|m| m.is_object());
     let list = match body.get("LastMessages") {
         None | Some(Json::Null) => &[][..],
@@ -79,12 +74,33 @@ fn messages(body: &Json) -> Result<Vec<&Json>, ProtoError> {
             ));
         }
     };
-    Ok(single.into_iter().chain(list).collect())
+    Ok(single.into_iter().chain(list))
 }
 
-/// The heartbeat time and online window (seconds) of `message` when it is a heartbeat of `user`
-/// with a usable time; `None` for anything else.
-fn heartbeat_of(message: &Json, user: &str) -> Option<(Micros, i64)> {
+struct Heartbeat<'a> {
+    author: Option<&'a str>,
+    last_seen: Micros,
+    until: Micros,
+}
+
+impl Heartbeat<'_> {
+    fn online(&self) -> WirePresence {
+        WirePresence::Online {
+            last_seen: self.last_seen,
+            until: self.until,
+        }
+    }
+}
+
+/// Unlike a subscription reply, a push has no implied person. Pass its absolute
+/// window to the consumer, which can expire it against its own clock.
+pub(crate) fn presence_push(body: &Json) -> Option<(&str, WirePresence)> {
+    let beat = heartbeat(body)?;
+    let user = beat.author.filter(|guid| !guid.trim().is_empty())?;
+    Some((user, beat.online()))
+}
+
+fn heartbeat(message: &Json) -> Option<Heartbeat<'_>> {
     let beat = message
         .get("ClientMessage")?
         .get("Heartbeat")
@@ -94,14 +110,15 @@ fn heartbeat_of(message: &Json, user: &str) -> Option<(Micros, i64)> {
         .get("From")
         .and_then(|from| from.get("Guid"))
         .and_then(Json::as_str);
-    if author.is_some_and(|guid| guid != user) {
-        return None;
-    }
     let at = int_field(info, "Timestamp").filter(|at| *at > 0)?;
     let window_secs = int_field(beat, "OnlineUntil")
         .filter(|secs| *secs > 0)
         .unwrap_or(DEFAULT_ONLINE_SECS);
-    Some((at, window_secs))
+    Some(Heartbeat {
+        author,
+        last_seen: at,
+        until: at.saturating_add(window_secs.saturating_mul(1_000_000)),
+    })
 }
 
 #[cfg(test)]
@@ -113,6 +130,10 @@ mod tests {
     const OTHER: &str = "00000000-0000-4000-8000-000000000002";
     const SECOND: i64 = 1_000_000;
     const BEAT: i64 = 1_700_000_000 * SECOND;
+    const ONLINE: WirePresence = WirePresence::Online {
+        last_seen: BEAT,
+        until: BEAT + 60 * SECOND,
+    };
 
     fn heartbeat(guid: Option<&str>, at: Option<i64>, online_until: Option<i64>) -> Json {
         let mut beat = json!({ "Type": 2 });
@@ -155,7 +176,7 @@ mod tests {
             heartbeat(Some(USER), Some(BEAT), None),
             Some(BEAT + 59 * SECOND),
         );
-        assert_eq!(read(&reply), WirePresence::Online);
+        assert_eq!(read(&reply), ONLINE);
     }
 
     #[test]
@@ -175,7 +196,7 @@ mod tests {
                 Some(BEAT + secs * SECOND),
             )
         };
-        assert_eq!(read(&at(59)), WirePresence::Online);
+        assert_eq!(read(&at(59)), ONLINE);
         assert_eq!(read(&at(60)), WirePresence::LastSeen(BEAT));
     }
 
@@ -187,7 +208,13 @@ mod tests {
                 Some(BEAT + secs * SECOND),
             )
         };
-        assert_eq!(read(&at(299)), WirePresence::Online);
+        assert_eq!(
+            read(&at(299)),
+            WirePresence::Online {
+                last_seen: BEAT,
+                until: BEAT + 300 * SECOND,
+            }
+        );
         assert_eq!(read(&at(300)), WirePresence::LastSeen(BEAT));
     }
 
@@ -198,7 +225,7 @@ mod tests {
             message["ClientMessage"]["Heartbeat"]["OnlineUntil"] = bad.clone();
             let inside = single(message.clone(), Some(BEAT + 59 * SECOND));
             let outside = single(message, Some(BEAT + 61 * SECOND));
-            assert_eq!(read(&inside), WirePresence::Online, "{bad}");
+            assert_eq!(read(&inside), ONLINE, "{bad}");
             assert_eq!(read(&outside), WirePresence::LastSeen(BEAT), "{bad}");
         }
     }
@@ -210,13 +237,13 @@ mod tests {
         let with_clock = single(message.clone(), Some(BEAT + 10 * SECOND));
         assert_eq!(
             parse_presence(&with_clock, USER, BEAT + 3600 * SECOND).unwrap(),
-            WirePresence::Online
+            ONLINE
         );
         // Without it the caller's clock decides.
         let without = single(message, None);
         assert_eq!(
             parse_presence(&without, USER, BEAT + 10 * SECOND).unwrap(),
-            WirePresence::Online
+            ONLINE
         );
         assert_eq!(
             parse_presence(&without, USER, BEAT + 3600 * SECOND).unwrap(),
@@ -258,7 +285,7 @@ mod tests {
     #[test]
     fn an_entry_without_an_author_is_read_as_the_subscribed_persons() {
         let reply = single(heartbeat(None, Some(BEAT), None), Some(BEAT + SECOND));
-        assert_eq!(read(&reply), WirePresence::Online);
+        assert_eq!(read(&reply), ONLINE);
     }
 
     #[test]
@@ -334,10 +361,7 @@ mod tests {
         for kind in [1, 2] {
             let mut message = heartbeat(Some(USER), Some(BEAT), None);
             message["ClientMessage"]["Heartbeat"]["Type"] = json!(kind);
-            assert_eq!(
-                read(&single(message, Some(BEAT + SECOND))),
-                WirePresence::Online
-            );
+            assert_eq!(read(&single(message, Some(BEAT + SECOND))), ONLINE);
         }
     }
 }

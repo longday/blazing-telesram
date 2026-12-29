@@ -28,7 +28,10 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::time::Duration;
 
+mod common_chats;
 mod own_status;
+mod presence_chain;
+mod user_card_presence;
 
 const PNG_1X1: &[u8] = &[
     0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
@@ -16119,6 +16122,31 @@ fn card_answer(request: u64, card: UserCard) -> ClientEvent {
     ClientEvent::UserCard { request, card }
 }
 
+fn card_reads(commands: Vec<Command>, guid: &str, generation: u64) -> u64 {
+    let [
+        Command::SubscribePresence { user, request },
+        Command::LoadCommonChats {
+            user: person,
+            request: token,
+        },
+    ] = commands.as_slice()
+    else {
+        panic!("expected presence then common chats, got {commands:?}");
+    };
+    assert_eq!(user.0, guid);
+    assert_eq!(person, user);
+    assert_eq!(*token, generation);
+    *request
+}
+
+fn the_subscription(commands: Vec<Command>, guid: &str) -> u64 {
+    let [Command::SubscribePresence { user, request }] = commands.as_slice() else {
+        panic!("expected one presence read, got {commands:?}");
+    };
+    assert_eq!(user.0, guid);
+    *request
+}
+
 fn card_failed(guid: &str, request: u64, reason: &str, offline: bool) -> ClientEvent {
     ClientEvent::UserCardFailed {
         user: UserId(guid.into()),
@@ -16313,7 +16341,7 @@ fn a_record_shows_exactly_its_lines(cx: &mut TestAppContext) {
         assert!(shown(cx, selector), "{selector}");
     }
     assert!(!shown(cx, "user-card-deleted"));
-    assert!(h.commands().is_empty());
+    card_reads(h.commands(), "anna", request);
 }
 
 #[gpui::test]
@@ -16383,7 +16411,7 @@ fn a_failure_shows_the_reason_and_retry_asks_again_with_a_new_token(cx: &mut Tes
     assert_eq!(card_state(&h, cx), Some(UserCardState::Loading));
     h.feed(cx, [card_answer(second, full_card("anna", "Анна"))]);
     assert!(shown(cx, "user-card-position"), "the new answer is shown");
-    assert!(h.commands().is_empty());
+    card_reads(h.commands(), "anna", second);
 }
 
 #[gpui::test]
@@ -16423,6 +16451,7 @@ fn a_connection_drop_turns_a_shown_card_into_the_offline_notice(cx: &mut TestApp
     h.feed(cx, [card_answer(request, full_card("anna", "Анна"))]);
     assert!(shown(cx, "user-card-position"));
     assert!(!shown(cx, "user-card-offline"));
+    card_reads(h.commands(), "anna", request);
     h.feed(cx, [ClientEvent::Connection(ConnectionState::Offline)]);
     assert!(shown(cx, "user-card-offline"));
     h.store.read_with(cx, |s, _| {
@@ -16455,6 +16484,9 @@ fn reconnect_asks_again(cx: &mut TestAppContext, answer: Option<fn(u64) -> Clien
     let first = open_card(&h, cx, "anna", "Анна");
     if let Some(answer) = answer {
         h.feed(cx, [answer(first)]);
+        if matches!(card_state(&h, cx), Some(UserCardState::Ready(_))) {
+            card_reads(h.commands(), "anna", first);
+        }
     }
     h.feed(cx, [ClientEvent::Connection(ConnectionState::Offline)]);
     assert!(h.commands().is_empty());
@@ -16519,7 +16551,7 @@ fn a_reopened_card_shows_the_second_answer_even_when_the_first_arrives_after_it(
         Some(UserCardState::Ready(new)),
         "and the first one arriving last changes nothing"
     );
-    assert!(h.commands().is_empty());
+    card_reads(h.commands(), "anna", second);
 }
 
 #[gpui::test]
@@ -16539,6 +16571,7 @@ fn an_answer_for_another_person_or_after_a_retry_is_not_shown(cx: &mut TestAppCo
         Some(UserCardState::Ready(card_of("boris", "Борис")))
     );
 
+    card_reads(h.commands(), "boris", second);
     // A stale token after a retry.
     click(cx, "user-card-close");
     let third = open_card(&h, cx, "anna", "Анна");
@@ -16580,7 +16613,7 @@ fn the_copy_buttons_put_the_email_and_the_guid_on_the_clipboard(cx: &mut TestApp
         );
     });
     assert!(card_is_open(&h, cx), "copying keeps the card");
-    assert!(h.commands().is_empty());
+    card_reads(h.commands(), "anna", request);
 }
 
 #[gpui::test]
@@ -16591,6 +16624,7 @@ fn write_on_a_person_with_a_private_chat_selects_it_and_closes_the_card(cx: &mut
     cx.run_until_parked();
     let request = the_load(h.commands(), "anna");
     h.feed(cx, [card_answer(request, card_of("anna", "Анна"))]);
+    card_reads(h.commands(), "anna", request);
     click(cx, "user-card-write");
     cx.run_until_parked();
     assert!(!card_is_open(&h, cx));
@@ -16696,6 +16730,135 @@ fn the_account_menu_still_opens_the_profile(cx: &mut TestAppContext) {
     assert!(profile_open(&h, cx));
     assert!(shown(cx, "profile-view"));
     assert!(!card_is_open(&h, cx));
+}
+
+// ---- user card content rows (UCA 4.1) ----
+
+use crate::info_panel::InfoView;
+
+#[gpui::test]
+fn user_card_media_replaces_the_group_panel_with_the_private_chats_files(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_people_panel(&h, cx);
+    click(cx, "member-anna-name");
+    assert!(!shown(cx, "user-card-row-media"));
+    assert!(!shown(cx, "user-card-row-important"));
+    let request = the_load(h.commands(), "anna");
+    h.feed(cx, [card_answer(request, card_of("anna", "Анна"))]);
+    assert!(shown(cx, "user-card-row-media"));
+    assert!(!shown(cx, "media-view"));
+    assert!(!shown(cx, "important-list"));
+    card_reads(h.commands(), "anna", request);
+
+    click(cx, "user-card-row-media");
+    assert!(!card_is_open(&h, cx));
+    assert_eq!(card_view(&h, cx), None);
+    let private = ChatId("p".into());
+    assert_eq!(selected_chat(&h, cx), Some(private.clone()));
+    assert!(shown(cx, "info-panel"));
+    assert!(shown(cx, "media-view"));
+    assert_eq!(info_view(&h, cx), InfoView::Media(MediaTab::Files));
+    let commands = h.commands();
+    assert!(
+        matches!(
+            commands.as_slice(),
+            [Command::OpenChat(open), Command::LoadMembers(members),
+             Command::LoadMedia { chat, tab: MediaTab::Files, before: None, .. }]
+            if open == &private && members == &private && chat == &private
+        ),
+        "only reads for the private chat: {commands:?}"
+    );
+    click(cx, "info-back");
+    assert_eq!(info_view(&h, cx), InfoView::Root);
+}
+
+#[gpui::test]
+fn user_card_important_opens_or_reuses_the_same_chats_panel(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_private_p(&h, cx);
+    let private = ChatId("p".into());
+    for already_open in [false, true] {
+        click(cx, "header-avatar");
+        let request = the_load(h.commands(), "anna");
+        h.feed(cx, [card_answer(request, card_of("anna", "Анна"))]);
+        assert!(y(cx, "user-card-row-media") < y(cx, "user-card-row-important"));
+        card_reads(h.commands(), "anna", request);
+        click(cx, "user-card-row-important");
+        assert!(!card_is_open(&h, cx));
+        assert_eq!(card_view(&h, cx), None);
+        assert_eq!(selected_chat(&h, cx), Some(private.clone()));
+        assert!(info_open(&h, cx));
+        assert_eq!(info_view(&h, cx), InfoView::Important);
+        assert!(shown(cx, "important-list"));
+        let commands = h.commands();
+        let mut reads = commands.into_iter();
+        if !already_open {
+            assert_eq!(reads.next(), Some(Command::LoadMembers(private.clone())));
+        }
+        assert!(matches!(reads.next(),
+            Some(Command::SearchInChat { chat, query, important_only: true, .. })
+            if chat == private && query.is_empty()
+        ));
+        assert_eq!(reads.next(), None, "no writes or redundant chat opens");
+        click(cx, "info-back");
+    }
+}
+
+#[gpui::test]
+fn user_card_content_is_absent_without_a_private_chat_for_another_active_person(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = online_with_people(cx);
+    for card in [
+        card_of("zoya", "Зоя"),
+        UserCard {
+            me: true,
+            ..card_of("me", "Я")
+        },
+        UserCard {
+            deleted: true,
+            ..card_of("anna", "Анна")
+        },
+    ] {
+        let request = open_card(&h, cx, &card.user.0, card.name.as_deref().unwrap());
+        let eligible = !card.me && !card.deleted;
+        h.feed(cx, [card_answer(request, card)]);
+        assert!(matches!(card_state(&h, cx), Some(UserCardState::Ready(_))));
+        assert!(!shown(cx, "user-card-row-media"));
+        assert!(!shown(cx, "user-card-row-important"));
+        if eligible {
+            card_reads(h.commands(), "zoya", request);
+        } else {
+            assert!(h.commands().is_empty());
+        }
+        click(cx, "user-card-close");
+    }
+}
+
+#[gpui::test]
+fn common_groups_precede_content_and_do_not_change_its_destination(cx: &mut TestAppContext) {
+    let (h, cx) = online_with_people(cx);
+    cx.simulate_resize(size(px(1200.), px(1100.)));
+    let request = open_card(&h, cx, "anna", "Анна");
+    h.feed(cx, [card_answer(request, card_of("anna", "Анна"))]);
+    card_reads(h.commands(), "anna", request);
+    h.feed(
+        cx,
+        [ClientEvent::CommonChats {
+            user: UserId("anna".into()),
+            request,
+            items: vec![CommonChat {
+                chat: chat_g(),
+                title: "Команда".into(),
+                avatar: None,
+            }],
+        }],
+    );
+    assert!(y(cx, "user-card-common-0") < y(cx, "user-card-row-media"));
+    click(cx, "user-card-row-media");
+    assert!(!card_is_open(&h, cx));
+    assert_eq!(selected_chat(&h, cx), Some(ChatId("p".into())));
+    assert_eq!(info_view(&h, cx), InfoView::Media(MediaTab::Files));
 }
 
 // ---- user card from the timeline (UC 6.2) ----
@@ -16961,15 +17124,22 @@ fn a_card_taller_than_the_window_scrolls_its_body_and_keeps_header_and_actions(
         "so does «Копировать ID»"
     );
 
-    wheel_card(cx, -10_000.);
     let scroll = bounds(cx, "user-card-scroll").unwrap();
-    // Line heights are fractional pixels; a line may overhang its box by a rounding half pixel.
-    let slack = px(1.);
-    for line in ["user-card-nickname", "user-card-copy-email"] {
+    // The content rows now follow the details. Scroll each control into view in order.
+    for line in [
+        "user-card-copy-email",
+        "user-card-nickname",
+        "user-card-row-media",
+        "user-card-row-important",
+    ] {
+        let delta = scroll.bottom() - bounds(cx, line).unwrap().bottom();
+        if delta < px(0.) {
+            wheel_card(cx, f32::from(delta));
+        }
         let at = bounds(cx, line).unwrap();
         assert!(
-            at.top() >= scroll.top() && at.bottom() <= scroll.bottom() + slack,
-            "{line} is reachable at the end of the body"
+            at.top() >= scroll.top() && at.bottom() <= scroll.bottom() + px(1.),
+            "{line} is reachable in the body"
         );
     }
     click(cx, "user-card-close");
@@ -16989,9 +17159,9 @@ fn a_card_that_fits_does_not_scroll(cx: &mut TestAppContext) {
     );
     assert_eq!(y(cx, "user-card-header"), header);
     let body = bounds(cx, "user-card-scroll").unwrap();
-    let nickname = bounds(cx, "user-card-nickname").unwrap();
+    let last_row = bounds(cx, "user-card-row-important").unwrap();
     assert!(
-        nickname.bottom() <= body.bottom() + px(1.),
+        last_row.bottom() <= body.bottom() + px(1.),
         "every line is inside the body with no scrolling"
     );
     assert!(card_is_open(&h, cx));

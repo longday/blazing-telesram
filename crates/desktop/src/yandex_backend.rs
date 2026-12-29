@@ -15,6 +15,7 @@ use yandex_proto::error::ProtoError;
 use yandex_proto::manage::{MAX_CHAT_TITLE, ManageError};
 use yandex_proto::media::{AvatarSize, MediaTarget};
 use yandex_proto::media_list::{MediaItem, MediaPage, pictures_of};
+use yandex_proto::presence::WirePresence;
 use yandex_proto::request::MediaKind as WireMediaKind;
 use yandex_proto::search::SearchItems;
 use yandex_proto::session::Session;
@@ -227,6 +228,14 @@ fn custom_status_of(custom: write::CustomStatus) -> CustomStatus {
     CustomStatus {
         text: custom.text,
         emoji: custom.emoji,
+    }
+}
+
+fn presence_of(wire: WirePresence) -> Presence {
+    match wire {
+        WirePresence::Online { last_seen, until } => Presence::Online { last_seen, until },
+        WirePresence::LastSeen(at) => Presence::LastSeen(at),
+        WirePresence::Unknown => Presence::Unknown,
     }
 }
 
@@ -570,6 +579,12 @@ impl Backend for YandexBackend {
                         online = false;
                         vec![LiveEvent::Disconnected]
                     }
+                    XivaEvent::Push(PushEvent::Presence { user, presence }) => {
+                        vec![LiveEvent::PersonPresence {
+                            user: UserId(user),
+                            presence: presence_of(presence),
+                        }]
+                    }
                     XivaEvent::Push(PushEvent::UserStatus { guid, status, .. }) => {
                         if guid != me {
                             continue;
@@ -890,6 +905,35 @@ impl Backend for YandexBackend {
         let (client, me) = self.client()?;
         let wire = client.whoami().await.map_err(backend_error)?;
         Ok(profile_of(wire, &me))
+    }
+
+    async fn subscribe_presence(&self, user: &UserId) -> Result<Presence, BackendError> {
+        let (client, _) = self.client()?;
+        client
+            .subscribe_presence(&user.0)
+            .await
+            .map(presence_of)
+            .map_err(backend_error)
+    }
+
+    async fn common_chats(&self, user: &UserId) -> Result<Vec<CommonChat>, BackendError> {
+        let (client, _) = self.client()?;
+        let rows = client.common_chats(&user.0).await.map_err(backend_error)?;
+        Ok(rows
+            .into_iter()
+            .filter(|row| yandex_proto::wire::namespace_of(&row.chat) == Some(0))
+            .map(|row| CommonChat {
+                chat: ChatId(row.chat),
+                title: row
+                    .title
+                    .filter(|name| !name.trim().is_empty())
+                    .unwrap_or_else(|| "Без названия".into()),
+                avatar: row.avatar.map(|id| MediaRef {
+                    id,
+                    kind: MediaKind::Avatar,
+                }),
+            })
+            .collect())
     }
 
     async fn user_card(&self, user: &UserId) -> Result<Option<UserCard>, BackendError> {
@@ -2132,7 +2176,7 @@ fn typing_event(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
     use yandex_proto::frame::{IncomingFrame, RequestFrame};
@@ -5504,15 +5548,71 @@ mod tests {
     }
 
     /// Xiva push header: msgpack [1, "messenger", "event", 1], then the data marker.
-    fn status_push(guid: &str, at: i64, status: &serde_json::Value) -> SocketEvent {
+    fn push_frame(body: &serde_json::Value) -> SocketEvent {
         let mut bytes = b"\x03\x94\x01\xa9messenger\xa5event\x01\x05".to_vec();
         bytes.extend_from_slice(&[0; 11]);
-        let body = json!({
+        serde_json::to_writer(&mut bytes, body).unwrap();
+        SocketEvent::Binary(bytes)
+    }
+
+    fn status_push(guid: &str, at: i64, status: &serde_json::Value) -> SocketEvent {
+        push_frame(&json!({
             "ServerMessageInfo": {"From": {"Guid": guid}, "Timestamp": at},
             "ClientMessage": {"UserStatus": status},
+        }))
+    }
+
+    pub(crate) async fn heartbeat_event(guid: &str, at: i64) -> ClientEvent {
+        let mut body: serde_json::Value = serde_json::from_str(include_str!(
+            "../../yandex-proto/tests/fixtures/live-push-heartbeat.json"
+        ))
+        .unwrap();
+        body["ServerMessageInfo"]["From"]["Guid"] = guid.into();
+        body["ServerMessageInfo"]["Timestamp"] = at.into();
+        let (backend, _, socket) = scripted_backend(
+            ClientConfig::production(),
+            None,
+            vec![json!({})],
+            HashMap::new(),
+        )
+        .await;
+        let live = backend.subscribe().await.unwrap();
+        socket.send(push_frame(&body)).unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(2), live.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let LiveEvent::PersonPresence { user, presence } = event else {
+            panic!("expected the heartbeat in the adapter's live stream");
+        };
+        ClientEvent::presence_push(user, presence)
+    }
+
+    #[tokio::test]
+    async fn card_presence_read_keeps_the_server_window_and_does_not_write() {
+        let reply = json!({
+            "CurrentTime": 110_000_000,
+            "LastMessage": {
+                "ServerMessageInfo": {"From": {"Guid": "other"}, "Timestamp": 100_000_000},
+                "ClientMessage": {"Heartbeat": {"Type": 2, "OnlineUntil": 35}}
+            }
         });
-        serde_json::to_writer(&mut bytes, &body).unwrap();
-        SocketEvent::Binary(bytes)
+        let (backend, sent) = backend_with_replies(None, vec![reply], HashMap::new()).await;
+        assert_eq!(
+            backend
+                .subscribe_presence(&UserId("other".into()))
+                .await
+                .unwrap(),
+            Presence::Online {
+                last_seen: 100_000_000,
+                until: 135_000_000
+            }
+        );
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, "subscribe");
+        assert_eq!(sent[0].1["ToGuid"], "other");
+        assert_eq!(sent[0].1["MessageBodyType"], 2);
     }
 
     #[tokio::test(start_paused = true)]
@@ -6137,6 +6237,51 @@ mod tests {
                                "department": { "name": "SENTINEL-DEPARTMENT" } },
             "contacts": [{ "type": "email", "value": "sentinel@example.invalid", "default": true }],
         })
+    }
+
+    #[tokio::test]
+    async fn common_chats_keep_only_groups_in_server_order_and_never_write() {
+        let mut fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../yandex-proto/tests/fixtures/synthetic-common-chats.json"
+        ))
+        .unwrap();
+        let mut data = fixture["shared"].take();
+        let rows = data["chats"].as_array_mut().unwrap();
+        rows.insert(1, json!({"chat_id": "1/0/channel"}));
+        rows.insert(2, json!({"chat_id": "other_me"}));
+        rows.push(json!({"chat_id": "0/0/third", "name": "  "}));
+        let reply = json!({"status": "ok", "data": data});
+        let (config, seen) = registry_stub(vec![("200 OK", reply.to_string())]);
+        let (backend, sent) = backend_with_config(config, None, Vec::new(), HashMap::new()).await;
+        let items = backend.common_chats(&UserId(OTHER.into())).await.unwrap();
+        assert_eq!(
+            items,
+            [
+                CommonChat {
+                    chat: ChatId("0/0/first".into()),
+                    title: "Group A".into(),
+                    avatar: Some(MediaRef {
+                        id: "image".into(),
+                        kind: MediaKind::Avatar
+                    }),
+                },
+                CommonChat {
+                    chat: ChatId("0/0/second".into()),
+                    title: "Group B".into(),
+                    avatar: None
+                },
+                CommonChat {
+                    chat: ChatId("0/0/third".into()),
+                    title: "Без названия".into(),
+                    avatar: None
+                },
+            ]
+        );
+        assert!(sent.lock().unwrap().is_empty());
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].contains("get_chats_info"));
+        assert!(seen[0].contains(&format!(r#""common_with":"{OTHER}""#)));
     }
 
     #[tokio::test]
@@ -6781,6 +6926,12 @@ mod tests {
             unscripted()
         }
         async fn user_card(&self, _: &UserId) -> Result<Option<UserCard>, BackendError> {
+            unscripted()
+        }
+        async fn subscribe_presence(&self, _: &UserId) -> Result<Presence, BackendError> {
+            unscripted()
+        }
+        async fn common_chats(&self, _: &UserId) -> Result<Vec<CommonChat>, BackendError> {
             unscripted()
         }
         async fn reactors(

@@ -123,6 +123,33 @@ Watch totals: 14 sockets, 140 replies, all `LastSeen`, all with the same key set
 
 **Still not observed after the second run.** The **deliberate** toggle by a user (S6 is one incidental lapse, not a toggle; pending, user), so whether the server signals going offline stays open; a person who hides presence in the privacy setting; `OnlineUntil` with a value; the gender field; the web client's rounding rule and the thresholds between its units; a live `LastMessages[]`; a refusal.
 
+## R-app (task 2.5, 2026-12-29)
+
+**Run.** Release build of `0a9b547` in `bt-vm` with throwaway changes (never committed): one chat in the list, a timestamped log of presence replies, pushes and what the card draws. `BT_WRITE_ONLY_CHAT` matched no chat; no outgoing push was logged. The card belonged to a second account of the user. Its presence was toggled by opening and closing the web client under that account in Orca's browser; the status control was not touched. The labels were read from screenshots, the state changes from the log.
+
+| Check | Result |
+|---|---|
+| Going online | true: 3 to 6 s after the web client was opened a push arrived and the card changed from last seen to «В сети» at once |
+| Staying online | true: with the web client focused, pushes came every 30 s and the card stayed online past one window |
+| Going offline | true: after the web client was closed the card returned to last seen by its own timer |
+| Server signal for going offline | none seen: no push of any kind between the last heartbeat and the end of the window, in 3 lapses (one after closing a client that was sending heartbeats, two while it was open without focus); subscription replies kept the old heartbeat time |
+| Closing the card | true: no more subscription requests; one late push arrived and was dropped, nothing was drawn |
+
+**Two limits.** The card goes offline 5 to 6 s after the 60 s window ends (3 of 3). [INFERENCE] macOS timer leeway, about 10 % of the delay. An unfocused web client sent only one heartbeat, so a person with the client open in the background is shown as last seen.
+
+The dot itself was not read from the screenshots; it is drawn from the same state as the line and is covered by the GPUI tests.
+
+## R-gate (2026-12-29, after the live check)
+
+The units were first merged (`d621545`) on CombinedGate28, which ran before the live check. That broke the rule "a unit's live app check runs before its gate", so the gate was run again on `main` after it.
+
+- `17726e8` in `bt-vm`: formatting, build without warnings, 2325 tests, nine baseline Clippy warnings.
+- Review of the whole diff (PostLiveGate29) found one defect: a repeated heartbeat push discarded the outstanding renewal, so a newer reply was lost and the card could go offline too early. Fixed in `f3dfe5c` with a test that fails without the fix.
+- `f3dfe5c` in `bt-vm`: the same checks passed with 2326 tests; PostLiveGate29 approved the whole diff with the fix.
+- Not repeated for the fix: the live check, the Linux and the Windows runs. The last Linux and Windows runs are CombinedGate28 on `409c8a5`.
+
+**Decided by the user (2026-12-29).** With trace logging switched on, raw frames, including presence, go to the log file, as `diagnostic-log` requires. The code stays; the requirement "Presence" now names this exception. The default level logs neither.
+
 ## Amendments
 
 For task 0.5 (design D3, requirement «Presence», tasks 2.x). Each item says what the live read supports; "not observed" items stay as bundle-based or defensive text and are named as such in the artifacts. **The second run (2026-12-04) supersedes** item 1 where it says `Online` and the push are not live-observed (they are, S1 and S4), and of item 8 only the question whether a subscriber must send heartbeats (S7: it need not). **It does not supersede** item 5's open question («does the server signal going offline?»: one incidental lapse had no push, S6, which is not an answer), item 8's privacy question and gender, or the deliberate toggle; **items 10 to 16 are new.**

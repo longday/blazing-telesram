@@ -12,6 +12,7 @@ use base64::engine::general_purpose::STANDARD;
 use serde_json::Value as Json;
 
 use crate::error::ProtoError;
+use crate::presence::{WirePresence, presence_push};
 use crate::write::{Availability, CustomStatus, Notifications};
 
 /// Server timestamp in microseconds (16 digits, fits `i64` and JSON numbers exactly).
@@ -436,7 +437,12 @@ pub enum PushEvent {
         at: Option<Micros>,
         status: WireOwnStatus,
     },
-    /// Presence and other events this client does not act on.
+    /// A heartbeat with an identified sender and an absolute online window.
+    Presence {
+        user: String,
+        presence: WirePresence,
+    },
+    /// Events this client does not act on, including incomplete pushes.
     Ignored {
         kind: String,
     },
@@ -1609,6 +1615,12 @@ pub fn decode_push(body: &Json) -> Result<PushEvent, WireError> {
         .find_map(|kind| string(present(client, kind)?, "ChatId"))
     {
         return Ok(PushEvent::ChatChanged { chat });
+    }
+    if let Some((user, presence)) = presence_push(body) {
+        return Ok(PushEvent::Presence {
+            user: user.to_owned(),
+            presence,
+        });
     }
     let keys = client.as_object().into_iter().flat_map(|o| o.keys());
     let kind = keys

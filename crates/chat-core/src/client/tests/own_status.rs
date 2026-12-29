@@ -86,7 +86,7 @@ fn saved_statuses_do_not_write_to_the_offline_cache() {
     };
     let before = version();
     h.engine.handle(Input::SavedStatuses {
-        token: h.engine.saved_read,
+        token: h.engine.online_generation,
         result: Ok(vec![saved_status()]),
     });
     assert_eq!(
@@ -101,7 +101,7 @@ fn saved_statuses_ignore_disconnected_and_superseded_reads() {
     let mut h = Bare::new();
     let _guard = h.rt.enter();
     h.engine.become_online(false);
-    let token = h.engine.saved_read;
+    let token = h.engine.online_generation;
     h.engine.handle_live(LiveEvent::Disconnected);
     h.drain();
     h.engine.handle(Input::SavedStatuses {
@@ -112,7 +112,7 @@ fn saved_statuses_ignore_disconnected_and_superseded_reads() {
     h.engine.handle_live(LiveEvent::Reconnected);
     h.drain();
     h.engine.handle(Input::SavedStatuses {
-        token: h.engine.saved_read,
+        token: h.engine.online_generation,
         result: Ok(vec![saved_status()]),
     });
     h.engine.handle(Input::SavedStatuses {
@@ -134,13 +134,13 @@ fn only_the_current_saved_statuses_read_can_expire_the_session() {
         result: Err(BackendError::SessionExpired),
     };
     h.engine.become_online(false);
-    let previous = h.engine.saved_read;
+    let previous = h.engine.online_generation;
     h.engine.handle_live(LiveEvent::Disconnected);
     h.engine.handle_live(LiveEvent::Reconnected);
     h.drain();
     h.engine.handle(expired(previous));
     assert!(h.drain().is_empty());
-    h.engine.handle(expired(h.engine.saved_read));
+    h.engine.handle(expired(h.engine.online_generation));
     assert_eq!(h.drain(), [ClientEvent::SessionExpired]);
 }
 

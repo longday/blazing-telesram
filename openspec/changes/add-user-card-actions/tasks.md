@@ -8,7 +8,7 @@ Rules every task follows (DEPENDENCIES.md): one owner per file at task granulari
 
 - `Presence { Online { last_seen: i64, until: i64 }, LastSeen(i64), Unknown }` in microseconds. `Backend::subscribe_presence(&UserId)` reads one sample. `Command::SubscribePresence { user, request }` → `ClientEvent::PersonPresence { user, request: Some(request), presence }`; `PushEvent::Presence { user, presence }` → `LiveEvent::PersonPresence { user, presence }` → the same client event with `request: None`. `ChatStore` owns renewal and expiry while the card is open. No outbound heartbeat or unsubscribe.
 - `ReadRequest::CommonChats { guid }` with `CommonChat { chat, title, avatar }`; the card details gain a card-scoped list. `Command::LoadCommonChats { user, request }` → `ClientEvent::CommonChats { user, request, items }`; `Backend::common_chats(&UserId)` returns `Result<Vec<CommonChat>, BackendError>`. Reuse the loaded card token. Errors give no rows.
-- Selectors: `user-card-header`, `user-card-scroll`, `user-card-presence`, `user-card-dot`, `user-card-common`, `user-card-common-row`, `user-card-row-media`, `user-card-row-important`; the existing ones keep their names.
+- Selectors: `user-card-header`, `user-card-scroll`, `user-card-presence`, `user-card-dot`, `user-card-common`, `user-card-common-<index>`, `user-card-row-media`, `user-card-row-important`; the existing ones keep their names.
 - `Desktop::open_chat_panel_at(chat, view: InfoView)` (unit C).
 
 ## Precondition: files held by other work
@@ -43,12 +43,13 @@ At the time of writing (2026-11-30) no active claim holds `user_card.rs`. `deskt
   - **Done when:** each is recorded as "bundle shows X (file, symbol)" or "not determined".
   - **Done (2026-12-01):** `research-presence.md` "R-bundle", build 3.7.5 (`https://yastatic.net/s3/chat-static/telemessenger/_/3.7.5/`): every item "bundle shows" or "not determined"; the socket can express the form with a new `ReadRequest` variant; no server wording, the web client formats the last-seen text.
 
-- [ ] 0.3 [live, reads only] What the server says about one person's presence
+- [x] 0.3 [live, reads only] What the server says about one person's presence
   - **Owns:** `research-presence.md` (section "R-live"), a sanitised fixture, nothing else.
   - **Depends:** 0.2; 2.1's probe command `presence` (the order is 2.1, then this live part); the live slot; `BT_WRITE_ONLY_CHAT` set to an id that matches no chat.
   - **Do:** `bt-probe presence <guid>` (it subscribes, prints the reply's key names and the key names of the pushes that the existing decoder classes `Ignored`) for (a) a colleague who is online in the web client at the time, (b) one who is not, (c) the account itself: booleans and shapes only (does it answer; which keys; does a later event arrive when the user toggles the state; is a time given). Nothing printed contains a name, id or time value.
   - **Done when:** recorded, with an "Amendments" section naming what 0.5 must change in design D3 and the requirement «Presence»; this task edits no artifact other than the note and the fixture; #43 gets a comment.
   - **Partial (2026-12-02; merged into `main` as `9a18921`), second run (2026-12-04, `uca/live03b`):** first run, `uca/live03`, reads only, `BT_WRITE_ONLY_CHAT` set to an id that matches no chat; `research-presence.md` "R-live" and "Amendments" are written. Observed: 44 private partners probed twice (identical): `LastSeen` 39 (35 colleagues, 1 deleted, 1 removed, 1 external, the account itself), `Unknown` 5 (2 bots, 3 deleted: an empty reply, not an error), `Online` 0 (early morning); 14 sockets watched 480 s (140 replies, all `LastSeen`): no push of any kind. The reply is `CurrentTime` + `LastMessage.{ClientMessage.Heartbeat.Type, ServerMessageInfo.{From.Guid, Timestamp}}`, no `OnlineUntil`, no `LastMessages`, no text. **Second run** (reads only; ground truth the web client signed in as the administrator account, read only; one colleague online): (a) observed: an online colleague, `online` in the probe while the web client's header read the online label, 5 of 5 subscriptions of a 4-minute watch, and an online reply has the `last-seen` reply's key set and no `OnlineUntil`; (b) done: six persons the web client showed as last seen (minutes to a week) were `last-seen` and `Timestamp` is in microseconds (label and probe's gap agree within one unit), a bot the web client showed as plainly offline was `unknown`; (c) the account itself was `online`, then `last-seen`; the colleague's `Heartbeat` pushes (about every 30 s) arrive on the subscribing socket with the existing fixture's key set, and pushes arrived simultaneously on sockets that had subscribed to different persons (senders not compared; the `From.Guid` comparison rests on the bundle); in the one incidental online to last-seen lapse of the account itself **no push came between** (not an answer to whether the server signals going offline, which stays open for 2.5; the window timer stays required); the subscriber needs no heartbeat of its own. New fixture `live-presence-subscribe-reply.json` (captured by a scratch, uncommitted probe copy that sanitised the reply; `bt-probe.rs` unchanged). "R-live" "Second run" S1 to S9 and Amendments 10 to 16 are written. **Pending, user:** the **deliberate** toggle of a user's state in the web client (a later push of a state change; S6 is incidental), the #43 comment after the user's approval (text proposed in the report); not observed at all: a person who hides presence, `OnlineUntil` with a value, the gender field. **0.3 stays unticked:** the toggle in its Do list and the #43 comment in its Done-when are open (both user).
+  - **Toggle (2026-12-29):** observed in 2.5 ("R-app"): in three lapses (one closed web client, two without focus) no separate push announced going offline; a manual status change was not checked. #43 has its comment, so the task is done.
 
 - [x] 0.4 [live, reads only] Common chats: does `get_chats_info` with `common_with` answer?
   - **Owns:** `research-common.md` (new), a sanitised fixture, nothing else.
@@ -114,28 +115,29 @@ Presence is not a registry read: the heartbeat of another person arrives as a **
   - **Done (2.1):** `ReadRequest::SubscribePresence { guid }` (method `subscribe`, already allowlisted, so the exact list is unchanged; the three subscribe forms share one envelope helper); `presence.rs` with `WirePresence { Online, LastSeen(micros), Unknown }` and `parse_presence` (reads both `LastMessage` and `LastMessages[]`; online while the reply's clock is before the heartbeat time plus `OnlineUntil` seconds, one minute by default; the person's own entries only); `Client::subscribe_presence` and `subscribe_presence_raw`; `bt-probe presence <guid> | --partner <private chat id> [--seconds <n>]`; the xiva `push ignored` debug line now names the key paths (names only) of an undecoded push, and the probe turns that on for its run. The reply shape is **not** live-confirmed: the fixture `synthetic-presence-subscribe-reply.json` is synthetic and 0.3 decides the key, the unit of `OnlineUntil` and what a person who hides presence answers. `WirePresence::Online` does not carry the end of the window: 2.2/2.3 add it if the card needs a countdown.
   - **Merged (2026-12-02):** `main` `8794d2e` (`--no-ff` from `uca/p21` `e323fd0`); gate on the merged tree 1162 + 381 + 9 + 350 + 189 + 32 + 32, build 0 warnings, clippy 9, fmt clean, validate 34/34; 0.3 runs next in the live slot, after CCL 0.3 and 0.4.
 
-- [ ] 2.2 Decode and forward the presence push (proto)
+- [x] 2.2 Decode and forward the presence push (proto)
   - **Owns:** proto `presence.rs` (keep both heartbeat timestamps in `WirePresence::Online`), `client.rs` (tests), `bin/bt-probe.rs` (shape and watch), `crates/yandex-proto/src/wire.rs` (`PushEvent::Presence` and its branch in `decode_push`, before the `Ignored` fall-through; the doc of `PushEvent::Ignored` that says «Presence and other events» is corrected), `crates/yandex-proto/src/xiva.rs` (`push_kind` gets `"Presence"` and never the person's id; the push loop forwards the decoded event as `XivaEvent::Push` instead of dropping it; the log line carries the kind only; the `Ignored` count in the existing tests that expect a heartbeat to be dropped is updated, not deleted), `tests/wire_fixtures.rs` (the sanitised heartbeat push fixture).
   - **Depends:** 0.5; 2.1 on `main`; MENU unit C and any other claim on `wire.rs` / `xiva.rs` merged or absent.
   - **Tests (red first):** check the exact default and explicit online deadlines and watch only the requested sender; a heartbeat push fixture decodes to `Presence { user, presence }` and no longer to `Ignored` (fails today: it is `Ignored`); a heartbeat without a person id is `Ignored`; the xiva push loop forwards it (a test next to the existing ones that feed frames through the loop) and logs its kind without any id; every other push kind decodes as before (the existing tests stay green).
   - **Done when:** green. It does **not** merge alone: the new variant forces arms in `push_kind` (here) and in the adapter's exhaustive match (2.3), so 2.2, 2.3, 2.4 are one merge unit and compile together.
 
-- [ ] 2.3 The app side: routing, engine, state, store, dot and line
+- [x] 2.3 The app side: routing, engine, state, store, dot and line
   - **Owns:** `crates/desktop/src/yandex_backend.rs` (the arm for `XivaEvent::Push(PushEvent::Presence {..})` in the exhaustive match of `subscribe`, mapping it to `LiveEvent::PersonPresence`; the read-only subscription for a person), `crates/chat-core/src/backend.rs` (`LiveEvent::PersonPresence`, the `Backend` method), `client.rs` (+ `client/tests/`), `model.rs`, `fixtures.rs`, `crates/desktop/src/store.rs`, `user_card.rs`, `desktop.rs`, `tests.rs`.
   - **Depends:** 2.2 (on the same integration branch); 0.5; unit A merged.
   - **Tests (red first):** loading an eligible card starts a subscription, renewed every 50 s; the online window expires locally without a push; online shows `user-card-dot` and «В сети»; offline with a time shows the last-seen text and no dot; no presence shows nothing; an update replaces the state; an update for another person is discarded; closing the card, signing out and opening another card end the subscription (cancel local timers, no unsubscribe on the wire); a card of the current user and of a deleted account sends no subscription; nothing is written to the offline cache or the log (counts and outcomes only); offline sends nothing and draws nothing; the adapter's match has an arm for the variant (the build fails without it).
   - **Done when:** green.
 
-- [ ] 2.4 The end-to-end heartbeat test
+- [x] 2.4 The end-to-end heartbeat test
   - **Owns:** `crates/desktop/src/yandex_backend.rs` (its `#[cfg(test)]` module, the adapter test next to the existing push tests), `crates/desktop/src/tests.rs` (a section `// ---- card presence end to end (UCA 2.4) ----`).
   - **Depends:** 2.3.
   - **Do:** feed the sanitised heartbeat push frame of 2.2 through `decode_push`, the xiva loop's forwarding, the adapter and the store; with a card open for that person the card state shows «В сети»; the same frame for another person changes nothing; after the card closes the same frame changes nothing.
   - **Done when:** green; this test is the proof that the chain is connected, and the unit merges only with it.
 
-- [ ] 2.5 [live] App check of presence and the unit gate
+- [x] 2.5 [live] App check of presence and the unit gate
   - **Owns:** `research-presence.md` (section "R-app" and "R-gate"), nothing else.
   - **Depends:** 2.4 on the integration branch; the live slot; the user toggles their state in the web client during the check (needs-user); `BT_WRITE_ONLY_CHAT` set to an id that matches no chat.
   - **Done when:** booleans recorded (dot and line follow the expiry timer and any observed server signal; closing the card stops updates); the unit gate (see the Precondition) is recorded; the Integrator merged unit R (merge commit) and recorded the hash.
+  - **Done (2026-12-29):** `research-presence.md` "R-app" and "R-gate". Units R, G and C are on `main` in one merge, `d621545`; the gate was repeated after the live check and its one finding fixed in `f3dfe5c`.
 
 ## 3. Common chats [unit G, gated by 0.4, 0.6]
 
@@ -145,26 +147,26 @@ Presence is not a registry read: the heartbeat of another person arrives as a **
   - **Tests (red first):** the body has the person's id under `common_with` and no other filter; the exact-list test; the parser yields `(chat, title, avatar)` and keeps the order; an item without a chat id is dropped.
   - **Done when:** green; merged alone; then 0.4 runs.
 
-- [ ] 3.2 The app side: engine, state, store, section
+- [x] 3.2 The app side: engine, state, store, section
   - **Owns:** `backend.rs`, `client.rs`, `model.rs`, `fixtures.rs`, `store.rs`, `yandex_backend.rs`, `user_card.rs`, `desktop.rs`, `tests.rs`.
   - **Depends:** 3.1 on `main`; 0.6 (which applies 0.4); unit R merged or split off.
   - **Tests (red first):** the request is sent once after the details loaded and never before; two chats show «Общие чаты» with the number two and two rows; none shows no section; count only returned groups in a mixed group/channel/private reply, without «+»; a row of a chat in the loaded list closes the card and opens the chat; a row of a chat not in the list opens nothing; the section is absent for the current user and a deleted account; a reply for another person is discarded; nothing is cached; failure shows no section and no error line (optional text); offline sends nothing.
   - **Done when:** green.
 
-- [ ] 3.3 [live] App check of common chats
+- [x] 3.3 [live] App check of common chats
   - **Owns:** `research-common.md` (section "R-app"), nothing else.
   - **Depends:** 3.2 merged; the live slot.
   - **Done when:** booleans recorded.
 
 ## 4. Content rows [unit C]
 
-- [ ] 4.1 «Медиа, файлы и ссылки» and «Важные сообщения» on the card
+- [x] 4.1 «Медиа, файлы и ссылки» and «Важные сообщения» on the card
   - **Owns:** `user_card.rs`, `desktop.rs` (`open_chat_panel_at`), `info_panel.rs` (the entry that sets the view), `tests.rs`.
   - **Depends:** `restructure-chat-info-panel` unit P merged; `add-chat-content-lists` units I and M each merged or split off (a row exists only for a merged list; with both split off this unit has nothing to add and is dropped by 6.2).
   - **Tests (red first), for the lists that exist when this task starts (merged, not split off):** a person with a private chat in the list gets the row of each existing list and **no row for a list that is not available** (asserted absent: `user-card-row-media` is absent if the media list is not merged or was split off, `user-card-row-important` likewise); choosing a present row closes the card, opens that chat and shows its destination (`media-view` on «Файлы», or `important-list`); a person without a private chat gets no row; the current user's card and a deleted account get none; the card draws no list of its own. If only one list survives the tests cover that one and the absence of the other; if neither survives this task is dropped by 6.2.
   - **Done when:** green.
 
-- [ ] 4.2 [live] App check of the card rows
+- [x] 4.2 [live] App check of the card rows
   - **Owns:** `research-card-layout.md` (section "R-rows"), nothing else.
   - **Depends:** 4.1 merged; the live slot.
   - **Done when:** booleans recorded.
