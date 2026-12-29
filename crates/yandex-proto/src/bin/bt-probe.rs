@@ -38,10 +38,12 @@
 //! `debug` like that of `search-chat`.
 //! Every command that sends a write (`send-self`, `send-reply`, `edit-self`, `delete-self`,
 //! `react-self`, `typing-self`, `seen`, `delete`, `typing`, `create-private`, `create-chat`,
-//! `create-channel`, `status-set`, `saved-status-set`, `mute`) obeys
+//! `create-channel`, `status-set`, `saved-status-set`, `mute`, `thread-join`, `thread-leave`) obeys
 //! `BT_WRITE_ONLY_CHAT` like the desktop app: set, it limits writes to the chat it names, and it
-//! refuses every creation. `send-reply` is stricter: it refuses unless the variable is set and
-//! names its `<chat>`; without `--quote` its reply carries no quote (a whole-message reply), and
+//! refuses every creation. `send-reply`, `thread-join` and `thread-leave` are stricter: they
+//! refuse unless the variable is set and names their chat or thread. `thread-join` and
+//! `thread-leave` also send nothing without `--confirm-write`.
+//! Without `--quote` the reply of `send-reply` carries no quote (a whole-message reply), and
 //! `--quote` goes out verbatim, uncut, so it can exceed the 200 characters the old app sent; it
 //! exists for the live check of the quote limit, and only the private chat of that check is meant.
 //! Command output goes to stdout; diagnostics go through `tracing` to stderr (filter: `BT_LOG`).
@@ -72,6 +74,7 @@ use yandex_proto::request::{
     HISTORY_CHUNK, IN_CHAT_SEARCH_LIMIT, MEDIA_PAGE, MEMBERS_PAGE, MediaKind, REACTORS_PAGE,
     SEARCH_LIMIT, SearchEntity,
 };
+use yandex_proto::rights::Rights;
 use yandex_proto::runtime::RuntimeDir;
 use yandex_proto::search::{InChatReply, SearchSet};
 use yandex_proto::session::Session;
@@ -114,6 +117,7 @@ const USAGE: &str = "usage: bt-probe me | chats [--keys] | history <chat> [--bef
        bt-probe create-chat <title> <guid>... --confirm-create
        bt-probe create-channel <title> --confirm-create
        bt-probe mute <chat> on|off --confirm-write
+       bt-probe thread-join <thread> --confirm-write | thread-leave <thread> --confirm-write
        bt-probe status-set <availability> [--minutes <n> | --until-midnight] --confirm-status
        bt-probe saved-status-set add <emoji> <text> --confirm-bucket
        bt-probe saved-status-set remove <version> <emoji> <text> --confirm-bucket
@@ -156,6 +160,7 @@ presence is read-only (a socket subscribe to the presence of one person, body ty
 call-entries is read-only (socket history reads of the account's chats, so BT_WRITE_ONLY_CHAT does not apply) and prints shapes and counts, never a value: it reads the newest history page of the first <n> chats of the list (--chats <n>, at least 1; default every chat) and counts the call and meeting entries in them, the system bodies CallInfo, MeetingStartedMessage, MeetingEndedMessage and PersonalMeetingEndedMessage. The first line is `call-entries chats=<n> unreadable=<n> messages=<n>` (the pages asked for, the pages that could not be read, the history rows seen). Per body kind it prints `<kind> entries=<n> chats=<n>`; for a kind that occurs `<kind> author own=<n> other=<n> none=<n>` (whether the row's sender is the signed-in account, another person or absent: what decides a call's direction), one `<kind><TAB><path><TAB><k>/<n><TAB><kinds>` line per key path of the system message (present in k of the n entries; kinds: string, number, bool, object, array[n], null; a map key that is not a plain field name prints as <key>) and per enum field a line `<kind> Reason|Status|CallType: <word>=<n> ...`, a word being absent, number:<0 to 99> or string:<ENUM_NAME> (anything else <other>: whether the server writes the enums as numbers or as names). For MeetingStartedMessage the last line is `<kind> unmatched=<n> of <m> no-id=<k>`: the started entries whose MeetingId has no MeetingEndedMessage with the same MeetingId and a later time in the same page (the times are compared inside the command and never printed), and those without a MeetingId. No id, name, time or text is printed
 meeting-info is read-only (the chat list over the raw layer, so BT_WRITE_ONLY_CHAT does not apply, nothing is written) and prints shapes and counts, never an id, name, link, time or text: `meeting-info entries=<n> with-meeting=<m> infos=<k>` (the chat entries, those that carry a MeetingInfo key anywhere in them, and the MeetingInfo values found), `found at: <path>=<n> ...` (where the key sits in the entry), `kind with-meeting: Private=<n> Group=<n> Channel=<n>`, one `<path><TAB><k>/<infos><TAB><kinds>` line per key path of the MeetingInfo values (kinds: string, number, bool, object, array[n], null; a map key that is not a plain field name prints as <key>), `Status: <word>=<n> ...` (a word is absent, number:<0 to 99> or string:<ENUM_NAME>, anything else <other>), `Status/ParticipantsCount: <word>/<class>=<n> ...` (the class absent, zero, positive or <other>), `MeetingId shape: <class>/<length>=<n> ...` (the class absent, not-string:<kind>, empty, digits, word for letters, digits, _ and -, url-j-digits:<common|legal|other> for exactly https://<host>/j/<digits> with the host telemost.yandex.ru, telemost.360.yandex.ru or another, url-other or other; the length in characters, 999+ above 999) and `ChatId equals the entry's id: <n> of <infos>`; a histogram with nothing to count prints -
 create-channel creates a channel named <title> on the real account, once and never retried; the payload is the group's with channel true and no participants (description empty, is_public true: a public channel), the web client's own, not yet confirmed against the server. Without --confirm-create it prints the title and the payload values it would send and exits with code 2 without any request; the title must be non-blank and at most 250 characters, and nothing else may follow it except --confirm-create. With --confirm-create the BT_WRITE_ONLY_CHAT guard runs first: set to any value (even an id that matches no chat) it refuses the creation with exit code 2 and no request. Same exit codes as create-private; the channel stays on the account: the user removes or leaves it in the web client
+thread-join subscribes the account to <thread> (registry join_to_thread), thread-leave unsubscribes it (leave_thread), on the real account, once and never retried. Without --confirm-write they print what they would do and exit with code 2 without any connection. With it they are refused with exit code 2 before any connection unless BT_WRITE_ONLY_CHAT is set and equals <thread>. They print one line with the account's rights in the thread after the change (booleans, or `unreadable`), never an id. Exit codes as for mute: 1 nothing was changed, 3 outcome unknown
 mute turns the sound of <chat> off (`off`: the chat is muted) or on (`on`: unmuted) on the real account: it reads the account's chat_mutings bucket, then sends one set_bucket for that bucket with only that chat's key, the version just read and the chat's own mute_mentions (false for a chat with no entry), once and never retried, even after a version conflict. Without --confirm-write it prints what it would do and exits with code 2 without any connection; nothing else may follow the chat and the word except --confirm-write. With --confirm-write the BT_WRITE_ONLY_CHAT guard runs first (unset lifts it; set, it must name <chat>, else exit code 2 and no connection; the refusal names no chat id). It reads the bucket again afterwards and prints counts and booleans only (keys, entry, mute, mute_mentions, whether the reply carries the record, whether the version advanced, whether keys were dropped) and the reply's key paths, never an id, a key or a value. Exit code 1: not sent or rejected, nothing was changed; exit code 3: the outcome of the write is unknown, check the web client before repeating; exit code 4: the server accepted the write but reading the bucket again failed, so the new state is not confirmed (check the web client; the write is not repeated)";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -393,6 +398,16 @@ fn main() -> ExitCode {
             }
             None => return usage(),
         },
+        [command @ ("thread-join" | "thread-leave"), rest @ ..] => {
+            match subscription_args(*command == "thread-join", rest) {
+                Some(plan) if plan.confirmed => block_on(thread_subscription(plan)),
+                Some(plan) => {
+                    eprintln!("{}", subscription_refusal(&plan));
+                    return ExitCode::from(2);
+                }
+                None => return usage(),
+            }
+        }
         ["saved-status-set", rest @ ..] => match saved_status_args(rest) {
             Some(plan) if plan.confirmed => block_on(saved_status_set(plan)),
             Some(_) => {
@@ -721,7 +736,7 @@ async fn send_self(text: &str, flags: SendFlags<'_>) -> Result<(), Failure> {
 /// encoded as given, uncut.
 async fn send_reply(chat: &str, text: &str, flags: ReplyArgs<'_>) -> Result<(), Failure> {
     let allowed = write_only()?;
-    reply_guard(allowed.as_deref(), chat).map_err(|e| (2, e))?;
+    named_guard(allowed.as_deref(), chat).map_err(|e| (2, e))?;
     let session = load_session()?;
     let (client, _events) = connect(&session, ClientConfig::production()).await?;
     let payload_id = uuid::Uuid::new_v4().to_string();
@@ -893,7 +908,7 @@ fn write_only() -> Result<Option<String>, Failure> {
 /// A write into `chat` is allowed when no limit is set or the limit names that chat. A refusal
 /// names neither chat: a chat id is the account's data and stderr is logged. Every guarded write
 /// goes through here (`send-self`, `edit-self`, `delete-self`, `typing-self`, `react-self`,
-/// `seen`, `delete`, `typing`, `send-reply` by way of [`reply_guard`], and `mute`).
+/// `seen`, `delete`, `typing`, `mute`, and the strict ones by way of [`named_guard`]).
 fn chat_write_guard(allowed: Option<&str>, chat: &str) -> Result<(), String> {
     match allowed {
         Some(allowed) if allowed != chat => Err(format!(
@@ -903,12 +918,12 @@ fn chat_write_guard(allowed: Option<&str>, chat: &str) -> Result<(), String> {
     }
 }
 
-/// `send-reply` writes only when a limit is set and names its chat: unlike the other writes, an
-/// unset `BT_WRITE_ONLY_CHAT` does not lift the guard.
-fn reply_guard(allowed: Option<&str>, chat: &str) -> Result<(), String> {
+/// The strict guard: the write goes out only when a limit is set and names its chat or thread.
+/// An unset `BT_WRITE_ONLY_CHAT` does not lift it.
+fn named_guard(allowed: Option<&str>, chat: &str) -> Result<(), String> {
     match allowed {
         None => Err(format!(
-            "refusing a write: send-reply needs {WRITE_ONLY_VAR} set to its chat, and it is not set; nothing was sent"
+            "refusing a write: this command needs {WRITE_ONLY_VAR} set to its target, and it is not set; nothing was sent"
         )),
         allowed => chat_write_guard(allowed, chat),
     }
@@ -3480,9 +3495,9 @@ fn mute_refusal(plan: &MutePlan<'_>) -> String {
     )
 }
 
-/// A write that did not succeed, with the exit code that tells a safe repeat (1) from a change
-/// that may have happened (3).
-fn mute_failure(error: ManageError) -> Failure {
+/// A change of `what` that did not succeed, with the exit code that tells a safe repeat (1) from
+/// a change that may have happened (3).
+fn change_failure(error: ManageError, what: &str) -> Failure {
     match error {
         ManageError::NotSent(e) => (1, format!("not sent, nothing was changed: {e}")),
         ManageError::Rejected(e) => (
@@ -3492,10 +3507,78 @@ fn mute_failure(error: ManageError) -> Failure {
         ManageError::Unknown(e) => (
             3,
             format!(
-                "outcome unknown, the mute may have changed: check the web client before repeating: {e}"
+                "outcome unknown, {what} may have changed: check the web client before repeating: {e}"
             ),
         ),
     }
+}
+
+/// What `thread-join <thread>` or `thread-leave <thread>` asks for.
+#[derive(Debug, PartialEq, Eq)]
+struct SubscriptionPlan<'a> {
+    thread: &'a str,
+    /// Subscribe; else unsubscribe.
+    join: bool,
+    /// `--confirm-write` was given: send the request.
+    confirmed: bool,
+}
+
+/// An id without the thread shape, or anything after it but one `--confirm-write`, is `None`.
+fn subscription_args<'a>(join: bool, args: &[&'a str]) -> Option<SubscriptionPlan<'a>> {
+    let (thread, confirmed) = match args {
+        [thread] => (*thread, false),
+        [thread, "--confirm-write"] => (*thread, true),
+        _ => return None,
+    };
+    thread_parts(thread)?;
+    Some(SubscriptionPlan {
+        thread,
+        join,
+        confirmed,
+    })
+}
+
+/// What the command would do, without the thread's id.
+fn subscription_refusal(plan: &SubscriptionPlan<'_>) -> String {
+    let (command, act, method) = if plan.join {
+        ("thread-join", "subscribe the account to", "join_to_thread")
+    } else {
+        (
+            "thread-leave",
+            "unsubscribe the account from",
+            "leave_thread",
+        )
+    };
+    format!(
+        "{command} would {act} one thread on the real account (one {method}); nothing was sent. Repeat with --confirm-write to send it"
+    )
+}
+
+/// `join=<bool> leave=<bool> write=<bool> write-to-thread=<bool>`.
+fn rights_words(rights: Rights) -> String {
+    format!(
+        "join={} leave={} write={} write-to-thread={}",
+        rights.join, rights.leave, rights.write, rights.write_to_thread
+    )
+}
+
+/// One `join_to_thread` or `leave_thread` (registry mutation with CSRF, sent once, never
+/// retried). Reached only with `--confirm-write`, after the guard.
+async fn thread_subscription(plan: SubscriptionPlan<'_>) -> Result<(), Failure> {
+    named_guard(write_only()?.as_deref(), plan.thread).map_err(|e| (2, e))?;
+    let (client, _events) =
+        Client::start(&load_session()?, ClientConfig::production()).map_err(fail)?;
+    let answer = if plan.join {
+        client.join_thread(plan.thread).await
+    } else {
+        client.leave_thread(plan.thread).await
+    };
+    let rights = answer.map_err(|e| change_failure(e, "the subscription"))?;
+    println!(
+        "accepted, rights after the change: {}",
+        rights.map_or_else(|| "unreadable".to_owned(), rights_words)
+    );
+    Ok(())
 }
 
 /// `<label> keys=<n> entry=<bool> mute=<bool> mute_mentions=<bool>` for `chat` in `mutings`:
@@ -3595,7 +3678,7 @@ async fn mute(plan: MutePlan<'_>) -> Result<(), Failure> {
     let MuteWritten { before, reply } = client
         .set_chat_muted(plan.chat, plan.muted)
         .await
-        .map_err(mute_failure)?;
+        .map_err(|e| change_failure(e, "the mute"))?;
     for line in mute_sent_report(&plan, &before, &reply) {
         println!("{line}");
     }
@@ -5729,9 +5812,9 @@ mod tests {
     #[test]
     fn send_reply_writes_only_to_the_chat_the_limit_names() {
         let chat = "0/0/private-chat";
-        assert_eq!(reply_guard(Some(chat), chat), Ok(()));
+        assert_eq!(named_guard(Some(chat), chat), Ok(()));
         for allowed in [Some("0/0/some-group"), Some(GUID), None] {
-            let error = reply_guard(allowed, chat).unwrap_err();
+            let error = named_guard(allowed, chat).unwrap_err();
             assert!(
                 error.contains("BT_WRITE_ONLY_CHAT") && error.contains("nothing was sent"),
                 "{allowed:?}: {error}"
@@ -6071,17 +6154,18 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_mute_is_one_for_not_changed_and_three_for_unknown() {
+    fn a_failed_change_is_one_for_not_changed_and_three_for_unknown() {
         let protocol =
             || ProtoError::Protocol("set_bucket failed: object_version_is_mismatch".into());
-        let (code, text) = mute_failure(ManageError::NotSent(protocol()));
+        let (code, text) = change_failure(ManageError::NotSent(protocol()), "the mute");
         assert_eq!(code, 1);
         assert!(text.contains("nothing was changed"), "{text}");
-        let (code, text) = mute_failure(ManageError::Rejected(protocol()));
+        let (code, text) = change_failure(ManageError::Rejected(protocol()), "the mute");
         assert_eq!(code, 1);
         assert!(text.contains("object_version_is_mismatch"), "{text}");
-        let (code, text) = mute_failure(ManageError::Unknown(protocol()));
+        let (code, text) = change_failure(ManageError::Unknown(protocol()), "the mute");
         assert_eq!(code, 3);
+        assert!(text.contains("the mute may have changed"), "{text}");
         assert!(text.contains("check the web client"), "{text}");
     }
 

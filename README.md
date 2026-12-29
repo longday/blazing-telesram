@@ -155,6 +155,13 @@ bt-probe mute <chat> off --confirm-write  # mutes the chat: one read, one set_bu
 bt-probe mute <chat> on --confirm-write   # unmutes it again
 ```
 
+`thread-join <thread>` and `thread-leave <thread>` subscribe the account to one thread or unsubscribe it (registry `join_to_thread` / `leave_thread`, CSRF-guarded, once and never retried). Without `--confirm-write` they print what they would do and exit with code 2 without any connection; with it they still need `BT_WRITE_ONLY_CHAT` set to exactly that thread id. They print the account's rights in the thread after the change as booleans, never an id. Exit codes: 0 accepted, 1 nothing was changed, 3 outcome unknown.
+
+```sh
+bt-probe thread-join <thread> --confirm-write
+bt-probe thread-leave <thread> --confirm-write
+```
+
 `saved-status-set` edits the real account's saved statuses, not the current status. Use only with explicit approval for the entry and both writes. `add` appends a new entry (notifications on, one emoji, nonblank text up to 75 characters) to the list just read, refusing duplicates or a sixth entry. `remove` requires the version printed after `add` and the same last entry. Each command reads the complete list, sends one conditional `set_bucket` for `custom_user_statuses`, then checks the result by reading it back. A version conflict drops the edit and refreshes without retrying (exit 1); an uncertain outcome or unconfirmed read-back means check the list before repeating (exit 3). Without `--confirm-bucket` or with `BT_WRITE_ONLY_CHAT` set, it exits 2 before connecting. The probe never prints or logs the text or emoji, but command arguments may appear in shell history and process listings.
 
 ```sh
@@ -162,7 +169,7 @@ bt-probe saved-status-set add <emoji> <text> --confirm-bucket
 bt-probe saved-status-set remove <version> <emoji> <text> --confirm-bucket
 ```
 
-Every `bt-probe` command that writes (`send-self`, `edit-self`, `delete-self`, `react-self`, `typing-self`, `seen`, `delete`, `typing`, `create-private`, `create-chat`, `create-channel`, `status-set`, `saved-status-set`, `mute`) obeys `BT_WRITE_ONLY_CHAT` like the app: set, it limits writes to the chat it names; a write to another chat, a set but empty value, any creation (a new chat is never the named one; so `create-channel --confirm-create` is refused whenever the variable is set, even to an id that matches no chat) and any status change (it names no chat) are refused on stderr with exit code 2 before the probe connects or sends anything. A refusal names neither the chat asked for nor the one the variable limits to (nor does the refusal of `--chat <other chat>` by the `*-self` commands): stderr is logged.
+Every `bt-probe` command that writes (`send-self`, `edit-self`, `delete-self`, `react-self`, `typing-self`, `seen`, `delete`, `typing`, `create-private`, `create-chat`, `create-channel`, `status-set`, `saved-status-set`, `mute`, `send-reply`, `thread-join`, `thread-leave`) obeys `BT_WRITE_ONLY_CHAT` like the app: set, it limits writes to the chat it names; a write to another chat, a set but empty value, any creation (a new chat is never the named one; so `create-channel --confirm-create` is refused whenever the variable is set, even to an id that matches no chat) and any status change (it names no chat) are refused on stderr with exit code 2 before the probe connects or sends anything. A refusal names neither the chat asked for nor the one the variable limits to (nor does the refusal of `--chat <other chat>` by the `*-self` commands): stderr is logged. `send-reply`, `thread-join` and `thread-leave` are stricter: they are also refused when the variable is not set.
 
 `seen <chat> <micros> --seq <n>` reports the message with that timestamp and its own sequence number (both from one `history` row) as read; without `--seq` it prints the usage and exits 2, because a timestamp-only marker moves nothing on the server. `delete <chat> <micros>` removes one message (it cleans up disposable test messages). `chat-counters <chat>` is a read: it prints `unread`, the numeric and boolean keys of the chat's list entry and of its `ChatInfo` / `PrivateChatInfo` object, and the 14 newest history rows as `msg<TAB>timestamp<TAB>seq<TAB>kind`; no title, id or text.
 

@@ -4,6 +4,7 @@ use yandex_proto::manage::{created_chat_id, parse_created_chat};
 use yandex_proto::media_list::{MediaItem, parse_media_list};
 use yandex_proto::presence::{WirePresence, parse_presence};
 use yandex_proto::request::{MediaKind, SearchEntity};
+use yandex_proto::rights::{Rights, parse_member_rights};
 use yandex_proto::search::{parse_in_chat, parse_search};
 use yandex_proto::wire::{
     DEFAULT_EXCLUDED_NAMESPACES, PushEvent, ReactionAction, Relation, THREAD_LIST_LIMIT, WireBody,
@@ -1342,6 +1343,42 @@ fn thread_fixtures_hold_no_credentials() {
             assert!(!text.contains(needle), "{name} contains {needle}");
         }
     }
+}
+
+/// The answer to a thread subscription: `{chat_member}` with the rights as names.
+#[test]
+fn the_rights_after_a_thread_subscription_are_read_from_the_member() {
+    let member = |member: serde_json::Value| {
+        parse_member_rights(&serde_json::json!({ "chat_member": member }))
+    };
+    assert_eq!(
+        member(serde_json::json!({
+            "rights": ["leave", "read", "write", "write_to_thread"], "role": "member", "version": 1,
+        })),
+        Some(Rights {
+            join: false,
+            leave: true,
+            write: true,
+            write_to_thread: true,
+        })
+    );
+    // An empty list says "no rights"; anything but a list of names says nothing.
+    assert_eq!(
+        member(serde_json::json!({ "rights": [] })),
+        Some(Rights::default())
+    );
+    for odd in [
+        serde_json::json!({}),
+        serde_json::json!({ "rights": null }),
+        serde_json::json!({ "rights": 3 }),
+        serde_json::json!({ "rights": ["join", 7] }),
+        serde_json::json!([]),
+        serde_json::json!("join"),
+        serde_json::json!(null),
+    ] {
+        assert_eq!(member(odd.clone()), None, "{odd}");
+    }
+    assert_eq!(parse_member_rights(&serde_json::json!(null)), None);
 }
 
 const PRIVATE_THREAD: &str = "110/0/00000000-0000-4000-8000-000000000002_00000000-0000-4000-8000-000000000003_1784000000001101";
