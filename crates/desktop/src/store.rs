@@ -9,7 +9,7 @@ use bt_chat_core::model::{
     MediaKind, MediaListItem, MediaRef, MediaTab, Message, MessageBody, MessageHit, MessagePreview,
     MessageTs, Notifications, OwnStatus, PayloadId, PinnedMessage, Presence, Profile, Reactor,
     ReactorsPage, ReplyTarget, SavedStatus, SearchFailure, SearchHits, SearchId, StatusChange,
-    ThreadFilter, ThreadId, ThreadSummary, UserCard, UserId,
+    ThreadFilter, ThreadId, ThreadRef, ThreadSummary, UserCard, UserId, parse_thread_id,
 };
 use bt_chat_core::reactions::{ReactionCode, Reactions};
 use gpui::{Context, EventEmitter, Task};
@@ -1455,6 +1455,25 @@ impl ChatStore {
         self.selected_thread.as_ref()
     }
 
+    /// The parent chat and message of the open thread: from the thread's row, or, when the list does not
+    /// hold it (a thread opened from its message), from the parent chat's loaded messages.
+    pub fn thread_parent(&self) -> Option<(ChatId, &Message)> {
+        let id = self.selected_thread.as_ref()?;
+        let row = self.threads.rows.iter().find(|row| &row.id == id);
+        if let Some(row) = row
+            && let Some(parent) = &row.parent
+        {
+            return Some((row.parent_chat.clone(), parent));
+        }
+        let ThreadRef { parent, parent_ts } = parse_thread_id(&id.0)?;
+        let messages = &self.timelines.get(&parent)?.messages;
+        let at = messages
+            .binary_search_by_key(&parent_ts, |m| m.timestamp)
+            .ok()?;
+        let message = &messages[at];
+        (message.body != MessageBody::Deleted).then_some((parent, message))
+    }
+
     /// Opens a thread: the core answers with its newest page, as for a chat. Never marks
     /// anything as read. Older pages are `load_older` of the thread's id as a chat id.
     pub fn select_thread(&mut self, thread: ThreadId, cx: &mut Context<Self>) {
@@ -2588,10 +2607,7 @@ impl ChatStore {
     /// Thumbnails of the open thread's parent message, which is held by the thread's row and so is
     /// never part of a history chunk. Each is requested once, like every other.
     fn want_thread_media(&mut self) {
-        let parent = (self.selected_thread.as_ref())
-            .and_then(|id| self.threads.rows.iter().find(|row| &row.id == id))
-            .and_then(|row| row.parent.clone());
-        if let Some(parent) = parent {
+        if let Some(parent) = self.thread_parent().map(|(_, m)| m.clone()) {
             self.want_message_media(&parent);
         }
     }

@@ -451,13 +451,12 @@ impl Desktop {
         self.open.as_ref().is_some_and(|o| is_thread_id(&o.chat.0))
     }
 
-    /// The open thread's parent chat and parent message, when the thread's row holds the message. The
+    /// The open thread's parent chat and parent message, when they are known (`ChatStore::thread_parent`). The
     /// parent is no row of the thread's timeline, so everything that looks a message up asks here too.
     pub(crate) fn thread_parent(&self, cx: &App) -> Option<(ChatId, Message)> {
         let store = self.store.read(cx);
-        let id = store.selected_thread()?;
-        let row = store.threads().rows.iter().find(|row| &row.id == id)?;
-        Some((row.parent_chat.clone(), row.parent.clone()?))
+        let (chat, message) = store.thread_parent()?;
+        Some((chat, message.clone()))
     }
 
     /// Whether `chat` is the open conversation or, in a thread, the chat of its parent message.
@@ -502,7 +501,7 @@ impl Desktop {
         self.store.update(cx, |store, cx| store.load_threads(cx));
     }
 
-    /// A row of the thread list: opens the thread in the chat pane; ignored while something covers the chat.
+    /// A row of the thread list or the reply count of a message: opens the thread in the chat pane; ignored while something covers the chat.
     pub(crate) fn open_thread(&mut self, thread: ThreadId, cx: &mut Context<Self>) {
         if self.blocked(cx) {
             return;
@@ -2340,12 +2339,22 @@ impl Desktop {
         let empty = timeline.is_some_and(|t| t.loaded && t.messages.is_empty());
         let loading_older = timeline.is_some_and(|t| t.loading_older);
         let in_thread = thread.is_some();
-        // The title of an open thread and its parent message, both from the list the store holds.
+        // The title of an open thread and its parent message: from the list the store holds, or from the
+        // parent chat when the list lacks the thread.
         let thread_head = thread.as_ref().map(|id| {
             let row = store.threads().rows.iter().find(|row| &row.id == id);
+            let parent = store.thread_parent();
+            let known = match (row, &parent) {
+                (Some(row), _) => Some((row.parent_chat_title.as_str(), row.replies)),
+                (None, Some((chat, message))) => store
+                    .chat(chat)
+                    .zip(message.thread.as_ref())
+                    .map(|(chat, thread)| (chat.title.as_str(), thread.replies)),
+                (None, None) => None,
+            };
             (
-                threads::header_title(row),
-                row.and_then(|row| row.parent.clone()),
+                threads::header_title(known),
+                parent.map(|(_, message)| message.clone()),
             )
         });
         // Whether the empty page is known to be the whole thread, and whether the connection can

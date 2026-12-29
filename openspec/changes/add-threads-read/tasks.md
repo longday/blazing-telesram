@@ -254,7 +254,7 @@ One signed-in live slot at a time (rule 5). In order: 2.1, 2.2, the live part of
   - **Verify (VM):** `cargo test --workspace`, fmt, build 0 warnings, clippy no new warning.
   - **Done when:** (a)-(d) green; (a), (c), (d) red before.
 
-- [ ] 4.2 [static] The «N ответов» chip and opening from it
+- [x] 4.2 [static] The «N ответов» chip and opening from it
   - **Owns:** `crates/desktop/src/timeline.rs` (the chip row), `crates/desktop/src/desktop.rs` (open a thread from a message), `crates/desktop/src/tests.rs`.
   - **Depends:** 4.1; unit A on `main` (it owns `timeline.rs` and `desktop/composer.rs` first; this task only adds the chip row and the open-thread action, and leaves the read-only guard of 3.4 as it is).
   - **Tests (red first):** (a) a message with `thread.replies = 4` shows `reply-count-<ts>` reading «4 ответа» under it, a message without a thread shows none; (b) clicking it opens `thread-view` of `thread_id_of(chat, ts)`; (c) when the thread is not in the list the view still opens (read-only) and shows the placeholder for no replies instead of an error when the server says the thread is empty; (d) clicking it sends no write.

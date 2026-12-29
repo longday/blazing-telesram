@@ -186,15 +186,11 @@ fn a_row_shows_the_chat_the_time_the_parent_and_the_reply_count() {
 #[test]
 fn the_view_header_names_the_parent_chat_and_counts_the_replies() {
     use crate::threads::header_title;
-    let mut row = thread_row(1, 10, 0, false);
-    row.parent_chat_title = "Команда".into();
-    row.replies = 2;
-    assert_eq!(header_title(Some(&row)), "Тред · Команда · 2 ответа");
     assert_eq!(
-        header_title(None),
-        "Тред",
-        "a thread that is not in the list yet"
+        header_title(Some(("Команда", 2))),
+        "Тред · Команда · 2 ответа"
     );
+    assert_eq!(header_title(None), "Тред", "nothing tells them yet");
 }
 
 #[gpui::test]
@@ -970,5 +966,139 @@ fn a_deleted_reply_turns_its_open_reactors_list_into_message_gone(cx: &mut TestA
         })
     );
     pass(cx, REACTORS_REFRESH_DELAY * 2);
+    assert!(h.commands().is_empty());
+}
+
+// ---- 4.2 the reply count under a message ----
+
+/// A timestamp a thread id can hold (16 digits).
+const PARENT_TS: i64 = 1_700_000_000_000_002;
+
+/// Message `i` of the chat "g" with a thread of `replies`.
+fn threaded(i: i64, replies: u32) -> Message {
+    let mut m = text("g", i);
+    m.thread = Some(ThreadBrief {
+        replies,
+        last_ts: ts(i + 1),
+    });
+    m
+}
+
+fn chip(i: i64) -> &'static str {
+    Box::leak(format!("reply-count-{}", ts(i)).into_boxed_str())
+}
+
+/// The thread of message `i` of the chat "g".
+fn thread_of(i: i64) -> ThreadId {
+    thread_id_of(&chat_g(), ts(i)).unwrap()
+}
+
+/// The chat "g" open with message 1 without a thread and message `PARENT_TS` with four replies.
+fn open_threaded_chat(cx: &mut TestAppContext) -> (Harness, &mut VisualTestContext) {
+    let (h, cx) = threads_harness(cx, vec![]);
+    open_group(&h, cx);
+    h.feed(
+        cx,
+        [history(
+            "g",
+            vec![text("g", 1), threaded(PARENT_TS, 4)],
+            true,
+        )],
+    );
+    h.commands();
+    (h, cx)
+}
+
+#[test]
+fn the_count_under_a_message_is_its_threads_reply_count() {
+    use crate::timeline::reply_count;
+    assert_eq!(
+        reply_count(&threaded(PARENT_TS, 4)),
+        Some((thread_of(PARENT_TS), "4 ответа".to_string()))
+    );
+    assert_eq!(reply_count(&threaded(PARENT_TS, 0)), None);
+    assert_eq!(reply_count(&text("g", 1)), None);
+}
+
+#[gpui::test]
+fn a_message_with_a_thread_shows_its_reply_count_and_one_without_shows_none(
+    cx: &mut TestAppContext,
+) {
+    let (_h, cx) = open_threaded_chat(cx);
+    assert!(shown(cx, chip(PARENT_TS)));
+    assert!(!shown(cx, chip(1)));
+}
+
+#[gpui::test]
+fn the_reply_count_opens_the_thread_with_the_message_as_its_parent(cx: &mut TestAppContext) {
+    let (h, cx) = open_threaded_chat(cx);
+    click(cx, chip(PARENT_TS));
+    assert_eq!(
+        h.commands(),
+        [Command::OpenThread(thread_of(PARENT_TS))],
+        "one read and no write"
+    );
+    let id = thread_of(PARENT_TS).0;
+    h.feed(cx, [history(&id, vec![text(&id, 5)], true)]);
+
+    // The list holds no row of the thread: the message that was clicked stands in.
+    assert!(shown(cx, "thread-view") && shown(cx, "thread-readonly-notice"));
+    assert!(shown(cx, "thread-parent") && !shown(cx, "thread-parent-missing"));
+    assert!(shown(cx, msg!(5)));
+    right_click(cx, msg!(1_700_000_000_000_002));
+    assert_eq!(shown_menu_entries(cx), ["menu-copy"]);
+
+    click(cx, "menu-copy");
+    click(cx, "thread-close");
+    assert_eq!(h.commands(), [Command::OpenChat(chat_g())]);
+}
+
+/// The chat is never painted here: `debug_bounds` entries are never removed.
+#[gpui::test]
+fn the_parent_in_its_own_thread_has_no_reply_count(cx: &mut TestAppContext) {
+    let mut row = thread_row(1, 20, 0, false);
+    row.parent = Some(threaded(PARENT_TS, 4));
+    let (h, cx) = threads_harness(cx, vec![row]);
+    open_thread_view(&h, cx, 1, vec![reply_in(1, 1)], true);
+    assert!(shown(cx, "thread-parent") && shown(cx, msg!(1_700_000_000_000_002)));
+    assert!(!shown(cx, chip(PARENT_TS)), "the thread is open already");
+}
+
+#[gpui::test]
+fn an_unlisted_thread_that_the_server_says_is_empty_shows_the_no_replies_notice(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = open_threaded_chat(cx);
+    click(cx, chip(PARENT_TS));
+    h.feed(cx, [history(&thread_of(PARENT_TS).0, vec![], true)]);
+    assert!(shown(cx, "thread-view") && shown(cx, "timeline-empty"));
+    assert!(shown(cx, "thread-parent"));
+}
+
+#[gpui::test]
+fn a_deleted_message_is_not_shown_as_the_parent_of_its_unlisted_thread(cx: &mut TestAppContext) {
+    let (h, cx) = open_threaded_chat(cx);
+    let mut deleted = threaded(PARENT_TS, 4);
+    deleted.body = MessageBody::Deleted;
+    h.feed(cx, [ClientEvent::MessageUpserted(deleted)]);
+    click(cx, chip(PARENT_TS));
+    h.feed(cx, [history(&thread_of(PARENT_TS).0, vec![], true)]);
+    assert!(shown(cx, "thread-parent-missing") && !shown(cx, "thread-parent"));
+}
+
+#[gpui::test]
+fn a_primary_modifier_click_on_the_reply_count_selects_the_message_and_opens_nothing(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = open_threaded_chat(cx);
+    let b = bounds(cx, chip(PARENT_TS)).unwrap();
+    cx.simulate_click(b.center(), Modifiers::secondary_key());
+    assert!(shown(cx, "selection-bar"));
+    assert!(h.commands().is_empty());
+
+    // In message mode the row takes the click: the mark goes off, no thread opens.
+    let b = bounds(cx, chip(PARENT_TS)).unwrap();
+    cx.simulate_click(b.center(), Modifiers::none());
+    assert!(!shown(cx, "thread-view"));
     assert!(h.commands().is_empty());
 }

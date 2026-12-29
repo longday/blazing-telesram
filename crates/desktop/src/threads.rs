@@ -85,15 +85,11 @@ pub(crate) fn row_text(row: &ThreadSummary, clock: Clock) -> RowText {
     }
 }
 
-/// The header of an open thread: «Тред · <parent chat> · N ответов»; just «Тред» while the thread is not in
-/// the list the store holds.
-pub(crate) fn header_title(row: Option<&ThreadSummary>) -> String {
-    match row {
-        Some(row) => format!(
-            "Тред · {} · {}",
-            row.parent_chat_title,
-            replies_label(row.replies)
-        ),
+/// The header of an open thread, from the parent chat's name and the reply count: «Тред · <parent chat> ·
+/// N ответов»; just «Тред» while neither the list nor the parent message tells them.
+pub(crate) fn header_title(known: Option<(&str, u32)>) -> String {
+    match known {
+        Some((chat, replies)) => format!("Тред · {chat} · {}", replies_label(replies)),
         None => "Тред".to_string(),
     }
 }
