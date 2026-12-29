@@ -1192,3 +1192,127 @@ fn a_switch_publishes_no_thread_list_when_none_was_asked_for() {
     bare.engine.switch_account(other);
     assert_eq!(tags(&bare.drain()), Vec::<&str>::new());
 }
+
+// -- a thread id outside the thread paths ---------------------------------------------------------
+
+#[test]
+fn a_thread_shaped_chat_row_of_the_cache_is_not_shown_at_start_up() {
+    let h = start(
+        |s, dir| {
+            Cache::open(dir, &account())
+                .unwrap()
+                .replace_chats(&[
+                    chat(THREAD_PARENT, Some(5), None),
+                    chat(&thread_id(1), Some(9), None),
+                ])
+                .unwrap();
+            s.bootstrap_errors =
+                std::iter::repeat_n(BackendError::Network("down".into()), 1000).collect();
+        },
+        50,
+    );
+    let rows = match h.next("the cached list", |e| {
+        matches!(e, ClientEvent::ChatsReplaced(_))
+    }) {
+        ClientEvent::ChatsReplaced(rows) => rows,
+        _ => unreachable!(),
+    };
+    assert_eq!(
+        rows.iter().map(|r| r.id.0.as_str()).collect::<Vec<_>>(),
+        [THREAD_PARENT]
+    );
+}
+
+#[test]
+fn search_results_offer_no_thread_as_a_chat_nor_as_the_chat_of_a_message() {
+    let found = |chat: ChatId| ChatHit {
+        id: chat,
+        kind: ChatKind::Group,
+        title: "Team".into(),
+        avatar: None,
+    };
+    let said = |chat: ChatId| MessageHit {
+        chat,
+        chat_title: "Team".into(),
+        timestamp: 5,
+        author_name: None,
+        text: "Team".into(),
+    };
+    let h = start(
+        |s, _| {
+            s.search_result = Some(Ok(SearchHits {
+                chats: vec![found(key(1)), found(id(THREAD_PARENT))],
+                messages: vec![said(id(THREAD_PARENT)), said(key(2))],
+                ..SearchHits::default()
+            }))
+        },
+        50,
+    );
+    h.online();
+    h.search(1, "te");
+    let event = h.next("results", |e| {
+        matches!(e, ClientEvent::SearchResults { .. })
+    });
+    assert_eq!(
+        event,
+        ClientEvent::SearchResults {
+            id: SearchId(1),
+            hits: SearchHits {
+                chats: vec![found(id(THREAD_PARENT))],
+                messages: vec![said(id(THREAD_PARENT))],
+                ..SearchHits::default()
+            }
+        }
+    );
+}
+
+#[test]
+fn a_closed_thread_is_not_watched_not_reloaded_and_not_kept_by_a_complete_list() {
+    let h = started(vec![thread(1, 10, 1, 0)], vec![]);
+    h.client.send(Command::OpenThread(th(1)));
+    h.wait_for("the page", |s| s.history_calls.len() == 1);
+    h.client.send(Command::CloseThread);
+    h.wait_for("nothing watched", |s| {
+        s.watch_calls.ends_with(&[Some(key(1)), None])
+    });
+
+    h.fake.push(LiveEvent::Reconnected);
+    answer(&h, vec![], true);
+    load(&h);
+    h.wait_for("the list read", |s| s.threads_calls >= 1);
+    h.quiet();
+    assert_eq!(h.cache().thread(&th(1)).unwrap(), None);
+    let state = h.fake.state();
+    assert_eq!(state.watch_calls.last(), Some(&None));
+    assert!(
+        !state.history_calls[1..].iter().any(|c| c.0 == key(1)),
+        "{:?}",
+        state.history_calls
+    );
+}
+
+#[test]
+fn closing_a_thread_leaves_an_open_chat_open() {
+    let h = started(vec![], vec![]);
+    h.client.send(Command::OpenChat(id(THREAD_PARENT)));
+    h.wait_for("the page", |s| s.history_calls.len() == 1);
+    h.client.send(Command::CloseThread);
+    h.quiet();
+    assert_eq!(
+        h.fake.state().watch_calls.last(),
+        Some(&Some(id(THREAD_PARENT)))
+    );
+}
+
+#[test]
+fn a_failed_history_read_logs_neither_a_threads_id_nor_its_error_text() {
+    let error = BackendError::Network(format!("GET history of {}", thread_id(1)));
+    assert_eq!(
+        history_failure(&key(1), &error),
+        ("a thread", error_kind(&error).to_string())
+    );
+    assert_eq!(
+        history_failure(&id(THREAD_PARENT), &error),
+        (THREAD_PARENT, error.to_string())
+    );
+}

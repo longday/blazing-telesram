@@ -1147,7 +1147,18 @@ impl ChatStore {
             }
             // The message carries the thread's id as its chat, so the thread's timeline is
             // kept by the code that keeps a chat's.
-            ClientEvent::ThreadMessage { message, .. } => self.upsert(message, cx),
+            // A change of its reactions and its deletion arrive this way too.
+            ClientEvent::ThreadMessage { message, .. } => {
+                let (chat, ts) = (message.chat.clone(), message.timestamp);
+                let version = message.reactions.version;
+                let deleted = message.body == MessageBody::Deleted;
+                self.upsert(message, cx);
+                if deleted {
+                    self.reactors_gone(&chat, ts, cx);
+                } else {
+                    self.reactions_changed(&chat, ts, version, cx);
+                }
+            }
             ClientEvent::ThreadsFailed => self.threads.error = true,
         }
         cx.notify();
@@ -1459,14 +1470,15 @@ impl ChatStore {
     }
 
     /// Closes the open thread. The core's open conversation goes back to the chat the user
-    /// had selected, if any.
+    /// had selected; with none, nothing is open in the core.
     pub fn close_thread(&mut self, cx: &mut Context<Self>) {
         if self.selected_thread.take().is_none() {
             return;
         }
-        if let Some(chat) = self.selected.clone() {
-            self.send(Command::OpenChat(chat));
-        }
+        self.send(match self.selected.clone() {
+            Some(chat) => Command::OpenChat(chat),
+            None => Command::CloseThread,
+        });
         cx.notify();
     }
 
@@ -7928,11 +7940,14 @@ mod tests {
             rig.store.update(cx, |s, cx| s.close_thread(cx));
             assert!(rig.commands().is_empty());
 
-            // With no chat selected there is nothing to go back to.
+            // With no chat selected there is nothing to go back to: the core is told so.
             let rig = Rig::new(cx);
             rig.store.update(cx, |s, cx| s.select_thread(tid(2), cx));
             rig.store.update(cx, |s, cx| s.close_thread(cx));
-            assert_eq!(rig.commands(), [Command::OpenThread(tid(2))]);
+            assert_eq!(
+                rig.commands(),
+                [Command::OpenThread(tid(2)), Command::CloseThread]
+            );
         }
 
         #[gpui::test]

@@ -885,8 +885,90 @@ fn the_back_arrow_closes_a_thread_opened_with_no_chat_selected(cx: &mut TestAppC
     h.commands();
 
     click(cx, "threads-back");
-    assert!(h.commands().is_empty(), "no chat to come back to");
+    assert_eq!(
+        h.commands(),
+        [Command::CloseThread],
+        "no chat to come back to"
+    );
     h.store
         .read_with(cx, |s, _| assert!(s.selected_thread().is_none()));
     h.desktop.read_with(cx, |d, _| assert!(!d.thread_open()));
+}
+
+/// The reactors list of reply 1 of thread 1, read at reaction version 1 with one person.
+fn open_reply_reactors(h: &Harness, cx: &mut VisualTestContext) -> Message {
+    let mut reply = reply_in(1, 1);
+    reply.reactions = reactions_of(&[(LIKE, 1)], None);
+    open_thread_view(h, cx, 1, vec![reply.clone()], true);
+    h.feed(cx, [ClientEvent::Connection(ConnectionState::Online)]);
+    h.commands();
+    h.store
+        .update(cx, |s, cx| s.open_reactors(thread_chat(1), ts(1), cx));
+    assert_eq!(h.commands(), [reply_reactors(1)]);
+    h.feed(
+        cx,
+        [ClientEvent::Reactors(ReactorsPage {
+            chat: thread_chat(1),
+            timestamp: ts(1),
+            request: 1,
+            reactors: vec![who("u1", Some("Анна"), LIKE, None, false)],
+            skipped: 0,
+            raw: 1,
+            oldest: Some(5),
+        })],
+    );
+    assert_eq!(reactor_rows(h, cx), ["u1"]);
+    reply
+}
+
+fn reply_reactors(request: u64) -> Command {
+    Command::LoadReactors {
+        chat: thread_chat(1),
+        timestamp: ts(1),
+        before: None,
+        request,
+    }
+}
+
+fn live_reply(message: Message) -> ClientEvent {
+    ClientEvent::ThreadMessage {
+        thread: tid(1),
+        message,
+    }
+}
+
+#[gpui::test]
+fn a_reaction_change_of_a_reply_rereads_its_open_reactors_list(cx: &mut TestAppContext) {
+    let (h, cx) = threads_harness(cx, vec![thread_row(1, 20, 0, false)]);
+    let mut reply = open_reply_reactors(&h, cx);
+
+    reply.edited = true;
+    h.feed(cx, [live_reply(reply.clone())]);
+    pass(cx, REACTORS_REFRESH_DELAY * 2);
+    assert!(h.commands().is_empty(), "an edit changes no reaction");
+
+    reply.reactions = Reactions {
+        version: Some(2),
+        ..reactions_of(&[(LIKE, 2)], None)
+    };
+    h.feed(cx, [live_reply(reply)]);
+    pass(cx, REACTORS_REFRESH_DELAY);
+    assert_eq!(h.commands(), [reply_reactors(2)]);
+}
+
+#[gpui::test]
+fn a_deleted_reply_turns_its_open_reactors_list_into_message_gone(cx: &mut TestAppContext) {
+    let (h, cx) = threads_harness(cx, vec![thread_row(1, 20, 0, false)]);
+    let mut reply = open_reply_reactors(&h, cx);
+    reply.body = MessageBody::Deleted;
+    h.feed(cx, [live_reply(reply)]);
+    assert_eq!(
+        reactors_state(&h, cx),
+        Some(ReactorsState::Failed {
+            reason: MESSAGE_GONE.into(),
+            offline: false
+        })
+    );
+    pass(cx, REACTORS_REFRESH_DELAY * 2);
+    assert!(h.commands().is_empty());
 }

@@ -1153,6 +1153,8 @@ pub enum Command {
     /// The user opened a thread: like `OpenChat` with the thread's id. Its pages load through
     /// `LoadOlder` and arrive as `History` with the thread id as the chat.
     OpenThread(ThreadId),
+    /// The open thread was closed and no chat takes its place: no conversation is open.
+    CloseThread,
 }
 
 #[cfg(test)]

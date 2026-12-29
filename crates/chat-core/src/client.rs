@@ -1001,7 +1001,8 @@ impl<B: Backend> Engine<B> {
         remove_playback_dir(&engine.config.runtime_dir, &engine.account);
         tokio::spawn(pump_commands(commands, inputs));
 
-        let cached = engine.db(engine.cache.chats()).unwrap_or_default();
+        let mut cached = engine.db(engine.cache.chats()).unwrap_or_default();
+        without_threads(&mut cached);
         if !cached.is_empty() {
             engine.emit(ClientEvent::ChatsReplaced(cached));
         }
@@ -1248,6 +1249,18 @@ impl<B: Backend> Engine<B> {
             Command::LoadThreads => self.load_threads(),
         }
         true
+    }
+
+    /// The open thread was closed with no chat behind it: it is watched, reloaded on a reconnect
+    /// and kept by a complete list no longer. An open chat stays open.
+    fn close_thread(&mut self) {
+        if self
+            .open_chat
+            .take_if(|open| is_thread_id(&open.0))
+            .is_some()
+        {
+            self.backend.watch(None);
+        }
     }
 
     /// The user opened `chat` (or a thread: its id stands in the chat's place): the cache first,
@@ -2750,7 +2763,12 @@ impl<B: Backend> Engine<B> {
             return;
         }
         match result {
-            Ok(hits) => self.emit(ClientEvent::SearchResults { id, hits }),
+            Ok(mut hits) => {
+                // A thread is no chat: search offers neither it nor a message by its id.
+                hits.chats.retain(|hit| !is_thread_id(&hit.id.0));
+                hits.messages.retain(|hit| !is_thread_id(&hit.chat.0));
+                self.emit(ClientEvent::SearchResults { id, hits })
+            }
             Err(BackendError::SessionExpired) => self.expire(),
             Err(error) => {
                 tracing::warn!(kind = error_kind(&error), "search failed");
@@ -3648,7 +3666,8 @@ impl<B: Backend> Engine<B> {
             }
             Err(BackendError::SessionExpired) => self.expire(),
             Err(error) => {
-                tracing::warn!(chat = %fetch.chat.0, %error, "history fetch failed");
+                let (chat, error) = history_failure(&fetch.chat, &error);
+                tracing::warn!(chat, error, "history fetch failed");
                 // Paging must always answer, or the UI would wait forever for the chunk.
                 if let Some(before) = fetch.before {
                     self.emit_cached_older(fetch.chat, before);
