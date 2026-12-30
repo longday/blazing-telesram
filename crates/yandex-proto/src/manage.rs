@@ -4,9 +4,10 @@
 //! mutation: there is no "call any method" entry point, and every wire method it can produce
 //! is listed in [`MANAGE_METHODS`], which is disjoint from [`crate::request::ALLOWED_METHODS`]
 //! (so a mutation cannot be built through the read path). It holds the creation of a chat, the
-//! change of a group's title and description, and the account's own subscription to a thread;
-//! other chat management (`change_chat_members`, `change_chat_role`, `change_chat_admins`,
-//! `leave`, `invite`, `invite_renew`, `create_token`) is deliberately not representable.
+//! change of a group's title and description, the account's own subscription to a thread and its
+//! leaving of a chat; other chat management (`change_chat_members`, `change_chat_role`,
+//! `change_chat_admins`, `invite`, `invite_renew`, `create_token`) is deliberately not
+//! representable.
 //!
 //! Every mutation is CSRF-guarded and is sent at most once: the caller learns from
 //! [`ManageError`] whether a repeat could duplicate the result.
@@ -16,10 +17,11 @@ use serde_json::{Value as Json, json};
 use crate::error::ProtoError;
 
 /// Every method name `ManageRequest` can put on the wire, sorted.
-pub const MANAGE_METHODS: [&str; 5] = [
+pub const MANAGE_METHODS: [&str; 6] = [
     "create_chat",
     "create_private_chat",
     "join_to_thread",
+    "leave",
     "leave_thread",
     "set_chat_info",
 ];
@@ -84,6 +86,9 @@ pub enum ManageRequest {
         name: String,
         description: String,
     },
+    /// Takes the account out of a group or channel, over the version of the chat the caller
+    /// read. Read from the web client's code, not confirmed live yet.
+    Leave { chat: String, version: i64 },
 }
 
 impl ManageRequest {
@@ -95,6 +100,7 @@ impl ManageRequest {
             Self::JoinThread { .. } => "join_to_thread",
             Self::LeaveThread { .. } => "leave_thread",
             Self::SetChatInfo { .. } => "set_chat_info",
+            Self::Leave { .. } => "leave",
         }
     }
 
@@ -140,6 +146,7 @@ impl ManageRequest {
                 "description": description,
                 "channel": false,
             }),
+            Self::Leave { chat, version } => json!({ "chat_id": chat, "version": version }),
         };
         json!({ "method": self.method(), "params": params }).to_string()
     }
@@ -237,6 +244,10 @@ mod tests {
                 name: "T".into(),
                 description: "D".into(),
             },
+            ManageRequest::Leave {
+                chat: "0/0/c".into(),
+                version: 7,
+            },
         ];
         for request in &all {
             match request {
@@ -245,7 +256,8 @@ mod tests {
                 | ManageRequest::CreateChannel { .. }
                 | ManageRequest::JoinThread { .. }
                 | ManageRequest::LeaveThread { .. }
-                | ManageRequest::SetChatInfo { .. } => {}
+                | ManageRequest::SetChatInfo { .. }
+                | ManageRequest::Leave { .. } => {}
             }
         }
         all
@@ -343,7 +355,6 @@ mod tests {
             "change_chat_members",
             "change_chat_role",
             "change_chat_admins",
-            "leave",
             "invite",
             "invite_renew",
             "create_token",
@@ -381,6 +392,19 @@ mod tests {
                 "description": "",
                 "channel": false,
             }})
+        );
+    }
+
+    #[test]
+    fn leave_names_the_chat_and_its_version_and_nothing_else() {
+        let request = ManageRequest::Leave {
+            chat: "0/0/c".into(),
+            version: 7,
+        };
+        let body: Json = serde_json::from_str(&request.registry_body()).unwrap();
+        assert_eq!(
+            body,
+            json!({ "method": "leave", "params": { "chat_id": "0/0/c", "version": 7 } })
         );
     }
 
@@ -499,6 +523,7 @@ mod tests {
                 "create_chat",
                 "create_private_chat",
                 "join_to_thread",
+                "leave",
                 "leave_thread",
                 "set_chat_info"
             ]

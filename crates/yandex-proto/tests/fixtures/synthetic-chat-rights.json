@@ -36,6 +36,12 @@
       "PartnerInfo": { "Guid": "00000000-0000-4000-8000-000000000001", "DisplayName": "Synthetic Self" },
       "MyRole": { "Role": 1, "Rights": 12, "Version": 2 },
       "LastTsMcs": 1784000000000001
+    },
+    {
+      "ChatId": "0/0/aaaaaaaa-0000-4000-8000-000000000005",
+      "ChatInfo": { "Name": "Synthetic group without the leave right", "Version": 6 },
+      "MyRole": { "Role": 1, "Rights": 12, "Version": 6 },
+      "LastTsMcs": 1784000000000000
     }
   ]
 }

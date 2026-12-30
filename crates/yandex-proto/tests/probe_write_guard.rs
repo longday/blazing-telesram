@@ -619,6 +619,7 @@ fn strict_writes() -> Vec<(&'static str, Vec<&'static str>)> {
         vec!["seen", THREAD, "5", "--seq", "3"],
     ];
     let chats = [
+        vec!["leave", CHAT, "--confirm-leave"],
         vec!["edit-chat", CHAT, "--title", "New", "--confirm-write"],
         vec![
             "edit-chat",
@@ -708,10 +709,13 @@ fn a_chat_change_without_the_flag_prints_the_plan_and_sends_nothing() {
     if !sandbox_ready() {
         return;
     }
-    let commands: [(&[&str], &[&str]); 1] = [(
-        &["edit-chat", CHAT, "--title", "SENTINEL-TITLE"],
-        &["set_chat_info", "title", "--confirm-write"],
-    )];
+    let commands: [(&[&str], &[&str]); 2] = [
+        (
+            &["edit-chat", CHAT, "--title", "SENTINEL-TITLE"],
+            &["set_chat_info", "title", "--confirm-write"],
+        ),
+        (&["leave", CHAT], &["one leave", "--confirm-leave"]),
+    ];
     for (args, needles) in commands {
         for limit in [None, Some(CHAT)] {
             let run = probe_with_limit(args, limit, true);
@@ -754,6 +758,11 @@ fn strict_write_usage_errors_exit_with_code_2_before_the_guard_or_a_connection()
         vec!["edit-chat", CHAT, "--confirm-write"],
         vec!["edit-chat", CHAT, "--title", " ", "--confirm-write"],
         vec!["edit-chat", CHAT, "--title", "New", "--confirm-leave"],
+        vec!["leave"],
+        vec!["leave", " ", "--confirm-leave"],
+        vec!["leave", THREAD, "--confirm-leave"],
+        vec!["leave", CHAT, "--confirm-write"],
+        vec!["leave", CHAT, "--confirm-leave", "--confirm-leave"],
     ];
     for args in &commands {
         let run = probe(args, THREAD, true);

@@ -29,7 +29,7 @@ pub use bucket::{
     BucketWrite, ChatMuting, ChatMutings, CustomStatuses, SET_BUCKET_METHODS, SavedStatusError,
     parse_chat_mutings, saved_status_snapshot,
 };
-pub use client::{ChatInfoWritten, Client, ClientConfig, MuteWritten};
+pub use client::{ChatInfoWritten, ChatLeft, Client, ClientConfig, MuteWritten};
 pub use error::ProtoError;
 pub use manage::{
     CreatedChat, MANAGE_METHODS, MAX_CHAT_DESCRIPTION, MAX_CHAT_TITLE, ManageError, ManageRequest,

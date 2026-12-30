@@ -34,6 +34,8 @@
 //! `edit-chat` changes the title and/or the description of one group (a read of the chat list,
 //! then one `set_chat_info` that repeats the text not given): it sends nothing without
 //! `--confirm-write` and prints key paths and booleans only, never an id or a text.
+//! `leave` takes the account out of one group or channel (a read of the chat list, then one
+//! `leave`): it sends nothing without `--confirm-leave` and prints key paths and booleans only.
 //! `call-entries` is a read too (socket `history` of the account's chats, so no write guard
 //! applies): it counts the call and meeting entries of the newest history pages and prints
 //! counts, key paths, value kinds and enum words only, never an id, name, time or text.
@@ -47,11 +49,11 @@
 //! Every command that sends a write (`send-self`, `send-reply`, `edit-self`, `delete-self`,
 //! `react-self`, `typing-self`, `seen`, `delete`, `typing`, `create-private`, `create-chat`,
 //! `create-channel`, `status-set`, `saved-status-set`, `mute`, `send-to`, `edit-in`, `react-in`,
-//! `thread-join`, `thread-leave`, `edit-chat`) obeys `BT_WRITE_ONLY_CHAT` like the desktop app:
-//! set, it limits writes to the chat it names, and it refuses every creation. The writes to a
-//! named chat or thread (`send-reply`, `send-to`, `edit-in`, `react-in`, `delete`, `seen`,
-//! `thread-join`, `thread-leave`, `edit-chat`) are stricter: they refuse unless the variable is
-//! set and names their target.
+//! `thread-join`, `thread-leave`, `edit-chat`, `leave`) obeys `BT_WRITE_ONLY_CHAT` like the
+//! desktop app: set, it limits writes to the chat it names, and it refuses every creation. The
+//! writes to a named chat or thread (`send-reply`, `send-to`, `edit-in`, `react-in`, `delete`,
+//! `seen`, `thread-join`, `thread-leave`, `edit-chat`, `leave`) are stricter: they refuse unless
+//! the variable is set and names their target.
 //! `thread-join` and `thread-leave` also send nothing without `--confirm-write`.
 //! Without `--quote` the reply of `send-reply` carries no quote (a whole-message reply), and
 //! `--quote` goes out verbatim, uncut, so it can exceed the 200 characters the old app sent; it
@@ -99,7 +101,7 @@ use yandex_proto::write::{
 };
 use yandex_proto::xiva::{XivaEvent, XivaEvents, without_overload_details};
 use yandex_proto::{
-    ChatInfoWritten, ChatMutings, Client, ClientConfig, CustomStatuses, MAX_CHAT_TITLE,
+    ChatInfoWritten, ChatLeft, ChatMutings, Client, ClientConfig, CustomStatuses, MAX_CHAT_TITLE,
     ManageError, MuteWritten, ProtoError, SavedStatusError, check_chat_texts, parse_chat_mutings,
     saved_status_snapshot,
 };
@@ -132,6 +134,7 @@ const USAGE: &str = "usage: bt-probe me | chats [--keys] | history <chat> [--bef
        bt-probe create-channel <title> --confirm-create
        bt-probe mute <chat> on|off --confirm-write
        bt-probe edit-chat <chat> [--title <text>] [--description <text>] --confirm-write
+       bt-probe leave <chat> --confirm-leave
        bt-probe thread-join <thread> --confirm-write | thread-leave <thread> --confirm-write
        bt-probe status-set <availability> [--minutes <n> | --until-midnight] --confirm-status
        bt-probe saved-status-set add <emoji> <text> --confirm-bucket
@@ -145,7 +148,7 @@ common-chats is read-only: registry get_chats_info with common_with only. Prints
 the *-self commands refuse any chat but the account's own self chat
 saved-status-set changes only the real account's saved list, never its current status. It appends a new entry with notifications on or removes that exact last entry at the version printed after add. It requires --confirm-bucket and an unset BT_WRITE_ONLY_CHAT before connecting. It sends one set_bucket, never retries, and checks the list by reading it back. No status text or emoji is printed or logged.
 seen reports the message with timestamp <micros> and its own sequence number <n> (both from one history row) as read: the server moves the chat's read position to it. A report without --seq is not accepted: a timestamp-only marker is answered DUPLICATE and moves nothing
-send-to sends a text without a reply, edit-in rewrites the account's own text message <micros> (its reply and importance stay; a message with any other content is refused with exit code 1) and react-in sets the reaction <code> or removes the account's own, each in the named <chat>, which may be a thread id. They, delete, seen, send-reply, thread-join, thread-leave and edit-chat are refused with exit code 2 before any connection unless BT_WRITE_ONLY_CHAT is set and equals <chat>. An accepted write prints its class and the message's timestamp, which edit-in, react-in and delete take. listen --watch takes a thread id too and prints its pushes
+send-to sends a text without a reply, edit-in rewrites the account's own text message <micros> (its reply and importance stay; a message with any other content is refused with exit code 1) and react-in sets the reaction <code> or removes the account's own, each in the named <chat>, which may be a thread id. They, delete, seen, send-reply, thread-join, thread-leave, edit-chat and leave are refused with exit code 2 before any connection unless BT_WRITE_ONLY_CHAT is set and equals <chat>. An accepted write prints its class and the message's timestamp, which edit-in, react-in and delete take. listen --watch takes a thread id too and prints its pushes
 delete removes the message <micros> of <chat> (a write; it exists to clean up disposable test messages). chat-counters is a read (BT_WRITE_ONLY_CHAT does not apply): it prints `unread` and the numeric and boolean top-level keys of the chat's list entry and of its ChatInfo / PrivateChatInfo object as `path<TAB>value`, then the 14 newest history rows as `msg<TAB>timestamp<TAB>seq<TAB>kind` (seq `-` when absent, kind the body's variant name); never a title, an id or a text
 BT_WRITE_ONLY_CHAT limits every write command to the chat it names: a write to another chat, a set but empty value, and create-private / create-chat / create-channel (a new chat is never the named one) are refused with exit code 2 before any connection or request
 status-set changes the status the account's colleagues see, on the real account, once and never retried. <availability> is default (the plain «В сети»), away, busy or dnd («Не беспокоить», which also turns notifications off); --minutes <n> ends the status after n minutes (at least 1), --until-midnight at the next local midnight by the local UTC offset of now (the offset comes from `date +%z`; across a clock change the end can be an hour off), neither means no end. Without --confirm-status it prints what it would send and exits with code 2 without any request. With --confirm-status the BT_WRITE_ONLY_CHAT guard runs first: set to any value (even an id that matches no chat) it refuses the change with exit code 2 and no connection, because a status has no chat that could match it. It has no text or emoji option. It reads the acknowledgement itself and prints one line, ack status=<absent|1|8|9|other> message-info=<true|false> timestamp-mcs=<true|false>, no value from the reply; an absent Status and 9 are reported, not errors, and only other exits with code 1
@@ -180,6 +183,7 @@ meeting-info is read-only (the chat list over the raw layer, so BT_WRITE_ONLY_CH
 create-channel creates a channel named <title> on the real account, once and never retried; the payload is the group's with channel true and no participants (description empty, is_public true: a public channel), the web client's own, not yet confirmed against the server. Without --confirm-create it prints the title and the payload values it would send and exits with code 2 without any request; the title must be non-blank and at most 250 characters, and nothing else may follow it except --confirm-create. With --confirm-create the BT_WRITE_ONLY_CHAT guard runs first: set to any value (even an id that matches no chat) it refuses the creation with exit code 2 and no request. Same exit codes as create-private; the channel stays on the account: the user removes or leaves it in the web client
 thread-join subscribes the account to <thread> (registry join_to_thread), thread-leave unsubscribes it (leave_thread), on the real account, once and never retried. Without --confirm-write they print what they would do and exit with code 2 without any connection. With it they are refused with exit code 2 before any connection unless BT_WRITE_ONLY_CHAT is set and equals <thread>. They print one line with the account's rights in the thread after the change (booleans, or `unreadable`), never an id. Exit codes as for mute: 1 nothing was changed, 3 outcome unknown
 edit-chat changes the title and/or the description of the group <chat> on the real account, for everyone in it: it reads the chat list, then sends one set_chat_info with the text given, the other text and the version as that read returned them, once and never retried, even after a version conflict. At least one of --title (non-blank, at most 250 characters) and --description (at most 500 characters, may be empty: it clears the description) is needed; a thread id is refused. Without --confirm-write it prints what it would do and exits with code 2 without any connection. With it it is refused with exit code 2 before any connection unless BT_WRITE_ONLY_CHAT is set and equals <chat>. Nothing is sent when the entry is missing, is no group, has no version or lacks the change right (exit code 1), or when the texts given are the current ones (exit code 0). It reads the list again afterwards and prints the reply's top-level key paths and booleans only (whether the version advanced and whether the texts are the ones sent), never an id or a text. Exit codes as for mute
+leave takes the account out of the group or channel <chat> on the real account: it reads the chat list, then sends one leave with the version that read returned, once and never retried; the probe cannot undo it. A thread id is refused. Without --confirm-leave it prints what it would do and exits with code 2 without any connection. With it it is refused with exit code 2 before any connection unless BT_WRITE_ONLY_CHAT is set and equals <chat>. Nothing is sent when the entry is missing, has no version or lacks the leave right, as every private chat does (exit code 1). It prints the account's rights after the change (booleans, or `unreadable`), the reply's top-level key paths, and whether the list read again afterwards still holds the chat, never an id. Exit codes as for mute
 mute turns the sound of <chat> off (`off`: the chat is muted) or on (`on`: unmuted) on the real account: it reads the account's chat_mutings bucket, then sends one set_bucket for that bucket with only that chat's key, the version just read and the chat's own mute_mentions (false for a chat with no entry), once and never retried, even after a version conflict. Without --confirm-write it prints what it would do and exits with code 2 without any connection; nothing else may follow the chat and the word except --confirm-write. With --confirm-write the BT_WRITE_ONLY_CHAT guard runs first (unset lifts it; set, it must name <chat>, else exit code 2 and no connection; the refusal names no chat id). It reads the bucket again afterwards and prints counts and booleans only (keys, entry, mute, mute_mentions, whether the reply carries the record, whether the version advanced, whether keys were dropped) and the reply's key paths, never an id, a key or a value. Exit code 1: not sent or rejected, nothing was changed; exit code 3: the outcome of the write is unknown, check the web client before repeating; exit code 4: the server accepted the write but reading the bucket again failed, so the new state is not confirmed (check the web client; the write is not repeated)";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -199,6 +203,7 @@ fn counts_only(args: &[&str]) -> bool {
             | ["thread-rights", ..]
             | ["thread-counters", ..]
             | ["edit-chat", ..]
+            | ["leave", ..]
     )
 }
 
@@ -459,6 +464,16 @@ fn main() -> ExitCode {
             Some(plan) if plan.confirmed => block_on(edit_chat(plan)),
             Some(plan) => {
                 eprintln!("{}", edit_chat_refusal(&plan));
+                return ExitCode::from(2);
+            }
+            None => return usage(),
+        },
+        ["leave", rest @ ..] => match leave_args(rest) {
+            Some(plan) if plan.confirmed => block_on(leave(plan)),
+            Some(_) => {
+                eprintln!(
+                    "leave would take the account out of one chat on the real account (one leave, after one read of the chat list); nothing was sent. Repeat with --confirm-leave to send it"
+                );
                 return ExitCode::from(2);
             }
             None => return usage(),
@@ -3906,6 +3921,14 @@ fn rights_words(rights: Rights) -> String {
     )
 }
 
+/// The line of an accepted change of the account's relation to a thread or chat.
+fn accepted_line(rights: Option<Rights>) -> String {
+    format!(
+        "accepted, rights after the change: {}",
+        rights.map_or_else(|| "unreadable".to_owned(), rights_words)
+    )
+}
+
 /// One `join_to_thread` or `leave_thread` (registry mutation with CSRF, sent once, never
 /// retried). Reached only with `--confirm-write`, after the guard.
 async fn thread_subscription(plan: SubscriptionPlan<'_>) -> Result<(), Failure> {
@@ -3918,10 +3941,7 @@ async fn thread_subscription(plan: SubscriptionPlan<'_>) -> Result<(), Failure> 
         client.leave_thread(plan.thread).await
     };
     let rights = answer.map_err(|e| change_failure(e, "the subscription"))?;
-    println!(
-        "accepted, rights after the change: {}",
-        rights.map_or_else(|| "unreadable".to_owned(), rights_words)
-    );
+    println!("{}", accepted_line(rights));
     Ok(())
 }
 
@@ -4037,6 +4057,54 @@ async fn edit_chat(plan: ChatEditPlan<'_>) -> Result<(), Failure> {
         .await
         .map_err(|e| readback_failure(e, "the chat list"))?;
     println!("{}", edit_chat_after_report(&plan, &before, &list));
+    Ok(())
+}
+
+/// What `leave <chat> [--confirm-leave]` asks for.
+#[derive(Debug, PartialEq, Eq)]
+struct LeavePlan<'a> {
+    chat: &'a str,
+    /// `--confirm-leave` was given: send the request.
+    confirmed: bool,
+}
+
+fn leave_args<'a>(args: &[&'a str]) -> Option<LeavePlan<'a>> {
+    let (chat, confirmed) = match args {
+        [chat] => (*chat, false),
+        [chat, "--confirm-leave"] => (*chat, true),
+        _ => return None,
+    };
+    is_chat_target(chat).then_some(LeavePlan { chat, confirmed })
+}
+
+/// The rights the reply gives and the key paths of its top level.
+fn leave_report(left: &ChatLeft) -> Vec<String> {
+    let mut lines = vec![
+        accepted_line(left.rights),
+        "leave reply envelope".to_owned(),
+    ];
+    lines.extend(top_level_shape(&left.reply).lines());
+    lines
+}
+
+/// One list read, at most one `leave` built from it (registry mutation with CSRF, sent once,
+/// never retried), one list read. Reached only with `--confirm-leave`, after the guard.
+async fn leave(plan: LeavePlan<'_>) -> Result<(), Failure> {
+    named_guard(write_only()?.as_deref(), plan.chat).map_err(|e| (2, e))?;
+    let (client, _events, _) = connect_silent(&load_session()?, ClientConfig::production()).await?;
+    let left = client
+        .leave_chat(plan.chat)
+        .await
+        .map_err(|e| change_failure(e, "the account's membership"))?;
+    print_lines(&leave_report(&left));
+    let list = client
+        .chat_list()
+        .await
+        .map_err(|e| readback_failure(e, "the chat list"))?;
+    println!(
+        "chat list after: listed={}",
+        list.iter().any(|entry| entry.id == plan.chat)
+    );
     Ok(())
 }
 
@@ -6914,6 +6982,53 @@ mod tests {
         }
     }
 
+    #[test]
+    fn leave_takes_a_chat_and_only_its_own_flag() {
+        let plan = |confirmed| LeavePlan {
+            chat: "0/0/c",
+            confirmed,
+        };
+        assert_eq!(leave_args(&["0/0/c"]), Some(plan(false)));
+        assert_eq!(leave_args(&["0/0/c", "--confirm-leave"]), Some(plan(true)));
+        let refused: [&[&str]; 7] = [
+            &[],
+            &[" "],
+            &["--confirm-leave"],
+            &["0/0/c", "--confirm-write"],
+            &["0/0/c", "--confirm-leave", "--confirm-leave"],
+            &["0/0/c", "0/0/d"],
+            &["100/0/c_1784000000001001", "--confirm-leave"],
+        ];
+        for args in refused {
+            assert_eq!(leave_args(args), None, "{args:?}");
+        }
+    }
+
+    /// Rights as booleans, key paths and one boolean of the list: no id or value of the reply.
+    #[test]
+    fn the_leave_report_prints_rights_and_key_paths_and_no_value() {
+        use serde_json::json;
+        let left = |rights| ChatLeft {
+            rights,
+            reply: json!({ "rights": ["SENTINEL"], "role": "SENTINEL", "SENTINEL-KEY": 1 }),
+        };
+        let joinable = Rights {
+            join: true,
+            ..Rights::default()
+        };
+        let mut lines = leave_report(&left(Some(joinable)));
+        assert_eq!(
+            lines[0],
+            "accepted, rights after the change: join=true leave=false write=false write-to-thread=false"
+        );
+        assert!(lines.contains(&"role\tstring".to_owned()), "{lines:?}");
+        lines.extend(leave_report(&left(None)));
+        assert!(lines.contains(&"accepted, rights after the change: unreadable".to_owned()));
+        for line in &lines {
+            assert!(!line.contains("SENTINEL"), "{line}");
+        }
+    }
+
     /// The report of a mute is counts, booleans and key paths: an id, a key or a value of the
     /// bucket, of the reply or of another bucket never reaches it.
     #[test]
@@ -8371,6 +8486,7 @@ mod search_chat_log_tests {
         assert!(counts_only(&["thread-rights"]));
         assert!(counts_only(&["thread-counters", "100/0/c"]));
         assert!(counts_only(&["edit-chat", "0/0/c"]));
+        assert!(counts_only(&["leave", "0/0/c"]));
         for other in [&[][..], &["search", "q"], &["history", "0/0/c"], &["me"]] {
             assert!(!counts_only(other), "{other:?}");
         }

@@ -1385,6 +1385,10 @@ fn a_chat_entry_carries_its_rights_version_and_description() {
     );
     assert_eq!(entry("Synthetic Anna"), (Some((false, false)), None, None));
     assert_eq!(entry("Synthetic Self"), (Some((false, false)), None, None));
+    assert_eq!(
+        entry("Synthetic group without the leave right"),
+        (Some((false, false)), Some(6), None)
+    );
 }
 
 /// `leave` is bit 1 and `change` is bit 4, in the mask and by name.
@@ -1443,6 +1447,23 @@ fn the_rights_after_a_thread_subscription_are_read_from_the_member() {
         assert_eq!(member(odd.clone()), None, "{odd}");
     }
     assert_eq!(parse_member_rights(&serde_json::json!(null)), None);
+}
+
+/// The answer to `leave` is the relation itself, not wrapped in `chat_member`.
+#[test]
+fn the_rights_after_a_leave_are_read_from_the_relation() {
+    let relation = serde_json::json!({ "rights": ["join", "read"], "role": "none", "version": 8 });
+    assert_eq!(
+        parse_member_rights(&relation),
+        Some(Rights {
+            join: true,
+            ..Rights::default()
+        })
+    );
+    assert_eq!(
+        parse_member_rights(&serde_json::json!({ "role": "none", "version": 8 })),
+        None
+    );
 }
 
 const PRIVATE_THREAD: &str = "110/0/00000000-0000-4000-8000-000000000002_00000000-0000-4000-8000-000000000003_1784000000001101";

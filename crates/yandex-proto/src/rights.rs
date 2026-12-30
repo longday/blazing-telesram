@@ -49,10 +49,11 @@ impl Rights {
     }
 }
 
-/// The rights in the `data` of a successful `join_to_thread` or `leave_thread`: the account's
-/// relation to the thread after the change. `None` when the answer does not say.
+/// The rights in the `data` of a successful `join_to_thread` or `leave_thread` (the relation is
+/// under `chat_member`) or `leave` (`data` is the relation): the account's relation to the thread
+/// or chat after the change. `None` when the answer does not say.
 pub fn parse_member_rights(data: &Json) -> Option<Rights> {
-    Rights::from_names(data.get("chat_member")?)
+    Rights::from_names(data.get("chat_member").unwrap_or(data))
 }
 
 /// The rights in the `data` of the one-chat `get_chats_info` read of `chat`: the relation of the

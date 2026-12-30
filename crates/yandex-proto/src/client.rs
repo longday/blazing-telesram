@@ -88,6 +88,23 @@ impl std::fmt::Debug for ChatInfoWritten {
     }
 }
 
+/// What the server answered to [`Client::leave_chat`].
+pub struct ChatLeft {
+    /// The account's rights in the chat after the change; `None` when the reply does not say.
+    pub rights: Option<Rights>,
+    /// The reply's `data`.
+    pub reply: Json,
+}
+
+impl std::fmt::Debug for ChatLeft {
+    /// The shape of the reply is not confirmed live, so it is not shown.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChatLeft")
+            .field("rights", &self.rights)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone)]
 pub struct Client {
     xiva: XivaHandle,
@@ -625,6 +642,28 @@ impl Client {
         Ok(Some(ChatInfoWritten { before, reply }))
     }
 
+    /// Takes the account out of `chat`: one read of the chat list, then one CSRF-guarded `leave`
+    /// with the version of the entry just read. Never repeated and never re-read after a
+    /// refusal. `Ok` is any `ok` answer; whether the chat is gone from the list is not known
+    /// from it. `ManageError::NotSent` also stands for a failed read and for an entry that is
+    /// missing, carries no version or does not give the account the `leave` right (no private
+    /// chat does).
+    pub async fn leave_chat(&self, chat: &str) -> Result<ChatLeft, ManageError> {
+        let entry = self.listed_chat(chat).await?;
+        if !entry.rights.is_some_and(|rights| rights.leave) {
+            return Err(not_allowed("no right to leave the chat"));
+        }
+        let request = ManageRequest::Leave {
+            version: listed_version(&entry)?,
+            chat: entry.id,
+        };
+        let reply = self.registry.manage(&request).await?;
+        Ok(ChatLeft {
+            rights: parse_member_rights(&reply),
+            reply,
+        })
+    }
+
     /// The entry of `chat` in one fresh read of the chat list, for a change built from it.
     async fn listed_chat(&self, chat: &str) -> Result<WireChat, ManageError> {
         self.chat_list()
@@ -661,6 +700,13 @@ fn not_allowed(reason: &str) -> ManageError {
     ManageError::NotSent(ProtoError::Protocol(reason.to_owned()))
 }
 
+/// The version a change of `entry` names.
+fn listed_version(entry: &WireChat) -> Result<i64, ManageError> {
+    entry
+        .version
+        .ok_or_else(|| not_allowed("the chat has no version"))
+}
+
 /// The `set_chat_info` that gives the group `entry` the wanted texts and repeats the others from
 /// it; `None` when nothing differs.
 fn chat_info_change(
@@ -674,9 +720,7 @@ fn chat_info_change(
     if !entry.rights.is_some_and(|rights| rights.change) {
         return Err(not_allowed("no right to change the chat"));
     }
-    let version = entry
-        .version
-        .ok_or_else(|| not_allowed("the chat has no version"))?;
+    let version = listed_version(entry)?;
     let old_title = entry.title.as_deref();
     let old_description = entry.description.as_deref().unwrap_or_default();
     if title.is_none_or(|title| Some(title) == old_title)
@@ -1685,6 +1729,7 @@ mod tests {
     const MEMBER_GROUP: &str = "0/0/aaaaaaaa-0000-4000-8000-000000000002";
     const NO_ROLE_GROUP: &str = "0/0/aaaaaaaa-0000-4000-8000-000000000003";
     const CHANNEL: &str = "1/0/aaaaaaaa-0000-4000-8000-000000000004";
+    const NO_LEAVE_GROUP: &str = "0/0/aaaaaaaa-0000-4000-8000-000000000005";
     const PRIVATE: &str =
         "00000000-0000-4000-8000-000000000002_00000000-0000-4000-8000-000000000001";
 
@@ -1874,6 +1919,106 @@ mod tests {
             assert!(
                 matches!(
                     client.edit_chat_info(chat, Some("New"), None).await,
+                    Err(ManageError::NotSent(ProtoError::Protocol(_)))
+                ),
+                "{chat}"
+            );
+            assert_eq!(sent.lock().unwrap().len(), 1, "{chat}");
+        }
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    /// One list read and one write with the chat's own version: the channel's relation has
+    /// another one. Any `ok` answer is a success, whatever its `data` holds.
+    #[tokio::test]
+    async fn a_leave_names_the_chats_own_version_and_any_ok_answer_is_a_success() {
+        use crate::registry::stub::{json_response, serve};
+        let joinable = Some(Rights {
+            join: true,
+            ..Rights::default()
+        });
+        let cases = [
+            (
+                GROUP,
+                7,
+                r#"{"status":"ok","data":{"rights":["join","read"],"role":"none","version":8}}"#,
+                joinable,
+            ),
+            (
+                CHANNEL,
+                12,
+                r#"{"status":"ok","data":{"rights":[],"role":"none","version":6}}"#,
+                Some(Rights::default()),
+            ),
+            (
+                MEMBER_GROUP,
+                3,
+                r#"{"status":"ok","data":{"rights":7}}"#,
+                None,
+            ),
+            (GROUP, 7, r#"{"status":"ok"}"#, None),
+        ];
+        for (chat, version, answer, rights) in cases {
+            let (base, seen) = serve(vec![csrf_ok(), json_response("200 OK", answer)]);
+            let (client, sent) = client_with_replies_and_registry(vec![rights_list()], &base).await;
+            assert_eq!(client.leave_chat(chat).await.unwrap().rights, rights);
+            assert_eq!(sent.lock().unwrap().len(), 1, "one read");
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 2, "a token and one write");
+            assert!(seen[1].to_lowercase().contains("x-csrf-token: t0k"));
+            let body = ManageRequest::Leave {
+                chat: chat.into(),
+                version,
+            }
+            .registry_body();
+            assert!(seen[1].contains(&body), "{body}: {}", seen[1]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_leave_is_returned_as_it_is_and_never_repeated() {
+        use crate::registry::stub::{json_response, serve};
+        let (base, seen) = serve(vec![
+            csrf_ok(),
+            json_response(
+                "409 Conflict",
+                r#"{"status":"error","data":{"code":"object_version_is_mismatch"}}"#,
+            ),
+        ]);
+        let (client, sent) = client_with_replies_and_registry(vec![rights_list()], &base).await;
+        let error = client.leave_chat(GROUP).await.unwrap_err();
+        assert!(
+            matches!(&error, ManageError::Rejected(ProtoError::Protocol(text)) if text == "leave failed: object_version_is_mismatch"),
+            "{error:?}"
+        );
+        assert_eq!(sent.lock().unwrap().len(), 1, "no read after the refusal");
+        assert_eq!(seen.lock().unwrap().len(), 2, "no second write");
+    }
+
+    /// The entry decides: it is missing, has no version, or does not give the right (a group
+    /// without the bit, one that does not say, a private chat).
+    #[tokio::test]
+    async fn a_leave_the_fresh_entry_does_not_allow_sends_nothing() {
+        use crate::registry::stub::serve;
+        let mut no_version = rights_list();
+        no_version["Chats"][0]["ChatInfo"]
+            .as_object_mut()
+            .unwrap()
+            .remove("Version");
+        let cases = [
+            (rights_list(), "0/0/not-listed"),
+            (no_version, GROUP),
+            (rights_list(), NO_LEAVE_GROUP),
+            (rights_list(), NO_ROLE_GROUP),
+            (rights_list(), PRIVATE),
+            (json!({ "Status": 4 }), GROUP),
+        ];
+        let (base, seen) = serve(vec![]);
+        for (list, chat) in cases {
+            let (client, sent) = client_with_replies_and_registry(vec![list], &base).await;
+            assert!(
+                matches!(
+                    client.leave_chat(chat).await,
                     Err(ManageError::NotSent(ProtoError::Protocol(_)))
                 ),
                 "{chat}"
