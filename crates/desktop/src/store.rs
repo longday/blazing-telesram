@@ -69,6 +69,10 @@ pub struct ThreadsState {
     /// `LoadThreads` found nothing to show; cleared by the next list and by a new request. Rows
     /// already held stay.
     pub error: bool,
+    /// The threads the account follows; `None` until the server's list was read.
+    followed: Option<HashSet<ThreadId>>,
+    /// Threads whose follow change has not answered.
+    following: HashSet<ThreadId>,
 }
 
 impl ThreadsState {
@@ -448,6 +452,11 @@ pub enum StoreEvent {
     ActionFailed {
         chat: ChatId,
         reason: String,
+    },
+    /// The answer to `toggle_follow`; `accepted` false: nothing changed as far as is known.
+    ThreadFollowed {
+        follow: bool,
+        accepted: bool,
     },
     /// A send was not queued; the UI puts the text and reply target back.
     SendRefused {
@@ -1152,7 +1161,24 @@ impl ChatStore {
             ClientEvent::CreationUnverified { reason } => {
                 self.creation_failed(CreationState::Unverified { reason }, cx)
             }
+            ClientEvent::ThreadsFollowed(threads) => self.threads.followed = Some(threads),
+            ClientEvent::ThreadFollowed {
+                thread,
+                follow,
+                accepted,
+            } => {
+                self.threads.following.remove(&thread);
+                if let Some(followed) = self.threads.followed.as_mut().filter(|_| accepted) {
+                    if follow {
+                        followed.insert(thread);
+                    } else {
+                        followed.remove(&thread);
+                    }
+                }
+                cx.emit(StoreEvent::ThreadFollowed { follow, accepted });
+            }
             ClientEvent::Threads(rows) => {
+                self.keep_parent_of_open_thread(&rows);
                 self.threads.replace(rows);
                 self.want_thread_media();
             }
@@ -1494,6 +1520,57 @@ impl ChatStore {
                 .filter(|m| m.chat == parent && m.timestamp == parent_ts)
         })?;
         Some((parent, message))
+    }
+
+    /// The open thread is about to lose its row (it was unfollowed): the parent message stays with the
+    /// view, with what the row counted.
+    fn keep_parent_of_open_thread(&mut self, rows: &[ThreadSummary]) {
+        let Some(id) = &self.selected_thread else {
+            return;
+        };
+        if rows.iter().any(|row| &row.id == id) {
+            return;
+        }
+        let Some(row) = self.threads.rows.iter().find(|row| &row.id == id) else {
+            return;
+        };
+        let Some(mut parent) = row.parent.clone() else {
+            return;
+        };
+        let counted = ThreadBrief {
+            replies: row.replies,
+            last_ts: row.last_ts,
+        };
+        parent.thread = ThreadBrief::latest(parent.thread, Some(counted));
+        self.evicted_parent = Some(parent);
+    }
+
+    /// Whether the account follows the open thread: `None` while that is not known, and for a thread
+    /// nobody has answered in, which does not exist yet.
+    pub fn thread_followed(&self) -> Option<bool> {
+        let id = self.selected_thread.as_ref()?;
+        let followed = self.threads.followed.as_ref()?.contains(id);
+        (followed || !self.thread_unstarted()).then_some(followed)
+    }
+
+    /// Whether a follow change of the open thread waits for its answer.
+    pub fn follow_pending(&self) -> bool {
+        (self.selected_thread.as_ref()).is_some_and(|id| self.threads.following.contains(id))
+    }
+
+    /// The user chose the follow control of the open thread. What it shows changes with the answer.
+    pub fn toggle_follow(&mut self, cx: &mut Context<Self>) {
+        let (Some(thread), Some(followed)) = (self.selected_thread.clone(), self.thread_followed())
+        else {
+            return;
+        };
+        if self.threads.following.insert(thread.clone()) {
+            self.send(Command::FollowThread {
+                thread,
+                follow: !followed,
+            });
+            cx.notify();
+        }
     }
 
     fn loaded_message(&self, chat: &ChatId, ts: MessageTs) -> Option<&Message> {

@@ -37,7 +37,7 @@ Accepted limit: a repeated send that the server answers with a duplicate and no 
 ## 4. Unit C: subscription
 
 - [x] 4.1 yandex-proto: `join_to_thread` and `leave_thread` in `manage.rs` and `bt-probe`, the probe checks the write guard with the thread id. Tests: request form, answer, guard refusal
-- [ ] 4.2 yandex-proto and chat-core: the relation read found in 1.2; `Backend` join and leave, attempted once, list refresh after success; `YandexBackend` checks the write guard before the call. Tests: guard refusal, success, failure, offline, repeated click
+- [ ] 4.2 yandex-proto and chat-core: the followed threads from the list (D7); `Backend` join and leave, attempted once, list refresh after success; `YandexBackend` checks the write guard before the call. Tests: guard refusal, success, failure, offline, repeated click
 - [ ] 4.3 desktop: header control and its messages. Tests: unknown, can join, can leave, in flight
 - [ ] 4.4 Workspace checks, code review
 - [ ] 4.5 `[approval]` App check: unsubscribe and subscribe on a test thread

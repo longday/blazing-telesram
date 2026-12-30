@@ -1,13 +1,13 @@
 //! The seam between the sync engine and the network. Domain types only: the protocol crate
 //! implements [`Backend`], tests implement it with a fake. The only writes are the user's own
 //! actions listed on the trait: send, edit, delete, react, read position, typing, creating
-//! a chat and setting the account's status.
+//! a chat, setting the account's status and following a thread.
 
 use crate::model::{
     ChatId, ChatMembers, ChatSummary, CommonChat, HistoryChunk, InChatHits, MediaChunk, MediaRef,
     MediaTab, Message, MessagePreview, MessageTs, OwnStatus, OwnStatusRead, PayloadId, Presence,
-    Profile, ReactorsPage, ReplyTarget, SavedStatus, SearchHits, StatusChange, ThreadList,
-    UserCard, UserId,
+    Profile, ReactorsPage, ReplyTarget, SavedStatus, SearchHits, StatusChange, ThreadId,
+    ThreadList, UserCard, UserId,
 };
 use crate::reactions::{ReactionCode, ReactionsUpdate};
 use std::io::Write;
@@ -142,6 +142,15 @@ pub trait Backend: Send + Sync + 'static {
     /// server sent but the adapter could not map are left out and make the answer incomplete
     /// (`ThreadList::complete`); nothing is persisted here.
     fn threads(&self) -> impl Future<Output = Result<ThreadList, BackendError>> + Send;
+
+    /// Subscribes the account to `thread` or, with `follow` false, unsubscribes it: one request,
+    /// never retried. A guard refusal (developer limit on writes) sends nothing. An error may also
+    /// stand for an outcome that is not known; the next thread list tells.
+    fn follow_thread(
+        &self,
+        thread: &ThreadId,
+        follow: bool,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send;
 
     /// Up to `limit` messages strictly older than `before` (the newest when `None`), oldest
     /// first. `reached_start` is true when no older message exists.

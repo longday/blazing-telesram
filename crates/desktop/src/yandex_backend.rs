@@ -1118,6 +1118,32 @@ impl Backend for YandexBackend {
         );
         Ok(list)
     }
+
+    async fn follow_thread(&self, thread: &ThreadId, follow: bool) -> Result<(), BackendError> {
+        let chat = ChatId(thread.0.clone());
+        let kind = if follow {
+            "thread_join"
+        } else {
+            "thread_leave"
+        };
+        if let Err(error) = write_guard(self.write_only.as_ref(), &chat) {
+            tracing::warn!(kind, chat = %chat.0, "write blocked by BT_WRITE_ONLY_CHAT");
+            return Err(error);
+        }
+        tracing::info!(kind, chat = %chat.0, "write");
+        let (client, _) = self.client()?;
+        let answer = if follow {
+            client.join_thread(&thread.0).await
+        } else {
+            client.leave_thread(&thread.0).await
+        };
+        match answer {
+            Ok(_) => Ok(()),
+            Err(ManageError::NotSent(e) | ManageError::Rejected(e) | ManageError::Unknown(e)) => {
+                Err(backend_error(e))
+            }
+        }
+    }
 }
 
 /// The rows of a thread list answer that map to threads, and whether they are the whole list.
@@ -5022,6 +5048,36 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_follow_change_is_sent_once_and_only_to_the_thread_the_guard_names() {
+        let thread = ThreadId("100/0/p_1700000000000001".into());
+        let named = Some(ChatId(thread.0.clone()));
+        let (config, seen) = registry_stub(vec![
+            csrf(),
+            ("200 OK", r#"{"status":"ok","data":{}}"#.into()),
+            csrf(),
+            (
+                "200 OK",
+                r#"{"status":"error","data":{"code":"no_rights"}}"#.into(),
+            ),
+        ]);
+        let (backend, _) = backend_with_config(config, named, Vec::new(), HashMap::new()).await;
+        let other = ThreadId("100/0/p_1700000000000002".into());
+        assert!(matches!(
+            backend.follow_thread(&other, false).await,
+            Err(BackendError::Rejected {
+                permanent: true,
+                ..
+            })
+        ));
+        assert!(seen.lock().unwrap().is_empty(), "nothing is sent");
+        assert_eq!(backend.follow_thread(&thread, false).await, Ok(()));
+        assert!(backend.follow_thread(&thread, true).await.is_err());
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 4, "two token reads and two writes");
+        assert!(seen[1].contains("leave_thread") && seen[3].contains("join_to_thread"));
+    }
+
+    #[tokio::test]
     async fn a_channel_creation_sends_one_request_and_maps_each_reply() {
         let mut without_id = channel_reply();
         without_id["data"]
@@ -6900,6 +6956,9 @@ pub(crate) mod tests {
         }
         async fn threads(&self) -> Result<ThreadList, BackendError> {
             self.adapter.threads().await
+        }
+        async fn follow_thread(&self, _: &ThreadId, _: bool) -> Result<(), BackendError> {
+            unscripted()
         }
         async fn own_status(&self) -> Result<OwnStatusRead, BackendError> {
             unscripted()

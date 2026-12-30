@@ -24,7 +24,7 @@ A thread is addressed by its own id, derived from the parent chat and message (`
 
 **D6. Join and leave are `ManageRequest` variants.** They are attempted once and never queued. `RegistryClient::manage` has no write guard, so `YandexBackend` and `bt-probe` each check the exact thread id before the call, each with a refusal test. After success the list is refreshed; no row is removed locally.
 
-**D7. The control follows the server's relation** (`JOIN`, `LEAVE`), not presence in the list: the list is not proven complete at 300 rows. If L0 finds no read that returns the relation, unit C stops and returns to the user with the alternative of deriving it from the list.
+**D7. The control follows the thread list** (the user's decision, 2026-12-30). A thread in the last list the server answered with is followed; any other is not, and offers «Подписаться на тред» with a refusal shown. Until the server's list was read there is no control, nor in a thread nobody has answered in. No read returns the relation of an unlisted thread (L0), and L4 showed that leaving removes a thread from the list and joining brings it back. Accepted risk: a followed thread the answer lacks (truncated or unreadable entry) offers to subscribe. A change the server took outweighs a list asked for before it. An unfollowed thread's row is removed at once, because an answer of 300 rows or more never counts as complete and removes nothing; its replies stay while its view is open. After every answer to a change the list is read again.
 
 **D8. «Обсудить» derives the id and opens the view.** No request creates anything until the first reply. The view needs a state for "no thread yet" that is not «Ответов пока нет» of a loaded thread and not an error if the history read of a missing thread fails. The parent comes from the chat's cached message.
 
@@ -46,7 +46,7 @@ Units A, B, C, D in order, each merged on its own. Code that needs no live write
 
 ## Decisions for the user
 
-**Open (from L0, 2026-12-30), blocks tasks 4.2 to 4.5.** No read tells the relation of a thread outside the list. Recommended: a listed thread follows its `MyRole` rights; a thread outside a successfully loaded list counts as not followed and offers «Подписаться на тред», with a refusal shown. The risk is an offer to subscribe to a followed thread if the server ever truncates the list; no truncation was seen at 308 rows. L4 supports it: leaving removed the thread from the list, joining brought it back. Alternative: no control on a thread outside the list, so the client could only unsubscribe and undo that while the view is open. The recommended answer also changes the requirement «Thread subscription», which now shows no control while the relation is unknown.
+Answered on 2026-12-30: a thread outside the loaded list counts as not followed (D7). The alternative, no control there, was rejected by the user.
 
 Accepted as recommended on 2026-12-30: the user was given the three recommended answers and then asked for autonomous work. Changing one changes the listed unit only.
 

@@ -2,6 +2,7 @@
 
 use crate::reactions::{ReactionCode, Reactions};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -1042,6 +1043,16 @@ pub enum ClientEvent {
     /// `LoadThreads` found nothing to show: the cache holds no thread and no list was read, the
     /// request failed or the client is offline.
     ThreadsFailed,
+    /// The threads the account follows, as the server's list just read says: the ones in it. Not
+    /// sent for the cached list, which may hold others.
+    ThreadsFollowed(HashSet<ThreadId>),
+    /// The answer to a `FollowThread`. `accepted` false: the server refused, the outcome is not known
+    /// (the list is read again and tells) or the client is offline and nothing was sent.
+    ThreadFollowed {
+        thread: ThreadId,
+        follow: bool,
+        accepted: bool,
+    },
     /// The newest page of a thread was read from the server, after its `History`, or could not be
     /// (`loaded` false): then `OpenThread` tries again. A page of the cache or an older one says
     /// nothing here, nor does a failed read that began when nobody had answered in the thread.
@@ -1062,7 +1073,7 @@ impl ClientEvent {
 }
 
 /// UI to core. Writes are only the user's own actions: send, edit, delete, react, read, typing,
-/// creating a chat and setting the account's status.
+/// creating a chat, setting the account's status and following a thread.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     /// Issued by the engine on connection and to resolve an uncertain write.
@@ -1195,6 +1206,13 @@ pub enum Command {
     OpenThread(ThreadId),
     /// The open thread was closed and no chat takes its place: no conversation is open.
     CloseThread,
+    /// Subscribe the account to a thread or, with `follow` false, unsubscribe it. The reply is
+    /// `ThreadFollowed`; a request for a thread whose change is still running is dropped. Never
+    /// queued or retried.
+    FollowThread {
+        thread: ThreadId,
+        follow: bool,
+    },
 }
 
 #[cfg(test)]
