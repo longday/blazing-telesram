@@ -121,6 +121,9 @@ fn a_list_asked_for_as_another_account_is_dropped() {
     let read = bare.engine.meetings.read();
     bare.engine.switch_account(UserId("other".into()));
     bare.engine
-        .handle_reload(1, Ok(vec![row("a", Some(link()))]));
-    assert!(bare.engine.meetings.is_empty() && bare.engine.cache.chats().unwrap().is_empty());
+        .handle_reload(1, read, Ok(vec![row("a", Some(link()))]));
+    assert!(bare.engine.cache.chats().unwrap().is_empty());
+    let mut rows = [row("a", None)];
+    bare.engine.meetings.mark(&mut rows);
+    assert_eq!(rows[0].meeting, None);
 }
