@@ -1,7 +1,12 @@
 ## MODIFIED Requirements
 
 ### Requirement: Thread counts change only for a new reply
-A thread's reply count SHALL change only when a reply that is new to the client arrives live or the user's own reply is confirmed. Its unread mark SHALL change only for such a live reply or for a read report. Loading history, reopening a thread, a duplicate delivery, an edit and a late reply older than the thread's last reply SHALL NOT change them; a refreshed thread list SHALL replace them with the server's values, except that it SHALL NOT undo a read report.
+A thread's reply count SHALL change only when a reply that is new to the client arrives live or the user's own reply is confirmed. Its unread mark SHALL change only for such a live reply or a read report. Reopening, a repeated or late delivery and an edit SHALL NOT change them. A server answer SHALL replace them, except that it SHALL NOT undo a read report or drop a reply that is newer than its request.
+
+#### Scenario: Answer older than a reply
+- **GIVEN** a thread list or history request in flight
+- **WHEN** a reply arrives or is confirmed before its answer, and the answer does not include it
+- **THEN** the reply stays counted, once
 
 #### Scenario: Duplicate delivery
 - **GIVEN** a reply already shown in a thread
