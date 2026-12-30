@@ -23,7 +23,7 @@ See `proposal.md` (the request, decisions 1-5, open questions O1-O3) and `resear
 
 ### D2. The model
 
-`ChatSummary.meeting: Option<MeetingLink>`, `#[serde(skip)]`: never cached. Most updates of a chat row are made from the cache, which does not hold it, so the engine keeps the meetings of the latest entries in memory and puts them on every summary it sends out, in one place. A new chat list replaces them all, except those of chats whose own entry came after the list was asked for; a chat's own entry sets or removes its one.
+`ChatSummary.meeting: Option<MeetingLink>`, `#[serde(skip)]`: never cached. Most updates of a chat row are made from the cache, which does not hold it, so the engine keeps the running meetings in memory (`meetings.rs`) and puts them on every summary it sends out, in one place. List reads and entries of single chats arrive in any order; each has a number of one clock, and the later one decides.
 
 ### D3. The link
 

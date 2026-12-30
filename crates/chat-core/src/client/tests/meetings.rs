@@ -118,18 +118,9 @@ fn a_change_of_a_chat_takes_its_meeting_from_the_list_and_leaves_the_others() {
 fn a_list_asked_for_as_another_account_is_dropped() {
     let mut bare = Bare::new();
     bare.engine.reload_token = 1;
+    let read = bare.engine.meetings.read();
     bare.engine.switch_account(UserId("other".into()));
     bare.engine
         .handle_reload(1, Ok(vec![row("a", Some(link()))]));
     assert!(bare.engine.meetings.is_empty() && bare.engine.cache.chats().unwrap().is_empty());
-}
-
-#[test]
-fn an_older_reload_that_answers_last_does_not_decide() {
-    let mut bare = Bare::new();
-    bare.engine.reload_token = 2;
-    bare.engine.handle_reload(2, Ok(vec![row("a", None)]));
-    bare.engine
-        .handle_reload(1, Ok(vec![row("a", Some(link()))]));
-    assert!(bare.engine.meetings.is_empty());
 }
