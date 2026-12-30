@@ -836,9 +836,15 @@ fn a_restart_before_the_report_shows_the_thread_unread_as_the_server_has_it() {
 #[test]
 fn an_own_reply_after_the_read_position_is_not_unread() {
     // Two of ten replies are unread; reply 9 is read, before or after the user's own reply 11.
-    for reply_first in [false, true] {
+    // The server's answer may leave out the number of that reply.
+    for (reply_first, seq) in [
+        (false, Some(11)),
+        (true, Some(11)),
+        (false, None),
+        (true, None),
+    ] {
         let h = started(vec![thread(1, 100, 10, 2)], vec![]);
-        accept(&h, 200, Some(11));
+        accept(&h, 200, seq);
         if reply_first {
             send_reply(&h, "mine");
             assert_eq!(shown_unread(&h), 2);

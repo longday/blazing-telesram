@@ -2324,16 +2324,17 @@ impl<B: Backend> Engine<B> {
     /// The unread number of `row` as shown: past the position read here when that is the later one.
     fn shown_unread(&self, row: &ThreadSummary) -> u32 {
         match self.thread_reads.get(&row.id).and_then(ThreadReads::shown) {
-            Some(read) if read.seq > row.last_seen_seq => self.unread_after(row, read.seq),
+            Some(read) if read.seq > row.last_seen_seq => self.unread_after(row, read),
             _ => row.unread,
         }
     }
 
-    /// How many replies of `row` are past number `position`, without the account's own: those are never
-    /// unread, whatever the server's difference of the two numbers says.
-    fn unread_after(&self, row: &ThreadSummary, position: i64) -> u32 {
+    /// How many replies of `row` are past `position`, without the account's own: those are never
+    /// unread, whatever the server's difference of the two numbers says. An own reply without a number
+    /// is placed by its time.
+    fn unread_after(&self, row: &ThreadSummary, position: ReadPosition) -> u32 {
         let replies = i64::from(row.replies);
-        let after = usize::try_from(replies.saturating_sub(position)).unwrap_or(0);
+        let after = usize::try_from(replies.saturating_sub(position.seq)).unwrap_or(0);
         if after == 0 {
             return 0;
         }
@@ -2342,9 +2343,12 @@ impl<B: Backend> Engine<B> {
         let own = self
             .db(self.cache.history(&thread, Some(end), after))
             .map_or(0, |page| {
-                let past = |seq| seq > position && seq <= replies;
-                let own = |m: &&Message| m.outgoing && m.seq.is_some_and(past);
-                page.messages.iter().filter(own).count()
+                let past = |m: &&Message| match m.seq {
+                    Some(seq) => seq > position.seq && seq <= replies,
+                    None => m.timestamp > position.timestamp,
+                };
+                let own = page.messages.iter().filter(|m| m.outgoing);
+                own.filter(past).count()
             });
         u32::try_from(after.saturating_sub(own)).unwrap_or(u32::MAX)
     }
@@ -2355,7 +2359,12 @@ impl<B: Backend> Engine<B> {
             row.replies = row.replies.max(known.replies);
             row.last_ts = row.last_ts.max(known.last_ts);
         }
-        row.unread = self.unread_after(row, row.last_seen_seq);
+        // The list gives the position's number only.
+        let seen = ReadPosition {
+            timestamp: MessageTs::MAX,
+            seq: row.last_seen_seq,
+        };
+        row.unread = self.unread_after(row, seen);
     }
 
     /// Applies `change` to the read reports of `thread`, and announces its row when its unread number
