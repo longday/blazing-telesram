@@ -522,6 +522,8 @@ struct Engine<B> {
     /// The chats whose own entry came since the latest list reload was asked for: that list may be
     /// older, so it does not decide about their meetings.
     meetings_pushed: HashSet<ChatId>,
+    /// The latest reload whose meetings were taken: an older one may answer after it.
+    meetings_token: u64,
     /// A profile read is running.
     profile_inflight: bool,
     /// A chat creation is running (or its list refresh is); a second one is dropped meanwhile.
@@ -1107,6 +1109,7 @@ impl<B: Backend> Engine<B> {
             current_status: None,
             meetings: HashMap::new(),
             meetings_pushed: HashSet::new(),
+            meetings_token: 0,
             profile_inflight: false,
             creation_inflight: false,
             creation_unverified: false,
@@ -1169,9 +1172,7 @@ impl<B: Backend> Engine<B> {
             ClientEvent::ChatsReplaced(chats) => chats,
             _ => &mut [],
         };
-        for chat in chats {
-            chat.meeting = self.meetings.get(&chat.id).cloned();
-        }
+        self.put_meetings(chats);
         let _ = self.events.try_send(event);
     }
 
@@ -2134,6 +2135,12 @@ impl<B: Backend> Engine<B> {
         self.resolve_pin_preview(&chat, false);
     }
 
+    fn put_meetings(&self, chats: &mut [ChatSummary]) {
+        for chat in chats {
+            chat.meeting = self.meetings.get(&chat.id).cloned();
+        }
+    }
+
     fn set_meeting(&mut self, chat: &ChatId, meeting: Option<MeetingLink>) {
         match meeting {
             Some(meeting) => self.meetings.insert(chat.clone(), meeting),
@@ -2341,13 +2348,16 @@ impl<B: Backend> Engine<B> {
     /// The answer to a reload that a reconnect started: applied like any list, and it ends the
     /// hold only when it answers the latest reload (a late answer of an earlier one leaves it on).
     /// A list that may be older than an answered chat change is dropped.
-    fn handle_reload(&mut self, token: u64, result: Result<Vec<ChatSummary>, BackendError>) {
+    fn handle_reload(&mut self, token: u64, mut result: Result<Vec<ChatSummary>, BackendError>) {
         if token < self.reload_floor {
             return;
         }
-        // An older reload that answers later has nothing to add.
-        if result.is_ok() {
-            self.reload_floor = token;
+        if let Ok(chats) = &mut result {
+            if token < self.meetings_token {
+                self.put_meetings(chats);
+            } else {
+                self.meetings_token = token;
+            }
         }
         self.handle_chats(result);
         if token == self.reload_token {
@@ -2453,9 +2463,7 @@ impl<B: Backend> Engine<B> {
                         if let Some(mut rows) = rows {
                             rows.retain(|row| row.id != chat);
                             // The rows are the cache's, which does not hold the meetings.
-                            for row in &mut rows {
-                                row.meeting = self.meetings.get(&row.id).cloned();
-                            }
+                            self.put_meetings(&mut rows);
                             self.handle_chats(Ok(rows));
                         }
                     }

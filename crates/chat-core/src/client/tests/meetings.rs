@@ -123,3 +123,13 @@ fn a_list_asked_for_as_another_account_is_dropped() {
         .handle_reload(1, Ok(vec![row("a", Some(link()))]));
     assert!(bare.engine.meetings.is_empty() && bare.engine.cache.chats().unwrap().is_empty());
 }
+
+#[test]
+fn an_older_reload_that_answers_last_does_not_decide() {
+    let mut bare = Bare::new();
+    bare.engine.reload_token = 2;
+    bare.engine.handle_reload(2, Ok(vec![row("a", None)]));
+    bare.engine
+        .handle_reload(1, Ok(vec![row("a", Some(link()))]));
+    assert!(bare.engine.meetings.is_empty());
+}
