@@ -271,6 +271,7 @@ impl Desktop {
                     }
                     StoreEvent::Drafts => this.restore_late_draft(cx),
                     StoreEvent::Account => {
+                        this.status_dialog = None;
                         this.discard_composer(cx);
                         this.clear_selection(cx);
                     }
@@ -597,9 +598,12 @@ impl Desktop {
         let Some(StatusDialog::Form(form)) = &mut self.status_dialog else {
             return;
         };
-        if let Some(edit) = form.edit(cx) {
+        if let Some(entry) = form.entry(cx)
+            && let Some(edit) = form.edit(entry.clone())
+        {
             form.notice = None;
-            form.saving = (self.store).update(cx, |store, cx| store.edit_saved_statuses(edit, cx));
+            let sent = (self.store).update(cx, |store, cx| store.edit_saved_statuses(edit, cx));
+            form.saving = sent.then_some(entry);
         }
     }
 
@@ -625,20 +629,30 @@ impl Desktop {
         };
         let store = self.store.read(cx);
         if let Some(StatusDialog::Form(form)) = &mut self.status_dialog
-            && form.saving
+            && let Some(sent) = form.saving.take()
         {
-            form.saving = false;
-            // Without a connection there is no list to compare with: the form waits for the next save.
-            let current = !store.can_edit_saved() || store.saved_statuses() == form.before;
-            if notice.is_some() && current {
-                form.notice = notice;
-                return cx.notify();
-            }
-            // A new status goes on to its duration.
-            let new = (form.index.is_none() && notice.is_none()).then_some(form.before.len());
-            self.status_dialog = None;
-            if let Some(index) = new.filter(|index| store.saved_statuses().len() > *index) {
-                self.menu = AccountMenu::Status(Some(StatusChoice::Saved(index)));
+            let saved = store.saved_statuses();
+            if notice.is_some() {
+                // Without a connection there is no list to compare with: the form waits for the next save.
+                if !store.can_edit_saved() || saved == form.before {
+                    form.notice = notice;
+                    return cx.notify();
+                }
+                self.status_dialog = None;
+            } else {
+                // The list may have moved on since the write: the entry is found by what it is.
+                let index = saved.iter().position(|entry| *entry == sent);
+                if index.is_some() && form.entry(cx).as_ref() != Some(&sent) {
+                    // Edited while the save was running: the form goes on with the saved entry.
+                    form.before = saved.to_vec();
+                    form.index = index;
+                    return cx.notify();
+                }
+                // A new status goes on to its duration.
+                if let Some(index) = index.filter(|_| form.index.is_none()) {
+                    self.menu = AccountMenu::Status(Some(StatusChoice::Saved(index)));
+                }
+                self.status_dialog = None;
             }
             cx.notify();
         }

@@ -47,8 +47,8 @@ pub struct StatusForm {
     pub text: Entity<TextInput>,
     pub emoji: String,
     pub notify: bool,
-    /// The answer to this form's own save is awaited.
-    pub saving: bool,
+    /// The entry this form sent and awaits the answer to.
+    pub saving: Option<SavedStatus>,
     /// Why the last save did not end the form.
     pub notice: Option<String>,
     _repaint: Subscription,
@@ -72,15 +72,19 @@ impl StatusForm {
             text,
             emoji,
             notify,
-            saving: false,
+            saving: None,
             notice: None,
         }
     }
 
-    /// The edit the form asks for; `None` while nothing changed or the text is not valid.
-    pub fn edit(&self, cx: &App) -> Option<SavedStatusEdit> {
+    fn too_long(&self, cx: &App) -> bool {
+        self.text.read(cx).content.chars().count() > SAVED_STATUS_TEXT
+    }
+
+    /// The entry the fields describe; `None` while the text is not valid.
+    pub fn entry(&self, cx: &App) -> Option<SavedStatus> {
         let text = self.text.read(cx).content.trim();
-        if text.is_empty() || text.chars().count() > SAVED_STATUS_TEXT {
+        if text.is_empty() || self.too_long(cx) {
             return None;
         }
         let old = self.index.and_then(|index| self.before.get(index));
@@ -93,15 +97,19 @@ impl StatusForm {
             _ if self.notify => (Availability::Default, Notifications::Enabled),
             _ => (Availability::DoNotDisturb, Notifications::Disabled),
         };
-        let entry = SavedStatus {
+        Some(SavedStatus {
             availability,
             notifications,
             custom: CustomStatus {
                 text: text.to_owned(),
                 emoji: self.emoji.clone(),
             },
-        };
-        if old == Some(&entry) {
+        })
+    }
+
+    /// The list with the entry of this form in it; `None` when nothing would change.
+    pub fn edit(&self, entry: SavedStatus) -> Option<SavedStatusEdit> {
+        if self.index.and_then(|index| self.before.get(index)) == Some(&entry) {
             return None;
         }
         let mut after = self.before.clone();
@@ -144,7 +152,8 @@ fn render_remove(entry: &SavedStatus, enabled: bool, cx: &Context<Desktop>) -> D
 }
 
 fn render_form(form: &StatusForm, store: &ChatStore, cx: &Context<Desktop>) -> Div {
-    let enabled = store.can_edit_saved() && form.edit(cx).is_some();
+    let enabled =
+        store.can_edit_saved() && form.entry(cx).and_then(|entry| form.edit(entry)).is_some();
     let save = button("status-form-save", "Сохранить")
         .debug_selector(|| "status-form-save".into())
         .map(|b| {
@@ -176,8 +185,7 @@ fn render_form(form: &StatusForm, store: &ChatStore, cx: &Context<Desktop>) -> D
             }))
             .child(emoji.to_owned())
     });
-    let long = form.text.read(cx).content.trim().chars().count() > SAVED_STATUS_TEXT;
-    let notice = if long {
+    let notice = if form.too_long(cx) {
         Some(format!("Текст: не больше {SAVED_STATUS_TEXT} символов"))
     } else if store.connection() != ConnectionState::Online {
         Some("Нет соединения".into())

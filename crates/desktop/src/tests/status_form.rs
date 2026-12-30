@@ -59,7 +59,7 @@ fn a_new_status_is_added_once_and_goes_on_to_its_duration(cx: &mut TestAppContex
     let old = [entry("Обед")];
     let (h, cx) = with_saved(cx, &old);
     click(cx, "status-menu-create");
-    for text in ["", "   ", &"я".repeat(76)] {
+    for text in ["", "   ", &"я".repeat(76), &format!("{} ", "я".repeat(75))] {
         type_text(&h, cx, text);
         click(cx, "status-form-save");
         assert!(h.commands().is_empty(), "{text:?} is not saved");
@@ -75,10 +75,11 @@ fn a_new_status_is_added_once_and_goes_on_to_its_duration(cx: &mut TestAppContex
     click(cx, "status-form-save");
     click(cx, "status-form-save");
     assert_eq!(h.commands(), sent(&old, &after));
+    // Another device moved the new entry to the front before the list was read.
     h.feed(
         cx,
         [
-            listed(&after),
+            listed(&[new.clone(), old[0].clone()]),
             ClientEvent::SavedStatusesEdited(ChangeOutcome::Accepted),
         ],
     );
@@ -234,4 +235,29 @@ fn every_offered_emoji_can_be_saved() {
         };
         assert!(CustomStatuses::validate_entry(&entry).is_ok(), "{emoji}");
     }
+}
+
+#[gpui::test]
+fn what_is_typed_during_a_save_stays_and_an_account_switch_drops_the_form(cx: &mut TestAppContext) {
+    let (h, cx) = with_saved(cx, &[]);
+    click(cx, "status-menu-create");
+    type_text(&h, cx, "Дома");
+    click(cx, "status-form-save");
+    h.commands();
+    type_text(&h, cx, "Дома до пяти");
+    h.feed(
+        cx,
+        [
+            listed(&[entry("Дома")]),
+            ClientEvent::SavedStatusesEdited(ChangeOutcome::Accepted),
+        ],
+    );
+    assert_eq!(form(&h, cx), Some(("Дома до пяти".into(), None)));
+    click(cx, "status-form-save");
+    assert_eq!(
+        h.commands(),
+        sent(&[entry("Дома")], &[entry("Дома до пяти")])
+    );
+    h.feed(cx, [ClientEvent::AccountSwitched]);
+    assert_eq!(form(&h, cx), None);
 }

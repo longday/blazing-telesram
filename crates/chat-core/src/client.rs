@@ -3760,8 +3760,12 @@ impl<B: Backend> Engine<B> {
             }
             Err(WriteError::Unknown(_)) => ChangeOutcome::Unknown,
         };
-        if let Ok(saved) = saved {
-            self.emit(ClientEvent::SavedStatuses(saved));
+        // An accepted write replaced the whole list, so without the read the list is known too.
+        let list = saved
+            .ok()
+            .or((outcome == ChangeOutcome::Accepted).then_some(after));
+        if let Some(list) = list {
+            self.emit(ClientEvent::SavedStatuses(list));
         }
         self.emit(ClientEvent::SavedStatusesEdited(outcome));
     }

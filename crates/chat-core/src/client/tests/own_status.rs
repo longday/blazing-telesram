@@ -461,7 +461,12 @@ fn a_saved_edit_is_sent_once_read_back_once_and_never_touches_the_status() {
             Some(vec![saved_status()]),
             ChangeOutcome::Accepted,
         ),
-        (Ok(()), down(), None, ChangeOutcome::Accepted),
+        (
+            Ok(()),
+            down(),
+            Some(vec![saved_status()]),
+            ChangeOutcome::Accepted,
+        ),
         (changed(), Ok(fresh()), Some(fresh()), refused()),
         (
             unknown(),
