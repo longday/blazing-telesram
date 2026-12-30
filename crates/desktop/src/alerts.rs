@@ -654,6 +654,7 @@ mod tests {
             pin_action_ts: None,
             description: None,
             rights: Default::default(),
+            meeting: None,
         }
     }
 

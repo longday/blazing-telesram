@@ -106,6 +106,41 @@ pub struct ChatSummary {
     /// Absent in rows cached before the field existed, which load as "nothing is allowed".
     #[serde(default)]
     pub rights: ChatRights,
+    /// The meeting that runs in the chat. A state of the moment: never cached, the engine puts it
+    /// on every summary it sends out.
+    #[serde(skip)]
+    pub meeting: Option<MeetingLink>,
+}
+
+/// The address of a running meeting. It grants entry to the meeting, so `Debug` does not show it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MeetingLink(String);
+
+impl MeetingLink {
+    const BASES: [&str; 2] = [
+        "https://telemost.360.yandex.ru/j/",
+        "https://telemost.yandex.ru/j/",
+    ];
+
+    /// Accepts exactly one of the two service addresses followed by 1 to 64 digits: the server's
+    /// text is opened in the browser, so nothing else may pass.
+    pub fn parse(address: &str) -> Option<Self> {
+        let number = Self::BASES
+            .iter()
+            .find_map(|base| address.strip_prefix(base))?;
+        ((1..=64).contains(&number.len()) && number.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| Self(address.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for MeetingLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MeetingLink")
+    }
 }
 
 /// What the server lets the account do with a chat from its info panel.
@@ -1295,6 +1330,48 @@ pub enum Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_meeting_link_is_a_service_address_with_digits_and_nothing_else() {
+        for base in [
+            "https://telemost.360.yandex.ru/j/",
+            "https://telemost.yandex.ru/j/",
+        ] {
+            for number in ["1".to_owned(), "0".repeat(38), "9".repeat(64)] {
+                let address = format!("{base}{number}");
+                let link = MeetingLink::parse(&address).unwrap();
+                assert_eq!(link.as_str(), address);
+                assert!(!format!("{link:?}").contains(&number));
+            }
+            for number in [
+                "", "1/2", "1?a=1", "1#a", "1@a", "1:2", "%31", "1.2", " 1", "1 ", "1\n", "١", "a",
+                "../1",
+            ] {
+                assert_eq!(
+                    MeetingLink::parse(&format!("{base}{number}")),
+                    None,
+                    "{number:?}"
+                );
+            }
+            assert_eq!(
+                MeetingLink::parse(&format!("{base}{}", "1".repeat(65))),
+                None
+            );
+        }
+        for address in [
+            "",
+            "1",
+            "http://telemost.yandex.ru/j/1",
+            "https://telemost.yandex.ru.example/j/1",
+            "https://example.org/j/1",
+            "https://a@telemost.yandex.ru/j/1",
+            "https://telemost.yandex.ru/private-join/1",
+            "HTTPS://telemost.yandex.ru/j/1",
+            "file:///j/1",
+        ] {
+            assert_eq!(MeetingLink::parse(address), None, "{address}");
+        }
+    }
     use crate::reactions::ReactionCount;
 
     fn thumb(id: &str) -> MediaRef {

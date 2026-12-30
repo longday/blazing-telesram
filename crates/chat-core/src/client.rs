@@ -517,6 +517,8 @@ struct Engine<B> {
     online_generation: u64,
     /// A push can overtake a snapshot. In that case only the snapshot's clock is new.
     current_status: Option<OwnStatus>,
+    /// The meetings that run, as the latest entry of each chat says.
+    meetings: HashMap<ChatId, MeetingLink>,
     /// A profile read is running.
     profile_inflight: bool,
     /// A chat creation is running (or its list refresh is); a second one is dropped meanwhile.
@@ -1100,6 +1102,7 @@ impl<B: Backend> Engine<B> {
             status_sending: None,
             saved_editing: false,
             current_status: None,
+            meetings: HashMap::new(),
             profile_inflight: false,
             creation_inflight: false,
             creation_unverified: false,
@@ -1155,7 +1158,16 @@ impl<B: Backend> Engine<B> {
         }
     }
 
-    fn emit(&self, event: ClientEvent) {
+    fn emit(&self, mut event: ClientEvent) {
+        // Most summaries come from the cache, which does not hold the running meetings.
+        let chats = match &mut event {
+            ClientEvent::ChatUpdated(chat) => std::slice::from_mut(chat),
+            ClientEvent::ChatsReplaced(chats) => chats,
+            _ => &mut [],
+        };
+        for chat in chats {
+            chat.meeting = self.meetings.get(&chat.id).cloned();
+        }
         let _ = self.events.try_send(event);
     }
 
@@ -1522,6 +1534,7 @@ impl<B: Backend> Engine<B> {
             self.switch_account(account);
         }
         without_threads(&mut chats);
+        self.note_meetings(&chats);
         self.carry_pins(&mut chats);
         let stored = self.cache.replace_chats(&chats);
         if self.db(stored).is_some() {
@@ -1849,6 +1862,10 @@ impl<B: Backend> Engine<B> {
                 }
                 self.db(self.cache.upsert_chat(&summary));
                 let chat = summary.id.clone();
+                match summary.meeting.clone() {
+                    Some(meeting) => self.meetings.insert(chat.clone(), meeting),
+                    None => self.meetings.remove(&chat),
+                };
                 self.emit(ClientEvent::ChatUpdated(summary));
                 self.resolve_pin_preview(&chat, false);
             }
@@ -2109,6 +2126,13 @@ impl<B: Backend> Engine<B> {
         self.resolve_pin_preview(&chat, false);
     }
 
+    fn note_meetings(&mut self, chats: &[ChatSummary]) {
+        self.meetings = chats
+            .iter()
+            .filter_map(|chat| Some((chat.id.clone(), chat.meeting.clone()?)))
+            .collect();
+    }
+
     /// Puts the pins of a fresh chat list under D5.2 (see `carry_pin`).
     fn carry_pins(&self, incoming: &mut [ChatSummary]) {
         let Some(cached) = self.db(self.cache.chats()) else {
@@ -2318,6 +2342,7 @@ impl<B: Backend> Engine<B> {
         match result {
             Ok(mut chats) => {
                 without_threads(&mut chats);
+                self.note_meetings(&chats);
                 self.carry_pins(&mut chats);
                 let stored = self.cache.replace_chats(&chats);
                 self.db(stored);
@@ -12733,6 +12758,7 @@ mod tests {
     mod in_chat_search;
     mod incoming;
     mod media_lists;
+    mod meetings;
     mod pins;
     mod presence;
     mod reaction_model;

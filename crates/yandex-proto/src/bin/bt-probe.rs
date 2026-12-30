@@ -5781,6 +5781,7 @@ mod tests {
             description: None,
             last_message: None,
             raw: serde_json::json!({ "ChatId": "SENTINEL", "LastSeenByMeSeqNo": 31 }),
+            meeting: None,
         };
         assert_eq!(
             thread_counter_lines(Some(row), Some(&parent)),
@@ -6240,6 +6241,7 @@ mod tests {
             description: None,
             last_message: None,
             raw: serde_json::Value::Null,
+            meeting: None,
         }
     }
 
@@ -10415,6 +10417,7 @@ mod thread_chain_tests {
             description: None,
             last_message: None,
             raw: json!({ "ChatId": "MARKER" }),
+            meeting: None,
         };
         let thread = format!("100/0/MARKER_{STAMP}");
         let list = [chat("0/0/a"), chat(&thread), chat("g1_g2")];
@@ -10979,6 +10982,7 @@ mod meeting_info_tests {
             description: None,
             last_message: None,
             raw,
+            meeting: None,
         }
     }
 
