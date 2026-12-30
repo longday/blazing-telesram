@@ -25,9 +25,9 @@ use crate::search::{InChatReply, SearchReply, parse_in_chat};
 use crate::session::Session;
 use crate::wire::{
     DEFAULT_EXCLUDED_NAMESPACES, WireChat, WireChatKind, WireHistory, WireMembers, WireOwnStatus,
-    WireProfile, WireReactors, WireThread, WireUser, WireUserCard, WireUserStatus, parse_members,
-    parse_own_status, parse_profile, parse_reactors, parse_status_subscription, parse_threads,
-    parse_user_card,
+    WireProfile, WireReactors, WireThread, WireUser, WireUserCard, WireUserStatus, int_field,
+    is_thread_id, parse_members, parse_own_status, parse_profile, parse_reactors,
+    parse_status_subscription, parse_threads, parse_user_card,
 };
 use crate::write::{Committed, WriteRequest};
 use crate::ws::TungsteniteConnector;
@@ -88,10 +88,14 @@ impl std::fmt::Debug for ChatInfoWritten {
     }
 }
 
-/// What the server answered to [`Client::leave_chat`].
+/// What the server answered to [`Client::leave_chat`]: the account's relation to the chat after
+/// the change. A field is `None` when the reply does not say.
 pub struct ChatLeft {
-    /// The account's rights in the chat after the change; `None` when the reply does not say.
     pub rights: Option<Rights>,
+    /// The account's role, the server's own word.
+    pub role: Option<String>,
+    /// The relation's version, not the chat's.
+    pub version: Option<i64>,
     /// The reply's `data`.
     pub reply: Json,
 }
@@ -623,10 +627,10 @@ impl Client {
     /// just read, which gives the text that stays and the version. Never repeated and never
     /// re-read after a refusal, not even for `object_version_is_mismatch`: the caller decides.
     /// `Ok(None)` is an edit that differs from that entry in nothing: no write was sent.
-    /// `ManageError::NotSent` also stands for a text [`check_chat_texts`] refuses (before the
-    /// read), a failed read, and an entry that is missing, is no group, carries no version or
-    /// does not give the account the `change` right. A refused or lost write is `Rejected` or
-    /// `Unknown`.
+    /// `ManageError::NotSent` also stands for a thread id and a text [`check_chat_texts`] refuses
+    /// (both before the read), a failed read, and an entry that is missing, is no group, carries
+    /// no version, does not give the account the `change` right or holds a text to repeat that
+    /// cannot be read. A refused or lost write is `Rejected` or `Unknown`.
     pub async fn edit_chat_info(
         &self,
         chat: &str,
@@ -645,13 +649,13 @@ impl Client {
     /// Takes the account out of `chat`: one read of the chat list, then one CSRF-guarded `leave`
     /// with the version of the entry just read. Never repeated and never re-read after a
     /// refusal. `Ok` is any `ok` answer; whether the chat is gone from the list is not known
-    /// from it. `ManageError::NotSent` also stands for a failed read and for an entry that is
-    /// missing, carries no version or does not give the account the `leave` right (no private
-    /// chat does).
+    /// from it. `ManageError::NotSent` also stands for a thread id (before the read), a failed
+    /// read, and an entry that is missing, carries no version or does not give the account the
+    /// `leave` right (no private chat does).
     pub async fn leave_chat(&self, chat: &str) -> Result<ChatLeft, ManageError> {
         let entry = self.listed_chat(chat).await?;
         if !entry.rights.is_some_and(|rights| rights.leave) {
-            return Err(not_allowed("no right to leave the chat"));
+            return Err(not_allowed("no_leave_right"));
         }
         let request = ManageRequest::Leave {
             version: listed_version(&entry)?,
@@ -660,18 +664,24 @@ impl Client {
         let reply = self.registry.manage(&request).await?;
         Ok(ChatLeft {
             rights: parse_member_rights(&reply),
+            role: reply.get("role").and_then(Json::as_str).map(str::to_owned),
+            version: int_field(&reply, "version"),
             reply,
         })
     }
 
-    /// The entry of `chat` in one fresh read of the chat list, for a change built from it.
+    /// The entry of `chat` in one fresh read of the chat list, for a change built from it. A
+    /// thread is refused unread: listed, it would parse as a group.
     async fn listed_chat(&self, chat: &str) -> Result<WireChat, ManageError> {
+        if is_thread_id(chat) {
+            return Err(not_allowed("thread_id"));
+        }
         self.chat_list()
             .await
             .map_err(ManageError::NotSent)?
             .into_iter()
             .find(|entry| entry.id == chat)
-            .ok_or_else(|| not_allowed("the chat is not in the list"))
+            .ok_or_else(|| not_allowed("not_listed"))
     }
 
     pub async fn fetch_media(&self, target: &MediaTarget) -> Result<Vec<u8>, ProtoError> {
@@ -695,16 +705,25 @@ impl Client {
     }
 }
 
-/// A change the client itself refuses: nothing was sent.
-fn not_allowed(reason: &str) -> ManageError {
-    ManageError::NotSent(ProtoError::Protocol(reason.to_owned()))
+/// A change the client itself refuses: nothing was sent. `code` is one machine word, so the
+/// error has the form of a server refusal, `<method> failed: <code>`.
+fn not_allowed(code: &str) -> ManageError {
+    ManageError::NotSent(ProtoError::Protocol(format!("chat_check failed: {code}")))
 }
 
 /// The version a change of `entry` names.
 fn listed_version(entry: &WireChat) -> Result<i64, ManageError> {
-    entry
-        .version
-        .ok_or_else(|| not_allowed("the chat has no version"))
+    entry.version.ok_or_else(|| not_allowed("no_version"))
+}
+
+/// `ChatInfo.<key>` of `entry` as an edit repeats it, empty when absent or null. A value that is
+/// no string is an error: sending anything in its place would overwrite it.
+fn listed_text<'a>(entry: &'a WireChat, key: &str) -> Result<&'a str, ManageError> {
+    match entry.raw.get("ChatInfo").and_then(|info| info.get(key)) {
+        None | Some(Json::Null) => Ok(""),
+        Some(Json::String(text)) => Ok(text),
+        Some(_) => Err(not_allowed("unreadable_text")),
+    }
 }
 
 /// The `set_chat_info` that gives the group `entry` the wanted texts and repeats the others from
@@ -715,27 +734,30 @@ fn chat_info_change(
     description: Option<&str>,
 ) -> Result<Option<ManageRequest>, ManageError> {
     if entry.kind != WireChatKind::Group {
-        return Err(not_allowed("the chat is not a group"));
+        return Err(not_allowed("not_a_group"));
     }
     if !entry.rights.is_some_and(|rights| rights.change) {
-        return Err(not_allowed("no right to change the chat"));
+        return Err(not_allowed("no_change_right"));
     }
     let version = listed_version(entry)?;
-    let old_title = entry.title.as_deref();
-    let old_description = entry.description.as_deref().unwrap_or_default();
-    if title.is_none_or(|title| Some(title) == old_title)
-        && description.is_none_or(|text| text == old_description)
-    {
+    let old_title = listed_text(entry, "Name");
+    let old_description = listed_text(entry, "Description");
+    // An unreadable old text equals nothing, so replacing it is a change.
+    let same = |new: Option<&str>, old: &Result<&str, ManageError>| {
+        new.is_none_or(|new| old.as_ref().is_ok_and(|old| *old == new))
+    };
+    if same(title, &old_title) && same(description, &old_description) {
         return Ok(None);
     }
-    let name = title
-        .or(old_title)
-        .ok_or_else(|| not_allowed("the chat has no title to keep"))?;
+    let name = title.map_or(old_title, Ok)?;
+    if name.is_empty() {
+        return Err(not_allowed("no_title"));
+    }
     Ok(Some(ManageRequest::SetChatInfo {
         chat: entry.id.clone(),
         version,
         name: name.to_owned(),
-        description: description.unwrap_or(old_description).to_owned(),
+        description: description.map_or(old_description, Ok)?.to_owned(),
     }))
 }
 
@@ -1894,6 +1916,88 @@ mod tests {
         assert!(seen.lock().unwrap().is_empty());
     }
 
+    /// The text an edit repeats must be one the client could read: an absent, null or empty
+    /// description is repeated as an empty one, but a value that is no string is never replaced.
+    #[tokio::test]
+    async fn an_edit_never_overwrites_a_text_it_could_not_read() {
+        use crate::registry::stub::{json_response, serve};
+        let with = |key: &str, value: Json| {
+            let mut list = rights_list();
+            list["Chats"][0]["ChatInfo"][key] = value;
+            list
+        };
+        for empty in [json!(null), json!("")] {
+            let (base, seen) = serve(vec![
+                csrf_ok(),
+                json_response("200 OK", r#"{"status":"ok"}"#),
+            ]);
+            let (client, _sent) =
+                client_with_replies_and_registry(vec![with("Description", empty)], &base).await;
+            let sent = client.edit_chat_info(GROUP, Some("New"), None).await;
+            assert!(matches!(sent, Ok(Some(_))));
+            let body = set_chat_info_body(7, "New", "");
+            assert!(seen.lock().unwrap()[1].contains(&body), "{body}");
+        }
+
+        let mut named_by_a_partner = with("Name", json!(7));
+        named_by_a_partner["Chats"][0]["PartnerInfo"] = json!({ "DisplayName": "Synthetic Anna" });
+        let refused = [
+            (with("Description", json!(7)), Some("New"), None),
+            (with("Description", json!(["a"])), Some("New"), None),
+            (with("Description", json!({ "a": 1 })), Some("New"), None),
+            (with("Name", json!(7)), None, Some("New")),
+            (with("Name", json!("")), None, Some("New")),
+            (named_by_a_partner, None, Some("New")),
+        ];
+        let (base, seen) = serve(vec![]);
+        for (list, title, description) in refused {
+            let (client, _sent) = client_with_replies_and_registry(vec![list], &base).await;
+            let result = client.edit_chat_info(GROUP, title, description).await;
+            assert!(
+                matches!(&result, Err(ManageError::NotSent(ProtoError::Protocol(_)))),
+                "{result:?}"
+            );
+        }
+        assert!(seen.lock().unwrap().is_empty());
+
+        // A text the user replaces need not be readable, and clearing it is a change.
+        let (base, seen) = serve(vec![
+            csrf_ok(),
+            json_response("200 OK", r#"{"status":"ok"}"#),
+        ]);
+        let list = with("Description", json!(7));
+        let (client, _sent) = client_with_replies_and_registry(vec![list], &base).await;
+        let sent = client.edit_chat_info(GROUP, None, Some("")).await;
+        assert!(matches!(sent, Ok(Some(_))), "{sent:?}");
+        let body = set_chat_info_body(7, "Synthetic group", "");
+        assert!(seen.lock().unwrap()[1].contains(&body), "{body}");
+    }
+
+    /// A thread is a chat to the server and parses as a group, so a listed one with every right
+    /// is refused by its id, before the list is read.
+    #[tokio::test]
+    async fn a_thread_is_neither_edited_nor_left() {
+        use crate::registry::stub::serve;
+        const THREAD: &str = "100/0/aaaaaaaa-0000-4000-8000-000000000001_1784000000001001";
+        let mut list = rights_list();
+        list["Chats"][0]["ChatId"] = json!(THREAD);
+        let (base, seen) = serve(vec![]);
+        let (client, sent) =
+            client_with_replies_and_registry(vec![list.clone(), list], &base).await;
+        let edited = client.edit_chat_info(THREAD, Some("New"), None).await;
+        assert!(
+            matches!(&edited, Err(ManageError::NotSent(ProtoError::Protocol(_)))),
+            "{edited:?}"
+        );
+        let left = client.leave_chat(THREAD).await;
+        assert!(
+            matches!(&left, Err(ManageError::NotSent(ProtoError::Protocol(_)))),
+            "{left:?}"
+        );
+        assert!(sent.lock().unwrap().is_empty(), "no read");
+        assert!(seen.lock().unwrap().is_empty(), "no write");
+    }
+
     /// Without the right, the version or the entry itself, and for a channel or a private chat,
     /// nothing is sent. A failed list read sends nothing either.
     #[tokio::test]
@@ -1972,6 +2076,44 @@ mod tests {
             }
             .registry_body();
             assert!(seen[1].contains(&body), "{body}: {}", seen[1]);
+        }
+    }
+
+    /// The relation is read field by field: one that is absent or odd takes nothing from the
+    /// others and is no failure. `Debug` shows no value of the reply but the rights.
+    #[tokio::test]
+    async fn a_leave_reads_the_role_and_the_version_of_the_relation_when_they_are_there() {
+        use crate::registry::stub::{json_response, serve};
+        let cases = [
+            (
+                r#"{"status":"ok","data":{"rights":["join"],"role":"SENTINEL","version":987008}}"#,
+                Some("SENTINEL"),
+                Some(987_008),
+            ),
+            (
+                r#"{"status":"ok","data":{"role":"none"}}"#,
+                Some("none"),
+                None,
+            ),
+            (r#"{"status":"ok","data":{"version":8}}"#, None, Some(8)),
+            (
+                r#"{"status":"ok","data":{"rights":[],"role":7,"version":[]}}"#,
+                None,
+                None,
+            ),
+            (r#"{"status":"ok"}"#, None, None),
+        ];
+        for (answer, role, version) in cases {
+            let (base, _seen) = serve(vec![csrf_ok(), json_response("200 OK", answer)]);
+            let (client, _sent) =
+                client_with_replies_and_registry(vec![rights_list()], &base).await;
+            let left = client.leave_chat(GROUP).await.unwrap();
+            assert_eq!((left.role.as_deref(), left.version), (role, version));
+            let shown = format!("{left:?}");
+            assert!(
+                !shown.contains("SENTINEL") && !shown.contains("987008"),
+                "{shown}"
+            );
         }
     }
 

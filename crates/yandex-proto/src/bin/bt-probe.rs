@@ -93,7 +93,7 @@ use yandex_proto::session::Session;
 use yandex_proto::wire::{
     DEFAULT_EXCLUDED_NAMESPACES, PushEvent, Relation, WireBody, WireChat, WireChatKind, WireFile,
     WireHistory, WireMessage, WireSavedStatus, WireThread, WireUserStatus, check_status,
-    parse_saved_statuses, parse_threads, without_refusal_reason,
+    is_thread_id, parse_saved_statuses, parse_threads, without_refusal_reason,
 };
 use yandex_proto::write::{
     Availability, Committed, CustomStatus, Notifications, ReactionChange, ReplyRef, StatusChange,
@@ -251,7 +251,11 @@ fn init_logging(args: &[&str]) -> Result<(), String> {
 fn command_filter(args: &[&str], filter: EnvFilter) -> EnvFilter {
     match args {
         // Even unrelated socket diagnostics can contain server-supplied keys or errors.
-        ["common-chats", ..] => EnvFilter::new("off,bt_probe=error"),
+        [
+            "common-chats" | "edit-chat" | "leave" | "thread-join" | "thread-leave" | "send-to"
+            | "edit-in" | "react-in",
+            ..,
+        ] => EnvFilter::new("off,bt_probe=error"),
         ["presence", ..] => filter.add_directive(
             "yandex_proto::xiva=debug"
                 .parse::<Directive>()
@@ -881,6 +885,15 @@ async fn send_reply(chat: &str, text: &str, flags: ReplyArgs<'_>) -> Result<(), 
     Ok(())
 }
 
+/// The failure of a write into a named chat or of the read before it: [`fail`], but a network
+/// failure is only its class, because its text can hold the server's close reason.
+fn write_failure(error: ProtoError) -> Failure {
+    match error {
+        ProtoError::Network(_) => (1, error_class(&error).to_owned()),
+        error => fail(error),
+    }
+}
+
 /// A plain text without a reply into `chat`, a chat or a thread.
 async fn send_to(chat: &str, text: &str) -> Result<(), Failure> {
     let allowed = write_only()?;
@@ -892,7 +905,7 @@ async fn send_to(chat: &str, text: &str) -> Result<(), Failure> {
         text: text.to_owned(),
         reply: None,
     };
-    print_committed(&client.push(request).await.map_err(fail)?);
+    print_committed(&client.push(request).await.map_err(write_failure)?);
     Ok(())
 }
 
@@ -923,7 +936,7 @@ async fn edit_in(chat: &str, timestamp: i64, text: &str) -> Result<(), Failure> 
     let (client, _events, _) = connect_silent(&load_session()?, ClientConfig::production()).await?;
     let message = find_message(&client, chat, timestamp).await?;
     let request = edit_request(chat, &message, text).map_err(|e| (1, e))?;
-    print_committed(&client.push(request).await.map_err(fail)?);
+    print_committed(&client.push(request).await.map_err(write_failure)?);
     Ok(())
 }
 
@@ -932,7 +945,7 @@ async fn find_message(client: &Client, chat: &str, timestamp: i64) -> Result<Wir
     let page = client
         .history(chat, Some(timestamp + 1))
         .await
-        .map_err(fail)?;
+        .map_err(write_failure)?;
     page.messages
         .into_iter()
         .find(|m| m.timestamp == timestamp)
@@ -1045,7 +1058,7 @@ async fn write_named(
     let allowed = write_only()?;
     guard(allowed.as_deref(), chat).map_err(|e| (2, e))?;
     let (client, _events, _) = connect_silent(&load_session()?, ClientConfig::production()).await?;
-    print_committed(&client.push(request).await.map_err(fail)?);
+    print_committed(&client.push(request).await.map_err(write_failure)?);
     Ok(())
 }
 
@@ -3842,20 +3855,35 @@ fn mute_refusal(plan: &MutePlan<'_>) -> String {
     )
 }
 
+/// Whether `text` is one machine word, `[a-z][a-z0-9_]*` of at most 64 characters.
+fn is_machine_word(text: &str) -> bool {
+    text.len() <= 64
+        && text.starts_with(|c: char| c.is_ascii_lowercase())
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// An error of a change as it is printed: `<method> failed: <code>` when both are machine words,
+/// else the class of the error, because the text can hold the server's own words.
+fn shown_error(error: ProtoError) -> String {
+    match error {
+        ProtoError::SessionExpired => fail(error).1,
+        ProtoError::Protocol(text)
+            if text
+                .split_once(" failed: ")
+                .is_some_and(|(method, code)| is_machine_word(method) && is_machine_word(code)) =>
+        {
+            text
+        }
+        error => error_class(&error).to_owned(),
+    }
+}
+
 /// A change of `what` that did not succeed, with the exit code that tells a safe repeat (1) from
 /// a change that may have happened (3).
 fn change_failure(error: ManageError, what: &str) -> Failure {
-    // The code of a refusal is the server's own text: shown only when it is made of plain words.
-    let shown = |e: ProtoError| match &e {
-        ProtoError::Protocol(text)
-            if !text
-                .chars()
-                .all(|c| c.is_ascii_lowercase() || matches!(c, '_' | ' ' | ':')) =>
-        {
-            error_class(&e).to_string()
-        }
-        _ => fail(e).1,
-    };
+    let shown = shown_error;
     match error {
         ManageError::NotSent(e) => (1, format!("not sent, nothing was changed: {}", shown(e))),
         ManageError::Rejected(e) => (
@@ -3948,7 +3976,7 @@ async fn thread_subscription(plan: SubscriptionPlan<'_>) -> Result<(), Failure> 
 /// Whether `chat` can be the target of a change of a chat: not blank, not a flag and not a
 /// thread id, whatever `BT_WRITE_ONLY_CHAT` names.
 fn is_chat_target(chat: &str) -> bool {
-    !chat.trim().is_empty() && !chat.starts_with('-') && thread_parts(chat).is_none()
+    !chat.trim().is_empty() && !chat.starts_with('-') && !is_thread_id(chat)
 }
 
 /// What `edit-chat <chat> [--title T] [--description D] [--confirm-write]` asks for.
@@ -4186,7 +4214,7 @@ const READBACK_EXIT: u8 = 4;
 /// The read of `what` after an accepted write failed. The write is not repeated; the user checks
 /// the web client.
 fn readback_failure(error: ProtoError, what: &str) -> Failure {
-    let (_, text) = fail(error);
+    let text = shown_error(error);
     (
         READBACK_EXIT,
         format!(
@@ -6822,22 +6850,78 @@ mod tests {
         assert!(USAGE.contains(&format!("exit code {READBACK_EXIT}")));
     }
 
-    /// A change that starts with a socket read can fail with the server's own words: neither a
-    /// refusal's reason nor an overload's details reach stderr, while the client's own refusals
-    /// stay readable.
+    /// A change that starts with a socket read can fail with the server's own words. A code is
+    /// shown only when it is one machine word after `<method> failed: `; any other text, a
+    /// close reason and an overload's details become the class of the error.
     #[test]
-    fn a_failed_change_prints_no_server_text() {
-        for error in [
-            ProtoError::Protocol("ENTITY_NOT_FOUND (4): SENTINEL".into()),
-            ProtoError::Network("server overloaded: SENTINEL".into()),
+    fn a_failed_change_prints_a_machine_code_or_a_class_and_no_server_text() {
+        let long = "s".repeat(65);
+        for text in [
+            "ENTITY_NOT_FOUND (4): sentinel",
+            "set_chat_info failed: sentinel group title",
+            "set_chat_info failed: sentinel: title",
+            "set_chat_info failed: Sentinel",
+            "set_chat_info failed: 7sentinel",
+            "set_chat_info failed: _sentinel",
+            "set_chat_info failed: ",
+            &format!("set_chat_info failed: {long}"),
+            "sentinel title failed: sentinel",
+            "sentinel",
         ] {
-            let (code, text) = change_failure(ManageError::NotSent(error), "the chat");
-            assert_eq!(code, 1);
-            assert!(!text.contains("SENTINEL"), "{text}");
+            let error = || ProtoError::Protocol(text.to_owned());
+            for failure in [
+                change_failure(ManageError::NotSent(error()), "the chat"),
+                change_failure(ManageError::Rejected(error()), "the chat"),
+                change_failure(ManageError::Unknown(error()), "the chat"),
+                readback_failure(error(), "the chat list"),
+            ] {
+                let shown = failure.1;
+                assert!(shown.ends_with(": protocol"), "{text}: {shown}");
+                assert!(
+                    !shown.contains("entinel") && !shown.contains(&long),
+                    "{shown}"
+                );
+            }
         }
-        let own = ProtoError::Protocol("no right to change the chat".into());
-        let (_, text) = change_failure(ManageError::NotSent(own), "the chat");
-        assert!(text.contains("no right to change the chat"), "{text}");
+        let network = || ProtoError::Network("closed: sentinel".into());
+        for (_, shown) in [
+            change_failure(ManageError::NotSent(network()), "the chat"),
+            change_failure(ManageError::Unknown(network()), "the chat"),
+            readback_failure(network(), "the chat list"),
+            write_failure(network()),
+        ] {
+            assert!(shown.contains("network"), "{shown}");
+            assert!(!shown.contains("sentinel"), "{shown}");
+        }
+        let code = "s".repeat(64);
+        for code in ["object_version_is_mismatch", "e2", &code] {
+            let error = ProtoError::Protocol(format!("set_chat_info failed: {code}"));
+            let (_, shown) = change_failure(ManageError::Rejected(error), "the chat");
+            assert!(
+                shown.ends_with(&format!("set_chat_info failed: {code}")),
+                "{shown}"
+            );
+        }
+    }
+
+    /// The transport logs the server's close reason above `debug`, so the writes to a named
+    /// target keep every log but the probe's own error, whatever `BT_LOG` says.
+    #[test]
+    fn the_named_writes_log_nothing_but_the_probes_own_error() {
+        let base = || yandex_proto::log::parse_filter(Some("trace")).unwrap();
+        let restricted = command_filter(&["common-chats", "g"], base()).to_string();
+        for command in [
+            "edit-chat",
+            "leave",
+            "thread-join",
+            "thread-leave",
+            "send-to",
+            "edit-in",
+            "react-in",
+        ] {
+            let filter = command_filter(&[command, "0/0/c"], base()).to_string();
+            assert_eq!(filter, restricted, "{command}");
+        }
     }
 
     #[test]
@@ -7010,7 +7094,11 @@ mod tests {
         use serde_json::json;
         let left = |rights| ChatLeft {
             rights,
-            reply: json!({ "rights": ["SENTINEL"], "role": "SENTINEL", "SENTINEL-KEY": 1 }),
+            role: Some("SENTINEL".to_owned()),
+            version: Some(987_008),
+            reply: json!({
+                "rights": ["SENTINEL"], "role": "SENTINEL", "version": 987_008, "SENTINEL-KEY": 1,
+            }),
         };
         let joinable = Rights {
             join: true,
@@ -7025,7 +7113,10 @@ mod tests {
         lines.extend(leave_report(&left(None)));
         assert!(lines.contains(&"accepted, rights after the change: unreadable".to_owned()));
         for line in &lines {
-            assert!(!line.contains("SENTINEL"), "{line}");
+            assert!(
+                !line.contains("SENTINEL") && !line.contains("987"),
+                "{line}"
+            );
         }
     }
 

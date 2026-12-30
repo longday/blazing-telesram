@@ -342,7 +342,7 @@ pub struct WireChat {
     /// (the relation's own, another number on channels) nor a private chat's
     /// `PrivateChatInfo.Version`, so a private chat has `None`.
     pub version: Option<i64>,
-    /// `ChatInfo.Description`, `None` when absent or empty.
+    /// `ChatInfo.Description`, `None` when absent, empty or no string (`raw` tells which).
     pub description: Option<String>,
     pub last_message: Option<WireMessage>,
     /// The chat entry without its `Messages`.
@@ -524,6 +524,12 @@ fn display_name(value: &Json) -> Option<String> {
 pub fn namespace_of(chat_id: &str) -> Option<u32> {
     let (head, _) = chat_id.split_once('/')?;
     head.parse().ok()
+}
+
+/// Whether `id` is in a thread's namespace, `1PP` (`100/0/<uuid>_<micros>`): a thread is listed
+/// like a chat, but no request that changes a chat takes one. A malformed thread id counts too.
+pub fn is_thread_id(id: &str) -> bool {
+    namespace_of(id).is_some_and(|namespace| (100..200).contains(&namespace))
 }
 
 /// Application-layer status of a reply (`ResponseStatus`): absent or 0 is success.
