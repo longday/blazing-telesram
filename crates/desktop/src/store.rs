@@ -730,6 +730,8 @@ pub struct ChatStore {
     /// thread stays open and goes on showing it as last known. The core's cache dropped it as well,
     /// so until an edit or a history page brings it back no count or reaction change arrives for it.
     evicted_parent: Option<Message>,
+    /// The open thread's row, once the list lost it (it was unfollowed): the title of the view.
+    dropped_row: Option<ThreadSummary>,
     /// The newest page of the open thread could not be read.
     thread_failed: bool,
 }
@@ -784,6 +786,7 @@ impl ChatStore {
             threads: ThreadsState::default(),
             selected_thread: None,
             evicted_parent: None,
+            dropped_row: None,
             thread_failed: false,
         }
     }
@@ -816,6 +819,7 @@ impl ChatStore {
         self.drafts.clear();
         self.typing.clear();
         self.threads = ThreadsState::default();
+        self.dropped_row = None;
         self.selected_thread = None;
         self.evicted_parent = None;
     }
@@ -1178,7 +1182,7 @@ impl ChatStore {
                 cx.emit(StoreEvent::ThreadFollowed { follow, accepted });
             }
             ClientEvent::Threads(rows) => {
-                self.keep_parent_of_open_thread(&rows);
+                self.keep_row_of_open_thread(&rows);
                 self.threads.replace(rows);
                 self.want_thread_media();
             }
@@ -1522,9 +1526,8 @@ impl ChatStore {
         Some((parent, message))
     }
 
-    /// The open thread is about to lose its row (it was unfollowed): the parent message stays with the
-    /// view, with what the row counted.
-    fn keep_parent_of_open_thread(&mut self, rows: &[ThreadSummary]) {
+    /// The open thread is about to lose its row (it was unfollowed): the view keeps what it shows of it.
+    fn keep_row_of_open_thread(&mut self, rows: &[ThreadSummary]) {
         let Some(id) = &self.selected_thread else {
             return;
         };
@@ -1534,15 +1537,10 @@ impl ChatStore {
         let Some(row) = self.threads.rows.iter().find(|row| &row.id == id) else {
             return;
         };
-        let Some(mut parent) = row.parent.clone() else {
-            return;
-        };
-        let counted = ThreadBrief {
-            replies: row.replies,
-            last_ts: row.last_ts,
-        };
-        parent.thread = ThreadBrief::latest(parent.thread, Some(counted));
-        self.evicted_parent = Some(parent);
+        self.dropped_row = Some(row.clone());
+        if let Some(parent) = &row.parent {
+            self.evicted_parent = Some(parent.clone());
+        }
     }
 
     /// Whether the account follows the open thread: `None` while that is not known, and for a thread
@@ -1611,8 +1609,16 @@ impl ChatStore {
         if let Some(row) = self.threads.rows.iter().find(|row| &row.id == id) {
             return Some((&row.parent_chat_title, row.replies));
         }
-        let (chat, message) = self.thread_parent()?;
-        Some((&self.chat(&chat)?.title, message.thread.as_ref()?.replies))
+        let counted = self.thread_parent().and_then(|(chat, message)| {
+            Some((self.chat(&chat)?.title.as_str(), message.thread?.replies))
+        });
+        let dropped = (self.dropped_row.as_ref())
+            .filter(|row| &row.id == id)
+            .map(|row| (row.parent_chat_title.as_str(), row.replies));
+        match (counted, dropped) {
+            (Some((title, a)), Some((_, b))) => Some((title, a.max(b))),
+            (a, b) => a.or(b),
+        }
     }
 
     /// Whether nobody has answered in the open thread as far as is known here: the list lacks it, and its
@@ -1620,6 +1626,7 @@ impl ChatStore {
     pub fn thread_unstarted(&self) -> bool {
         let listed = |id| self.threads.rows.iter().any(|row| &row.id == id);
         !self.selected_thread.as_ref().is_some_and(listed)
+            && self.dropped_row.as_ref().map(|row| &row.id) != self.selected_thread.as_ref()
             && self
                 .thread_parent()
                 .is_some_and(|(_, m)| m.thread.is_none_or(|t| t.replies == 0))

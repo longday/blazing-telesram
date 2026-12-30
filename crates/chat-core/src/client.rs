@@ -96,6 +96,8 @@ pub struct ClientConfig {
     /// After a transient send failure the queue waits `step * failures`, at most `max`.
     pub send_backoff_step: Duration,
     pub send_backoff_max: Duration,
+    /// How long the server's thread list may lag behind a follow change it took.
+    pub follow_settle: Duration,
     /// Where saved originals go; `None` when no destination is known (downloads then fail).
     pub downloads_dir: Option<PathBuf>,
 }
@@ -116,6 +118,7 @@ impl ClientConfig {
             media_missing_ttl: Duration::from_secs(3600),
             send_backoff_step: Duration::from_secs(5),
             send_backoff_max: Duration::from_secs(60),
+            follow_settle: Duration::from_secs(5),
             downloads_dir: None,
         }
     }
@@ -324,7 +327,10 @@ enum Input {
         result: Result<Vec<CommonChat>, BackendError>,
     },
     /// The answer to a `FollowThread`.
+    /// `ClientConfig::follow_settle` has passed since the answer to this `FollowThread` request.
+    FollowSettled(u64),
     ThreadFollowed {
+        token: u64,
         thread: ThreadId,
         follow: bool,
         result: Result<(), BackendError>,
@@ -406,8 +412,11 @@ struct ThreadsRead {
 /// A follow change the server took.
 struct FollowChange {
     follow: bool,
-    /// `Engine::threads_seq` then: an answer to that read or an earlier one is older.
-    seq: u64,
+    /// The number of its request.
+    token: u64,
+    /// `Engine::threads_seq` once `ClientConfig::follow_settle` has passed; the answer to that read or
+    /// an earlier one may not know of the change. `None` until then.
+    settled: Option<u64>,
 }
 
 struct Engine<B> {
@@ -526,8 +535,13 @@ struct Engine<B> {
     /// How far threads were read here, while the server's list does not say the same. In memory only:
     /// a report lost with a restart leaves the thread unread, as it is on the server.
     thread_reads: HashMap<ThreadId, ThreadReads>,
-    /// Threads whose `FollowThread` has not answered.
-    follow_inflight: HashSet<ThreadId>,
+    /// Threads the account answered in since the connection was made, while the list lacked them: that
+    /// may subscribe it, so the first such reply has the list read once more.
+    threads_answered: HashSet<ThreadId>,
+    /// Numbers the `FollowThread` requests.
+    follow_seq: u64,
+    /// Threads whose `FollowThread` has not answered, with the request's number.
+    follow_inflight: HashMap<ThreadId, u64>,
     /// What the server took of the account's follow changes, until a list read started after it
     /// answers: an older answer says nothing about these threads.
     follow_changes: HashMap<ThreadId, FollowChange>,
@@ -1074,7 +1088,9 @@ impl<B: Backend> Engine<B> {
             threads_unlisted: HashSet::new(),
             thread_facts: HashMap::new(),
             thread_reads: HashMap::new(),
-            follow_inflight: HashSet::new(),
+            threads_answered: HashSet::new(),
+            follow_seq: 0,
+            follow_inflight: HashMap::new(),
             follow_changes: HashMap::new(),
         }
     }
@@ -1253,11 +1269,27 @@ impl<B: Backend> Engine<B> {
                     }
                 }
             }
+            Input::FollowSettled(token) => {
+                let seq = self.threads_seq;
+                for change in self.follow_changes.values_mut() {
+                    if change.token == token {
+                        change.settled = Some(seq);
+                    }
+                }
+                self.request_threads(None, true);
+            }
             Input::ThreadFollowed {
+                token,
                 thread,
                 follow,
                 result,
-            } => self.handle_thread_followed(thread, follow, result),
+            } => {
+                // An answer to a request made before an account switch is none of this account's.
+                if self.follow_inflight.get(&thread) == Some(&token) {
+                    self.follow_inflight.remove(&thread);
+                    self.handle_thread_followed(token, thread, follow, result);
+                }
+            }
             Input::Created {
                 creation,
                 result,
@@ -1454,6 +1486,7 @@ impl<B: Backend> Engine<B> {
     fn become_online(&mut self, refresh_chats: bool) {
         self.phase = Phase::Online;
         self.threads_unlisted.clear();
+        self.threads_answered.clear();
         self.threads_waiting = false;
         self.online_generation += 1;
         self.attempt = 0;
@@ -1569,6 +1602,7 @@ impl<B: Backend> Engine<B> {
         self.threads_read = None;
         self.threads_next = None;
         self.threads_unlisted.clear();
+        self.threads_answered.clear();
         self.thread_facts.clear();
         self.thread_reads.clear();
         self.follow_inflight.clear();
@@ -2320,7 +2354,7 @@ impl<B: Backend> Engine<B> {
         let ThreadList { mut rows, complete } = list;
         let (mark, covers) = (read.mark, &read.covers);
         self.follow_changes
-            .retain(|_, change| read.seq <= change.seq);
+            .retain(|_, change| change.settled.is_none_or(|seq| read.seq <= seq));
         let changed = |id: &ThreadId| self.follow_changes.get(id).map(|change| change.follow);
         rows.retain(|row| changed(&row.id) != Some(false));
         let mut followed: HashSet<ThreadId> = rows.iter().map(|row| row.id.clone()).collect();
@@ -2353,7 +2387,11 @@ impl<B: Backend> Engine<B> {
             .cloned()
             .collect();
         self.threads_unlisted.extend(missed);
-        let open = self.open_thread();
+        let open = self
+            .open_chat
+            .as_ref()
+            .filter(|chat| is_thread_id(&chat.0))
+            .map(|chat| ThreadId(chat.0.clone()));
         let stored = if complete {
             self.cache.replace_threads(&rows, open.as_ref())
         } else {
@@ -2371,11 +2409,6 @@ impl<B: Backend> Engine<B> {
         }
     }
 
-    fn open_thread(&self) -> Option<ThreadId> {
-        let open = self.open_chat.as_ref()?;
-        is_thread_id(&open.0).then(|| ThreadId(open.0.clone()))
-    }
-
     /// `FollowThread`: one request, sent only online.
     fn follow_thread(&mut self, thread: ThreadId, follow: bool) {
         if !self.is_online() {
@@ -2385,15 +2418,19 @@ impl<B: Backend> Engine<B> {
                 accepted: false,
             });
         }
-        if !self.follow_inflight.insert(thread.clone()) {
+        if self.follow_inflight.contains_key(&thread) {
             return;
         }
+        self.follow_seq += 1;
+        let token = self.follow_seq;
+        self.follow_inflight.insert(thread.clone(), token);
         let (backend, inputs) = (self.backend.clone(), self.inputs.clone());
         tokio::spawn(async move {
             let result = backend.follow_thread(&thread, follow).await;
             post(
                 &inputs,
                 Input::ThreadFollowed {
+                    token,
                     thread,
                     follow,
                     result,
@@ -2402,18 +2439,17 @@ impl<B: Backend> Engine<B> {
         });
     }
 
-    /// The list is read again whatever the answer: after a failure it tells what holds. An
+    /// The list is read again whatever the answer: after a failure it tells what holds. Not at once,
+    /// as the server goes on answering with the old list for a moment (seen live). An
     /// unfollowed thread leaves the cached list here, as only a complete list removes a row; its
-    /// replies stay while its view is open.
+    /// replies stay, as those of any thread outside the list.
     fn handle_thread_followed(
         &mut self,
+        token: u64,
         thread: ThreadId,
         follow: bool,
         result: Result<(), BackendError>,
     ) {
-        if !self.follow_inflight.remove(&thread) {
-            return;
-        }
         if let Err(error) = &result {
             tracing::warn!(
                 follow,
@@ -2423,18 +2459,17 @@ impl<B: Backend> Engine<B> {
         }
         let accepted = result.is_ok();
         if accepted {
-            let seq = self.threads_seq;
-            self.follow_changes
-                .insert(thread.clone(), FollowChange { follow, seq });
+            let change = FollowChange {
+                follow,
+                token,
+                settled: None,
+            };
+            self.follow_changes.insert(thread.clone(), change);
             if follow {
                 self.threads_unlisted.remove(&thread);
             } else {
-                let removed = if self.open_thread().as_ref() == Some(&thread) {
-                    self.cache.delete_thread_row(&thread)
-                } else {
-                    self.cache.delete_thread(&thread)
-                };
-                self.db(removed);
+                self.threads_answered.remove(&thread);
+                self.db(self.cache.delete_thread_row(&thread));
                 if let Some(rows) = self.db(self.cache.threads()) {
                     self.emit_threads(rows);
                 }
@@ -2448,7 +2483,11 @@ impl<B: Backend> Engine<B> {
         if result == Err(BackendError::SessionExpired) {
             return self.expire();
         }
-        self.request_threads(None, true);
+        let (inputs, delay) = (self.inputs.clone(), self.config.follow_settle);
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            post(&inputs, Input::FollowSettled(token));
+        });
     }
 
     fn emit_threads(&self, mut rows: Vec<ThreadSummary>) {
@@ -2586,8 +2625,11 @@ impl<B: Backend> Engine<B> {
         });
         if !message.edited && message.body != MessageBody::Deleted {
             self.count_reply(&message, was_cached);
-            if message.outgoing && !was_cached {
-                // Answering may have made the account follow the thread.
+            if message.outgoing
+                && !was_cached
+                && self.threads_unlisted.contains(&thread)
+                && self.threads_answered.insert(thread.clone())
+            {
                 self.threads_unlisted.remove(&thread);
             }
         }
@@ -5363,6 +5405,7 @@ mod tests {
         config.media_missing_ttl = Duration::from_millis(300);
         config.send_backoff_step = Duration::from_millis(10);
         config.send_backoff_max = Duration::from_millis(40);
+        config.follow_settle = Duration::from_millis(10);
         fs::write(&config.session_file, "{}").unwrap();
         let client = ChatClient::spawn(fake.clone(), config).unwrap();
         Harness {

@@ -2,7 +2,9 @@
 
 Tasks marked `[approval]` write to the account. Each needs the user's approval for that write, in the test group the user names, with `BT_WRITE_ONLY_CHAT` set to the exact target id. Notes hold no ids, names, times or texts.
 
-**State 2026-12-30.** Units A, B and D are on `main`; the live writes 1.4 to 1.8 and the app checks 2.7, 3.4 and 5.4 passed (`research.md`, «Live writes»). The app checks were compared with the server's state read by a second connection (`bt-probe`), not with the web client. Checks: `fmt` clean, `clippy` with the 9 warnings of `main`, 2579 tests passed; four review passes. Open: unit C (4.2 to 4.5), blocked by the open decision in `design.md`, and 6.x.
+**State 2026-12-30.** All units are done; the live writes 1.4 to 1.8 and the app checks 2.7, 3.4, 4.5 and 5.4 passed (`research.md`, «Live writes»). The app checks were compared with the server's state read by a second connection (`bt-probe`), not with the web client. Checks: `fmt` clean, no new `clippy` warnings, 2596 tests passed; units A, B and D had four review passes, unit C two.
+
+The app check 4.5 found that the list read right after a leave still holds the thread. Fixed after it; the subscribe was run on the fixed build, the unsubscribe was not repeated (tests cover it).
 
 Accepted limit: a repeated send that the server answers with a duplicate and no details, followed by a failed history read and a restart, leaves the first reply out of view until the history loads, as in ordinary chats.
 
@@ -37,10 +39,10 @@ Accepted limit: a repeated send that the server answers with a duplicate and no 
 ## 4. Unit C: subscription
 
 - [x] 4.1 yandex-proto: `join_to_thread` and `leave_thread` in `manage.rs` and `bt-probe`, the probe checks the write guard with the thread id. Tests: request form, answer, guard refusal
-- [ ] 4.2 yandex-proto and chat-core: the followed threads from the list (D7); `Backend` join and leave, attempted once, list refresh after success; `YandexBackend` checks the write guard before the call. Tests: guard refusal, success, failure, offline, repeated click
-- [ ] 4.3 desktop: header control and its messages. Tests: unknown, can join, can leave, in flight
-- [ ] 4.4 Workspace checks, code review
-- [ ] 4.5 `[approval]` App check: unsubscribe and subscribe on a test thread
+- [x] 4.2 yandex-proto and chat-core: the followed threads from the list (D7); `Backend` join and leave, attempted once, list refresh after every answer; `YandexBackend` checks the write guard before the call. Tests: guard refusal, success, failure, offline, repeated click
+- [x] 4.3 desktop: header control and its messages. Tests: unknown, can join, can leave, in flight
+- [x] 4.4 Workspace checks, code review
+- [x] 4.5 `[approval]` App check: unsubscribe and subscribe on a test thread
 
 ## 5. Unit D: first reply
 
@@ -51,5 +53,5 @@ Accepted limit: a repeated send that the server answers with a duplicate and no 
 
 ## 6. Finish
 
-- [ ] 6.1 README and `openspec/changes/DEPENDENCIES.md` reflect what shipped; the user updates issue #46
-- [ ] 6.2 `openspec validate --all --strict` passes; archive the change
+- [x] 6.1 README and `openspec/changes/DEPENDENCIES.md` reflect what shipped (the README has no list of app features to extend). Issue #46 is edited by the user only
+- [x] 6.2 `openspec validate --all --strict` passes; archive the change

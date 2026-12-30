@@ -54,21 +54,29 @@ fn an_unfollowed_thread_leaves_the_list_though_no_answer_is_complete() {
 }
 
 #[test]
-fn an_open_thread_keeps_its_replies_when_it_is_unfollowed_and_a_closed_one_does_not() {
-    for open in [true, false] {
-        let h = started(vec![thread(1, 10, 1, 0)], vec![(1, vec![5])]);
-        if open {
-            h.fake.set_history(&thread_id(1), vec![reply(1, 5, "one")]);
-            h.client.send(Command::OpenThread(th(1)));
-            h.wait_for("the page", |s| s.history_calls.len() == 1);
-        }
-        settle(&h);
-        follow(&h, 1, false);
-        assert_eq!(answered(&h), (th(1), false, true));
-        let page = h.cache().history(&key(1), None, 50).unwrap();
-        assert_eq!(page.messages.len(), usize::from(open), "open: {open}");
-        assert!(h.cache().thread(&th(1)).unwrap().is_none());
-    }
+fn an_unfollowed_thread_keeps_its_replies() {
+    let h = started(vec![thread(1, 10, 1, 0)], vec![(1, vec![5])]);
+    follow(&h, 1, false);
+    assert_eq!(answered(&h), (th(1), false, true));
+    let page = h.cache().history(&key(1), None, 50).unwrap();
+    assert_eq!(page.messages.len(), 1);
+    assert!(h.cache().thread(&th(1)).unwrap().is_none());
+}
+
+/// The answer of the account before a switch comes while the next one waits for its own.
+#[test]
+fn an_answer_to_an_older_request_is_dropped() {
+    let mut bare = Bare::new();
+    bare.engine.follow_inflight.insert(th(1), 2);
+    bare.drain();
+    bare.engine.handle(Input::ThreadFollowed {
+        token: 1,
+        thread: th(1),
+        follow: false,
+        result: Err(BackendError::SessionExpired),
+    });
+    assert_eq!(bare.drain(), []);
+    assert_eq!(bare.engine.follow_inflight.get(&th(1)), Some(&2));
 }
 
 #[test]
@@ -108,12 +116,54 @@ fn a_list_older_than_the_change_does_not_undo_it() {
         gate.notify_one();
 
         assert_eq!(followed(&h), now, "the old answer, joined: {joined}");
-        if !joined {
-            assert!(list(&h).is_empty());
-        }
+        // The row of a joined thread comes with the new answer.
+        assert!(list(&h).is_empty());
         assert_eq!(followed(&h), now, "the new answer, joined: {joined}");
+        assert_eq!(ids(&list(&h)), now);
         assert_eq!(ids(&h.cache().threads().unwrap()), now);
     }
+}
+
+/// The server answers with the old list for a moment after it took a change.
+#[test]
+fn a_list_read_before_the_change_settled_does_not_undo_it() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let mut bare = Bare::new();
+    let change = FollowChange {
+        follow: false,
+        token: 2,
+        settled: None,
+    };
+    bare.engine.follow_changes.insert(th(1), change);
+    let mut believed = |settled: Option<u64>, seq: u64| {
+        if let Some(token) = settled {
+            bare.engine.handle(Input::FollowSettled(token));
+        }
+        bare.engine.threads_seq = seq;
+        bare.engine.threads_read = Some(ThreadsRead {
+            mark: 0,
+            seq,
+            covers: HashSet::new(),
+        });
+        bare.drain();
+        let list = ThreadList {
+            rows: vec![thread(1, 10, 1, 0)],
+            complete: false,
+        };
+        bare.engine.handle_threads(seq, Ok(list));
+        let followed = bare.drain().into_iter().find_map(|e| match e {
+            ClientEvent::ThreadsFollowed(threads) => Some(threads),
+            _ => None,
+        });
+        followed.expect("the answer is told").contains(&th(1))
+    };
+    assert!(!believed(None, 1), "read right after the change");
+    assert!(!believed(Some(1), 2), "another change settled");
+    assert!(believed(Some(2), 3), "read after it settled");
 }
 
 /// What a later answer says holds: the thread may have been followed again elsewhere.
@@ -181,10 +231,15 @@ fn an_own_reply_reads_the_list_again_for_a_thread_it_lacked() {
     push(&h, reply(1, 6, "two"));
     settle(&h);
     assert_eq!(h.fake.state().threads_calls, 1, "not asked for again");
-    answer(&h, vec![thread(1, 7, 3, 0)], false);
-    let mut own = reply(1, 7, "mine");
-    own.outgoing = true;
-    push(&h, own);
-    assert_eq!(ids(&list(&h)), thread_ids(&[1]));
-    assert_eq!(h.fake.state().threads_calls, 2);
+    let own = |ts| {
+        let mut own = reply(1, ts, "mine");
+        own.outgoing = true;
+        own
+    };
+    push(&h, own(7));
+    h.wait_for("the second read", |s| s.threads_calls == 2);
+    h.next("the empty list", |e| matches!(e, ClientEvent::Threads(_)));
+    push(&h, own(8));
+    settle(&h);
+    assert_eq!(h.fake.state().threads_calls, 2, "once a connection");
 }

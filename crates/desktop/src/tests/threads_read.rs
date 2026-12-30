@@ -1881,13 +1881,27 @@ fn unfollowing_keeps_the_thread_open_with_its_parent_and_count(cx: &mut TestAppC
     let title = h.store.read_with(cx, |s, _| {
         s.thread_title().map(|(chat, n)| (chat.to_owned(), n))
     });
-    assert_eq!(title, Some(("Команда".into(), 4)));
+    assert_eq!(title, Some(("Команда 1".into(), 4)));
 
     click(cx, "thread-follow");
     assert_eq!(h.commands(), [follow_command(true)]);
     h.feed(cx, [follow_answer(true, true)]);
     assert_eq!(toast(&h, cx).as_deref(), Some("Вы подписались на тред"));
     assert_eq!(follows(&h, cx), Some(true));
+}
+
+#[gpui::test]
+fn an_unfollowed_thread_without_a_known_parent_keeps_its_title(cx: &mut TestAppContext) {
+    let (h, cx) = followed_view(cx, Some(true));
+    h.feed(cx, [ClientEvent::Threads(vec![parentless(followed_row())])]);
+    h.feed(
+        cx,
+        [ClientEvent::Threads(vec![]), follow_answer(false, true)],
+    );
+    let title = h.store.read_with(cx, |s, _| {
+        s.thread_title().map(|(chat, n)| (chat.to_owned(), n))
+    });
+    assert_eq!(title, Some(("Команда 1".into(), 4)));
 }
 
 #[gpui::test]

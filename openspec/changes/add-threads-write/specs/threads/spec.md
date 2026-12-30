@@ -102,7 +102,7 @@ The client SHALL report the newest reply visible in an open thread as read under
 - **THEN** the mark clears at once and one report is sent after the connection returns
 
 ### Requirement: Thread subscription
-The thread header SHALL offer «Подписаться на тред» or «Отписаться от треда» according to whether the server's thread list holds the thread, and neither before that list was read nor in a thread without replies. An unfollowed thread SHALL leave the list of «Треды» at once. The change SHALL be sent only on the user's click, SHALL be shown only after the server accepts it, and SHALL NOT be queued offline.
+The thread header SHALL offer «Подписаться на тред» or «Отписаться от треда» according to whether the server's thread list holds the thread, and neither before that list was read nor in a thread nobody has answered in. An unfollowed thread SHALL leave the list of «Треды» at once. The change SHALL be sent only on the user's click, SHALL be shown only after the server accepts it, and SHALL NOT be queued offline.
 
 #### Scenario: Subscribe
 - **GIVEN** an open thread the account does not follow
