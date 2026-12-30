@@ -18320,5 +18320,6 @@ fn the_first_view_has_the_members_row_for_groups_and_channels_and_none_for_a_pri
     );
 }
 
+mod chat_changes;
 mod chat_search;
 mod media_lists;

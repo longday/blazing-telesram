@@ -1,12 +1,12 @@
 //! The seam between the sync engine and the network. Domain types only: the protocol crate
 //! implements [`Backend`], tests implement it with a fake. The only writes are the user's own
 //! actions listed on the trait: send, edit, delete, react, read position, typing, creating
-//! a chat, setting the account's status and following a thread.
+//! a chat, setting the account's status, following a thread and changing a chat.
 
 use crate::model::{
-    ChatId, ChatMembers, ChatSummary, CommonChat, HistoryChunk, InChatHits, MediaChunk, MediaRef,
-    MediaTab, Message, MessagePreview, MessageTs, OwnStatus, OwnStatusRead, PayloadId, Presence,
-    Profile, ReactorsPage, ReplyTarget, SavedStatus, SearchHits, StatusChange, ThreadId,
+    ChatChange, ChatId, ChatMembers, ChatSummary, CommonChat, HistoryChunk, InChatHits, MediaChunk,
+    MediaRef, MediaTab, Message, MessagePreview, MessageTs, OwnStatus, OwnStatusRead, PayloadId,
+    Presence, Profile, ReactorsPage, ReplyTarget, SavedStatus, SearchHits, StatusChange, ThreadId,
     ThreadList, UserCard, UserId,
 };
 use crate::reactions::{ReactionCode, ReactionsUpdate};
@@ -51,7 +51,7 @@ pub enum CreateError {
 
 /// Neither failure is retried. Only an uncertain outcome calls for a fresh read.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum StatusError {
+pub enum WriteError {
     #[error("{0}")]
     Failed(BackendError),
     #[error("outcome unknown: {0}")]
@@ -133,7 +133,15 @@ pub trait Backend: Send + Sync + 'static {
     fn set_status(
         &self,
         change: StatusChange,
-    ) -> impl Future<Output = Result<OwnStatus, StatusError>> + Send;
+    ) -> impl Future<Output = Result<OwnStatus, WriteError>> + Send;
+
+    /// Applies one change of a chat: one write, never
+    /// retried. A guard refusal is `Failed(Rejected { permanent: true })` and sends nothing.
+    fn change_chat(
+        &self,
+        chat: &ChatId,
+        change: &ChatChange,
+    ) -> impl Future<Output = Result<(), WriteError>> + Send;
 
     /// Every visible chat, hidden namespaces already excluded.
     fn chat_list(&self) -> impl Future<Output = Result<Vec<ChatSummary>, BackendError>> + Send;

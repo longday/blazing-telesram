@@ -1,7 +1,7 @@
 //! `Backend` over the Yandex web protocol: maps wire types to the domain model.
 
 use crate::selection::{body_text, is_fragment};
-use bt_chat_core::backend::{SentMessage, StatusError};
+use bt_chat_core::backend::{SentMessage, WriteError};
 use bt_chat_core::model::*;
 use bt_chat_core::reactions::{ReactionCode, ReactionCount, Reactions, ReactionsUpdate};
 use bt_chat_core::{Backend, BackendError, CreateError, LiveEvent};
@@ -177,10 +177,10 @@ fn creation_guard(allowed: Option<&ChatId>) -> Result<(), BackendError> {
 }
 
 /// A status is visible outside any one chat, so no chat limit permits a change.
-fn status_guard(allowed: Option<&ChatId>) -> Result<(), StatusError> {
+fn status_guard(allowed: Option<&ChatId>) -> Result<(), WriteError> {
     if allowed.is_some() {
         tracing::warn!(kind = "set_status", "write blocked by BT_WRITE_ONLY_CHAT");
-        return Err(StatusError::Failed(BackendError::Rejected {
+        return Err(WriteError::Failed(BackendError::Rejected {
             reason: "изменение статуса запрещено BT_WRITE_ONLY_CHAT".into(),
             permanent: true,
         }));
@@ -253,12 +253,12 @@ fn status_of(wire: WireOwnStatus) -> OwnStatus {
 
 /// POSTPROC_COMMITTED (9) is not a refusal for a status. Like a lost or unreadable
 /// acknowledgement it calls for one fresh read, never another write.
-fn status_error(error: ProtoError) -> StatusError {
+fn status_error(error: ProtoError) -> WriteError {
     match error {
         ProtoError::Commit { status: 9, .. } | ProtoError::Protocol(_) | ProtoError::Network(_) => {
-            StatusError::Unknown(backend_error(error).to_string())
+            WriteError::Unknown(backend_error(error).to_string())
         }
-        _ => StatusError::Failed(backend_error(error)),
+        _ => WriteError::Failed(backend_error(error)),
     }
 }
 
@@ -441,16 +441,16 @@ impl Backend for YandexBackend {
             .collect())
     }
 
-    async fn set_status(&self, change: StatusChange) -> Result<OwnStatus, StatusError> {
+    async fn set_status(&self, change: StatusChange) -> Result<OwnStatus, WriteError> {
         status_guard(self.write_only.as_ref())?;
-        let (client, _) = self.client().map_err(StatusError::Failed)?;
+        let (client, _) = self.client().map_err(WriteError::Failed)?;
         let result = client
             .push(status_request(&change))
             .await
             .map_err(status_error)
             .and_then(|commit| {
                 let info = commit.message.ok_or_else(|| {
-                    StatusError::Unknown("сервер не подтвердил время изменения статуса".into())
+                    WriteError::Unknown("сервер не подтвердил время изменения статуса".into())
                 })?;
                 Ok(OwnStatus {
                     change,
@@ -459,11 +459,32 @@ impl Backend for YandexBackend {
             });
         let outcome = match &result {
             Ok(_) => "ok",
-            Err(StatusError::Failed(_)) => "failed",
-            Err(StatusError::Unknown(_)) => "unknown",
+            Err(WriteError::Failed(_)) => "failed",
+            Err(WriteError::Unknown(_)) => "unknown",
         };
         tracing::info!(kind = "set_status", outcome, "write");
         result
+    }
+
+    async fn change_chat(&self, chat: &ChatId, change: &ChatChange) -> Result<(), WriteError> {
+        let kind = match change {
+            ChatChange::Muted(_) => "chat_mute",
+        };
+        if let Err(error) = write_guard(self.write_only.as_ref(), chat) {
+            tracing::warn!(kind, chat = %chat.0, "write blocked by BT_WRITE_ONLY_CHAT");
+            return Err(WriteError::Failed(error));
+        }
+        tracing::info!(kind, chat = %chat.0, "write");
+        let (client, _) = self.client().map_err(WriteError::Failed)?;
+        let answer = match change {
+            ChatChange::Muted(muted) => client.set_chat_muted(&chat.0, *muted).await.map(drop),
+        };
+        answer.map_err(|error| match error {
+            ManageError::NotSent(e) | ManageError::Rejected(e) => {
+                WriteError::Failed(backend_error(e))
+            }
+            ManageError::Unknown(e) => WriteError::Unknown(e.to_string()),
+        })
     }
 
     async fn chat_list(&self) -> Result<Vec<ChatSummary>, BackendError> {
@@ -5078,6 +5099,47 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_mute_is_one_read_and_one_write_and_only_for_the_chat_the_guard_names() {
+        let chat = ChatId("0/0/g".into());
+        let bucket = |version: u32| {
+            json!({"status": "ok", "data": {"buckets": [
+                {"bucket_name": "chat_mutings", "bucket_value": {}, "version": version}
+            ]}})
+            .to_string()
+        };
+        let conflict = r#"{"status":"error","data":{"code":"object_version_is_mismatch"}}"#;
+        let (config, seen) = registry_stub(vec![
+            ("200 OK", bucket(7)),
+            csrf(),
+            ("200 OK", bucket(8)),
+            ("200 OK", bucket(8)),
+            csrf(),
+            ("409 Conflict", conflict.into()),
+        ]);
+        let named = Some(chat.clone());
+        let (backend, _) = backend_with_config(config, named, Vec::new(), HashMap::new()).await;
+        let mute = ChatChange::Muted(true);
+        assert!(matches!(
+            backend
+                .change_chat(&ChatId("0/0/other".into()), &mute)
+                .await,
+            Err(WriteError::Failed(BackendError::Rejected {
+                permanent: true,
+                ..
+            }))
+        ));
+        assert!(seen.lock().unwrap().is_empty(), "nothing is sent");
+        assert_eq!(backend.change_chat(&chat, &mute).await, Ok(()));
+        assert!(matches!(
+            backend.change_chat(&chat, &mute).await,
+            Err(WriteError::Failed(_))
+        ));
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 6, "a refused write is not repeated");
+        assert!(seen[2].contains("set_bucket") && seen[2].contains(r#""mute":true"#));
+    }
+
+    #[tokio::test]
     async fn a_channel_creation_sends_one_request_and_maps_each_reply() {
         let mut without_id = channel_reply();
         without_id["data"]
@@ -5586,7 +5648,7 @@ pub(crate) mod tests {
         .await;
         assert_eq!(
             backend.set_status(custom_change()).await,
-            Err(StatusError::Failed(BackendError::Rejected {
+            Err(WriteError::Failed(BackendError::Rejected {
                 reason: "изменение статуса запрещено BT_WRITE_ONLY_CHAT".into(),
                 permanent: true,
             }))
@@ -5661,7 +5723,7 @@ pub(crate) mod tests {
         for (reason, permanent) in [("NO_PERMISSION (15)", true), ("THROTTLED (18)", false)] {
             assert_eq!(
                 backend.set_status(custom_change()).await,
-                Err(StatusError::Failed(BackendError::Rejected {
+                Err(WriteError::Failed(BackendError::Rejected {
                     reason: reason.into(),
                     permanent,
                 }))
@@ -5670,7 +5732,7 @@ pub(crate) mod tests {
         for _ in 0..5 {
             assert!(matches!(
                 backend.set_status(custom_change()).await,
-                Err(StatusError::Unknown(_))
+                Err(WriteError::Unknown(_))
             ));
         }
         assert_eq!(sent.lock().unwrap().len(), 7);
@@ -6960,14 +7022,17 @@ pub(crate) mod tests {
         async fn follow_thread(&self, _: &ThreadId, _: bool) -> Result<(), BackendError> {
             unscripted()
         }
+        async fn change_chat(&self, _: &ChatId, _: &ChatChange) -> Result<(), WriteError> {
+            unscripted().map_err(WriteError::Failed)
+        }
         async fn own_status(&self) -> Result<OwnStatusRead, BackendError> {
             unscripted()
         }
         async fn saved_statuses(&self) -> Result<Vec<SavedStatus>, BackendError> {
             unscripted()
         }
-        async fn set_status(&self, _: StatusChange) -> Result<OwnStatus, StatusError> {
-            unscripted().map_err(StatusError::Failed)
+        async fn set_status(&self, _: StatusChange) -> Result<OwnStatus, WriteError> {
+            unscripted().map_err(WriteError::Failed)
         }
         async fn search_in_chat(
             &self,

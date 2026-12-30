@@ -277,6 +277,11 @@ impl Desktop {
                     StoreEvent::ThreadFollowed { follow, accepted } => {
                         this.show_toast(threads::follow_notice(*follow, *accepted).into(), cx)
                     }
+                    StoreEvent::ChatChanged { change, outcome } => {
+                        if let Some(notice) = info_panel::change_notice(change, outcome) {
+                            this.show_toast(notice, cx);
+                        }
+                    }
                     StoreEvent::SendRefused { draft, reason } => {
                         this.send_refused(draft.clone(), reason.clone(), cx)
                     }

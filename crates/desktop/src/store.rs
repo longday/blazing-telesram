@@ -4,13 +4,13 @@ use crate::format::{Clock, day_key};
 use async_channel::{Receiver, Sender};
 use bt_chat_core::client::REACTORS_PAGE;
 use bt_chat_core::model::{
-    Availability, ChatId, ChatKind, ChatMembers, ChatSummary, ClientEvent, Command, CommonChat,
-    ConnectionState, Delivery, DownloadFailure, Draft, GalleryItem, HistoryChunk, MediaFailure,
-    MediaKind, MediaListItem, MediaRef, MediaTab, Message, MessageBody, MessageHit, MessagePreview,
-    MessageTs, Notifications, OwnStatus, PayloadId, PinnedMessage, Presence, Profile, Reactor,
-    ReactorsPage, ReplyTarget, SavedStatus, SearchFailure, SearchHits, SearchId, StatusChange,
-    ThreadBrief, ThreadFilter, ThreadId, ThreadRef, ThreadSummary, UserCard, UserId,
-    parse_thread_id,
+    Availability, ChangeOutcome, ChatChange, ChatId, ChatKind, ChatMembers, ChatSummary,
+    ClientEvent, Command, CommonChat, ConnectionState, Delivery, DownloadFailure, Draft,
+    GalleryItem, HistoryChunk, MediaFailure, MediaKind, MediaListItem, MediaRef, MediaTab, Message,
+    MessageBody, MessageHit, MessagePreview, MessageTs, Notifications, OwnStatus, PayloadId,
+    PinnedMessage, Presence, Profile, Reactor, ReactorsPage, ReplyTarget, SavedStatus,
+    SearchFailure, SearchHits, SearchId, StatusChange, ThreadBrief, ThreadFilter, ThreadId,
+    ThreadRef, ThreadSummary, UserCard, UserId, parse_thread_id,
 };
 use bt_chat_core::reactions::{ReactionCode, Reactions};
 use gpui::{Context, EventEmitter, Task};
@@ -458,6 +458,11 @@ pub enum StoreEvent {
         follow: bool,
         accepted: bool,
     },
+    /// The answer to `change_chat`.
+    ChatChanged {
+        change: ChatChange,
+        outcome: ChangeOutcome,
+    },
     /// A send was not queued; the UI puts the text and reply target back.
     SendRefused {
         draft: Draft,
@@ -722,6 +727,8 @@ pub struct ChatStore {
     refresh_timer: Option<Task<()>>,
     /// The thread list (design D5). Held apart from `chats`: no thread is a chat row.
     threads: ThreadsState,
+    /// Chats whose change waits for its answer.
+    changing: HashSet<ChatId>,
     /// The open thread. The core has one open conversation at a time, so opening a thread
     /// replaces the chat in it; `selected` stays the user's chat and is opened again when the
     /// thread closes.
@@ -784,6 +791,7 @@ impl ChatStore {
             refresh: RefreshSchedule::default(),
             refresh_timer: None,
             threads: ThreadsState::default(),
+            changing: HashSet::new(),
             selected_thread: None,
             evicted_parent: None,
             dropped_row: None,
@@ -819,6 +827,7 @@ impl ChatStore {
         self.drafts.clear();
         self.typing.clear();
         self.threads = ThreadsState::default();
+        self.changing.clear();
         self.dropped_row = None;
         self.selected_thread = None;
         self.evicted_parent = None;
@@ -1164,6 +1173,14 @@ impl ChatStore {
             }
             ClientEvent::CreationUnverified { reason } => {
                 self.creation_failed(CreationState::Unverified { reason }, cx)
+            }
+            ClientEvent::ChatChanged {
+                chat,
+                change,
+                outcome,
+            } => {
+                self.changing.remove(&chat);
+                cx.emit(StoreEvent::ChatChanged { change, outcome });
             }
             ClientEvent::ThreadsFollowed(threads) => self.threads.followed = Some(threads),
             ClientEvent::ThreadFollowed {
@@ -1540,6 +1557,20 @@ impl ChatStore {
         self.dropped_row = Some(row.clone());
         if let Some(parent) = &row.parent {
             self.evicted_parent = Some(parent.clone());
+        }
+    }
+
+    /// Whether the controls that change `chat` work: online, with no change of it on the way.
+    pub fn can_change(&self, chat: &ChatId) -> bool {
+        self.connection == ConnectionState::Online && !self.changing.contains(chat)
+    }
+
+    /// The user changed `chat`. What the app shows of it follows the chat list, never the request.
+    pub fn change_chat(&mut self, chat: ChatId, change: ChatChange, cx: &mut Context<Self>) {
+        if self.can_change(&chat) {
+            self.changing.insert(chat.clone());
+            self.send(Command::ChangeChat { chat, change });
+            cx.notify();
         }
     }
 
