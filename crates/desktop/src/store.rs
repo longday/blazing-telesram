@@ -2780,6 +2780,7 @@ impl ChatStore {
         };
         let chat = message.chat.clone();
         let ts = message.timestamp;
+        let own_reply = message.outgoing && parse_thread_id(&chat.0).is_some();
         let change = match timeline.messages.binary_search_by_key(&ts, |m| m.timestamp) {
             Ok(i) if timeline.messages[i] == message => return,
             Ok(i) => {
@@ -2803,13 +2804,15 @@ impl ChatStore {
                     }
                 }
             }
-            // Before replies that are not sent yet nothing loaded can be missing.
+            // A confirmed reply of a thread whose page is not there yet stays before the pending
+            // ones. In a chat an old message here would hide the history between them.
             Err(0)
                 if timeline.reached_start
-                    || timeline
-                        .messages
-                        .iter()
-                        .all(|m| m.delivery != Delivery::Sent) =>
+                    || own_reply
+                        && timeline
+                            .messages
+                            .iter()
+                            .all(|m| m.delivery != Delivery::Sent) =>
             {
                 timeline.messages.insert(0, message);
                 TimelineChange::Delta {
