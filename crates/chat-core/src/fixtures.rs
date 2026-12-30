@@ -19,6 +19,8 @@ pub fn chat(id: &str, last: Option<MessageTs>, pinned: Option<u32>) -> ChatSumma
         partner: None,
         pinned_message: None,
         pin_action_ts: None,
+        description: None,
+        rights: Default::default(),
     }
 }
 

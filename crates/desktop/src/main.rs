@@ -5,6 +5,7 @@ mod audio;
 mod audio_pcm;
 #[cfg(any(windows, test))]
 mod badge_windows;
+mod chat_dialog;
 mod desktop;
 #[cfg(target_os = "macos")]
 mod dock;

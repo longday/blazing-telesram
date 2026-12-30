@@ -469,6 +469,8 @@ impl Backend for YandexBackend {
     async fn change_chat(&self, chat: &ChatId, change: &ChatChange) -> Result<(), WriteError> {
         let kind = match change {
             ChatChange::Muted(_) => "chat_mute",
+            ChatChange::Info { .. } => "chat_info",
+            ChatChange::Leave => "chat_leave",
         };
         if let Err(error) = write_guard(self.write_only.as_ref(), chat) {
             tracing::warn!(kind, "write blocked by BT_WRITE_ONLY_CHAT");
@@ -478,6 +480,12 @@ impl Backend for YandexBackend {
         let (client, _) = self.client().map_err(WriteError::Failed)?;
         let answer = match change {
             ChatChange::Muted(muted) => client.set_chat_muted(&chat.0, *muted).await.map(drop),
+            // No difference from the server's current texts is no request, and a success.
+            ChatChange::Info { title, description } => client
+                .edit_chat_info(&chat.0, title.as_deref(), description.as_deref())
+                .await
+                .map(drop),
+            ChatChange::Leave => client.leave_chat(&chat.0).await.map(drop),
         };
         answer.map_err(|error| match error {
             ManageError::NotSent(e) | ManageError::Rejected(e) => {
@@ -1865,6 +1873,13 @@ pub(crate) fn summary(chat: &WireChat, me: &str, users: &HashMap<String, WireUse
         }),
         // Also without a pin: an unpin snapshot keeps its action time for arbitration.
         pin_action_ts: chat.pin_action_ts,
+        description: chat.description.clone(),
+        rights: chat
+            .rights
+            .map_or_else(ChatRights::default, |rights| ChatRights {
+                edit: rights.change && chat.kind == WireChatKind::Group,
+                leave: rights.leave && chat.kind != WireChatKind::Private,
+            }),
     }
 }
 
@@ -3269,6 +3284,23 @@ pub(crate) mod tests {
             }),
             MessageBody::Text(String::new())
         );
+    }
+
+    #[test]
+    fn the_rights_of_a_chat_depend_on_its_kind() {
+        let users = HashMap::new();
+        let of = |kind, mask: Option<i64>| {
+            let mut chat = wire_chat(kind, Some("t"), None);
+            chat.rights = mask.map(yandex_proto::rights::Rights::from_mask);
+            let rights = summary(&chat, "me", &users).rights;
+            (rights.edit, rights.leave)
+        };
+        let both = Some(1 << 1 | 1 << 4);
+        assert_eq!(of(WireChatKind::Group, both), (true, true));
+        assert_eq!(of(WireChatKind::Channel, both), (false, true));
+        assert_eq!(of(WireChatKind::Private, both), (false, false));
+        assert_eq!(of(WireChatKind::Group, Some(1 << 1)), (false, true));
+        assert_eq!(of(WireChatKind::Group, None), (false, false));
     }
 
     #[test]
@@ -4697,6 +4729,8 @@ pub(crate) mod tests {
             partner: partner.map(|p| UserId(p.into())),
             pinned_message: None,
             pin_action_ts: None,
+            description: None,
+            rights: Default::default(),
         }
     }
 

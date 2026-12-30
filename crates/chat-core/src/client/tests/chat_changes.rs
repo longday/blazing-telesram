@@ -135,6 +135,34 @@ fn a_refused_or_lost_change_reads_the_list_once_and_is_not_repeated() {
 }
 
 #[test]
+fn changed_texts_come_from_the_list_and_a_left_chat_that_is_still_listed_stays() {
+    let (h, _) = changing(0);
+    h.fake.state().chats[0].title = "New".into();
+    h.fake.state().chats[0].description = Some("About".into());
+    let (title, description) = (Some("New".into()), Some("About".into()));
+    for change in [ChatChange::Info { title, description }, ChatChange::Leave] {
+        h.client.send(Command::ChangeChat {
+            chat: id("a"),
+            change,
+        });
+        assert_eq!(answered(&h), (ChangeOutcome::Accepted, vec![false]));
+        let row = h.cache().chat(&id("a")).unwrap().unwrap();
+        assert_eq!(row.title, "New");
+        assert_eq!(row.description.as_deref(), Some("About"));
+    }
+}
+
+#[test]
+fn a_row_cached_before_the_rights_existed_allows_nothing() {
+    let mut old = serde_json::to_value(chat("a", Some(10), None)).unwrap();
+    for field in ["rights", "description"] {
+        old.as_object_mut().unwrap().remove(field).unwrap();
+    }
+    let row: ChatSummary = serde_json::from_value(old).unwrap();
+    assert_eq!((row.rights, row.description), Default::default());
+}
+
+#[test]
 fn a_second_change_while_one_runs_is_dropped() {
     let (h, gates) = changing(1);
     change(&h);

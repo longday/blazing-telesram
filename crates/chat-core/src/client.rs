@@ -2367,6 +2367,9 @@ impl<B: Backend> Engine<B> {
                         let row = rows.into_iter().flatten().find(|row| row.id == chat);
                         if let Some(mut row) = row {
                             row.muted = entry.muted;
+                            row.title = entry.title.clone();
+                            row.description = entry.description.clone();
+                            row.rights = entry.rights;
                             self.db(self.cache.upsert_chat(&row));
                             self.emit(ClientEvent::ChatUpdated(row));
                         }

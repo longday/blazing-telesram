@@ -100,19 +100,47 @@ pub struct ChatSummary {
     /// it to discard stale pin updates. Absent in rows cached before the field existed.
     #[serde(default)]
     pub pin_action_ts: Option<i64>,
+    /// The chat's own description; `None` when it has none, and in rows cached before the field existed.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Absent in rows cached before the field existed, which load as "nothing is allowed".
+    #[serde(default)]
+    pub rights: ChatRights,
+}
+
+/// What the server lets the account do with a chat from its info panel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatRights {
+    /// Change the title and the description (group chats only).
+    pub edit: bool,
+    pub leave: bool,
 }
 
 /// A change of a chat the user asks for in its info panel.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ChatChange {
     Muted(bool),
+    /// The texts the user changed; `None` is a text left alone.
+    Info {
+        title: Option<String>,
+        description: Option<String>,
+    },
+    /// Take the account out of the chat.
+    Leave,
 }
 
 impl ChatChange {
-    /// Whether the chat's list entry shows the change.
+    /// Whether the chat's list entry shows the change. A chat that was left is in no list.
     pub fn shown_by(&self, entry: &ChatSummary) -> bool {
         match self {
             Self::Muted(muted) => entry.muted == *muted,
+            Self::Info { title, description } => {
+                title.as_ref().is_none_or(|text| entry.title == *text)
+                    && description
+                        .as_ref()
+                        .is_none_or(|text| entry.description.as_deref().unwrap_or("") == text)
+            }
+            Self::Leave => false,
         }
     }
 }

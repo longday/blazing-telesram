@@ -460,6 +460,7 @@ pub enum StoreEvent {
     },
     /// The answer to `change_chat`.
     ChatChanged {
+        chat: ChatId,
         change: ChatChange,
         outcome: ChangeOutcome,
     },
@@ -1180,7 +1181,11 @@ impl ChatStore {
                 outcome,
             } => {
                 self.changing.remove(&chat);
-                cx.emit(StoreEvent::ChatChanged { change, outcome });
+                cx.emit(StoreEvent::ChatChanged {
+                    chat,
+                    change,
+                    outcome,
+                });
             }
             ClientEvent::ThreadsFollowed(threads) => self.threads.followed = Some(threads),
             ClientEvent::ThreadFollowed {
@@ -6112,6 +6117,8 @@ mod tests {
                 partner: Some(UserId(format!("u-{tag}"))),
                 pinned_message: None,
                 pin_action_ts: None,
+                description: None,
+                rights: Default::default(),
             }
         }
 
@@ -6835,6 +6842,8 @@ mod tests {
                 partner: None,
                 pinned_message: pinned,
                 pin_action_ts: Some(7),
+                description: None,
+                rights: Default::default(),
             }
         }
 
@@ -7181,6 +7190,8 @@ mod tests {
                 partner: None,
                 pinned_message: None,
                 pin_action_ts: None,
+                description: None,
+                rights: Default::default(),
             }
         }
 
@@ -7311,6 +7322,8 @@ mod tests {
                 partner: None,
                 pinned_message: None,
                 pin_action_ts: None,
+                description: None,
+                rights: Default::default(),
             }
         }
 
@@ -8098,6 +8111,8 @@ mod tests {
                 partner: None,
                 pinned_message: None,
                 pin_action_ts: None,
+                description: None,
+                rights: Default::default(),
             }
         }
 

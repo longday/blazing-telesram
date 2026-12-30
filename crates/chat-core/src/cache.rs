@@ -980,6 +980,8 @@ mod tests {
             ChatSummary {
                 pinned_message: None,
                 pin_action_ts: None,
+                description: None,
+                rights: Default::default(),
                 ..pinned
             }
         );

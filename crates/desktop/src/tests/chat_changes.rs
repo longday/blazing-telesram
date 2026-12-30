@@ -1,7 +1,8 @@
 //! The controls of the info panel that change the chat (`restructure-chat-info-panel`).
 
 use super::*;
-use bt_chat_core::model::{ChangeOutcome, ChatChange};
+use crate::chat_dialog::ChatDialog;
+use bt_chat_core::model::{ChangeOutcome, ChatChange, ChatRights};
 
 fn mute(muted: bool) -> Command {
     let (chat, change) = (chat_g(), ChatChange::Muted(muted));
@@ -52,7 +53,7 @@ fn a_sound_change_that_did_not_work_is_told_and_can_be_tried_again(cx: &mut Test
     for (outcome, notice) in [
         (
             ChangeOutcome::Refused("нет прав".into()),
-            "Звук чата: изменение не применено. нет прав",
+            "Звук чата: не выполнено. нет прав",
         ),
         (
             ChangeOutcome::Unknown,
@@ -98,4 +99,248 @@ fn sound_does_nothing_offline(cx: &mut TestAppContext) {
     h.commands();
     click(cx, "info-tile-sound");
     assert!(h.commands().is_empty());
+}
+
+/// The open group "g" the account may edit and leave, with its panel.
+fn open_admin_info(h: &Harness, cx: &mut VisualTestContext) {
+    open_info(h, cx);
+    h.feed(cx, [described("Команда", "О чате")]);
+    h.commands();
+}
+
+fn described(title: &str, description: &str) -> ClientEvent {
+    let mut group = chat("g", ChatKind::Group, title, Some(1));
+    group.description = Some(description.into());
+    group.rights = ChatRights {
+        edit: true,
+        leave: true,
+    };
+    ClientEvent::ChatsReplaced(vec![group])
+}
+
+fn type_settings(
+    h: &Harness,
+    cx: &mut VisualTestContext,
+    title: Option<&str>,
+    description: Option<&str>,
+) {
+    let (title_input, description_input) = h.desktop.read_with(cx, |d, _| match d.chat_dialog() {
+        Some(ChatDialog::Settings(s)) => (s.title.clone(), s.description.clone()),
+        _ => panic!("the settings are not open"),
+    });
+    for (input, text) in [(title_input, title), (description_input, description)] {
+        if let Some(text) = text {
+            input.update(cx, |input, cx| input.set_text(text, cx));
+        }
+    }
+    cx.run_until_parked();
+}
+
+/// The title, the description and the notice of the open settings.
+fn settings(h: &Harness, cx: &mut VisualTestContext) -> Option<(String, String, Option<String>)> {
+    h.desktop.read_with(cx, |d, cx| match d.chat_dialog() {
+        Some(ChatDialog::Settings(s)) => Some((
+            s.title.read(cx).content.to_string(),
+            s.description.read(cx).content.to_string(),
+            s.notice.clone(),
+        )),
+        _ => None,
+    })
+}
+
+fn info(title: Option<&str>, description: Option<&str>) -> ChatChange {
+    ChatChange::Info {
+        title: title.map(Into::into),
+        description: description.map(Into::into),
+    }
+}
+
+fn sent(change: ChatChange) -> Command {
+    let chat = chat_g();
+    Command::ChangeChat { chat, change }
+}
+
+fn answered(change: ChatChange, outcome: ChangeOutcome) -> ClientEvent {
+    let chat = chat_g();
+    ClientEvent::ChatChanged {
+        chat,
+        change,
+        outcome,
+    }
+}
+
+#[gpui::test]
+fn a_chat_without_rights_offers_neither_settings_nor_leaving(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_info(&h, cx);
+    assert!(shown(cx, "info-tile-sound"));
+    assert!(!shown(cx, "info-tile-settings"));
+    assert!(!shown(cx, "info-tile-leave"));
+}
+
+#[gpui::test]
+fn saving_sends_only_what_changed_and_an_accepted_save_closes_the_dialog(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_admin_info(&h, cx);
+    click(cx, "info-tile-settings");
+    assert_eq!(
+        settings(&h, cx),
+        Some(("Команда".into(), "О чате".into(), None))
+    );
+    click(cx, "chat-settings-save");
+    assert!(h.commands().is_empty(), "nothing changed");
+    type_settings(&h, cx, Some(" Новая "), None);
+    cx.simulate_keystrokes("enter");
+    assert!(h.commands().is_empty(), "Enter does not save");
+    click(cx, "chat-settings-save");
+    let change = info(Some("Новая"), None);
+    assert_eq!(h.commands(), [sent(change.clone())]);
+    click(cx, "chat-settings-save");
+    assert!(h.commands().is_empty(), "one request at a time");
+    h.feed(
+        cx,
+        [
+            described("Новая", "О чате"),
+            answered(change, ChangeOutcome::Accepted),
+        ],
+    );
+    assert_eq!(settings(&h, cx), None);
+    assert_eq!(toast(&h, cx), None);
+    assert!(info_open(&h, cx));
+
+    h.commands();
+    click(cx, "info-tile-settings");
+    type_settings(&h, cx, None, Some(""));
+    click(cx, "chat-settings-save");
+    assert_eq!(h.commands(), [sent(info(None, Some("")))]);
+}
+
+#[gpui::test]
+fn settings_that_are_not_valid_cannot_be_saved(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_admin_info(&h, cx);
+    click(cx, "info-tile-settings");
+    let long_title = "я".repeat(251);
+    let long_description = "я".repeat(501);
+    for (title, description) in [
+        ("  ", "О чате"),
+        (long_title.as_str(), "О чате"),
+        ("Команда", long_description.as_str()),
+    ] {
+        type_settings(&h, cx, Some(title), Some(description));
+        click(cx, "chat-settings-save");
+        assert!(h.commands().is_empty());
+    }
+    type_settings(&h, cx, Some(&"я".repeat(250)), Some(&"я".repeat(500)));
+    click(cx, "chat-settings-save");
+    assert_eq!(h.commands().len(), 1, "the limits themselves are valid");
+}
+
+#[gpui::test]
+fn a_save_that_did_not_work_keeps_the_dialog_and_what_was_typed(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_admin_info(&h, cx);
+    click(cx, "info-tile-settings");
+    type_settings(&h, cx, Some("Новая"), None);
+    let change = info(Some("Новая"), None);
+    for (outcome, notice) in [
+        (
+            ChangeOutcome::Refused("нет прав".into()),
+            "Настройки чата: не выполнено. нет прав",
+        ),
+        (
+            ChangeOutcome::Unknown,
+            "Настройки чата: результат неизвестен, ответ не получен",
+        ),
+    ] {
+        click(cx, "chat-settings-save");
+        assert_eq!(h.commands(), [sent(change.clone())]);
+        h.feed(
+            cx,
+            [
+                described("Чужая", "Чужое"),
+                answered(change.clone(), outcome),
+            ],
+        );
+        assert!(h.commands().is_empty(), "nothing is sent by itself");
+        assert_eq!(
+            settings(&h, cx),
+            Some(("Новая".into(), "О чате".into(), Some(notice.into())))
+        );
+    }
+    h.feed(cx, [ClientEvent::ChatsReplaced(vec![])]);
+    assert_eq!(settings(&h, cx), None, "the chat is gone");
+    assert!(!info_open(&h, cx));
+}
+
+#[gpui::test]
+fn cancel_and_escape_close_the_dialogs_and_send_nothing(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_admin_info(&h, cx);
+    for (tile, cancel) in [
+        ("info-tile-settings", "chat-settings-cancel"),
+        ("info-tile-leave", "leave-stay"),
+    ] {
+        for by_key in [false, true] {
+            click(cx, tile);
+            assert!(h.desktop.read_with(cx, |d, _| d.chat_dialog().is_some()));
+            if by_key {
+                cx.simulate_keystrokes("escape");
+            } else {
+                click(cx, cancel);
+            }
+            assert!(h.desktop.read_with(cx, |d, _| d.chat_dialog().is_none()));
+            assert!(info_open(&h, cx), "only the dialog closes");
+        }
+    }
+    assert!(h.commands().is_empty());
+}
+
+#[gpui::test]
+fn leaving_is_asked_first_and_the_chat_goes_when_the_list_says_so(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_admin_info(&h, cx);
+    cx.simulate_input("черновик");
+    writes(&h);
+    click(cx, "info-tile-leave");
+    assert!(shown(cx, "leave-dialog"));
+    assert!(h.commands().is_empty(), "the tile sends nothing");
+    click(cx, "leave-confirm");
+    assert_eq!(h.commands(), [sent(ChatChange::Leave)]);
+
+    h.feed(cx, [answered(ChatChange::Leave, ChangeOutcome::Accepted)]);
+    assert!(!info_open(&h, cx));
+    let listed = |h: &Harness, cx: &mut VisualTestContext| {
+        h.store.read_with(cx, |s, _| s.chat(&chat_g()).is_some())
+    };
+    assert!(listed(&h, cx), "the list still has it");
+    h.feed(cx, [ClientEvent::ChatsReplaced(vec![])]);
+    assert!(!listed(&h, cx));
+    assert_eq!(h.store.read_with(cx, |s, _| s.selected().cloned()), None);
+    assert_eq!(composer_text(&h, cx), "", "as for any chat that is gone");
+}
+
+#[gpui::test]
+fn a_leave_that_did_not_work_is_told_and_leaves_the_panel_open(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_admin_info(&h, cx);
+    for (outcome, notice) in [
+        (
+            ChangeOutcome::Refused("нет прав".into()),
+            "Выход из чата: не выполнено. нет прав",
+        ),
+        (
+            ChangeOutcome::Unknown,
+            "Выход из чата: результат неизвестен, ответ не получен",
+        ),
+    ] {
+        click(cx, "info-tile-leave");
+        click(cx, "leave-confirm");
+        assert_eq!(h.commands(), [sent(ChatChange::Leave)]);
+        h.feed(cx, [answered(ChatChange::Leave, outcome)]);
+        assert_eq!(toast(&h, cx).as_deref(), Some(notice));
+        assert!(info_open(&h, cx));
+        assert!(h.desktop.read_with(cx, |d, _| d.chat_dialog().is_none()));
+        assert!(h.commands().is_empty());
+    }
 }

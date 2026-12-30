@@ -111,6 +111,8 @@ fn a_pin_push_in_a_cached_chat_emits_only_pin_changed_and_leaves_the_row_alone()
     let unpinned = ChatSummary {
         pinned_message: None,
         pin_action_ts: None,
+        description: None,
+        rights: Default::default(),
         ..after
     };
     assert_eq!(unpinned, before);
@@ -879,11 +881,15 @@ fn the_rest_of_a_stale_summary_still_applies() {
         ChatSummary {
             pinned_message: None,
             pin_action_ts: None,
+            description: None,
+            rights: Default::default(),
             ..after
         },
         ChatSummary {
             pinned_message: None,
             pin_action_ts: None,
+            description: None,
+            rights: Default::default(),
             ..stale
         }
     );
