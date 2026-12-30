@@ -1804,3 +1804,130 @@ fn a_primary_modifier_click_on_the_reply_count_selects_the_message_and_opens_not
     assert!(!shown(cx, "thread-view"));
     assert!(h.commands().is_empty());
 }
+
+// ---- following a thread (add-threads-write D7) ----
+
+/// The row of the thread of message 1 of the chat "g", whose parent is not on a loaded page.
+fn followed_row() -> ThreadSummary {
+    ThreadSummary {
+        id: thread_of(PARENT_TS),
+        parent: Some(text("g", PARENT_TS)),
+        replies: 4,
+        ..thread_row(1, 20, 0, false)
+    }
+}
+
+/// The thread of `PARENT_TS` opened, with the server's list saying whether it is followed.
+fn followed_view(
+    cx: &mut TestAppContext,
+    followed: Option<bool>,
+) -> (Harness, &mut VisualTestContext) {
+    let rows = Vec::from_iter((followed != Some(false)).then(followed_row));
+    let (h, cx) = threads_harness(cx, rows);
+    let thread = thread_of(PARENT_TS);
+    if let Some(followed) = followed {
+        let list = followed.then(|| thread.clone());
+        h.feed(
+            cx,
+            [ClientEvent::ThreadsFollowed(list.into_iter().collect())],
+        );
+    }
+    h.store
+        .update(cx, |s, cx| s.select_thread(thread.clone(), cx));
+    h.feed(cx, [history(&thread.0, vec![text(&thread.0, 9)], true)]);
+    h.commands();
+    (h, cx)
+}
+
+fn follow_command(follow: bool) -> Command {
+    let thread = thread_of(PARENT_TS);
+    Command::FollowThread { thread, follow }
+}
+
+fn follow_answer(follow: bool, accepted: bool) -> ClientEvent {
+    ClientEvent::ThreadFollowed {
+        thread: thread_of(PARENT_TS),
+        follow,
+        accepted,
+    }
+}
+
+#[gpui::test]
+fn no_follow_control_before_the_servers_list_is_read(cx: &mut TestAppContext) {
+    let (_h, cx) = followed_view(cx, None);
+    assert!(shown(cx, "thread-close"));
+    assert!(!shown(cx, "thread-follow") && !shown(cx, "thread-unfollow"));
+}
+
+#[gpui::test]
+fn unfollowing_keeps_the_thread_open_with_its_parent_and_count(cx: &mut TestAppContext) {
+    let (h, cx) = followed_view(cx, Some(true));
+    click(cx, "thread-unfollow");
+    assert_eq!(h.commands(), [follow_command(false)]);
+    let follows =
+        |h: &Harness, cx: &mut VisualTestContext| h.store.read_with(cx, |s, _| s.thread_followed());
+    assert_eq!(follows(&h, cx), Some(true), "until the answer");
+    click(cx, "thread-unfollow");
+    assert!(h.commands().is_empty(), "one request at a time");
+
+    h.feed(
+        cx,
+        [ClientEvent::Threads(vec![]), follow_answer(false, true)],
+    );
+    assert_eq!(toast(&h, cx).as_deref(), Some("Вы отписались от треда"));
+    assert_eq!(follows(&h, cx), Some(false));
+    assert!(shown(cx, "thread-follow"));
+    assert!(shown(cx, msg!(9)) && !shown(cx, "thread-parent-missing"));
+    let title = h.store.read_with(cx, |s, _| {
+        s.thread_title().map(|(chat, n)| (chat.to_owned(), n))
+    });
+    assert_eq!(title, Some(("Команда 1".into(), 4)));
+
+    click(cx, "thread-follow");
+    assert_eq!(h.commands(), [follow_command(true)]);
+    h.feed(cx, [follow_answer(true, true)]);
+    assert_eq!(toast(&h, cx).as_deref(), Some("Вы подписались на тред"));
+    assert_eq!(follows(&h, cx), Some(true));
+}
+
+#[gpui::test]
+fn an_unfollowed_thread_without_a_known_parent_keeps_its_title(cx: &mut TestAppContext) {
+    let (h, cx) = followed_view(cx, Some(true));
+    h.feed(cx, [ClientEvent::Threads(vec![parentless(followed_row())])]);
+    h.feed(
+        cx,
+        [ClientEvent::Threads(vec![]), follow_answer(false, true)],
+    );
+    let title = h.store.read_with(cx, |s, _| {
+        s.thread_title().map(|(chat, n)| (chat.to_owned(), n))
+    });
+    assert_eq!(title, Some(("Команда 1".into(), 4)));
+}
+
+#[gpui::test]
+fn a_refused_follow_change_is_told_and_can_be_tried_again(cx: &mut TestAppContext) {
+    for followed in [true, false] {
+        let mut cx = cx.clone();
+        let (h, cx) = followed_view(&mut cx, Some(followed));
+        let (control, notice) = if followed {
+            ("thread-unfollow", "Не удалось отписаться от треда")
+        } else {
+            ("thread-follow", "Не удалось подписаться на тред")
+        };
+        click(cx, control);
+        assert_eq!(h.commands(), [follow_command(!followed)]);
+        h.feed(cx, [follow_answer(!followed, false)]);
+        assert_eq!(toast(&h, cx).as_deref(), Some(notice));
+        click(cx, control);
+        assert_eq!(h.commands(), [follow_command(!followed)]);
+    }
+}
+
+#[gpui::test]
+fn a_thread_nobody_answered_in_has_no_follow_control(cx: &mut TestAppContext) {
+    let (h, cx) = open_chat_with(cx, text("g", PARENT_TS));
+    h.feed(cx, [ClientEvent::ThreadsFollowed(Default::default())]);
+    right_click(cx, msg!(1_700_000_000_000_002));
+    click(cx, "menu-discuss");
+    assert!(shown(cx, "thread-header") && !shown(cx, "thread-follow"));
+}

@@ -3,6 +3,7 @@
 //! is merged into the cache and pruned by a complete answer alone. The cache is a real
 //! (temporary) one; the backend is the fake of the parent module.
 
+mod follow;
 mod writes;
 
 use super::*;

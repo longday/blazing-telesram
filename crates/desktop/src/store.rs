@@ -69,6 +69,10 @@ pub struct ThreadsState {
     /// `LoadThreads` found nothing to show; cleared by the next list and by a new request. Rows
     /// already held stay.
     pub error: bool,
+    /// The threads the account follows; `None` until the server's list was read.
+    followed: Option<HashSet<ThreadId>>,
+    /// Threads whose follow change has not answered.
+    following: HashSet<ThreadId>,
 }
 
 impl ThreadsState {
@@ -449,6 +453,11 @@ pub enum StoreEvent {
         chat: ChatId,
         reason: String,
     },
+    /// The answer to `toggle_follow`; `accepted` false: nothing changed as far as is known.
+    ThreadFollowed {
+        follow: bool,
+        accepted: bool,
+    },
     /// A send was not queued; the UI puts the text and reply target back.
     SendRefused {
         draft: Draft,
@@ -721,6 +730,8 @@ pub struct ChatStore {
     /// thread stays open and goes on showing it as last known. The core's cache dropped it as well,
     /// so until an edit or a history page brings it back no count or reaction change arrives for it.
     evicted_parent: Option<Message>,
+    /// The open thread's row, once the list lost it (it was unfollowed): the title of the view.
+    dropped_row: Option<ThreadSummary>,
     /// The newest page of the open thread could not be read.
     thread_failed: bool,
 }
@@ -775,6 +786,7 @@ impl ChatStore {
             threads: ThreadsState::default(),
             selected_thread: None,
             evicted_parent: None,
+            dropped_row: None,
             thread_failed: false,
         }
     }
@@ -807,6 +819,7 @@ impl ChatStore {
         self.drafts.clear();
         self.typing.clear();
         self.threads = ThreadsState::default();
+        self.dropped_row = None;
         self.selected_thread = None;
         self.evicted_parent = None;
     }
@@ -1152,7 +1165,24 @@ impl ChatStore {
             ClientEvent::CreationUnverified { reason } => {
                 self.creation_failed(CreationState::Unverified { reason }, cx)
             }
+            ClientEvent::ThreadsFollowed(threads) => self.threads.followed = Some(threads),
+            ClientEvent::ThreadFollowed {
+                thread,
+                follow,
+                accepted,
+            } => {
+                self.threads.following.remove(&thread);
+                if let Some(followed) = self.threads.followed.as_mut().filter(|_| accepted) {
+                    if follow {
+                        followed.insert(thread);
+                    } else {
+                        followed.remove(&thread);
+                    }
+                }
+                cx.emit(StoreEvent::ThreadFollowed { follow, accepted });
+            }
             ClientEvent::Threads(rows) => {
+                self.keep_row_of_open_thread(&rows);
                 self.threads.replace(rows);
                 self.want_thread_media();
             }
@@ -1496,6 +1526,51 @@ impl ChatStore {
         Some((parent, message))
     }
 
+    /// The open thread is about to lose its row (it was unfollowed): the view keeps what it shows of it.
+    fn keep_row_of_open_thread(&mut self, rows: &[ThreadSummary]) {
+        let Some(id) = &self.selected_thread else {
+            return;
+        };
+        if rows.iter().any(|row| &row.id == id) {
+            return;
+        }
+        let Some(row) = self.threads.rows.iter().find(|row| &row.id == id) else {
+            return;
+        };
+        self.dropped_row = Some(row.clone());
+        if let Some(parent) = &row.parent {
+            self.evicted_parent = Some(parent.clone());
+        }
+    }
+
+    /// Whether the account follows the open thread: `None` while that is not known, and for a thread
+    /// nobody has answered in, which does not exist yet.
+    pub fn thread_followed(&self) -> Option<bool> {
+        let id = self.selected_thread.as_ref()?;
+        let followed = self.threads.followed.as_ref()?.contains(id);
+        (followed || !self.thread_unstarted()).then_some(followed)
+    }
+
+    /// Whether a follow change of the open thread waits for its answer.
+    pub fn follow_pending(&self) -> bool {
+        (self.selected_thread.as_ref()).is_some_and(|id| self.threads.following.contains(id))
+    }
+
+    /// The user chose the follow control of the open thread. What it shows changes with the answer.
+    pub fn toggle_follow(&mut self, cx: &mut Context<Self>) {
+        let (Some(thread), Some(followed)) = (self.selected_thread.clone(), self.thread_followed())
+        else {
+            return;
+        };
+        if self.threads.following.insert(thread.clone()) {
+            self.send(Command::FollowThread {
+                thread,
+                follow: !followed,
+            });
+            cx.notify();
+        }
+    }
+
     fn loaded_message(&self, chat: &ChatId, ts: MessageTs) -> Option<&Message> {
         let messages = &self.timelines.get(chat)?.messages;
         let at = messages.binary_search_by_key(&ts, |m| m.timestamp).ok()?;
@@ -1534,8 +1609,16 @@ impl ChatStore {
         if let Some(row) = self.threads.rows.iter().find(|row| &row.id == id) {
             return Some((&row.parent_chat_title, row.replies));
         }
-        let (chat, message) = self.thread_parent()?;
-        Some((&self.chat(&chat)?.title, message.thread.as_ref()?.replies))
+        let counted = self.thread_parent().and_then(|(chat, message)| {
+            Some((self.chat(&chat)?.title.as_str(), message.thread?.replies))
+        });
+        let dropped = (self.dropped_row.as_ref())
+            .filter(|row| &row.id == id)
+            .map(|row| (row.parent_chat_title.as_str(), row.replies));
+        match (counted, dropped) {
+            (Some((title, a)), Some((_, b))) => Some((title, a.max(b))),
+            (a, b) => a.or(b),
+        }
     }
 
     /// Whether nobody has answered in the open thread as far as is known here: the list lacks it, and its
@@ -1543,6 +1626,7 @@ impl ChatStore {
     pub fn thread_unstarted(&self) -> bool {
         let listed = |id| self.threads.rows.iter().any(|row| &row.id == id);
         !self.selected_thread.as_ref().is_some_and(listed)
+            && self.dropped_row.as_ref().map(|row| &row.id) != self.selected_thread.as_ref()
             && self
                 .thread_parent()
                 .is_some_and(|(_, m)| m.thread.is_none_or(|t| t.replies == 0))

@@ -274,6 +274,9 @@ impl Desktop {
                         this.resume_reads(cx);
                     }
                     StoreEvent::ActionFailed { reason, .. } => this.show_toast(reason.clone(), cx),
+                    StoreEvent::ThreadFollowed { follow, accepted } => {
+                        this.show_toast(threads::follow_notice(*follow, *accepted).into(), cx)
+                    }
                     StoreEvent::SendRefused { draft, reason } => {
                         this.send_refused(draft.clone(), reason.clone(), cx)
                     }
@@ -2350,6 +2353,7 @@ impl Desktop {
         let thread_head = in_thread.then(|| {
             (
                 threads::header_title(store.thread_title()),
+                (store.thread_followed()).map(|followed| (followed, store.follow_pending())),
                 store.thread_parent().map(|(_, message)| message.clone()),
             )
         });
@@ -2418,7 +2422,7 @@ impl Desktop {
             picking: self.picking.clone(),
             in_thread,
         };
-        let parent = thread_head.as_ref().map(|(_, parent)| {
+        let parent = thread_head.as_ref().map(|(_, _, parent)| {
             threads::parent_block(
                 parent
                     .as_ref()
@@ -2600,7 +2604,7 @@ impl Desktop {
             .flex_col()
             .when(in_thread, |d| d.debug_selector(|| "thread-view".into()))
             .child(match thread_head {
-                Some((title, _)) => threads::pane_header(title, cx),
+                Some((title, follow, _)) => threads::pane_header(title, follow, cx),
                 None => div()
                     .id("chat-header")
                     .debug_selector(|| "chat-header".into())

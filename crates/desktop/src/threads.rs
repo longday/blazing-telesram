@@ -393,9 +393,26 @@ fn row_view(
         .on_click(cx.listener(move |this, _, _, cx| this.open_thread(id.clone(), cx)))
 }
 
+/// What the user is told when a follow change was answered.
+pub(crate) fn follow_notice(follow: bool, accepted: bool) -> &'static str {
+    match (follow, accepted) {
+        (true, true) => "Вы подписались на тред",
+        (false, true) => "Вы отписались от треда",
+        (true, false) => "Не удалось подписаться на тред",
+        (false, false) => "Не удалось отписаться от треда",
+    }
+}
+
 /// The header of the thread view, in place of the chat's: the title and the control that closes the view.
-/// Debug selectors: `thread-header`, `thread-header-title`, `thread-close`.
-pub(crate) fn pane_header(title: String, cx: &mut Context<Desktop>) -> AnyElement {
+/// `follow` is whether the account follows the thread and whether a change of that waits for its answer
+/// (then the control does nothing); without it there is no control.
+/// Debug selectors: `thread-header`, `thread-header-title`, `thread-follow`, `thread-unfollow`,
+/// `thread-close`.
+pub(crate) fn pane_header(
+    title: String,
+    follow: Option<(bool, bool)>,
+    cx: &mut Context<Desktop>,
+) -> AnyElement {
     div()
         .debug_selector(|| "thread-header".into())
         .h(px(56.))
@@ -415,6 +432,33 @@ pub(crate) fn pane_header(title: String, cx: &mut Context<Desktop>) -> AnyElemen
                 .font_weight(FontWeight::MEDIUM)
                 .ellipsis(title),
         )
+        .when_some(follow, |header, (followed, pending)| {
+            let (selector, label) = if followed {
+                ("thread-unfollow", "Отписаться от треда")
+            } else {
+                ("thread-follow", "Подписаться на тред")
+            };
+            header.child(
+                div()
+                    .id("thread-follow")
+                    .debug_selector(move || selector.into())
+                    .flex_none()
+                    .px(px(10.))
+                    .py(px(6.))
+                    .rounded(px(8.))
+                    .text_size(px(13.))
+                    .child(label)
+                    .when(pending, |b| b.text_color(rgb(MUTED)).cursor_default())
+                    .when(!pending, |b| {
+                        b.text_color(rgb(ACCENT))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(ROW_HOVER)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.store.update(cx, |store, cx| store.toggle_follow(cx))
+                            }))
+                    }),
+            )
+        })
         .child(
             div()
                 .id("thread-close")

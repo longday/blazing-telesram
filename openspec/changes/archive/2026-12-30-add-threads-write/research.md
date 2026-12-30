@@ -50,7 +50,7 @@ The server's answer where threads are not allowed stays unknown: it would take a
 - **L1:** accepted. The answer carries `SeqNo`, and the echo has the same timestamp and `SeqNo`. The thread's read position moves to the own reply; the parent chat's does not.
 - **L2:** edit, reaction, its removal and delete work with the thread id, and their pushes arrive under it. A delete does **not** lower the thread's last number or its reply count; the row stays as deleted.
 - **L3:** `SeenMarker` with `SeqNo` 3 of 4 moves the thread's read position to 3 and leaves 1 unread; the parent chat is unchanged.
-- **L4:** `leave_thread` answers with the rights `join` and not `leave`, and the thread leaves the list; its history stays readable. `join_to_thread` answers the reverse, and the thread is back in the list with its read position. So here the list is the set of followed threads.
+- **L4:** `leave_thread` answers with the rights `join` and not `leave`, and the thread leaves the list; its history stays readable. `join_to_thread` answers the reverse, and the thread is back in the list with its read position. So here the list is the set of followed threads. From the app: a list read right after the accepted leave still held the thread; seconds later it did not. A second leave is refused.
 - **L5:** the first `Plain` with a derived id creates the thread with `SeqNo` 1 and puts it into the author's list, so it subscribes the author.
 
 Read only, no approval needed: **L0**, which existing read returns the account's relation (`JOIN`, `LEAVE`) to a thread, listed and unlisted. Static half (2026-12-30):
@@ -61,4 +61,4 @@ Read only, no approval needed: **L0**, which existing read returns the account's
 - Live half (2026-12-30, `bt-probe thread-rights`, reads only). All 308 entries of the thread list had `MyRole.Rights`; every mask had `leave` and none had `join`. So being in the list and being subscribed coincided for this account.
 - Live: `get_chats_info` with a thread's id answered with the record of the **parent chat** (3 listed threads and 1 unlisted). Its `rights` is a list of names on the record itself, and it describes the chat, not the thread. Asked without `supported_features`; not tried with it.
 - A missing thread (live, read only, 2026-12-30): the `history` read of a derived id that has no thread is answered `ok` with no messages.
-- Outcome: the relation is known for a listed thread and, per the bundle, from the answer of `join_to_thread` or `leave_thread` (L4 checks it). No read found gives it for an unlisted thread. Design D7 therefore stops unit C (4.2 to 4.5) for the user's decision.
+- Outcome: the relation is known for a listed thread and, per the bundle, from the answer of `join_to_thread` or `leave_thread` (L4 checks it). No read found gives it for an unlisted thread. The user decided on 2026-12-30 to derive it from the list (design D7).

@@ -502,6 +502,13 @@ impl Cache {
         Ok(())
     }
 
+    /// Deletes the thread's row only: its replies stay, for a view that shows them.
+    pub fn delete_thread_row(&self, id: &ThreadId) -> Result<(), CacheError> {
+        self.conn
+            .execute("DELETE FROM threads WHERE id = ?1", [&id.0])?;
+        Ok(())
+    }
+
     /// Deletes the thread's row, its replies and its loaded range; nothing of another thread or
     /// of a chat.
     pub fn delete_thread(&self, id: &ThreadId) -> Result<(), CacheError> {
