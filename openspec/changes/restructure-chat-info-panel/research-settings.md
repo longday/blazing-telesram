@@ -156,3 +156,14 @@ Same date and group, the app in the VM with the same guard. The tile opened the 
 title and description; a changed title, then a changed description were saved, one `set_chat_info`
 request each (HTTP 200). The dialog closed, the chat row, the header and the panel showed the new
 title, and the dialog opened again held both new texts, with «Сохранить» disabled.
+
+### The web client's view (the arbiter of design D9)
+
+Read by the agent in the web client, signed in to the same account (the user delegated the look). The
+edited group was compared with a second group, created the same way and never edited: the new title and
+description are shown, and the nine switches of the web settings (the public link and the eight member
+rights) are the same in both groups. **Limit:** the public link was off in both, so this does not show
+that an edit keeps a link that is on.
+
+A group created by the probe carries no `OrganizationIds`; the web client lists it under «Внешние
+чаты», not under the organisation.

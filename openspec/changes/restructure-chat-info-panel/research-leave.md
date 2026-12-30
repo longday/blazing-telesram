@@ -251,3 +251,11 @@ can tell the bits apart.
    keeps both hidden until the next list refresh, as the contract says.
 6. No wire change is needed beyond the typed parse of `MyRole.Rights`, `ChatInfo.Version` and
    (for 3.1) `ChatInfo.Description`: `WireChat.raw` already holds all of them.
+
+## R-app: «Выйти» in the app (4.5)
+
+Date 2026-12-30, a throwaway group with two members, the write guard set to exactly it. The question
+named the group; «Выйти» sent one `leave` (HTTP 200). The panel and the chat closed, the row left the
+chat list, and the web client of the same account no longer listed the group. A server search hit found
+before the leave stays in the search results until the next search. The target was a group: leaving a
+channel («Отписаться») is checked by tests only.
