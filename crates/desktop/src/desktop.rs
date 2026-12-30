@@ -2425,10 +2425,10 @@ impl Desktop {
                     .map(|message| timeline::parent_row(&ctx, message, cx)),
             )
         });
-        let content = if unstarted {
-            centered("thread-start", "Начало обсуждения")
-        } else if thread_failed && (!loaded || empty) {
+        let content = if thread_failed && (!loaded || empty) {
             threads::load_error(cx).size_full().into_any_element()
+        } else if unstarted {
+            centered("thread-start", "Начало обсуждения")
         } else if !loaded {
             centered("timeline-loading-initial", "Загрузка сообщений…")
         } else if empty {

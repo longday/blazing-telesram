@@ -1459,6 +1459,46 @@ fn a_thread_nobody_answered_shows_its_start_until_the_first_reply(cx: &mut TestA
 }
 
 #[gpui::test]
+fn a_thread_without_known_replies_whose_page_failed_offers_the_retry(cx: &mut TestAppContext) {
+    let (h, cx) = open_chat_with(cx, text("g", PARENT_TS));
+    right_click(cx, msg!(1_700_000_000_000_002));
+    click(cx, "menu-discuss");
+    let thread = thread_of(PARENT_TS);
+    let failure = ClientEvent::ThreadPage {
+        thread: thread.clone(),
+        loaded: false,
+    };
+    h.feed(cx, [history(&thread.0, vec![], false), failure]);
+    assert!(shown(cx, "thread-load-error"));
+    h.commands();
+    click(cx, "thread-load-retry");
+    assert_eq!(h.commands(), [Command::OpenThread(thread)]);
+}
+
+#[gpui::test]
+fn a_confirmed_reply_stays_in_view_before_one_that_is_still_pending(cx: &mut TestAppContext) {
+    let (h, cx) = threads_harness(cx, vec![thread_row(1, 20, 3, false)]);
+    open_thread_view(&h, cx, 1, vec![], false);
+    let id = tid(1).0;
+    h.feed(
+        cx,
+        [
+            ClientEvent::MessageUpserted(pending(&id, 8, "p1", "раз")),
+            ClientEvent::MessageUpserted(pending(&id, 9, "p2", "два")),
+            ClientEvent::PendingSettled {
+                chat: thread_chat(1),
+                payload: PayloadId("p1".into()),
+            },
+            ClientEvent::ThreadMessage {
+                thread: tid(1),
+                message: own(&id, 5, "раз"),
+            },
+        ],
+    );
+    assert!(shown(cx, msg!(5)) && shown(cx, msg!(9)));
+}
+
+#[gpui::test]
 fn discuss_on_a_message_with_replies_opens_its_thread(cx: &mut TestAppContext) {
     let (h, cx) = open_threaded_chat(cx);
     right_click(cx, msg!(1_700_000_000_000_002));

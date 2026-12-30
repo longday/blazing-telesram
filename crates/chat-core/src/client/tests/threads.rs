@@ -1179,6 +1179,7 @@ fn a_switch_publishes_the_new_accounts_cached_threads_and_a_failing_refresh_adds
 
     // The read that follows on connecting fails: the rows stay shown, nothing else is said.
     bare.engine.threads_read = Some(ThreadsRead {
+        mark: 0,
         seq: 1,
         covers: HashSet::new(),
     });

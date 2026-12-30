@@ -2803,7 +2803,14 @@ impl ChatStore {
                     }
                 }
             }
-            Err(0) if timeline.reached_start => {
+            // Before replies that are not sent yet nothing loaded can be missing.
+            Err(0)
+                if timeline.reached_start
+                    || timeline
+                        .messages
+                        .iter()
+                        .all(|m| m.delivery != Delivery::Sent) =>
+            {
                 timeline.messages.insert(0, message);
                 TimelineChange::Delta {
                     prepended: 1,
@@ -2894,12 +2901,7 @@ impl ChatStore {
         thread: ThreadBrief,
         cx: &mut Context<Self>,
     ) {
-        self.change_evicted_parent(
-            chat,
-            ts,
-            |m| m.thread = ThreadBrief::latest(m.thread, Some(thread)),
-            cx,
-        );
+        self.change_evicted_parent(chat, ts, |m| m.thread = Some(thread), cx);
         let Some(timeline) = self.timelines.get_mut(chat).filter(|t| t.loaded) else {
             return;
         };

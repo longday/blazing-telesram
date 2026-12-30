@@ -178,7 +178,7 @@ pub fn thread_id_of(parent: &ChatId, parent_ts: MessageTs) -> Option<ThreadId> {
     (derived.parent == *parent).then_some(ThreadId(id))
 }
 
-/// What a chat message says about the thread that hangs from it. Both numbers only grow.
+/// What a chat message says about the thread that hangs from it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadBrief {
     pub replies: u32,

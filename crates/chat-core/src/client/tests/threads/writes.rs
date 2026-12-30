@@ -258,13 +258,53 @@ fn a_reply_deleted_before_the_list_answers_is_not_added_to_it() {
         timestamp: 200,
     });
     h.next("the deleted reply", is_deleted_reply);
-    // A copy that is late for the deletion proves nothing either.
+    // A copy that is late for the deletion neither counts nor brings the text back.
     push(&h, numbered(own(200, "mine"), 4));
-    settle(&h);
+    let seen = settle(&h);
+    assert!(
+        seen.iter()
+            .filter(|e| matches!(e, ClientEvent::ThreadMessage { .. }))
+            .all(is_deleted_reply),
+        "{seen:?}"
+    );
+    let cached = h.cache().message(&key(1), 200).unwrap().unwrap();
+    assert_eq!(cached.body, MessageBody::Deleted);
     gate.notify_one();
     h.quiet();
 
-    assert_eq!(numbers(&row(&h, 1)), (3, 2, 100));
+    assert_eq!(counts(&h), ((3, 2, 100), brief(3, 100)));
+}
+
+#[test]
+fn an_answer_asked_for_after_a_reply_was_seen_may_say_less() {
+    // Reply 5 was seen, and its deletion was missed.
+    let seen = || {
+        let h = started_with_thread();
+        answer(&h, vec![thread(1, 100, 3, 2)], true);
+        load(&h);
+        list(&h);
+        list(&h);
+        push(&h, numbered(reply(1, 200, "four"), 4));
+        push(&h, numbered(reply(1, 300, "five"), 5));
+        settle(&h);
+        assert_eq!(counts(&h), ((5, 4, 300), brief(5, 300)));
+        h
+    };
+
+    let h = seen();
+    answer(&h, vec![thread(1, 200, 4, 3)], true);
+    load(&h);
+    list(&h);
+    list(&h);
+    assert_eq!(counts(&h), ((4, 3, 200), brief(4, 200)));
+
+    let h = seen();
+    h.fake
+        .set_history(THREAD_PARENT, vec![parent(brief(4, 200))]);
+    h.client.send(Command::OpenChat(id(THREAD_PARENT)));
+    h.history("the cached page");
+    h.history("the server's page");
+    assert_eq!(cached_parent(&h).thread, brief(4, 200));
 }
 
 #[test]
@@ -281,7 +321,7 @@ fn a_deleted_reply_leaves_the_one_before_it_counted_over_an_older_list() {
     assert_eq!(counts(&h), ((5, 3, 300), brief(5, 300)));
     gate.notify_one();
     list(&h);
-    assert_eq!(numbers(&row(&h, 1)), (4, 2, 200));
+    assert_eq!(counts(&h), ((4, 2, 200), brief(4, 200)));
 }
 
 /// Loads the list while its answer, which counts three replies up to 100, is held until the returned
@@ -398,7 +438,6 @@ fn the_sequence_number_an_echo_brings_after_the_confirmation_corrects_the_count(
 enum Arrival {
     Confirmation,
     Echo,
-    Foreign,
     Elsewhere,
     Page { stale: bool },
     StaleList,
@@ -417,26 +456,32 @@ fn permutations<T: Copy>(items: &mut [T], left: usize, visit: &mut impl FnMut(&[
     }
 }
 
-/// Answers the list read that is out with `row`.
-fn answer_list(engine: &mut Engine<Fake>, row: ThreadSummary) {
+/// Answers the list read that is out. The server counted then what the client did as it asked: the
+/// first `known` replies.
+fn answer_list(engine: &mut Engine<Fake>, known: &mut u32) {
     let seq = engine.threads_read.as_ref().unwrap().seq;
+    let last_ts = MessageTs::from(*known - 2) * 100;
     let list = ThreadList {
-        rows: vec![row],
+        rows: vec![thread(1, last_ts, *known, *known - 1)],
         complete: true,
     };
     engine.handle_threads(seq, Ok(list));
+    *known = engine.cache.thread(&th(1)).unwrap().unwrap().replies;
 }
 
-/// What thread 1 counts after `order`; the list answers of a reconnect come last.
-fn counted_after(order: &[Arrival]) -> ((u32, u32, MessageTs), Option<ThreadBrief>) {
-    let Bare {
-        mut engine,
-        events: _events,
-        dir: _dir,
-        rt,
-    } = Bare::new();
-    let _guard = rt.enter();
-    let stale_row = || thread(1, 100, 3, 2);
+/// What thread 1 counts after `order`, with `cache` for the client's; the list answers of a reconnect
+/// come last.
+fn counted_after(
+    cache: &mut Option<Cache>,
+    config: &ClientConfig,
+    order: &[Arrival],
+) -> ((u32, u32, MessageTs), Option<ThreadBrief>) {
+    let (events, _events) = async_channel::unbounded();
+    let (inputs, _inputs) = async_channel::unbounded();
+    let fake = Arc::new(Fake::default());
+    let taken = cache.take().unwrap();
+    let mut engine = Engine::new(fake, config.clone(), events, inputs, taken);
+    engine.phase = Phase::Online;
     let old = |n: i64| numbered(reply(1, 80 + n * 10, "old"), n);
     let (mine, theirs, phone) = (
         numbered(own(200, "mine"), 4),
@@ -444,7 +489,9 @@ fn counted_after(order: &[Arrival]) -> ((u32, u32, MessageTs), Option<ThreadBrie
         numbered(own(400, "from the phone"), 6),
     );
     let payload = PayloadId("p1".into());
-    engine.cache.upsert_thread(&stale_row()).unwrap();
+    // An empty list removes what the order before left of the thread.
+    engine.cache.replace_threads(&[], None).unwrap();
+    engine.cache.upsert_thread(&thread(1, 100, 3, 2)).unwrap();
     let stale_parent = parent(brief(3, 100));
     engine.cache.upsert_message(&stale_parent).unwrap();
     engine.outbox.push(OutboxEntry {
@@ -457,6 +504,7 @@ fn counted_after(order: &[Arrival]) -> ((u32, u32, MessageTs), Option<ThreadBrie
     });
     let mark = engine.begin_snapshots(2);
     engine.request_threads(None, true);
+    let mut known = 3;
 
     for arrival in order {
         match arrival {
@@ -471,7 +519,6 @@ fn counted_after(order: &[Arrival]) -> ((u32, u32, MessageTs), Option<ThreadBrie
                 payload: payload.clone(),
                 message: mine.clone(),
             }),
-            Arrival::Foreign => engine.handle_live(LiveEvent::MessageUpserted(theirs.clone())),
             Arrival::Elsewhere => engine.handle_live(echo_of_another_client(phone.clone())),
             Arrival::Page { stale } => {
                 let mut messages = vec![old(1), old(2)];
@@ -500,30 +547,39 @@ fn counted_after(order: &[Arrival]) -> ((u32, u32, MessageTs), Option<ThreadBrie
                     });
                 }
             }
-            Arrival::StaleList => answer_list(&mut engine, stale_row()),
+            Arrival::StaleList => answer_list(&mut engine, &mut known),
             Arrival::Reconnect => {
+                let idle = engine.threads_read.is_none();
                 engine.handle_live(LiveEvent::Disconnected);
                 engine.handle_live(LiveEvent::Reconnected);
                 engine.request_threads(None, true);
+                if idle {
+                    known = engine.cache.thread(&th(1)).unwrap().unwrap().replies;
+                }
             }
         }
     }
     while engine.threads_read.is_some() {
-        answer_list(&mut engine, stale_row());
+        answer_list(&mut engine, &mut known);
     }
     let row = engine.cache.thread(&th(1)).unwrap().unwrap();
     assert_eq!(engine.shown_unread(&row), row.unread);
     let parent = engine.cache.message(&id(THREAD_PARENT), PARENT_TS);
-    (numbers(&row), parent.unwrap().unwrap().thread)
+    let counts = (numbers(&row), parent.unwrap().unwrap().thread);
+    *cache = Some(engine.cache);
+    counts
 }
 
 #[test]
 fn every_order_of_arrival_counts_the_same() {
     let check = |stale| {
+        let Bare { engine, rt, .. } = Bare::new();
+        let _guard = rt.enter();
+        let config = engine.config.clone();
+        let mut cache = Some(engine.cache);
         let mut arrivals = [
             Arrival::Confirmation,
             Arrival::Echo,
-            Arrival::Foreign,
             Arrival::Elsewhere,
             Arrival::Page { stale },
             Arrival::StaleList,
@@ -531,12 +587,9 @@ fn every_order_of_arrival_counts_the_same() {
         ];
         let len = arrivals.len();
         permutations(&mut arrivals, len, &mut |order| {
+            let counts = counted_after(&mut cache, &config, order);
             // Reply 1 was read; 2, 3 and 5 are others' and are not.
-            assert_eq!(
-                counted_after(order),
-                ((6, 3, 400), brief(6, 400)),
-                "{order:?}"
-            );
+            assert_eq!(counts, ((6, 3, 400), brief(6, 400)), "{order:?}");
         });
     };
     std::thread::scope(|scope| {
@@ -908,6 +961,17 @@ fn a_missing_page_is_a_failure_only_when_replies_were_known_as_it_was_asked_for(
     h.fake.state().history_gate = None;
     h.client.send(Command::OpenThread(th(1)));
     h.next("the failure", is_page(false));
+}
+
+#[test]
+fn a_first_reply_accepted_without_a_time_makes_a_missing_page_a_failure() {
+    let h = started_in_a_missing_thread();
+    h.quiet();
+    h.fake.state().send_results.push_back(Ok(None));
+    send_reply(&h, "first");
+    h.next("the failure", is_page(false));
+    h.client.send(Command::OpenThread(th(1)));
+    h.next("the failure of the retry", is_page(false));
 }
 
 #[test]
