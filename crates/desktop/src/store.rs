@@ -1175,10 +1175,9 @@ impl ChatStore {
                 }
             }
             ClientEvent::ThreadsFailed => self.threads.error = true,
-            ClientEvent::ThreadHistoryFailed(thread) => {
-                // A thread nobody has answered yet may have no page to read: that is no failure.
-                if self.selected_thread.as_ref() == Some(&thread) && !self.thread_unstarted() {
-                    self.thread_failed = true;
+            ClientEvent::ThreadPage { thread, loaded } => {
+                if self.selected_thread.as_ref() == Some(&thread) {
+                    self.thread_failed = !loaded;
                 }
             }
         }
@@ -1549,7 +1548,7 @@ impl ChatStore {
                 .is_some_and(|(_, m)| m.thread.is_none_or(|t| t.replies == 0))
     }
 
-    /// Whether the newest page of the open thread could not be read; the next page of the server clears it.
+    /// Whether the newest page of the open thread could not be read; reading it clears this.
     pub fn thread_failed(&self) -> bool {
         self.thread_failed
     }
@@ -2705,15 +2704,6 @@ impl ChatStore {
     }
 
     fn apply_history(&mut self, chunk: HistoryChunk, cx: &mut Context<Self>) {
-        // Only a page of the server replaces a range; one from the cache does not end the failure.
-        if chunk.replaces.is_some()
-            && self
-                .selected_thread
-                .as_ref()
-                .is_some_and(|thread| thread.0 == chunk.chat.0)
-        {
-            self.thread_failed = false;
-        }
         for message in &chunk.messages {
             if message.body == MessageBody::Deleted {
                 self.remove_media_message(&chunk.chat, message.timestamp);
@@ -2722,7 +2712,7 @@ impl ChatStore {
         }
         // A send whose confirmation and echo were lost is told apart by its payload: its server copy
         // arrives in this chunk, so the local one goes.
-        for (payload, _) in &chunk.payloads {
+        for payload in &chunk.payloads {
             self.settle(&chunk.chat, payload, cx);
         }
         let parent = self

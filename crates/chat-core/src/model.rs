@@ -568,6 +568,7 @@ impl Message {
         merged.merge(&self.reactions);
         self.reactions = merged;
         self.thread = ThreadBrief::latest(cached.thread, self.thread);
+        self.seq = self.seq.or(cached.seq);
     }
 }
 
@@ -580,10 +581,10 @@ pub struct HistoryChunk {
     pub messages: Vec<Message>,
     pub reached_start: bool,
     pub replaces: Option<(Option<MessageTs>, Option<MessageTs>)>,
-    /// `PayloadId`s carried by own messages of this chunk, with the messages' timestamps; a
-    /// matching outbox entry was delivered even if its confirmation and echo were lost.
+    /// `PayloadId`s carried by own messages of this chunk; a matching outbox entry was
+    /// delivered even if its confirmation and echo were lost.
     #[serde(default)]
-    pub payloads: Vec<(PayloadId, MessageTs)>,
+    pub payloads: Vec<PayloadId>,
 }
 
 /// Why a download did not produce a file; closed on purpose, the UI words each case once.
@@ -1041,9 +1042,13 @@ pub enum ClientEvent {
     /// `LoadThreads` found nothing to show: the cache holds no thread and no list was read, the
     /// request failed or the client is offline.
     ThreadsFailed,
-    /// The newest page of a thread could not be read; what the cache holds of it was sent when it was
-    /// opened. `OpenThread` tries again.
-    ThreadHistoryFailed(ThreadId),
+    /// The newest page of a thread was read from the server, after its `History`, or could not be
+    /// (`loaded` false): then `OpenThread` tries again. A page of the cache or an older one says
+    /// nothing here, nor does a failed read that began when nobody had answered in the thread.
+    ThreadPage {
+        thread: ThreadId,
+        loaded: bool,
+    },
 }
 
 impl ClientEvent {

@@ -534,6 +534,7 @@ fn run(case: &Case, order: &[Step], rt: &tokio::runtime::Runtime) -> Result<(), 
                     payloads: Vec::new(),
                 };
                 engine.handle(Input::History(HistoryFetch {
+                    unstarted: false,
                     chat: id("a"),
                     before: None,
                     known_newest,
@@ -918,6 +919,7 @@ fn a_snapshot_must_not_bring_back_an_older_state_of_a_message_a_page_dropped() {
         chat: id("a"),
         before: None,
         known_newest: Some(TS),
+        unstarted: false,
         mark: engine.begin_snapshots(1),
         result: Ok(page(vec![seen], true)),
     };
@@ -925,6 +927,7 @@ fn a_snapshot_must_not_bring_back_an_older_state_of_a_message_a_page_dropped() {
         chat: id("a"),
         before: None,
         known_newest: Some(TS),
+        unstarted: false,
         mark: engine.begin_snapshots(1),
         result: Ok(page(vec![msg("a", 10, "ten")], false)),
     };
@@ -991,6 +994,7 @@ fn a_push_for_an_evicted_message_supersedes_the_pending_choice() {
         chat: id("a"),
         before: None,
         known_newest: Some(TS),
+        unstarted: false,
         mark: engine.begin_snapshots(1),
         result: Ok(page(vec![msg("a", TS, "hi")], true)),
     };
@@ -998,6 +1002,7 @@ fn a_push_for_an_evicted_message_supersedes_the_pending_choice() {
         chat: id("a"),
         before: None,
         known_newest: Some(TS),
+        unstarted: false,
         mark: engine.begin_snapshots(1),
         result: Ok(page(vec![msg("a", 10, "ten")], false)),
     };
@@ -1073,6 +1078,7 @@ fn a_push_repeating_the_base_after_the_ledger_was_dropped_does_not_supersede_the
         chat: id("a"),
         before: None,
         known_newest: Some(TS),
+        unstarted: false,
         mark: engine.begin_snapshots(1),
         result: Ok(HistoryChunk {
             chat: id("a"),
@@ -1106,6 +1112,7 @@ fn a_push_repeating_the_base_after_the_ledger_was_dropped_does_not_supersede_the
         chat: id("a"),
         before: None,
         known_newest: Some(10),
+        unstarted: false,
         mark: engine.begin_snapshots(1),
         result: Ok(HistoryChunk {
             chat: id("a"),
@@ -1160,6 +1167,7 @@ fn page_fetch(
     reached_start: bool,
 ) -> HistoryFetch {
     HistoryFetch {
+        unstarted: false,
         chat: id("a"),
         before: None,
         known_newest,
@@ -1441,6 +1449,7 @@ fn a_flood_of_page_fetches_does_not_push_an_edit_and_a_deletion_out_of_the_repla
             chat: id("a"),
             before: Some(2),
             known_newest: Some(TS),
+            unstarted: false,
             mark: engine.live_seq,
             result: Ok(page),
         };
@@ -1450,6 +1459,7 @@ fn a_flood_of_page_fetches_does_not_push_an_edit_and_a_deletion_out_of_the_repla
         chat: id("a"),
         before: None,
         known_newest: Some(TS),
+        unstarted: false,
         mark,
         result: Ok(snapshot),
     };

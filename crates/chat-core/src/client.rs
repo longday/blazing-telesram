@@ -4,7 +4,7 @@
 //! All state lives in one single-threaded event loop. Network calls run as spawned tasks that
 //! post their results back as inputs, so cache writes and event emission are totally ordered.
 
-use crate::backend::{Backend, BackendError, CreateError, LiveEvent, StatusError};
+use crate::backend::{Backend, BackendError, CreateError, LiveEvent, SentMessage, StatusError};
 use crate::cache::{self, Cache, CacheError, OutboxEntry};
 use crate::model::*;
 use crate::paths::{
@@ -162,6 +162,8 @@ struct HistoryFetch {
     before: Option<MessageTs>,
     /// Newest cached timestamp when the request started.
     known_newest: Option<MessageTs>,
+    /// Nobody had answered in this thread when the request started (`thread_unstarted`).
+    unstarted: bool,
     /// `Engine::live_seq` when the request started.
     mark: u64,
     result: Result<HistoryChunk, BackendError>,
@@ -223,10 +225,10 @@ enum Input {
         timestamp: MessageTs,
         result: Result<Option<MessagePreview>, BackendError>,
     },
-    /// The read report of a thread's `position` was answered.
+    /// The read report of a thread's reply `timestamp` was answered.
     ThreadRead {
         thread: ThreadId,
-        position: ReadPosition,
+        timestamp: MessageTs,
         accepted: bool,
     },
     History(HistoryFetch),
@@ -250,7 +252,7 @@ enum Input {
     },
     Sent {
         payload: PayloadId,
-        result: Result<Option<MessageTs>, BackendError>,
+        result: Result<Option<SentMessage>, BackendError>,
     },
     /// The send queue's backoff of generation `.0` ended.
     OutboxResume(u64),
@@ -495,77 +497,46 @@ struct Engine<B> {
     /// Threads a list read did not return although a reply asked for them: further replies in
     /// them do not read the list again until the connection is made again.
     threads_unlisted: HashSet<ThreadId>,
-    /// The replies that arrived while a thread-list or history read was out, oldest first: its
-    /// answer may predate them, so they are counted on top of it (`LiveReply::is_after`). A deleted
-    /// one leaves. Empty when no read is out.
-    live_replies: Vec<LiveReply>,
-    /// Own replies the server accepted without saying when: the page or the echo that brings one
-    /// counts it.
-    own_untimed: Vec<PayloadId>,
-    /// How far threads were read here, until the server's list says the same. In memory only: a
-    /// report lost with a restart leaves the thread unread, as it is on the server.
-    read_floors: HashMap<ThreadId, ReadFloor>,
+    /// The newest reply of each thread this session has seen, as what it proves (`proof`): an answer
+    /// that says less was taken before it and is raised to it. A deleted reply proves nothing.
+    thread_facts: HashMap<ThreadId, ThreadBrief>,
+    /// How far threads were read here, while the server's list does not say the same. In memory only:
+    /// a report lost with a restart leaves the thread unread, as it is on the server.
+    thread_reads: HashMap<ThreadId, ThreadReads>,
 }
 
-/// What a reply that arrived live says about the numbers of its thread.
-struct LiveReply {
-    thread: ThreadId,
-    timestamp: MessageTs,
-    /// Its number in the thread, when known: the thread has at least so many replies.
-    seq: Option<u32>,
-    outgoing: bool,
+/// What a numbered reply says of its thread: it holds at least so many replies, the last no earlier.
+fn proof(reply: &Message) -> Option<ThreadBrief> {
+    let replies = u32::try_from(reply.seq?).ok()?;
+    (reply.body != MessageBody::Deleted).then_some(ThreadBrief {
+        replies,
+        last_ts: reply.timestamp,
+    })
 }
 
-impl LiveReply {
-    fn new(thread: ThreadId, message: &Message) -> Self {
-        Self {
-            thread,
-            timestamp: message.timestamp,
-            seq: message.seq.and_then(|seq| u32::try_from(seq).ok()),
-            outgoing: message.outgoing,
-        }
-    }
-
-    /// Whether a server answer about `thread`, whose newest reply is `last_ts`, was taken before this
-    /// reply. Counting it then keeps the answer from lowering what it raised.
-    fn is_after(&self, thread: &ThreadId, last_ts: MessageTs) -> bool {
-        self.timestamp > last_ts && self.thread == *thread
-    }
-
-    /// The count with this reply, new to it: at least the reply's number, else one more.
-    fn raise(&self, replies: u32) -> u32 {
-        match self.seq {
-            Some(seq) => replies.max(seq),
-            None => replies.saturating_add(1),
-        }
-    }
-
-    /// Whether this is a count's last reply, an own one counted before its number was known, and the
-    /// number says there are more.
-    fn corrects(&self, replies: u32, last_ts: MessageTs) -> bool {
-        self.outgoing && self.timestamp == last_ts && self.seq.is_some_and(|seq| seq > replies)
-    }
-
-    /// Counts the reply on `row`. Another author's reply is unread beyond the position the account has
-    /// seen; the account's own reply leaves the unread number alone.
-    fn count_on(&self, row: &mut ThreadSummary) {
-        row.replies = self.raise(row.replies);
-        row.last_ts = self.timestamp;
-        if !self.outgoing {
-            let unread = i64::from(row.replies).saturating_sub(row.last_seen_seq);
-            row.unread = u32::try_from(unread.max(0)).unwrap_or(u32::MAX);
-        }
+fn brief_of(row: &ThreadSummary) -> ThreadBrief {
+    ThreadBrief {
+        replies: row.replies,
+        last_ts: row.last_ts,
     }
 }
 
-/// How far a thread was read here, while the server's list does not hold it yet.
-struct ReadFloor {
-    shown: ReadPosition,
-    /// The last position the server took: what is left when a later report fails.
+/// The read reports of a thread.
+#[derive(Default)]
+struct ThreadReads {
+    /// The last position the server took.
     accepted: Option<ReadPosition>,
+    /// The positions whose reports are not answered yet.
+    outstanding: Vec<ReadPosition>,
 }
 
-#[derive(Clone, Copy)]
+impl ThreadReads {
+    fn shown(&self) -> Option<ReadPosition> {
+        self.outstanding.iter().copied().chain(self.accepted).max()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct ReadPosition {
     timestamp: MessageTs,
     /// How many replies are read.
@@ -1068,9 +1039,8 @@ impl<B: Backend> Engine<B> {
             threads_read: None,
             threads_next: None,
             threads_unlisted: HashSet::new(),
-            live_replies: Vec::new(),
-            own_untimed: Vec::new(),
-            read_floors: HashMap::new(),
+            thread_facts: HashMap::new(),
+            thread_reads: HashMap::new(),
         }
     }
 
@@ -1149,12 +1119,9 @@ impl<B: Backend> Engine<B> {
             } => self.handle_pin_preview(chat, timestamp, result),
             Input::ThreadRead {
                 thread,
-                position,
-                accepted: true,
-            } => self.thread_read_accepted(thread, position),
-            Input::ThreadRead {
-                thread, position, ..
-            } => self.thread_read_failed(thread, position.timestamp),
+                timestamp,
+                accepted,
+            } => self.thread_read_answered(thread, timestamp, accepted),
             Input::History(fetch) => self.handle_history(fetch),
             Input::HistoryAbandoned(count) => {
                 self.history_out = self.history_out.saturating_sub(count);
@@ -1561,9 +1528,8 @@ impl<B: Backend> Engine<B> {
         self.threads_read = None;
         self.threads_next = None;
         self.threads_unlisted.clear();
-        self.live_replies.clear();
-        self.own_untimed.clear();
-        self.read_floors.clear();
+        self.thread_facts.clear();
+        self.thread_reads.clear();
         self.profile_inflight = false;
         self.creation_inflight = false;
         self.creation_unverified = false;
@@ -1619,6 +1585,9 @@ impl<B: Backend> Engine<B> {
                     .db(self.cache.message(&message.chat, message.timestamp))
                     .flatten();
                 let was_cached = cached.is_some();
+                let was_deleted = cached
+                    .as_ref()
+                    .is_some_and(|m| m.body == MessageBody::Deleted);
                 // Before `update_preview` replaces it.
                 let row_last = self
                     .db(self.cache.chat(&message.chat))
@@ -1651,7 +1620,7 @@ impl<B: Backend> Engine<B> {
                 );
                 self.db(self.cache.upsert_message(&message));
                 if is_thread_id(&message.chat.0) {
-                    return self.thread_message(message, was_cached);
+                    return self.thread_message(message, was_cached, was_deleted);
                 }
                 self.emit(ClientEvent::MessageUpserted(message.clone()));
                 self.update_preview(&message);
@@ -1712,9 +1681,7 @@ impl<B: Backend> Engine<B> {
                 self.record_live(&chat, LiveChange::Delete(timestamp));
                 self.db(self.cache.mark_deleted(&chat, timestamp));
                 if is_thread_id(&chat.0) {
-                    // The server no longer counts it either.
-                    self.live_replies
-                        .retain(|reply| reply.thread.0 != chat.0 || reply.timestamp != timestamp);
+                    self.review_fact(&chat);
                     if let Some(message) = self.db(self.cache.message(&chat, timestamp)).flatten() {
                         self.emit(ClientEvent::ThreadMessage {
                             thread: ThreadId(chat.0),
@@ -1784,18 +1751,11 @@ impl<B: Backend> Engine<B> {
             LiveEvent::Echo { payload, message } => {
                 // The entry is gone when a confirmation settled it first; then this is the
                 // server copy of an ordinary message (also a send from another client).
-                let settled = match self.take_outbox(&payload) {
-                    Some(entry) => {
-                        self.emit(ClientEvent::PendingSettled {
-                            chat: entry.chat,
-                            payload,
-                        });
-                        true
-                    }
-                    None => self.take_untimed(&payload),
-                };
-                if settled {
-                    self.remember_reply(&message);
+                if let Some(entry) = self.take_outbox(&payload) {
+                    self.emit(ClientEvent::PendingSettled {
+                        chat: entry.chat,
+                        payload,
+                    });
                 }
                 self.handle_live(LiveEvent::MessageUpserted(message));
             }
@@ -1857,43 +1817,6 @@ impl<B: Backend> Engine<B> {
                 !held.is_empty()
             });
         }
-        self.forget_replies();
-    }
-
-    /// Notes `message`, if it is a reply, for the answers taken before it (`live_replies`), once, with
-    /// its number when any copy brought it. An own reply that leaves the outbox is noted before it is
-    /// counted: it is new whatever the cache holds of it (`count_reply`).
-    fn remember_reply(&mut self, message: &Message) {
-        if !is_thread_id(&message.chat.0) {
-            return;
-        }
-        let reply = LiveReply::new(ThreadId(message.chat.0.clone()), message);
-        let known = self
-            .live_replies
-            .iter_mut()
-            .find(|r| r.timestamp == reply.timestamp && r.thread == reply.thread);
-        if let Some(known) = known {
-            known.seq = reply.seq.or(known.seq);
-            return;
-        }
-        let at = self
-            .live_replies
-            .partition_point(|r| r.timestamp <= reply.timestamp);
-        self.live_replies.insert(at, reply);
-    }
-
-    /// Drops the noted replies once no read is out that may have started before them.
-    fn forget_replies(&mut self) {
-        if self.history_out == 0 && self.threads_read.is_none() {
-            self.live_replies.clear();
-        }
-    }
-
-    /// Whether `payload` is an own reply whose time was not known until now.
-    fn take_untimed(&mut self, payload: &PayloadId) -> bool {
-        let known = self.own_untimed.len();
-        self.own_untimed.retain(|p| p != payload);
-        self.own_untimed.len() < known
     }
 
     /// Whether the state accepted for an uncached message is kept: while a history request is
@@ -2337,7 +2260,6 @@ impl<B: Backend> Engine<B> {
         {
             self.start_threads_read(covers);
         }
-        self.forget_replies();
     }
 
     /// Merges the answer into the cache and emits the whole list the cache holds then. Only a
@@ -2352,17 +2274,10 @@ impl<B: Backend> Engine<B> {
     fn apply_threads(&mut self, list: ThreadList, covers: &HashSet<ThreadId>) {
         let ThreadList { mut rows, complete } = list;
         for row in &mut rows {
-            for reply in &self.live_replies {
-                if reply.is_after(&row.id, row.last_ts) {
-                    reply.count_on(row);
-                }
-            }
-            if let Some(floor) = self.read_floors.get_mut(&row.id) {
+            self.raise_row(row, self.thread_facts.get(&row.id).copied());
+            if let Some(reads) = self.thread_reads.get_mut(&row.id) {
                 // From here on the server's own number is what it took.
-                floor.accepted.take_if(|p| row.last_seen_seq >= p.seq);
-                if row.last_seen_seq >= floor.shown.seq {
-                    self.read_floors.remove(&row.id);
-                }
+                reads.accepted.take_if(|p| row.last_seen_seq >= p.seq);
             }
         }
         let listed: HashSet<&ThreadId> = rows.iter().map(|row| &row.id).collect();
@@ -2406,50 +2321,54 @@ impl<B: Backend> Engine<B> {
         self.emit(ClientEvent::ThreadUpdated(row));
     }
 
-    /// The unread number of `row` as shown: the server's, or the replies after the position read here
-    /// when those are fewer; the account's own replies are not among them.
+    /// The unread number of `row` as shown: past the position read here when that is the later one.
     fn shown_unread(&self, row: &ThreadSummary) -> u32 {
-        let Some(ReadFloor { shown: floor, .. }) = self.read_floors.get(&row.id) else {
-            return row.unread;
-        };
-        let after = self
-            .db(self
-                .cache
-                .newer_than(&ChatId(row.id.0.clone()), Some(floor.timestamp)))
-            .unwrap_or_default();
-        let own = after.iter().filter(|m| m.outgoing).count() as i64;
-        let unread = i64::from(row.replies) - floor.seq - own;
-        row.unread
-            .min(u32::try_from(unread.max(0)).unwrap_or(u32::MAX))
+        match self.thread_reads.get(&row.id).and_then(ThreadReads::shown) {
+            Some(read) if read.seq > row.last_seen_seq => self.unread_after(row, read.seq),
+            _ => row.unread,
+        }
     }
 
-    /// Reply `timestamp`, the `seq`-th of the thread, was seen here: its row counts only the replies
-    /// after it from now on.
-    fn read_thread(&mut self, thread: ThreadId, timestamp: MessageTs, seq: i64) {
-        let row = self.db(self.cache.thread(&thread)).flatten();
-        // The newest reply leaves nothing unread, whatever its number says.
-        let seq = match &row {
-            Some(row) if timestamp >= row.last_ts => seq.max(row.replies.into()),
-            _ => seq,
-        };
-        let accepted = self.read_floors.get(&thread).and_then(|f| f.accepted);
-        let shown = ReadPosition { timestamp, seq };
-        self.show_read(thread, row, Some(ReadFloor { shown, accepted }));
+    /// How many replies of `row` are past number `position`, without the account's own: those are never
+    /// unread, whatever the server's difference of the two numbers says.
+    fn unread_after(&self, row: &ThreadSummary, position: i64) -> u32 {
+        let replies = i64::from(row.replies);
+        let after = usize::try_from(replies.saturating_sub(position)).unwrap_or(0);
+        if after == 0 {
+            return 0;
+        }
+        // Numbers grow with time: what is cached of the replies past the position is among the newest.
+        let (thread, end) = (ChatId(row.id.0.clone()), row.last_ts.saturating_add(1));
+        let own = self
+            .db(self.cache.history(&thread, Some(end), after))
+            .map_or(0, |page| {
+                let past = |seq| seq > position && seq <= replies;
+                let own = |m: &&Message| m.outgoing && m.seq.is_some_and(past);
+                page.messages.iter().filter(own).count()
+            });
+        u32::try_from(after.saturating_sub(own)).unwrap_or(u32::MAX)
     }
 
-    /// Replaces what is known of how far `thread` was read, and announces its `row` when its unread
-    /// number changes with it.
-    fn show_read(
+    /// Raises the numbers of `row` to `known` and counts its unread replies from its read position.
+    fn raise_row(&self, row: &mut ThreadSummary, known: Option<ThreadBrief>) {
+        if let Some(known) = known {
+            row.replies = row.replies.max(known.replies);
+            row.last_ts = row.last_ts.max(known.last_ts);
+        }
+        row.unread = self.unread_after(row, row.last_seen_seq);
+    }
+
+    /// Applies `change` to the read reports of `thread`, and announces its row when its unread number
+    /// changes with it.
+    fn change_reads(
         &mut self,
-        thread: ThreadId,
-        row: Option<ThreadSummary>,
-        floor: Option<ReadFloor>,
+        thread: &ThreadId,
+        change: impl FnOnce(&mut ThreadReads, Option<&ThreadSummary>),
     ) {
+        let row = self.db(self.cache.thread(thread)).flatten();
         let before = row.as_ref().map(|row| self.shown_unread(row));
-        match floor {
-            Some(floor) => self.read_floors.insert(thread, floor),
-            None => self.read_floors.remove(&thread),
-        };
+        let reads = self.thread_reads.entry(thread.clone()).or_default();
+        change(reads, row.as_ref());
         if let Some(row) = row
             && before != Some(self.shown_unread(&row))
         {
@@ -2457,49 +2376,45 @@ impl<B: Backend> Engine<B> {
         }
     }
 
-    /// The server took the report of `position`; its list may still be older.
-    fn thread_read_accepted(&mut self, thread: ThreadId, position: ReadPosition) {
-        if let Some(floor) = self.read_floors.get_mut(&thread) {
-            let position = if floor.shown.timestamp == position.timestamp {
-                floor.shown
-            } else {
-                position
+    /// Reply `timestamp`, the `seq`-th of the thread, was seen here: its row counts only the replies
+    /// after it from now on.
+    fn read_thread(&mut self, chat: &ChatId, timestamp: MessageTs, seq: i64) {
+        // An offline report replaces the one that waits, which is never answered then.
+        let superseded = self.read_deferred.get(chat).map(|(waiting, _)| *waiting);
+        self.change_reads(&ThreadId(chat.0.clone()), |reads, row| {
+            // The newest reply leaves nothing unread, whatever its number says.
+            let seq = match row {
+                Some(row) if timestamp >= row.last_ts => seq.max(row.replies.into()),
+                _ => seq,
             };
-            if floor
-                .accepted
-                .is_none_or(|p| p.timestamp < position.timestamp)
-            {
-                floor.accepted = Some(position);
-            }
-            return;
-        }
-        // A newer report failed first, or the list already says so.
-        let row = self.db(self.cache.thread(&thread)).flatten();
-        if row.as_ref().is_some_and(|r| r.last_seen_seq < position.seq) {
-            let (shown, accepted) = (position, Some(position));
-            self.show_read(thread, row, Some(ReadFloor { shown, accepted }));
-        }
+            reads
+                .outstanding
+                .retain(|p| Some(p.timestamp) != superseded);
+            reads.outstanding.push(ReadPosition { timestamp, seq });
+        });
     }
 
-    /// The server did not take the report of `timestamp`: unless a newer one followed, the thread goes
-    /// back to the last position the server took, and the reply can be reported once more.
-    fn thread_read_failed(&mut self, thread: ThreadId, timestamp: MessageTs) {
-        let Some(floor) = self
-            .read_floors
-            .get(&thread)
-            .filter(|floor| floor.shown.timestamp == timestamp)
-        else {
-            return;
-        };
-        let accepted = floor.accepted;
+    /// The server took the report of reply `timestamp`, or did not: then the thread goes back to the
+    /// furthest position that is left, and the reply can be reported once more.
+    fn thread_read_answered(&mut self, thread: ThreadId, timestamp: MessageTs, accepted: bool) {
+        self.change_reads(&thread, |reads, row| {
+            let answered = |p: &ReadPosition| p.timestamp == timestamp;
+            let Some(at) = reads.outstanding.iter().position(answered) else {
+                return;
+            };
+            let position = reads.outstanding.swap_remove(at);
+            // A list that says as much already speaks for itself.
+            if accepted && row.is_none_or(|row| row.last_seen_seq < position.seq) {
+                reads.accepted = reads.accepted.max(Some(position));
+            }
+        });
         let chat = ChatId(thread.0.clone());
-        match accepted {
-            Some(position) => self.read_marks.insert(chat, position.timestamp),
-            None => self.read_marks.remove(&chat),
-        };
-        let row = self.db(self.cache.thread(&thread)).flatten();
-        let floor = accepted.map(|shown| ReadFloor { shown, accepted });
-        self.show_read(thread, row, floor);
+        if !accepted && self.read_marks.get(&chat) == Some(&timestamp) {
+            match self.thread_reads.get(&thread).and_then(ThreadReads::shown) {
+                Some(position) => self.read_marks.insert(chat, position.timestamp),
+                None => self.read_marks.remove(&chat),
+            };
+        }
     }
 
     /// A reply of a thread the cached list does not hold: the list is read once for it, unless a
@@ -2511,93 +2426,116 @@ impl<B: Backend> Engine<B> {
     }
 
     /// A message of a thread that arrived live (it is stored already): to the thread's view as
-    /// `ThreadMessage`, and counted when it is new.
-    fn thread_message(&mut self, message: Message, was_cached: bool) {
+    /// `ThreadMessage`, and to the counts unless it is an edit, a deletion or a late copy of a deleted
+    /// reply.
+    fn thread_message(&mut self, message: Message, was_cached: bool, was_deleted: bool) {
+        let thread = ThreadId(message.chat.0.clone());
         self.emit(ClientEvent::ThreadMessage {
-            thread: ThreadId(message.chat.0.clone()),
+            thread: thread.clone(),
             message: message.clone(),
         });
-        self.count_reply(&message, was_cached);
-        self.forget_replies();
+        if !message.edited && !was_deleted && message.body != MessageBody::Deleted {
+            self.count_reply(&message, was_cached);
+        }
+        if self.db(self.cache.thread(&thread)).flatten().is_none() {
+            self.thread_unknown(thread);
+        }
     }
 
-    /// Moves the numbers of the row and of the parent message for a reply that is new to the
-    /// client: not one the cache held (a repeat, an echo), not an edit or a deletion, not one older
-    /// than the thread's last reply, and not one seen while the reconnect's reload settles. An own
-    /// reply, from this client or another, counts in the last case too, and one that just left the
-    /// outbox also when a page brought it: an answer taken before it is corrected
-    /// (`live_replies`).
-    fn count_reply(&mut self, message: &Message, was_cached: bool) {
-        let thread = ThreadId(message.chat.0.clone());
-        let fresh = !was_cached && !message.edited && message.body != MessageBody::Deleted;
-        let own = message.outgoing
-            && (fresh
-                || self
-                    .live_replies
-                    .iter()
-                    .any(|r| r.timestamp == message.timestamp && r.thread == thread));
-        let arrived = own || fresh;
-        if arrived {
-            self.remember_reply(message);
-        }
-        let reply = LiveReply::new(thread.clone(), message);
+    /// Raises the row and the parent message of a thread (design D7) to what `reply` proves; the
+    /// parent's chat row is not touched. Whichever copy of a reply comes first, and however often,
+    /// the numbers end the same.
+    ///
+    /// A reply without a number proves nothing: it is one more than the most that is known, only
+    /// when it is new to the client, newer than the last reply counted, and no reconnect's reload is
+    /// settling, whose answers may count it already. The next answer replaces that guess.
+    fn count_reply(&mut self, reply: &Message, was_cached: bool) {
+        let thread = ThreadId(reply.chat.0.clone());
         let row = self.db(self.cache.thread(&thread)).flatten();
-        self.raise_parent(row.as_ref(), &reply, arrived, own);
-        let Some(mut row) = row else {
-            return self.thread_unknown(thread);
+        let parent = self.thread_parent(&thread);
+        let known = ThreadBrief::latest(
+            row.as_ref().map(brief_of),
+            parent.as_ref().and_then(|parent| parent.thread),
+        );
+        let proof = proof(reply);
+        let counted = match (proof, known) {
+            (Some(proof), _) => {
+                let fact = self.thread_facts.entry(thread.clone()).or_insert(proof);
+                *fact = ThreadBrief::latest(Some(*fact), Some(proof)).unwrap_or(proof);
+                proof
+            }
+            _ if was_cached
+                || self.incoming_hold
+                || row.as_ref().is_some_and(|r| reply.timestamp <= r.last_ts) =>
+            {
+                return;
+            }
+            (None, Some(known)) if reply.timestamp <= known.last_ts => known,
+            (None, known) => ThreadBrief {
+                replies: known.map_or(0, |known| known.replies).saturating_add(1),
+                last_ts: reply.timestamp,
+            },
         };
-        let new = arrived && (own || !self.incoming_hold) && reply.timestamp > row.last_ts;
-        if new || reply.corrects(row.replies, row.last_ts) {
-            reply.count_on(&mut row);
-            self.db(self.cache.upsert_thread(&row));
-            self.emit_thread(row);
+        let raised = ThreadBrief::latest(known, Some(counted));
+        if let (Some(mut parent), Some(brief)) = (parent, raised)
+            && parent.thread != raised
+        {
+            parent.thread = raised;
+            self.db(self.cache.upsert_message(&parent));
+            self.emit(ClientEvent::ThreadBriefChanged {
+                chat: parent.chat,
+                timestamp: parent.timestamp,
+                thread: brief,
+            });
+        }
+        let Some(row) = row else { return };
+        let mut counted_row = row.clone();
+        self.raise_row(&mut counted_row, Some(counted));
+        if proof.is_none() && reply.outgoing {
+            // Its place among the replies is not known, only that it is not unread.
+            counted_row.unread = row.unread;
+        }
+        if counted_row != row {
+            self.db(self.cache.upsert_thread(&counted_row));
+            self.emit_thread(counted_row);
         }
     }
 
-    /// Counts a new live reply on the cached parent message (design D7), from the later of what the
-    /// message and the thread's `row` know; the parent's chat row is not touched. A reply without a
-    /// sequence number is not counted while the reconnect's reload settles: the history page may
-    /// already count it. An `own` reply is counted then, too, and one the row already counts gives
-    /// the parent the row's numbers.
-    fn raise_parent(
-        &mut self,
-        row: Option<&ThreadSummary>,
-        reply: &LiveReply,
-        arrived: bool,
-        own: bool,
-    ) {
-        let Some(ThreadRef { parent, parent_ts }) = parse_thread_id(&reply.thread.0) else {
+    /// Takes back what the newest known reply of the thread `chat` proves when that reply is gone:
+    /// the newest one left stands for the thread.
+    fn review_fact(&mut self, chat: &ChatId) {
+        let thread = ThreadId(chat.0.clone());
+        let Some(fact) = self.thread_facts.get(&thread) else {
             return;
         };
-        let Some(mut message) = self.db(self.cache.message(&parent, parent_ts)).flatten() else {
+        let newest = self.db(self.cache.message(chat, fact.last_ts)).flatten();
+        if newest.as_ref().and_then(proof).is_some() {
             return;
+        }
+        let page = self.cached_page(chat, None);
+        match page.messages.iter().rev().find_map(proof) {
+            Some(left) => self.thread_facts.insert(thread, left),
+            None => self.thread_facts.remove(&thread),
         };
-        let listed = row.map(|row| ThreadBrief {
-            replies: row.replies,
-            last_ts: row.last_ts,
-        });
-        let (replies, last_ts) =
-            ThreadBrief::latest(message.thread, listed).map_or((0, 0), |t| (t.replies, t.last_ts));
-        let new = arrived
-            && reply.timestamp > last_ts
-            && (own || !self.incoming_hold || reply.seq.is_some());
-        let brief = if new || reply.corrects(replies, last_ts) {
-            ThreadBrief {
-                replies: reply.raise(replies),
-                last_ts: reply.timestamp,
-            }
-        } else if own && message.thread.is_none_or(|t| t.last_ts < reply.timestamp) {
-            ThreadBrief { replies, last_ts }
-        } else {
-            return;
-        };
-        message.thread = Some(brief);
-        self.db(self.cache.upsert_message(&message));
-        self.emit(ClientEvent::ThreadBriefChanged {
-            chat: parent,
-            timestamp: parent_ts,
-            thread: brief,
-        });
+    }
+
+    /// The cached message a thread hangs on.
+    fn thread_parent(&self, thread: &ThreadId) -> Option<Message> {
+        let ThreadRef { parent, parent_ts } = parse_thread_id(&thread.0)?;
+        self.db(self.cache.message(&parent, parent_ts)).flatten()
+    }
+
+    /// Whether `chat` is a thread nobody has answered in as far as is known, `newest` being its newest
+    /// cached reply: the server may have no page of it.
+    fn thread_unstarted(&self, chat: &ChatId, newest: Option<MessageTs>) -> bool {
+        if newest.is_some() || !is_thread_id(&chat.0) {
+            return false;
+        }
+        let thread = ThreadId(chat.0.clone());
+        self.db(self.cache.thread(&thread)).flatten().is_none()
+            && self
+                .thread_parent(&thread)
+                .is_some_and(|parent| parent.thread.is_none_or(|t| t.replies == 0))
     }
 
     // -- sending --------------------------------------------------------------------------
@@ -2665,6 +2603,7 @@ impl<B: Backend> Engine<B> {
         &self,
         entry: &OutboxEntry,
         timestamp: MessageTs,
+        seq: Option<i64>,
         delivery: Delivery,
     ) -> Message {
         Message {
@@ -2686,7 +2625,7 @@ impl<B: Backend> Engine<B> {
             delivery,
             reactions: Default::default(),
             important: false,
-            seq: None,
+            seq,
             thread: None,
         }
     }
@@ -2700,35 +2639,25 @@ impl<B: Backend> Engine<B> {
             },
             None => Delivery::Pending(payload),
         };
-        self.outgoing_message(entry, entry.created_us, delivery)
+        self.outgoing_message(entry, entry.created_us, None, delivery)
     }
 
     /// Settles the outbox entries whose `PayloadId` the chunk carries. Such an entry was
     /// delivered although its confirmation and echo were lost: the chunk (of any page) holds
-    /// its server copy, so the entry leaves the outbox for good instead of being resent. A reply
-    /// settled so is counted here.
+    /// its server copy, so the entry leaves the outbox for good instead of being resent.
     fn settle_delivered(&mut self, chunk: &HistoryChunk) {
-        for (payload, timestamp) in &chunk.payloads {
-            let queued = self
-                .outbox
-                .iter()
-                .any(|e| e.chat == chunk.chat && e.payload == *payload);
-            if queued {
-                self.take_outbox(payload);
+        let delivered: Vec<PayloadId> = self
+            .outbox
+            .iter()
+            .filter(|e| e.chat == chunk.chat && chunk.payloads.contains(&e.payload))
+            .map(|e| e.payload.clone())
+            .collect();
+        for payload in delivered {
+            if let Some(entry) = self.take_outbox(&payload) {
                 self.emit(ClientEvent::PendingSettled {
-                    chat: chunk.chat.clone(),
-                    payload: payload.clone(),
+                    chat: entry.chat,
+                    payload,
                 });
-            } else if !self.take_untimed(payload) {
-                continue;
-            }
-            if is_thread_id(&chunk.chat.0)
-                && let Some(message) = self
-                    .db(self.cache.message(&chunk.chat, *timestamp))
-                    .flatten()
-            {
-                self.remember_reply(&message);
-                self.count_reply(&message, true);
             }
         }
     }
@@ -2784,14 +2713,18 @@ impl<B: Backend> Engine<B> {
         });
     }
 
-    fn handle_sent(&mut self, payload: PayloadId, result: Result<Option<MessageTs>, BackendError>) {
+    fn handle_sent(
+        &mut self,
+        payload: PayloadId,
+        result: Result<Option<SentMessage>, BackendError>,
+    ) {
         if self.outbox_inflight.as_ref() == Some(&payload) {
             self.outbox_inflight = None;
         }
         match result {
-            Ok(timestamp) => {
+            Ok(sent) => {
                 self.outbox_failures = 0;
-                self.confirm(payload, timestamp);
+                self.confirm(payload, sent);
             }
             Err(BackendError::SessionExpired) => return self.expire(),
             Err(BackendError::Rejected {
@@ -2812,29 +2745,23 @@ impl<B: Backend> Engine<B> {
         self.pump_outbox();
     }
 
-    /// The server accepted the send. `timestamp` is missing when it answered a duplicate
+    /// The server accepted the send. `sent` is missing when it answered a duplicate
     /// without details; then the copy is loaded from the server's history instead.
-    fn confirm(&mut self, payload: PayloadId, timestamp: Option<MessageTs>) {
+    fn confirm(&mut self, payload: PayloadId, sent: Option<SentMessage>) {
         // Already settled by the echo: nothing left to do.
         let Some(entry) = self.take_outbox(&payload) else {
             return;
         };
         self.emit(ClientEvent::PendingSettled {
             chat: entry.chat.clone(),
-            payload: payload.clone(),
+            payload,
         });
-        match timestamp {
-            Some(timestamp) => {
-                let message = self.outgoing_message(&entry, timestamp, Delivery::Sent);
-                self.remember_reply(&message);
+        match sent {
+            Some(SentMessage { timestamp, seq }) => {
+                let message = self.outgoing_message(&entry, timestamp, seq, Delivery::Sent);
                 self.handle_live(LiveEvent::MessageUpserted(message));
             }
-            None => {
-                if is_thread_id(&entry.chat.0) {
-                    self.own_untimed.push(payload);
-                }
-                self.spawn_history(entry.chat, None)
-            }
+            None => self.spawn_history(entry.chat, None),
         }
     }
 
@@ -3838,7 +3765,7 @@ impl<B: Backend> Engine<B> {
         }
         self.read_marks.insert(chat.clone(), timestamp);
         if is_thread_id(&chat.0) {
-            self.read_thread(ThreadId(chat.0.clone()), timestamp, seq);
+            self.read_thread(&chat, timestamp, seq);
         } else if let Some(mut summary) = self.db(self.cache.chat(&chat)).flatten() {
             let newest = summary
                 .last_message
@@ -3868,7 +3795,7 @@ impl<B: Backend> Engine<B> {
             if is_thread_id(&chat.0) {
                 let read = Input::ThreadRead {
                     thread: ThreadId(chat.0),
-                    position: ReadPosition { timestamp, seq },
+                    timestamp,
                     accepted: result.is_ok(),
                 };
                 post(&inputs, read);
@@ -3914,6 +3841,7 @@ impl<B: Backend> Engine<B> {
 
     fn spawn_history(&mut self, chat: ChatId, before: Option<MessageTs>) {
         let known_newest = self.db(self.cache.newest_ts(&chat)).flatten();
+        let unstarted = self.thread_unstarted(&chat, known_newest);
         let mark = self.begin_snapshots(1);
         let (backend, inputs, limit) = (
             self.backend.clone(),
@@ -3928,6 +3856,7 @@ impl<B: Backend> Engine<B> {
                     chat,
                     before,
                     known_newest,
+                    unstarted,
                     mark,
                     result,
                 }),
@@ -3949,11 +3878,12 @@ impl<B: Backend> Engine<B> {
                 chats.push(summary.id);
             }
         }
-        let targets: Vec<(ChatId, Option<MessageTs>)> = chats
+        let targets: Vec<(ChatId, Option<MessageTs>, bool)> = chats
             .into_iter()
             .map(|chat| {
                 let newest = self.db(self.cache.newest_ts(&chat)).flatten();
-                (chat, newest)
+                let unstarted = self.thread_unstarted(&chat, newest);
+                (chat, newest, unstarted)
             })
             .collect();
         let total = targets.len();
@@ -3965,7 +3895,7 @@ impl<B: Backend> Engine<B> {
         );
         tokio::spawn(async move {
             let mut posted = 0;
-            for (chat, known_newest) in targets {
+            for (chat, known_newest, unstarted) in targets {
                 let result = backend.history(&chat, None, limit).await;
                 let stop = matches!(
                     result,
@@ -3977,6 +3907,7 @@ impl<B: Backend> Engine<B> {
                         chat,
                         before: None,
                         known_newest,
+                        unstarted,
                         mark,
                         result,
                     }),
@@ -4008,12 +3939,27 @@ impl<B: Backend> Engine<B> {
                 );
                 self.follow_pin_in(&chunk, fetch.mark);
                 self.settle_delivered(&chunk);
-                let chunk = if fetch.before.is_none() {
+                let thread = is_thread_id(&fetch.chat.0);
+                if thread {
+                    self.review_fact(&fetch.chat);
+                    let mut newest_first = chunk.messages.iter().rev();
+                    if let Some(newest) = newest_first.find(|m| proof(m).is_some()) {
+                        self.count_reply(newest, true);
+                    }
+                }
+                let newest = fetch.before.is_none();
+                let chunk = if newest {
                     self.with_outbox(chunk)
                 } else {
                     chunk
                 };
                 self.emit(ClientEvent::History(chunk));
+                if thread && newest {
+                    self.emit(ClientEvent::ThreadPage {
+                        thread: ThreadId(fetch.chat.0),
+                        loaded: true,
+                    });
+                }
             }
             Err(BackendError::SessionExpired) => self.expire(),
             Err(error) => {
@@ -4022,8 +3968,11 @@ impl<B: Backend> Engine<B> {
                 // Paging must always answer, or the UI would wait forever for the chunk.
                 if let Some(before) = fetch.before {
                     self.emit_cached_older(fetch.chat, before);
-                } else if is_thread_id(&fetch.chat.0) {
-                    self.emit(ClientEvent::ThreadHistoryFailed(ThreadId(fetch.chat.0)));
+                } else if is_thread_id(&fetch.chat.0) && !fetch.unstarted {
+                    self.emit(ClientEvent::ThreadPage {
+                        thread: ThreadId(fetch.chat.0),
+                        loaded: false,
+                    });
                 }
             }
         }
@@ -4109,18 +4058,11 @@ impl<B: Backend> Engine<B> {
             }
         };
         replay_live(&mut chunk.messages, &raced, lo, hi);
-        if !self.live_replies.is_empty() {
+        if !self.thread_facts.is_empty() {
             for message in &mut chunk.messages {
-                if let Some(brief) = &mut message.thread
-                    && let Some(thread) = thread_id_of(chat, message.timestamp)
-                {
-                    for reply in &self.live_replies {
-                        if reply.is_after(&thread, brief.last_ts) {
-                            brief.replies = reply.raise(brief.replies);
-                            brief.last_ts = reply.timestamp;
-                        }
-                    }
-                }
+                let thread = thread_id_of(chat, message.timestamp);
+                let fact = thread.and_then(|thread| self.thread_facts.get(&thread));
+                message.thread = ThreadBrief::latest(message.thread, fact.copied());
             }
         }
         // Reaction state the cache accepted for these messages while it did not hold them (an
@@ -4582,13 +4524,15 @@ mod tests {
         /// When set, `history` takes its snapshot, then waits here before answering.
         history_gate: Option<Arc<tokio::sync::Notify>>,
         /// `PayloadId`s the server's history reports for a chat's own messages.
-        history_payloads: HashMap<ChatId, Vec<(PayloadId, MessageTs)>>,
+        history_payloads: HashMap<ChatId, Vec<PayloadId>>,
         /// Chats whose history the server refuses to read.
         history_missing: HashSet<ChatId>,
         /// Every write, in order.
         calls: Vec<Call>,
         /// Answers of `send_text`, then `Ok(Some(SERVER_TS))`.
         send_results: VecDeque<Result<Option<MessageTs>, BackendError>>,
+        /// The sequence numbers `send_text` answers with, by timestamp; none when unset.
+        send_seqs: HashMap<MessageTs, i64>,
         /// Answers of edit, delete, mark_seen and typing, then `Ok`.
         write_results: VecDeque<Result<(), BackendError>>,
         /// When set, `send_text` records its call, then waits here before answering.
@@ -4773,12 +4717,9 @@ mod tests {
             if let Some(addr) = addr {
                 roundtrip(addr).await?;
             }
-            let (chunk, gate) = {
+            let (chunk, missing, gate) = {
                 let mut s = self.state();
                 s.history_calls.push((chat.clone(), before, limit));
-                if s.history_missing.contains(chat) {
-                    return Err(BackendError::NotFound);
-                }
                 let older: Vec<Message> = s
                     .history
                     .get(chat)
@@ -4798,11 +4739,15 @@ mod tests {
                         replaces: None,
                         payloads,
                     },
+                    s.history_missing.contains(chat),
                     s.history_gate.clone(),
                 )
             };
             if let Some(gate) = gate {
                 gate.notified().await;
+            }
+            if missing {
+                return Err(BackendError::NotFound);
             }
             Ok(chunk)
         }
@@ -4861,7 +4806,7 @@ mod tests {
             payload: &PayloadId,
             text: &str,
             reply_to: Option<&ReplyTarget>,
-        ) -> Result<Option<MessageTs>, BackendError> {
+        ) -> Result<Option<SentMessage>, BackendError> {
             let (result, gate) = {
                 let mut s = self.state();
                 s.calls.push(Call::Send {
@@ -4870,10 +4815,12 @@ mod tests {
                     text: text.into(),
                     reply: reply_to.cloned(),
                 });
-                (
-                    s.send_results.pop_front().unwrap_or(Ok(Some(SERVER_TS))),
-                    s.send_gate.clone(),
-                )
+                let answer = s.send_results.pop_front().unwrap_or(Ok(Some(SERVER_TS)));
+                let sent = |timestamp| SentMessage {
+                    timestamp,
+                    seq: s.send_seqs.get(&timestamp).copied(),
+                };
+                (answer.map(|ts| ts.map(sent)), s.send_gate.clone())
             };
             if let Some(gate) = gate {
                 gate.notified().await;
@@ -6896,7 +6843,7 @@ mod tests {
                     vec![msg("a", 5, "old"), own_copy("a", 60, "queued")],
                 );
                 s.history_payloads
-                    .insert(id("a"), vec![(PayloadId("p1".into()), 60)]);
+                    .insert(id("a"), vec![PayloadId("p1".into())]);
                 // The resend of p1 stays outstanding: only the history can settle it.
                 s.send_gate = Some(gate.clone());
             },
@@ -6995,7 +6942,7 @@ mod tests {
         h.fake
             .state()
             .history_payloads
-            .insert(id("a"), vec![(PayloadId("p1".into()), 3)]);
+            .insert(id("a"), vec![PayloadId("p1".into())]);
         h.client.send(Command::LoadOlder {
             chat: id("a"),
             before: 4,

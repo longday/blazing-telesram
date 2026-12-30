@@ -1,7 +1,7 @@
 //! `Backend` over the Yandex web protocol: maps wire types to the domain model.
 
 use crate::selection::{body_text, is_fragment};
-use bt_chat_core::backend::StatusError;
+use bt_chat_core::backend::{SentMessage, StatusError};
 use bt_chat_core::model::*;
 use bt_chat_core::reactions::{ReactionCode, ReactionCount, Reactions, ReactionsUpdate};
 use bt_chat_core::{Backend, BackendError, CreateError, LiveEvent};
@@ -703,13 +703,9 @@ impl Backend for YandexBackend {
         payload: &PayloadId,
         text: &str,
         reply_to: Option<&ReplyTarget>,
-    ) -> Result<Option<MessageTs>, BackendError> {
+    ) -> Result<Option<SentMessage>, BackendError> {
         let request = send_request(chat, payload, text, reply_to);
-        Ok(self
-            .push(chat, request)
-            .await?
-            .message
-            .map(|info| info.timestamp_mcs))
+        Ok(sent_message(self.push(chat, request).await?))
     }
 
     async fn edit(
@@ -1517,6 +1513,14 @@ fn seen_request(chat: &ChatId, timestamp: MessageTs, seq: i64) -> WriteRequest {
     }
 }
 
+/// Where the server stored the message of an accepted send, when its reply says so.
+fn sent_message(committed: Committed) -> Option<SentMessage> {
+    committed.message.map(|info| SentMessage {
+        timestamp: info.timestamp_mcs,
+        seq: info.seq_no,
+    })
+}
+
 /// A `DUPLICATE` answer to a read report is a success, not a failure (measured: it is the reply to
 /// a marker the server already holds, and to a timestamp-only one that moves nothing): it is
 /// logged at `debug` with the chat and the two numbers of the report and nothing else. A
@@ -1982,13 +1986,13 @@ fn is_own(wire: &WireMessage, me: &str) -> bool {
     wire.from.as_ref().and_then(|f| f.guid.as_deref()) == Some(me)
 }
 
-/// `PayloadId`s and timestamps of the account's own messages: a send that reached the server
-/// shows up here even when its confirmation and echo were lost.
-fn own_payloads(messages: &[WireMessage], me: &str) -> Vec<(PayloadId, MessageTs)> {
+/// `PayloadId`s of the account's own messages: a send that reached the server shows up here
+/// even when its confirmation and echo were lost.
+fn own_payloads(messages: &[WireMessage], me: &str) -> Vec<PayloadId> {
     messages
         .iter()
         .filter(|m| is_own(m, me))
-        .filter_map(|m| Some((PayloadId(m.payload_id.clone()?), m.timestamp)))
+        .filter_map(|m| m.payload_id.clone().map(PayloadId))
         .collect()
 }
 
@@ -2819,22 +2823,40 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn history_reports_the_payload_ids_and_times_of_own_messages_only() {
-        let with_payload = |from: &str, timestamp, payload: Option<&str>| {
+    fn a_send_reports_the_time_and_the_number_the_server_gave_the_message() {
+        let committed = |message| Committed { status: 1, message };
+        let info = write::MessageInfo {
+            timestamp_mcs: 11,
+            prev_timestamp_mcs: None,
+            seq_no: Some(5),
+            version: None,
+        };
+        assert_eq!(
+            sent_message(committed(Some(info))),
+            Some(SentMessage {
+                timestamp: 11,
+                seq: Some(5)
+            })
+        );
+        assert_eq!(sent_message(committed(None)), None);
+    }
+
+    #[test]
+    fn history_reports_the_payload_ids_of_own_messages_only() {
+        let with_payload = |from: &str, payload: Option<&str>| {
             let mut m = wire(WireBody::Text("x".into()), Relation::None, from);
-            m.timestamp = timestamp;
             m.payload_id = payload.map(Into::into);
             m
         };
         let messages = [
-            with_payload("me", 11, Some("p-1")),
-            with_payload("u1", 12, Some("p-2")),
-            with_payload("me", 13, None),
-            with_payload("me", 14, Some("p-3")),
+            with_payload("me", Some("p-1")),
+            with_payload("u1", Some("p-2")),
+            with_payload("me", None),
+            with_payload("me", Some("p-3")),
         ];
         assert_eq!(
             own_payloads(&messages, "me"),
-            [(PayloadId("p-1".into()), 11), (PayloadId("p-3".into()), 14)]
+            [PayloadId("p-1".into()), PayloadId("p-3".into())]
         );
         assert!(own_payloads(&[], "me").is_empty());
     }
@@ -6919,7 +6941,7 @@ pub(crate) mod tests {
             _: &PayloadId,
             _: &str,
             _: Option<&ReplyTarget>,
-        ) -> Result<Option<MessageTs>, BackendError> {
+        ) -> Result<Option<SentMessage>, BackendError> {
             unscripted()
         }
         async fn edit(

@@ -3585,7 +3585,7 @@ fn a_history_chunk_carrying_the_payload_replaces_the_local_copy(cx: &mut TestApp
             messages: vec![text("g", 1), own("g", 5, "жду")],
             reached_start: true,
             replaces: None,
-            payloads: vec![(PayloadId("p1".into()), ts(5))],
+            payloads: vec![PayloadId("p1".into())],
         })],
     );
     assert_eq!(stamps(&h, cx), [1, 5]);

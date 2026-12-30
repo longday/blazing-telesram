@@ -1391,7 +1391,11 @@ fn a_thread_whose_replies_cannot_be_read_says_so_and_can_be_retried(cx: &mut Tes
     let (h, cx) = threads_harness(cx, vec![thread_row(1, 20, 3, false)]);
     open_thread_view(&h, cx, 1, vec![], false);
     h.commands();
-    let failure = || ClientEvent::ThreadHistoryFailed(tid(1));
+    let page = |loaded| ClientEvent::ThreadPage {
+        thread: tid(1),
+        loaded,
+    };
+    let failure = || page(false);
     h.feed(cx, [failure()]);
     assert!(shown(cx, "thread-load-error"));
     click(cx, "thread-load-retry");
@@ -1409,40 +1413,30 @@ fn a_thread_whose_replies_cannot_be_read_says_so_and_can_be_retried(cx: &mut Tes
     click(cx, "thread-load-retry");
     assert_eq!(h.commands(), [Command::OpenThread(tid(1))]);
 
-    // An empty cached page does not end the failure, the server's page does.
-    h.feed(cx, [failure(), history(&id, vec![], false)]);
+    // Neither a cached page nor an older one of the server ends the failure, the newest one does.
+    let older = ClientEvent::History(HistoryChunk {
+        chat: thread_chat(1),
+        messages: vec![reply_in(1, 1)],
+        reached_start: true,
+        replaces: Some((None, Some(ts(1)))),
+        payloads: vec![],
+    });
+    h.feed(cx, [failure(), history(&id, vec![], false), older]);
     click(cx, "thread-load-retry");
     assert_eq!(h.commands(), [Command::OpenThread(tid(1))]);
     h.feed(cx, [failure()]);
-    h.feed(
-        cx,
-        [ClientEvent::History(HistoryChunk {
-            chat: thread_chat(1),
-            messages: vec![reply_in(1, 1)],
-            reached_start: true,
-            replaces: Some((None, None)),
-            payloads: vec![],
-        })],
-    );
+    h.feed(cx, [history(&id, vec![reply_in(1, 1)], true), page(true)]);
     click(cx, "thread-load-retry");
     assert!(h.commands().is_empty());
 }
 
 #[gpui::test]
-fn a_thread_nobody_answered_shows_no_failure_before_or_after_its_first_reply(
-    cx: &mut TestAppContext,
-) {
+fn a_thread_nobody_answered_shows_its_start_until_the_first_reply(cx: &mut TestAppContext) {
     let (h, cx) = open_chat_with(cx, text("g", PARENT_TS));
     right_click(cx, msg!(1_700_000_000_000_002));
     click(cx, "menu-discuss");
     let thread = thread_of(PARENT_TS);
-    h.feed(
-        cx,
-        [
-            history(&thread.0, vec![], false),
-            ClientEvent::ThreadHistoryFailed(thread.clone()),
-        ],
-    );
+    h.feed(cx, [history(&thread.0, vec![], false)]);
     assert!(shown(cx, "thread-start") && !shown(cx, "thread-load-error"));
     h.feed(
         cx,
