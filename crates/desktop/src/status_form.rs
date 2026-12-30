@@ -13,6 +13,7 @@ use bt_chat_core::model::{
 };
 use gpui::{prelude::*, *};
 use yandex_proto::bucket::SAVED_STATUS_TEXT;
+use yandex_proto::wire::SAVED_STATUS_LIMIT;
 
 /// The choices of the form; the first is the web client's default.
 pub const EMOJI: [&str; 24] = [
@@ -107,9 +108,14 @@ impl StatusForm {
         })
     }
 
-    /// The list with the entry of this form in it; `None` when nothing would change.
+    /// A new entry has no place in the list.
+    pub fn full(&self) -> bool {
+        self.index.is_none() && self.before.len() >= SAVED_STATUS_LIMIT
+    }
+
+    /// The list with the entry of this form in it; `None` when nothing would change or it has no place.
     pub fn edit(&self, entry: SavedStatus) -> Option<SavedStatusEdit> {
-        if self.index.and_then(|index| self.before.get(index)) == Some(&entry) {
+        if self.full() || self.index.and_then(|index| self.before.get(index)) == Some(&entry) {
             return None;
         }
         let mut after = self.before.clone();

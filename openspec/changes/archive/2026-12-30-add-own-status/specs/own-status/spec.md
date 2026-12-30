@@ -167,7 +167,7 @@ The status menu SHALL list the account's saved statuses (at most five, with emoj
 #### Scenario: None
 - **GIVEN** the account has no saved status
 - **WHEN** the user opens the status menu
-- **THEN** only the four availabilities are listed
+- **THEN** the four availabilities and no saved status are listed
 
 #### Scenario: Apply a saved status
 - **WHEN** the user chooses a saved status and then «На 1 час»

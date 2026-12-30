@@ -640,12 +640,28 @@ impl Desktop {
                 }
                 self.status_dialog = None;
             } else {
-                // The list may have moved on since the write: the entry is found by what it is.
-                let index = saved.iter().position(|entry| *entry == sent);
-                if index.is_some() && form.entry(cx).as_ref() != Some(&sent) {
-                    // Edited while the save was running: the form goes on with the saved entry.
+                // The entry is where it was put, unless the list has moved on since the write. Then it is
+                // looked for by what it is, which must not find an equal one that was there before.
+                let own = form.index.unwrap_or(form.before.len());
+                let index = Some(own)
+                    .filter(|own| saved.get(*own) == Some(&sent))
+                    .or_else(|| {
+                        let index = saved.iter().position(|entry| *entry == sent)?;
+                        (!form.before.contains(&sent)).then_some(index)
+                    });
+                if form.entry(cx).as_ref() != Some(&sent) {
+                    // Edited while the save was running: the form goes on with the saved entry, or as a
+                    // new one when that is gone already.
                     form.before = saved.to_vec();
                     form.index = index;
+                    form.notice = index.is_none().then(|| {
+                        let next = if form.full() {
+                            "места для нового нет"
+                        } else {
+                            "статус станет новым"
+                        };
+                        format!("Список статусов изменился: {next}")
+                    });
                     return cx.notify();
                 }
                 // A new status goes on to its duration.

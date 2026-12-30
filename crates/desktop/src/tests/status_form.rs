@@ -261,3 +261,55 @@ fn what_is_typed_during_a_save_stays_and_an_account_switch_drops_the_form(cx: &m
     h.feed(cx, [ClientEvent::AccountSwitched]);
     assert_eq!(form(&h, cx), None);
 }
+
+#[gpui::test]
+fn typing_during_a_save_keeps_its_own_entry_among_equals_and_outlives_a_lost_one(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = with_saved(cx, &["А", "Б"].map(entry));
+    click(cx, "status-menu-saved-1");
+    click(cx, "status-saved-edit");
+    type_text(&h, cx, "А");
+    click(cx, "status-form-save");
+    h.commands();
+    type_text(&h, cx, "В");
+    let same = ["А", "А"].map(entry);
+    let accepted = || ClientEvent::SavedStatusesEdited(ChangeOutcome::Accepted);
+    h.feed(cx, [listed(&same), accepted()]);
+    click(cx, "status-form-save");
+    assert_eq!(h.commands(), sent(&same, &["А", "В"].map(entry)));
+    // Another device removed the entry between the write and the read.
+    type_text(&h, cx, "Г");
+    let left = [entry("А")];
+    h.feed(cx, [listed(&left), accepted()]);
+    let (text, notice) = form(&h, cx).unwrap();
+    assert!(text == "Г" && notice.is_some());
+    click(cx, "status-form-save");
+    assert_eq!(h.commands(), sent(&left, &["А", "Г"].map(entry)));
+}
+
+#[gpui::test]
+fn a_draft_whose_entry_is_gone_takes_no_other_entry_and_no_sixth_place(cx: &mut TestAppContext) {
+    let accepted = || ClientEvent::SavedStatusesEdited(ChangeOutcome::Accepted);
+    let (h, cx) = with_saved(cx, &["А", "Б"].map(entry));
+    click(cx, "status-menu-saved-1");
+    click(cx, "status-saved-edit");
+    type_text(&h, cx, "А");
+    click(cx, "status-form-save");
+    h.commands();
+    type_text(&h, cx, "В");
+    // The second "А", just saved, was removed elsewhere; the first one is another entry.
+    let left = [entry("А")];
+    h.feed(cx, [listed(&left), accepted()]);
+    click(cx, "status-form-save");
+    assert_eq!(h.commands(), sent(&left, &["А", "В"].map(entry)));
+    type_text(&h, cx, "Г");
+    h.feed(
+        cx,
+        [listed(&["1", "2", "3", "4", "5"].map(entry)), accepted()],
+    );
+    click(cx, "status-form-save");
+    assert!(h.commands().is_empty());
+    let (text, notice) = form(&h, cx).unwrap();
+    assert!(text == "Г" && notice.unwrap().contains("места"));
+}
