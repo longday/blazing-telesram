@@ -92,6 +92,8 @@ fn chat(id: &str, kind: ChatKind, title: &str, last: Option<i64>) -> ChatSummary
         partner: None,
         pinned_message: None,
         pin_action_ts: None,
+        description: None,
+        rights: Default::default(),
     }
 }
 

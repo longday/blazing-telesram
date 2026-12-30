@@ -652,6 +652,8 @@ mod tests {
             partner: None,
             pinned_message: None,
             pin_action_ts: None,
+            description: None,
+            rights: Default::default(),
         }
     }
 

@@ -134,3 +134,45 @@ named for the live task 0.6 (reads) and 3.2 (the write).
    push family as `user_bucket` in `research-mute.md`).
 7. Out of scope and left deferred: avatar upload (`avatar_id`, `key`), alias, access flag
    changes.
+
+## R-write: the live edit through the probe (3.2)
+
+Date 2026-12-30, in a throwaway group made for this (the account is its admin, the second member is
+the user's own second account); the write guard was set to exactly this group.
+
+- Five writes, five accepted: title and description, title only, description only, an empty
+  description, the description again. A title-only edit kept the description and the other way round:
+  the unchanged field is repeated from the entry read before the write.
+- The body has no access flag. The reply is the chat: `chat_id`, `name`, `version`, `public`,
+  `description` (absent when empty), `rights`, `role`, `roles`, `members`, `members_count`.
+- The chat list read right after a write already had the new text and version in three cases of five
+  and lagged behind in two. The app therefore reads the list once more after a pause when an accepted
+  change is not shown yet (`research-mute.md` R7).
+- No version conflict was seen; the retry on a conflict is covered by tests only.
+
+## R-app: «Настройки» in the app (3.5)
+
+Same date and group, the app in the VM with the same guard. The tile opened the dialog with the stored
+title and description; a changed title, then a changed description were saved, one `set_chat_info`
+request each (HTTP 200). The dialog closed, the chat row, the header and the panel showed the new
+title, and the dialog opened again held both new texts, with «Сохранить» disabled.
+
+### The web client's view (the arbiter of design D9)
+
+Read by the agent in the web client, signed in to the same account (the user delegated the look). The
+edited group was compared with a second group, created the same way and never edited: the new title and
+description are shown, and the nine switches of the web settings (the public link and the eight member
+rights) are the same in both groups. **Limit:** the public link was off in both, so this does not show
+that an edit keeps a link that is on.
+
+A group created by the probe carries no `OrganizationIds`; the web client lists it under «Внешние
+чаты», not under the organisation.
+
+The limit above was then removed, with the user's word: the public link of the edited group was
+switched on in the web client, the probe changed the title only, and after a reload the web client
+showed the new title, the old description and the link still on, with the same address. An edit without
+the access flag keeps it. The link was switched off again.
+
+## R-gate (3.6)
+
+The app side of units E and L is one merge unit; its gate is in `research-leave.md` "R-gate".

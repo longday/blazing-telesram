@@ -281,6 +281,16 @@ impl Desktop {
 
     fn enter_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(chat) = self.open.as_ref().map(|o| o.chat.clone()) else {
+            // The composer is not drawn any more: its draft is saved, the keyboard goes elsewhere.
+            self.compose.reply = None;
+            let input = self.compose.input.clone();
+            input.update(cx, |input, cx| input.set_text("", cx));
+            if [&input, &self.chat_search]
+                .iter()
+                .any(|field| field.focus_handle(cx).is_focused(window))
+            {
+                self.place_focus(window, cx);
+            }
             return;
         };
         let placeholder = if is_thread_id(&chat.0) {
@@ -338,6 +348,20 @@ impl Desktop {
             .input
             .update(cx, |input, cx| input.set_text("", cx));
         cx.notify();
+    }
+
+    /// What was being written in a chat the account left goes with it.
+    pub(super) fn forget_draft(&mut self, chat: &ChatId, cx: &mut Context<Self>) {
+        if self.compose.chat.as_ref() == Some(chat) {
+            self.discard_composer(cx);
+        }
+        let draft = Draft {
+            chat: chat.clone(),
+            text: String::new(),
+            reply_to: None,
+        };
+        self.store
+            .update(cx, |store, cx| store.save_draft(draft, cx));
     }
 
     pub(super) fn composer_event(&mut self, event: InputEvent, cx: &mut Context<Self>) {
@@ -716,6 +740,8 @@ impl Desktop {
             self.close_user_card(cx);
         } else if self.new_chat.is_some() {
             self.close_new_chat(cx);
+        } else if self.chat_dialog.is_some() {
+            self.close_chat_dialog(cx);
         } else if self.blocked(cx) {
             // The session dialogs offer only sign-out.
         } else if self.reactors_popover.is_some() {

@@ -4,6 +4,7 @@ mod composer;
 mod selecting;
 
 use crate::alerts::{Alerts, AlertsEvent, native_window};
+use crate::chat_dialog::{ChatDialog, ChatSettings};
 use crate::format::{Clock, chat_time, log_time, one_line};
 use crate::info_panel::{self, InfoView};
 use crate::input::{InputEvent, TextInput};
@@ -27,9 +28,9 @@ use crate::user_card;
 use crate::viewer::{self, Viewer};
 use crate::widgets::{Ellipsis, avatar, button};
 use bt_chat_core::model::{
-    Availability, ChatId, ChatKind, ChatSummary, ConnectionState, Delivery, GalleryItem, Message,
-    MessageBody, MessagePreview, MessageTs, SearchFailure, StatusChange, ThreadFilter, ThreadId,
-    UserId, is_thread_id,
+    Availability, ChangeOutcome, ChatChange, ChatId, ChatKind, ChatSummary, ConnectionState,
+    Delivery, GalleryItem, Message, MessageBody, MessagePreview, MessageTs, SearchFailure,
+    StatusChange, ThreadFilter, ThreadId, UserId, is_thread_id,
 };
 use composer::{Compose, MessageMenu, Toast};
 use gpui::{prelude::*, *};
@@ -174,6 +175,8 @@ pub struct Desktop {
     user_card: bool,
     /// The new chat dialog, when open.
     new_chat: Option<NewChat>,
+    /// The dialog the info panel opened over a chat.
+    chat_dialog: Option<ChatDialog>,
     pub(crate) menu: AccountMenu,
     compose: Compose,
     /// The text selection of the open chat (D2) and the drag in progress.
@@ -247,6 +250,7 @@ impl Desktop {
                 this.sync_profile(cx);
                 this.sync_user_card(cx);
                 this.sync_new_chat(cx);
+                this.sync_chat_dialog(cx);
                 this.sync_reactors(cx);
                 cx.notify();
             }),
@@ -277,11 +281,11 @@ impl Desktop {
                     StoreEvent::ThreadFollowed { follow, accepted } => {
                         this.show_toast(threads::follow_notice(*follow, *accepted).into(), cx)
                     }
-                    StoreEvent::ChatChanged { change, outcome } => {
-                        if let Some(notice) = info_panel::change_notice(change, outcome) {
-                            this.show_toast(notice, cx);
-                        }
-                    }
+                    StoreEvent::ChatChanged {
+                        chat,
+                        change,
+                        outcome,
+                    } => this.chat_changed(chat, change, outcome, cx),
                     StoreEvent::SendRefused { draft, reason } => {
                         this.send_refused(draft.clone(), reason.clone(), cx)
                     }
@@ -334,6 +338,7 @@ impl Desktop {
             profile: false,
             user_card: false,
             new_chat: None,
+            chat_dialog: None,
             menu: AccountMenu::Closed,
             compose,
             picking,
@@ -370,6 +375,7 @@ impl Desktop {
             || self.profile
             || self.user_card
             || self.new_chat.is_some()
+            || self.chat_dialog.is_some()
             || self.store.read(cx).session() != SessionState::Active
     }
 
@@ -381,6 +387,8 @@ impl Desktop {
             window.focus(&self.compose.input.focus_handle(cx));
         } else if let Some(dialog) = self.new_chat.as_ref() {
             window.focus(&dialog.first_field().focus_handle(cx));
+        } else if let Some(ChatDialog::Settings(settings)) = &self.chat_dialog {
+            window.focus(&settings.title.focus_handle(cx));
         } else {
             window.focus(&self.focus);
         }
@@ -452,6 +460,97 @@ impl Desktop {
         if self.info.take().is_some() {
             self.set_info_view(InfoView::Root, cx);
         }
+    }
+
+    pub(crate) fn open_chat_settings(&mut self, chat: &ChatId, cx: &mut Context<Self>) {
+        let entry = self.store.read(cx).chat(chat).cloned();
+        if let Some(entry) = entry.filter(|entry| entry.rights.edit) {
+            let settings = ChatSettings::new(&entry, cx);
+            self.open_chat_dialog(ChatDialog::Settings(settings), cx);
+        }
+    }
+
+    pub(crate) fn ask_to_leave(&mut self, chat: ChatId, cx: &mut Context<Self>) {
+        self.open_chat_dialog(ChatDialog::Leave(chat), cx);
+    }
+
+    fn open_chat_dialog(&mut self, dialog: ChatDialog, cx: &mut Context<Self>) {
+        if self.blocked(cx) {
+            return;
+        }
+        // The popups are drawn above the dialog; they must not outlive the cover's start.
+        self.menu = AccountMenu::Closed;
+        self.message_menu = None;
+        self.close_reactors(cx);
+        self.chat_dialog = Some(dialog);
+        cx.notify();
+    }
+
+    pub(crate) fn close_chat_dialog(&mut self, cx: &mut Context<Self>) {
+        self.chat_dialog = None;
+        cx.notify();
+    }
+
+    /// "Сохранить": the only call that changes the texts of a chat.
+    pub(crate) fn save_chat_settings(&mut self, cx: &mut Context<Self>) {
+        let Some(ChatDialog::Settings(settings)) = &mut self.chat_dialog else {
+            return;
+        };
+        if let Some(change) = settings.change(cx) {
+            settings.notice = None;
+            let chat = settings.chat.clone();
+            self.store
+                .update(cx, |store, cx| store.change_chat(chat, change, cx));
+        }
+    }
+
+    /// The confirming button of the leave question: the only call that leaves a chat.
+    pub(crate) fn confirm_leave(&mut self, cx: &mut Context<Self>) {
+        if let Some(ChatDialog::Leave(chat)) = self.chat_dialog.take() {
+            self.store.update(cx, |store, cx| {
+                store.change_chat(chat, ChatChange::Leave, cx)
+            });
+            cx.notify();
+        }
+    }
+
+    fn chat_changed(
+        &mut self,
+        chat: &ChatId,
+        change: &ChatChange,
+        outcome: &ChangeOutcome,
+        cx: &mut Context<Self>,
+    ) {
+        let notice = info_panel::change_notice(change, outcome);
+        if matches!(change, ChatChange::Info { .. })
+            && let Some(ChatDialog::Settings(settings)) = &mut self.chat_dialog
+            && settings.chat == *chat
+        {
+            settings.notice = notice;
+            if settings.notice.is_none() {
+                self.chat_dialog = None;
+            }
+            return cx.notify();
+        }
+        match notice {
+            Some(notice) => self.show_toast(notice, cx),
+            None if *change == ChatChange::Leave => self.forget_draft(chat, cx),
+            None => {}
+        }
+    }
+
+    /// A dialog belongs to the open chat, as the panel that opened it, and to an active session.
+    fn sync_chat_dialog(&mut self, cx: &App) {
+        let active = self.store.read(cx).session() == SessionState::Active;
+        let open = self.open.as_ref().map(|o| &o.chat).filter(|_| active);
+        if (self.chat_dialog.as_ref()).is_some_and(|dialog| Some(dialog.chat()) != open) {
+            self.chat_dialog = None;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn chat_dialog(&self) -> Option<&ChatDialog> {
+        self.chat_dialog.as_ref()
     }
 
     /// Whether a thread is the open conversation.
@@ -2866,6 +2965,10 @@ impl Render for Desktop {
             .new_chat
             .as_ref()
             .map(|dialog| new_chat::render(dialog, self.info_chat(), &self.store, cx));
+        let chat_dialog = self
+            .chat_dialog
+            .as_ref()
+            .and_then(|dialog| dialog.render(&self.store, cx));
         let log = self.log.as_ref().map(|view| self.log_panel(view, cx));
         let toast = self.toast_view();
         let menu = self.message_menu_view(cx);
@@ -2905,6 +3008,7 @@ impl Render for Desktop {
             .children(profile)
             .children(user_card)
             .children(new_chat)
+            .children(chat_dialog)
             .children(viewer)
             .children(log)
             .children(toast)
@@ -3072,7 +3176,7 @@ fn log_line(line: &LogLine, clock: Clock) -> String {
 }
 
 /// Full-window modal that blocks everything beneath it.
-fn overlay(
+pub(crate) fn overlay(
     selector: &'static str,
     title: impl Into<SharedString>,
     text: impl Into<SharedString>,

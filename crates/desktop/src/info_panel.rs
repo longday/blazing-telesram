@@ -4,6 +4,7 @@
 //! for the visible range, because a list may hold a thousand people. Only users are listed: the server's
 //! `groups` and `departments` entries have no modelled shape (design D6) and the panel never invents them.
 
+use crate::chat_dialog::leave_word;
 use crate::desktop::Desktop;
 use crate::format::Clock;
 use crate::input::TextInput;
@@ -384,19 +385,20 @@ pub(crate) fn navigation_row(
 pub fn change_notice(change: &ChatChange, outcome: &ChangeOutcome) -> Option<String> {
     let what = match change {
         ChatChange::Muted(_) => "Звук чата",
+        ChatChange::Info { .. } => "Настройки чата",
+        ChatChange::Leave => "Выход из чата",
     };
     match outcome {
         ChangeOutcome::Accepted => None,
-        ChangeOutcome::Refused(reason) => Some(format!("{what}: изменение не применено. {reason}")),
+        ChangeOutcome::Refused(reason) => Some(format!("{what}: не выполнено. {reason}")),
         ChangeOutcome::Unknown => Some(format!("{what}: результат неизвестен, ответ не получен")),
     }
 }
 
-/// A control that changes the chat: its name over its state, dimmed and inert while `enabled` is false.
+/// A control that changes the chat, dimmed and inert while `enabled` is false.
 fn tile(
     id: &'static str,
     label: &'static str,
-    state: &'static str,
     enabled: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
@@ -404,14 +406,15 @@ fn tile(
         .id(id)
         .debug_selector(move || id.into())
         .flex_1()
+        .min_w_0()
         .py(px(8.))
         .rounded(px(10.))
         .bg(rgb(FIELD))
         .flex()
         .flex_col()
         .items_center()
+        .justify_center()
         .child(label)
-        .child(div().text_size(px(12.)).text_color(rgb(MUTED)).child(state))
         .map(|d| {
             if enabled {
                 d.cursor_pointer()
@@ -423,26 +426,60 @@ fn tile(
         })
 }
 
-/// The controls of `chat` over the navigation rows of the first view.
+/// The controls of `chat` over the navigation rows of the first view: the sound for every chat, the others
+/// where the server gives the right.
 fn tiles(store: &ChatStore, chat: &ChatId, cx: &Context<Desktop>) -> Option<Div> {
-    let muted = store.chat(chat)?.muted;
+    let entry = store.chat(chat)?;
+    let (muted, enabled) = (entry.muted, store.can_change(chat));
     let target = chat.clone();
     let sound = tile(
         "info-tile-sound",
         "Звук",
-        if muted {
-            "выключен"
-        } else {
-            "включён"
-        },
-        store.can_change(chat),
+        enabled,
         cx.listener(move |this, _, _, cx| {
             let (chat, change) = (target.clone(), ChatChange::Muted(!muted));
             this.store
                 .update(cx, |store, cx| store.change_chat(chat, change, cx))
         }),
+    )
+    .child(
+        div()
+            .text_size(px(12.))
+            .text_color(rgb(MUTED))
+            .child(if muted {
+                "выключен"
+            } else {
+                "включён"
+            }),
     );
-    Some(div().flex_none().p(px(12.)).flex().gap(px(8.)).child(sound))
+    let target = chat.clone();
+    let settings = entry.rights.edit.then(|| {
+        tile(
+            "info-tile-settings",
+            "Настройки",
+            enabled,
+            cx.listener(move |this, _, _, cx| this.open_chat_settings(&target, cx)),
+        )
+    });
+    let target = chat.clone();
+    let leave = entry.rights.leave.then(|| {
+        tile(
+            "info-tile-leave",
+            leave_word(entry.kind),
+            enabled,
+            cx.listener(move |this, _, _, cx| this.ask_to_leave(target.clone(), cx)),
+        )
+    });
+    Some(
+        div()
+            .flex_none()
+            .p(px(12.))
+            .flex()
+            .gap(px(8.))
+            .child(sound)
+            .children(settings)
+            .children(leave),
+    )
 }
 
 fn search(
@@ -559,7 +596,7 @@ fn header_control(id: &'static str, glyph: &'static str) -> Stateful<Div> {
 
 /// The panel of `chat` in `view`. A private chat shows its partner above the navigation rows.
 /// Debug selectors: `info-panel`, `info-avatar` (with `-image` or `-initials`), `info-title`, `info-back`,
-/// `info-close`, `info-tile-sound`, `info-row-members`, `info-row-members-count`, `info-loading`, `info-offline`,
+/// `info-close`, `info-tile-sound`, `info-tile-settings`, `info-tile-leave`, `info-row-members`, `info-row-members-count`, `info-loading`, `info-offline`,
 /// `info-error`, `info-error-reason`, `info-retry`, `info-count`, `info-partial`, `info-empty`, `info-members`.
 pub fn render(
     chat: &ChatId,

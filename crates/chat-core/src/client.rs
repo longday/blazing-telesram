@@ -2367,6 +2367,9 @@ impl<B: Backend> Engine<B> {
                         let row = rows.into_iter().flatten().find(|row| row.id == chat);
                         if let Some(mut row) = row {
                             row.muted = entry.muted;
+                            row.title = entry.title.clone();
+                            row.description = entry.description.clone();
+                            row.rights = entry.rights;
                             self.db(self.cache.upsert_chat(&row));
                             self.emit(ClientEvent::ChatUpdated(row));
                         }
@@ -2392,6 +2395,12 @@ impl<B: Backend> Engine<B> {
         }
         self.reload_floor = self.reload_token;
         self.changed_offline |= !self.is_online();
+        if change == ChatChange::Leave
+            && result.is_ok()
+            && self.open_chat.take_if(|open| *open == chat).is_some()
+        {
+            self.backend.watch(None);
+        }
         let outcome = match result {
             Ok(()) => ChangeOutcome::Accepted,
             Err(WriteError::Failed(BackendError::SessionExpired)) => return self.expire(),
