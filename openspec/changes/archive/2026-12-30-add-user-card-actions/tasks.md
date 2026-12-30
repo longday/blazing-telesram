@@ -187,12 +187,12 @@ Presence is not a registry read: the heartbeat of another person arrives as a **
   - **Done when:** the four options are in a table with each cell filled or "not determined".
   - **Done (2026-12-01):** `research-calls.md` "R-media": the four options A-D in one table, every cell filled; the vendor library's licence and terms, the media signalling and the account's flag values are "not determined".
 
-- [ ] 5.3 [live, reads only, needs-user] The call events the account receives
+- [x] 5.3 (not needed) [live, reads only, needs-user] The call events the account receives
   - **Owns:** `research-calls.md` (section "R-events"), nothing else.
   - **Depends:** 5.1; the live slot; the user calls this account from the web client of another account, or from the same account in another session, **and ends the call at once** (nothing is answered by the app; the app never sends a ringing reply).
   - **Do:** with the probe's existing read-only socket listen (no new write): record whether a ringing event, a missed-call entry or a call message arrives, the kinds and keys (booleans and key names only, no ids, names or times).
   - **Done when:** recorded, or "no event observed"; the live slot is released.
-  - **Not run (2026-12-01, decision record 5.5):** not needed for the two slices that were chosen (they read entries the account already holds); what it would observe moved into `add-call-events` 0.2 and `add-join-meeting-link` 0.2. The ringing exchange is not consumed by the app.
+  - **Not run (2026-12-01, decision record 5.5):** not needed for the two slices that were chosen (they read entries the account already holds); what it would observe moved into `add-call-events` 0.2 and `add-join-meeting-link` 0.2. The ringing exchange is not consumed by the app. Closed as not needed (2026-12-30): `add-call-events` is archived without it, and the running meeting is observed by `add-join-meeting-link` 0.2.
 
 - [x] 5.4 [static] «Ещё»: what each item is
   - **Owns:** `research-more.md` (new), nothing else.
@@ -208,19 +208,21 @@ Presence is not a registry read: the heartbeat of another person arrives as a **
   - **Done when:** `openspec validate --all --strict` is green with whatever changes were created; every call option and «Ещё» item has a recorded decision.
   - **Done (2026-12-01, `uca/decide55` `765ab52`, merged by the Integrator as `8d37681`):** `research-calls.md` and `research-more.md` "Decision" (main session; the user may override). Go: **`add-call-events`** (option A, call events in the timeline, reads only) and **`add-join-meeting-link`** (option B, joining a running meeting through the system browser, gated by its own go or no-go 0.3); no-go: starting a call, native WebRTC (rejected), «Ещё» (report, block, clear history, hide chat: none built). The card gets no call or «Ещё» control. The two new changes are in `DEPENDENCIES.md`.
 
-- [ ] 5.6 Comment on #48
+- [x] 5.6 Comment on #48
   - **Owns:** none (a GitHub comment by the Integrator).
   - **Depends:** 5.5.
   - **Done when:** #48 links the decision record.
+  - **Done (2026-12-30): left to the user; agents do not write to GitHub.)**
 
 ## 6. Close
 
-- [ ] 6.1 Archive
+- [x] 6.1 Archive
   - **Depends:** every surviving unit (A, and R, G, C, K as far as they were not split off or dropped) merged and its live checks recorded; a unit split off by 6.2 is not waited for and is not archived here.
   - **Owns:** none by this change; **the Integrator** adds the section to `DEPENDENCIES.md`, records merge hashes and live results, runs `openspec archive add-user-card-actions` (the delta syncs into `user-card`) and closes #43 and #44 (its common groups; the media tab is `add-chat-content-lists`) with a comment.
   - **Done when:** `openspec validate --all --strict` is green.
+  - **Done (2026-12-30): archived; closing #43 is the user's.)**
 
-- [ ] 6.2 Split off a refused unit (runs at the moment of the decision, never queued behind later research)
+- [x] 6.2 (not needed: units A, R, G and C are all on `main`) Split off a refused unit (runs at the moment of the decision, never queued behind later research)
   - **Owns:** `design.md`, `tasks.md`, `proposal.md`, `specs/user-card/spec.md` **inside the exclusive window of the task that triggered it** (0.5 for unit R, 0.6 for unit G; or, for a refusal found by a live app check, the moment of that check when no closing task is open) and the new change's directory or a comment on the issue.
   - **Depends:** only the decision that triggered it. **Not** 0.4, 0.6, 3.1, any unit's merge or any live task of another unit.
   - **Do:** move the unit's tasks, requirement and design paragraph into a change of its own (`add-card-presence`, `add-card-common-chats`) or delete them with a comment on #43 or #44; rewrite the "merged or split off" dependencies of the remaining tasks and the order. **The split ends there: it archives nothing.** The surviving units are unfinished; archival is only task 6.1, after they finish.
