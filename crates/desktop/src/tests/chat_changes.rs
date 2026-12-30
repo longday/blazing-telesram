@@ -68,6 +68,29 @@ fn a_sound_change_that_did_not_work_is_told_and_can_be_tried_again(cx: &mut Test
 }
 
 #[gpui::test]
+fn after_an_unknown_outcome_sound_shows_what_the_list_says(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_info(&h, cx);
+    click(cx, "info-tile-sound");
+    h.feed(cx, [listed(true), answer(true, ChangeOutcome::Unknown)]);
+    h.commands();
+    click(cx, "info-tile-sound");
+    assert_eq!(h.commands(), [mute(false)], "the entry says muted");
+    h.feed(
+        cx,
+        [
+            ClientEvent::ChatsReplaced(vec![]),
+            answer(false, ChangeOutcome::Unknown),
+        ],
+    );
+    assert!(
+        !info_open(&h, cx),
+        "the chat is gone, and the panel with it"
+    );
+    assert!(h.commands().is_empty());
+}
+
+#[gpui::test]
 fn sound_does_nothing_offline(cx: &mut TestAppContext) {
     let (h, cx) = harness(cx);
     open_info(&h, cx);

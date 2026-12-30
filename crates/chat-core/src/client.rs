@@ -1530,14 +1530,8 @@ impl<B: Backend> Engine<B> {
         if refresh_chats {
             // The list that is read now settles what the gap held: until it has been applied,
             // no push is an arrival, and an answer of an earlier reload no longer counts.
-            self.reload_token += 1;
             self.incoming_hold = true;
-            let (backend, inputs, token) =
-                (self.backend.clone(), self.inputs.clone(), self.reload_token);
-            tokio::spawn(async move {
-                let result = backend.chat_list().await;
-                post(&inputs, Input::Chats { token, result })
-            });
+            self.reload_chats();
         }
         self.spawn_catch_up();
         if self.threads_requested {
@@ -1553,6 +1547,16 @@ impl<B: Backend> Engine<B> {
         for (chat, (timestamp, seq)) in std::mem::take(&mut self.read_deferred) {
             self.send_read_marker(chat, timestamp, seq);
         }
+    }
+
+    fn reload_chats(&mut self) {
+        self.reload_token += 1;
+        let (backend, inputs, token) =
+            (self.backend.clone(), self.inputs.clone(), self.reload_token);
+        tokio::spawn(async move {
+            let result = backend.chat_list().await;
+            post(&inputs, Input::Chats { token, result })
+        });
     }
 
     fn disconnect_status(&mut self) {
@@ -2343,9 +2347,24 @@ impl<B: Backend> Engine<B> {
         result: Result<(), WriteError>,
         chats: Result<Vec<ChatSummary>, BackendError>,
     ) {
-        self.handle_chats(chats);
+        match &chats {
+            // Only what a change can touch is taken from this list: the other rows may have moved on
+            // with the pushes since it was read.
+            Ok(list) if let Some(entry) = list.iter().find(|entry| entry.id == chat) => {
+                if let Some(mut row) = self.db(self.cache.chat(&chat)).flatten() {
+                    row.muted = entry.muted;
+                    self.db(self.cache.upsert_chat(&row));
+                    self.emit(ClientEvent::ChatUpdated(row));
+                }
+            }
+            _ => self.handle_chats(chats),
+        }
         if self.phase == Phase::Expired {
             return;
+        }
+        if self.incoming_hold {
+            // The reload of a reconnect may have been read before the change.
+            self.reload_chats();
         }
         let outcome = match result {
             Ok(()) => ChangeOutcome::Accepted,

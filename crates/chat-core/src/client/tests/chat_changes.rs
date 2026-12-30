@@ -19,16 +19,17 @@ fn change(h: &Harness) {
     h.client.send(Command::ChangeChat { chat, change });
 }
 
-/// The outcome, and whether each list announced before it shows the chat as muted.
+/// The outcome, and the mute of the chat in each update announced before it.
 fn answered(h: &Harness) -> (ChangeOutcome, Vec<bool>) {
     let seen = h.until("the answer", |e| {
         matches!(e, ClientEvent::ChatChanged { .. })
     });
-    let mut lists = Vec::new();
+    let mut shown = Vec::new();
     for event in seen {
         match event {
-            ClientEvent::ChatsReplaced(chats) => lists.push(chats[0].muted),
-            ClientEvent::ChatChanged { outcome, .. } => return (outcome, lists),
+            ClientEvent::ChatUpdated(row) => shown.push(row.muted),
+            ClientEvent::ChatsReplaced(_) => panic!("the other rows are not touched"),
+            ClientEvent::ChatChanged { outcome, .. } => return (outcome, shown),
             _ => {}
         }
     }
@@ -44,6 +45,34 @@ fn a_list_that_lags_behind_an_accepted_change_is_read_once_more() {
     gates[0].notify_one();
     assert_eq!(answered(&h), (ChangeOutcome::Accepted, vec![true]));
     assert_eq!(h.fake.state().change_calls, [(id("a"), MUTE)]);
+}
+
+/// The other rows may have moved on with the pushes since the list was read.
+#[test]
+fn the_list_behind_a_change_touches_only_that_chat() {
+    let h = start(
+        |s, _| s.chats = vec![chat("a", Some(10), None), chat("b", Some(9), None)],
+        50,
+    );
+    h.online();
+    let mut server = h.fake.state();
+    server.chats[0].muted = true;
+    server.chats[1].unread = 5;
+    drop(server);
+    change(&h);
+    assert_eq!(answered(&h), (ChangeOutcome::Accepted, vec![true]));
+    assert_eq!(h.cache().chat(&id("b")).unwrap().unwrap().unread, 0);
+    assert!(h.cache().chat(&id("a")).unwrap().unwrap().muted);
+}
+
+#[test]
+fn a_chat_the_list_no_longer_has_goes_with_the_list() {
+    let (h, _) = changing(0);
+    h.fake.state().chats.clear();
+    change(&h);
+    let gone = h.next("the list", |e| matches!(e, ClientEvent::ChatsReplaced(_)));
+    assert_eq!(gone, ClientEvent::ChatsReplaced(vec![]));
+    assert_eq!(answered(&h).0, ChangeOutcome::Accepted);
 }
 
 #[test]

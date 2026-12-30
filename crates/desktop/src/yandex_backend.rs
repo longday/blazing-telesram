@@ -471,10 +471,10 @@ impl Backend for YandexBackend {
             ChatChange::Muted(_) => "chat_mute",
         };
         if let Err(error) = write_guard(self.write_only.as_ref(), chat) {
-            tracing::warn!(kind, chat = %chat.0, "write blocked by BT_WRITE_ONLY_CHAT");
+            tracing::warn!(kind, "write blocked by BT_WRITE_ONLY_CHAT");
             return Err(WriteError::Failed(error));
         }
-        tracing::info!(kind, chat = %chat.0, "write");
+        tracing::info!(kind, "write");
         let (client, _) = self.client().map_err(WriteError::Failed)?;
         let answer = match change {
             ChatChange::Muted(muted) => client.set_chat_muted(&chat.0, *muted).await.map(drop),
