@@ -128,4 +128,4 @@ The second and last throwaway meeting in the same group, started by the agent fr
 
 ## Gate (task 3.2, 2026-12-30)
 
-VM `bt-vm`: `cargo fmt --check` clean; `cargo test --workspace` 2653 passed, 0 failed; build and clippy at the baseline. The reviewer agent read the unit in several rounds; its findings about the order of answers led to `meetings.rs`. Two remaining remarks (a lost push of the end while online) are accepted, see design, Risks.
+VM `bt-vm`: `cargo fmt --check` clean; `cargo test --workspace` 2654 passed, 0 failed; build and clippy at the baseline. The reviewer agent read the unit in several rounds; its findings about the order of answers led to `meetings.rs`. Two remaining remarks (a lost push of the end while online) are accepted, see design, Risks.

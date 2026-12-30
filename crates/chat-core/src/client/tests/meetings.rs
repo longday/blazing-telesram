@@ -146,3 +146,15 @@ fn a_started_call_is_followed_by_list_reads_until_one_names_the_meeting() {
         |e| matches!(e, ClientEvent::ChatUpdated(c) if c.meeting == Some(link())),
     );
 }
+
+#[test]
+fn an_expired_session_found_while_a_meeting_is_looked_for_is_reported() {
+    let h = start(|s, _| s.chats = vec![row("a", None)], 50);
+    h.online();
+    h.fake.state().chat_list_errors = [BackendError::SessionExpired].into();
+    h.fake.push(LiveEvent::MessageUpserted(Message {
+        body: MessageBody::Call(CallEntry::Group(GroupCall::Started)),
+        ..msg("a", 2, "")
+    }));
+    h.next("the expiry", |e| matches!(e, ClientEvent::SessionExpired));
+}

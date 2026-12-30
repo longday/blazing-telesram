@@ -355,10 +355,11 @@ enum Input {
     },
     /// The entry of `chat` in the list read for its meeting; `read` is `Meetings::read`.
     MeetingRead {
+        epoch: u64,
         chat: ChatId,
         reads: u8,
         read: u64,
-        entry: Option<ChatSummary>,
+        entry: Result<Option<ChatSummary>, BackendError>,
     },
     /// `ClientConfig::settle` has passed since the answer to this `FollowThread` request.
     FollowSettled(u64),
@@ -1357,15 +1358,16 @@ impl<B: Backend> Engine<B> {
             }
             Input::MeetingDue { chat, reads } => {
                 if self.is_online() && !self.meetings.runs(&chat) {
-                    let read = self.meetings.read();
+                    let (epoch, read) = (self.epoch, self.meetings.read());
                     let (backend, inputs) = (self.backend.clone(), self.inputs.clone());
                     tokio::spawn(async move {
                         let result = backend.chat_list().await;
-                        let entry = (result.ok())
-                            .and_then(|chats| chats.into_iter().find(|entry| entry.id == chat));
+                        let entry =
+                            result.map(|chats| chats.into_iter().find(|entry| entry.id == chat));
                         post(
                             &inputs,
                             Input::MeetingRead {
+                                epoch,
                                 chat,
                                 reads,
                                 read,
@@ -1376,19 +1378,26 @@ impl<B: Backend> Engine<B> {
                 }
             }
             Input::MeetingRead {
+                epoch,
                 chat,
                 reads,
                 read,
                 entry,
             } => {
-                if let Some(entry) = entry {
-                    self.meetings.entry(&entry, read);
-                }
-                if self.meetings.runs(&chat) {
-                    if let Some(row) = self.db(self.cache.chat(&chat)).flatten() {
-                        self.emit(ClientEvent::ChatUpdated(row));
+                match entry {
+                    Ok(Some(entry)) => {
+                        self.meetings.entry(&entry, read);
+                        if let Some(row) = self.db(self.cache.chat(&chat)).flatten() {
+                            self.emit(ClientEvent::ChatUpdated(row));
+                        }
                     }
-                } else if reads > 1 {
+                    Err(BackendError::SessionExpired) if epoch == self.epoch => {
+                        self.expire();
+                        return true;
+                    }
+                    _ => {}
+                }
+                if reads > 1 && !self.meetings.runs(&chat) {
                     self.await_meeting(chat, reads - 1);
                 }
             }
