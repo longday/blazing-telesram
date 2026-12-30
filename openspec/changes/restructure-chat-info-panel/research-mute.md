@@ -55,3 +55,28 @@ Method as the archived `add-user-profile-card` R2 and `add-chat-members-and-crea
 6. **No role gate for the tile.** The tile is shown for every available chat (and not for the person card of the account itself); the contract line «sound needs no rights» stands. The tile must not be shown for a chat the store does not hold.
 7. **2.2's check.** Before and after each of the two writes read the bucket (`get_bucket`) and record only **counts and booleans**: number of keys before and after (equal, to confirm the by-key merge of fact 8), the one key's `mute` before and after, the reply's top-level keys. No chat id, no value. If the key count drops, stop and report: the server replaces, and 2.1's body must carry the whole bucket (a different request; 5.2 decides).
 8. **`mute_mentions` is not a UI feature here.** «Звук» is one switch; a mention-only mute is out of scope and only preserved (3).
+
+## R4. Live reads (task 0.3, 2026-12-30)
+
+The toggle was the probe's own approved write (R5), not the user's click in the web client.
+
+- (a) The entry's `Muted` follows the bucket: true after the mute, absent after the unmute.
+- (b) Delay: the first re-read, some seconds after each write, already showed the new state. The exact lag was not measured.
+- (c) Push: not observed. No `StateSync` was captured, so the encoding of its `Data` stays unknown. Nothing decodes it (design D7).
+
+Amendments: none for D7's rule. The engine reads the list a second time when the first one does not show an accepted change yet (design, "Result (2.2-2.4)").
+
+## R5. Write check (task 2.2, 2026-12-30)
+
+One mute and one unmute of the disposable group through `bt-probe mute`, with the guard set to it.
+
+| | keys before | keys after | the chat's `mute` | entry `Muted` after a re-read |
+|---|---|---|---|---|
+| sound off | 30 | 31 (the chat had no key before) | true | true |
+| sound on | 31 | 31 | false | absent |
+
+No key was dropped: the server merges by key. The version advanced. The reply carries `buckets`, an array of one record. The user did not watch the web client.
+
+## R6. App check (task 2.5, 2026-12-30)
+
+The debug build in the VM, the guard set to the same group. «Звук» was clicked twice. After each click the tile, the chat list's «🔇» and the `Muted` that `bt-probe chat-counters` read agreed: muted, then not muted. No message was shown. The log has two `chat_mute` lines without ids. Not compared: the web client's own view and the badge total.
