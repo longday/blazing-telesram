@@ -2,13 +2,20 @@
 
 Tasks marked `[approval]` write to the account. Each needs the user's approval for that write, in the test group the user names, with `BT_WRITE_ONLY_CHAT` set to the exact target id. Notes hold no ids, names, times or texts.
 
+**State 2026-12-30.** The code of 2.1 to 2.5, 3.1, 3.2, 5.1 and 5.2 is ready on the pushed branch `threads/write-app` (`f4f923c`), not on `main`: its boxes are ticked when a unit is merged after its live gate. On that commit in the VM: `fmt` clean, `clippy` with the 9 warnings of `main`, 2579 tests passed. Three review rounds of the branch and a re-review, findings fixed, except two accepted ones:
+
+- After a restart a parent message can keep a reply count that a deletion elsewhere has lowered, as on `main`; whether the server lowers the number at all is checked in 1.5.
+- A repeated send that the server answers with a duplicate and no details, followed by a failed history read and another restart, leaves the first reply out of view until the history loads, as in ordinary chats.
+
+App smoke run with every write blocked: composer, reply menu without forward and pin, «Обсудить» and «Начало обсуждения» on a message without a thread; a refused read report leaves the unread number.
+
 ## 1. Research and gates
 
 - [x] 1.1 The user confirms the three decisions in `design.md` «Decisions for the user»; record the answers there
 - [x] 1.2 L0 (reads only): find the read that returns the account's relation to a listed and an unlisted thread; record it in `research.md`
 - [x] 1.3 `bt-probe`: plain send, edit, reaction and `SeenMarker` to a named chat or thread id behind the write guard, a read that prints a thread's reply count and read position, and a way to watch the echo; refusal tests for each write. Prerequisite of 1.4 to 1.6 and 1.8
-- [ ] 1.4 `[approval]` L1: one reply to an existing test thread through `bt-probe`; record the answer, the echo, the list entry and whether the account became subscribed. Gate for unit A
-- [ ] 1.5 `[approval]` L2: one edit, one reaction set and removed, one delete on that reply (four writes). Gate for unit A
+- [ ] 1.4 `[approval]` L1: one reply to an existing test thread through `bt-probe`; record the answer and its `SeqNo` against the echo's, the echo, the list entry, whether the read position moved and whether the account became subscribed. Gate for unit A
+- [ ] 1.5 `[approval]` L2: one edit, one reaction set and removed, one delete on that reply (four writes); whether the delete lowers the thread's last number in the list and on the parent. Gate for unit A
 - [ ] 1.6 `[approval]` L3: one `SeenMarker` with the thread id; compare the read positions of the thread and the parent chat before and after. Gate for unit B
 - [ ] 1.7 `[approval]` L4: `leave_thread` and `join_to_thread` on a test thread; record the answers and the list before and after. Needs 4.1. Gate for the rest of unit C
 - [ ] 1.8 `[approval]` L5: the first reply to a test message without a thread. Gate for unit D
