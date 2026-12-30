@@ -243,3 +243,18 @@ fn an_own_reply_reads_the_list_again_for_a_thread_it_lacked() {
     settle(&h);
     assert_eq!(h.fake.state().threads_calls, 2, "once a connection");
 }
+
+/// The answer to a read made before the own reply does not know of the subscription.
+#[test]
+fn an_own_reply_during_a_list_read_has_it_read_again() {
+    let h = started(vec![], vec![]);
+    let gate = gate_list(&h);
+    push(&h, reply(1, 5, "one"));
+    h.wait_for("the first read", |s| s.threads_waiting == 1);
+    let mut own = reply(1, 6, "mine");
+    own.outgoing = true;
+    push(&h, own);
+    settle(&h);
+    gate.notify_one();
+    h.wait_for("the second read", |s| s.threads_calls == 2);
+}

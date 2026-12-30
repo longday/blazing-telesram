@@ -2,7 +2,7 @@
 
 Tasks marked `[approval]` write to the account. Each needs the user's approval for that write, in the test group the user names, with `BT_WRITE_ONLY_CHAT` set to the exact target id. Notes hold no ids, names, times or texts.
 
-**State 2026-12-30.** All units are done; the live writes 1.4 to 1.8 and the app checks 2.7, 3.4, 4.5 and 5.4 passed (`research.md`, «Live writes»). The app checks were compared with the server's state read by a second connection (`bt-probe`), not with the web client. Checks: `fmt` clean, no new `clippy` warnings, 2596 tests passed; units A, B and D had four review passes, unit C two.
+**State 2026-12-30.** All units are done; the live writes 1.4 to 1.8 and the app checks 2.7, 3.4, 4.5 and 5.4 passed (`research.md`, «Live writes»). The app checks were compared with the server's state read by a second connection (`bt-probe`), not with the web client. Checks: `fmt` clean, no new `clippy` warnings, 2597 tests passed; units A, B and D had four review passes, unit C two.
 
 The app check 4.5 found that the list read right after a leave still holds the thread. Fixed after it; the subscribe was run on the fixed build, the unsubscribe was not repeated (tests cover it).
 

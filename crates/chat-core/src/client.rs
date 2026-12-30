@@ -2607,14 +2607,6 @@ impl<B: Backend> Engine<B> {
         }
     }
 
-    /// A reply of a thread the cached list does not hold: the list is read once for it, unless a
-    /// read already did not return it.
-    fn thread_unknown(&mut self, thread: ThreadId) {
-        if !self.threads_unlisted.contains(&thread) {
-            self.request_threads(Some(thread), false);
-        }
-    }
-
     /// A message of a thread that arrived live (it is stored already): to the thread's view as
     /// `ThreadMessage`, and to the counts unless it is an edit or a deletion.
     fn thread_message(&mut self, message: Message, was_cached: bool) {
@@ -2623,18 +2615,20 @@ impl<B: Backend> Engine<B> {
             thread: thread.clone(),
             message: message.clone(),
         });
-        if !message.edited && message.body != MessageBody::Deleted {
+        let counts = !message.edited && message.body != MessageBody::Deleted;
+        if counts {
             self.count_reply(&message, was_cached);
-            if message.outgoing
-                && !was_cached
-                && self.threads_unlisted.contains(&thread)
-                && self.threads_answered.insert(thread.clone())
-            {
-                self.threads_unlisted.remove(&thread);
-            }
         }
         if self.db(self.cache.thread(&thread)).flatten().is_none() {
-            self.thread_unknown(thread);
+            // The list is read once for a thread it lacks, and once more, by a read that starts now,
+            // for the account's own first reply.
+            let answered = counts
+                && message.outgoing
+                && !was_cached
+                && self.threads_answered.insert(thread.clone());
+            if answered || !self.threads_unlisted.contains(&thread) {
+                self.request_threads(Some(thread), answered);
+            }
         }
     }
 
