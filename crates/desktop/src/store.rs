@@ -6162,6 +6162,7 @@ mod tests {
                 pin_action_ts: None,
                 description: None,
                 rights: Default::default(),
+                meeting: None,
             }
         }
 
@@ -6887,6 +6888,7 @@ mod tests {
                 pin_action_ts: Some(7),
                 description: None,
                 rights: Default::default(),
+                meeting: None,
             }
         }
 
@@ -7235,6 +7237,7 @@ mod tests {
                 pin_action_ts: None,
                 description: None,
                 rights: Default::default(),
+                meeting: None,
             }
         }
 
@@ -7367,6 +7370,7 @@ mod tests {
                 pin_action_ts: None,
                 description: None,
                 rights: Default::default(),
+                meeting: None,
             }
         }
 
@@ -8156,6 +8160,7 @@ mod tests {
                 pin_action_ts: None,
                 description: None,
                 rights: Default::default(),
+                meeting: None,
             }
         }
 

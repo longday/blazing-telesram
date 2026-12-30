@@ -2169,3 +2169,38 @@ fn synthetic_media_links_fixture_yields_one_item_per_address() {
     assert_eq!(page.next_pivot(), Some(1_000_000_099));
     assert!(!page.more(40));
 }
+
+#[test]
+fn a_chat_entry_names_its_meeting_only_while_it_runs() {
+    // The keys and kinds of a live entry (2026-12-30); the address is made up.
+    let address = "https://telemost.360.yandex.ru/j/00000000000000000000000000000000000001";
+    let read = |changes: serde_json::Value| {
+        let mut info = serde_json::json!({
+            "ChatId": "0/0/g", "MeetingId": address, "Version": 1,
+            "CreateTimestamp": 1, "MaxParticipantsCount": 1
+        });
+        let changes = changes.as_object().unwrap().clone();
+        info.as_object_mut().unwrap().extend(changes);
+        let body = serde_json::json!({"Chats": [{
+            "ChatId": "0/0/g", "ChatInfo": {"Name": "Team"}, "MeetingInfo": info
+        }]});
+        parse_chat_list(&body, &[]).unwrap()[0].meeting.clone()
+    };
+    for running in [
+        serde_json::json!({}),
+        serde_json::json!({"Status": 0}),
+        serde_json::json!({"Status": 1, "ParticipantsCount": 2}),
+    ] {
+        assert_eq!(read(running.clone()).as_deref(), Some(address), "{running}");
+    }
+    for over in [
+        serde_json::json!({"Status": 1}),
+        serde_json::json!({"Status": 1, "ParticipantsCount": 0}),
+        serde_json::json!({"Status": 2, "ParticipantsCount": 2}),
+        serde_json::json!({"Status": 3, "ParticipantsCount": 2}),
+        serde_json::json!({"Status": "ACTIVE", "ParticipantsCount": 2}),
+        serde_json::json!({"MeetingId": 7}),
+    ] {
+        assert_eq!(read(over.clone()), None, "{over}");
+    }
+}

@@ -4,6 +4,7 @@
 pub mod backend;
 pub mod cache;
 pub mod client;
+mod meetings;
 pub mod model;
 pub mod paths;
 pub mod reactions;

@@ -94,10 +94,38 @@ Page values of the anonymous `GET https://yandex.ru/chat/` (tld `ru`; **public c
 
 Consequence for the go criterion of 0.3 ("the link form and host are determined from the bundle **and** the observed id has the shape that fits it"): the form is determined; the host is determined only as a rule whose input (`isB2bUser`) the app does not have, unless the live `MeetingId` carries its own host; so **0.2 must record whether `MeetingId` starts with `https://` (and its host's class, never the value), or is digits only, and its length and character class**. If the id is digits, a host constant is needed and the per-account choice is open; if it is a URL, the validator must accept only a fixed set of hosts and `/j/<digits>` and rebuild the link from the digits, rejecting every other shape.
 
-## R3. What the account's chat entry holds (task 0.2, live, reads only, needs the user)
+## R3. What the account's chat entry holds (task 0.2, live, reads only, 2026-12-30)
 
-(Filled by 0.2: whether a chat-list entry carries `MeetingInfo` while a meeting runs, its key paths and kinds, the `Status` values (counts and values of an enum, never an id), the length and character class of `MeetingId`, whether the entry updates when the meeting ends, and how: a push or only a reload.)
+The agent, with the user's approval, started one meeting from the web client in a throwaway group of the user's own two accounts and hung up two minutes later. The embedded browser had no camera or microphone permission and could not show the call page, so **nobody ever joined**.
+
+- **While it ran:** `bt-probe meeting-info`: 1 of 122 entries, a group, carried `MeetingInfo` at its top level: `ChatId` (string, equal to the entry's id), `MeetingId` (string), `CreateTimestamp`, `MaxParticipantsCount`, `Version` (numbers). `Status` and `ParticipantsCount` were **absent**, which is `CREATED` (Q4).
+- **`MeetingId` is the conference link itself**: `https://telemost.360.yandex.ru/j/` and digits, 71 characters in all (38 digits). It confirms the inference of Q2, and the host comes with it.
+- **After it ended** the entry had no `MeetingInfo` at all. The server ended it about 110 s after the hang-up.
+- **Pushes:** `ChatChanged` and `MessageUpserted` (the call entry, started) at the start; `ChatChanged` one second after the hang-up; `ChatChanged` and `MessageUpserted` (the call entry, ended) at the end. The app reads the chat list again on `ChatChanged`, so the bar needs no request of its own.
+- **Not observed:** `ACTIVE` with participants, `ENDED` on an entry, a personal 1:1 meeting, the common host `telemost.yandex.ru`. For these the rules of Q3 and Q4 are taken from the bundle.
+- `bt-probe listen` prints whole pushes, names and texts included. A check that records push kinds must filter its output before it is stored or shown.
 
 ### Amendments
 
-(Filled by 0.2: what task 0.3 must change in design D1, D2, D3 and the spec.)
+1. `MeetingId` is a whole address. The app checks it against two fixed addresses and digits and opens it; no link is built (D1 to D3).
+2. Running: `Status` absent or 0, or 1 with `ParticipantsCount` above 0.
+3. Groups and channels only: what a personal meeting's address opens stays "not determined" (O2).
+4. The bar's title is the web client's «Идёт групповой звонок».
+
+## Decision (task 0.3, 2026-12-30): go
+
+The link form and the host are determined and the live value has that shape; the entry carries a running state; the status values are known.
+
+## App check (task 3.1, 2026-12-30)
+
+The second and last throwaway meeting in the same group, started by the agent from the web client with the user's approval, nobody joined; the release app in the VM.
+
+- **Start, app running: the bar did not appear.** The list read made on `ChatChanged` had no `MeetingInfo` yet; a read by `bt-probe` some seconds later (less than 15 s after the start) had it. Fixed by the repeated reads of design D5. **The fix is covered by a test only: it was not seen live**, because no further meeting was allowed.
+- **After a restart of the app during the meeting** the bar was there, with its title, line and button.
+- **«Присоединиться»** opened the VM's browser at a page of `telemost.360.yandex.ru` that offers to continue the call in the browser. Nothing was pressed on it.
+- **End:** the bar was gone 49 s after the hang-up, when the server dropped the meeting.
+- **The log at `debug`** holds neither the address nor a line about the hand-off; the app sent no write for it.
+
+## Gate (task 3.2, 2026-12-30)
+
+VM `bt-vm`: `cargo fmt --check` clean; `cargo test --workspace` 2654 passed, 0 failed; build and clippy at the baseline. The reviewer agent read the unit in several rounds; its findings about the order of answers led to `meetings.rs`. Two remaining remarks (a lost push of the end while online) are accepted, see design, Risks.

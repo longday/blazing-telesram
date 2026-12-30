@@ -1954,7 +1954,10 @@ pub(crate) fn summary(chat: &WireChat, me: &str, users: &HashMap<String, WireUse
             .map_or_else(ChatRights::default, |rights| ChatRights {
                 edit: rights.change && chat.kind == WireChatKind::Group,
                 leave: rights.leave && chat.kind != WireChatKind::Private,
-            }),
+            }), // Seen in groups only; what a personal meeting's address opens is not known.
+        meeting: (chat.kind != WireChatKind::Private)
+            .then(|| MeetingLink::parse(chat.meeting.as_deref()?))
+            .flatten(),
     }
 }
 
@@ -3397,6 +3400,7 @@ pub(crate) mod tests {
             version: None,
             description: None,
             raw: serde_json::Value::Null,
+            meeting: None,
         };
         let s = summary(&chat, "me", &users);
         assert_eq!((s.title.as_str(), s.unread, s.muted), ("Ann", 2, true));
@@ -3468,11 +3472,33 @@ pub(crate) mod tests {
             version: None,
             description: None,
             raw: serde_json::Value::Null,
+            meeting: None,
         }
     }
 
     fn title_of(chat: &WireChat, users: &HashMap<String, WireUser>) -> String {
         summary(chat, "me", users).title
+    }
+
+    #[test]
+    fn a_group_shows_a_meeting_with_a_usable_address_and_a_private_chat_shows_none() {
+        let address = "https://telemost.360.yandex.ru/j/4711";
+        for (kind, meeting, shown) in [
+            (WireChatKind::Group, Some(address), true),
+            (WireChatKind::Channel, Some(address), true),
+            (WireChatKind::Private, Some(address), false),
+            (
+                WireChatKind::Group,
+                Some("https://example.org/j/4711"),
+                false,
+            ),
+            (WireChatKind::Group, None, false),
+        ] {
+            let mut chat = wire_chat(kind, Some("Team"), None);
+            chat.meeting = meeting.map(Into::into);
+            let link = summary(&chat, "me", &HashMap::new()).meeting;
+            assert_eq!(link.is_some(), shown, "{:?} {meeting:?}", chat.kind);
+        }
     }
 
     #[test]
@@ -3667,6 +3693,7 @@ pub(crate) mod tests {
                 version: None,
                 description: None,
                 raw: serde_json::Value::Null,
+                meeting: None,
             };
             let preview = summary(&chat, "me", &HashMap::new()).last_message.unwrap();
             assert_eq!(preview.text, expected, "{wire_body:?}");
@@ -4245,6 +4272,7 @@ pub(crate) mod tests {
             version: None,
             description: None,
             raw: serde_json::Value::Null,
+            meeting: None,
         };
         let users = HashMap::from([user("u1", "Ann")]);
         let chats = [
@@ -4806,6 +4834,7 @@ pub(crate) mod tests {
             pin_action_ts: None,
             description: None,
             rights: Default::default(),
+            meeting: None,
         }
     }
 
@@ -4849,6 +4878,7 @@ pub(crate) mod tests {
             version: None,
             description: None,
             raw: serde_json::Value::Null,
+            meeting: None,
         };
         let users = HashMap::new();
         assert_eq!(
@@ -4883,6 +4913,7 @@ pub(crate) mod tests {
             version: None,
             description: None,
             raw: serde_json::Value::Null,
+            meeting: None,
         };
         let users = HashMap::new();
 

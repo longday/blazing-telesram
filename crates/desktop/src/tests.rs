@@ -95,6 +95,7 @@ fn chat(id: &str, kind: ChatKind, title: &str, last: Option<i64>) -> ChatSummary
         pin_action_ts: None,
         description: None,
         rights: Default::default(),
+        meeting: None,
     }
 }
 
@@ -6992,6 +6993,7 @@ fn adapted_private_chats(
                 version: None,
                 description: None,
                 raw: serde_json::Value::Null,
+                meeting: None,
             };
             crate::yandex_backend::summary(&wire, "me", &users)
         })
@@ -18326,3 +18328,4 @@ fn the_first_view_has_the_members_row_for_groups_and_channels_and_none_for_a_pri
 mod chat_changes;
 mod chat_search;
 mod media_lists;
+mod meeting_bar;

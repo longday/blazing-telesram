@@ -2645,6 +2645,45 @@ impl Desktop {
 
         #[cfg(test)]
         timeline::painted::CLAMPED.with(|all| all.borrow_mut().clear());
+        // What the entry said before the connection was lost may be over.
+        let meeting = summary
+            .and_then(|chat| chat.meeting.clone())
+            .filter(|_| connection == ConnectionState::Online);
+        let meeting_bar = meeting.map(|link| {
+            div()
+                .debug_selector(|| "active-call-bar".into())
+                .flex_none()
+                .px(px(16.))
+                .py(px(6.))
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .bg(rgb(PANEL))
+                .border_b_1()
+                .border_color(rgb(DIVIDER))
+                .text_size(px(13.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_color(rgb(ACCENT))
+                                .ellipsis("Идёт групповой звонок"),
+                        )
+                        .child(
+                            div()
+                                .text_color(rgb(MUTED))
+                                .ellipsis("Откроется в браузере"),
+                        ),
+                )
+                .child(
+                    button("active-call-join", "Присоединиться")
+                        .debug_selector(|| "active-call-join".into())
+                        .flex_none()
+                        .on_click(move |_, _, cx| cx.open_url(link.as_str())),
+                )
+        });
         // Author only outside private chats; no preview yet leaves the label alone.
         let pinned_bar = summary.and_then(|c| {
             let pinned = c.pinned_message.as_ref()?;
@@ -2921,6 +2960,7 @@ impl Desktop {
                     )
                     .into_any_element(),
             })
+            .children(meeting_bar)
             .children(pinned_bar)
             .children((thread_failed && loaded && !empty).then(|| threads::load_error(cx)))
             .children(parent)

@@ -344,6 +344,8 @@ pub struct WireChat {
     pub version: Option<i64>,
     /// `ChatInfo.Description`, `None` when absent, empty or no string (`raw` tells which).
     pub description: Option<String>,
+    /// `MeetingInfo.MeetingId`, the address of the chat's meeting, only while the meeting runs.
+    pub meeting: Option<String>,
     pub last_message: Option<WireMessage>,
     /// The chat entry without its `Messages`.
     pub raw: Json,
@@ -1007,9 +1009,23 @@ fn parse_chat(entry: &Json) -> Option<WireChat> {
         unread: u32::try_from((last_seq - seen).max(0)).unwrap_or(u32::MAX),
         muted: entry.get("Muted").and_then(Json::as_bool).unwrap_or(false),
         last_message,
+        meeting: running_meeting(entry),
         raw,
         id,
     })
+}
+
+/// The address of the meeting of a chat entry while it runs, by the web client's rule: created
+/// (`Status` 0, which the server leaves out), or active (1) with somebody in it. An ended meeting
+/// (2) and a status that is not known are no running meeting.
+fn running_meeting(entry: &Json) -> Option<String> {
+    let info = present(entry, "MeetingInfo")?;
+    let runs = match present(info, "Status").map(Json::as_i64) {
+        None | Some(Some(0)) => true,
+        Some(Some(1)) => int_field(info, "ParticipantsCount").is_some_and(|count| count > 0),
+        Some(_) => false,
+    };
+    runs.then(|| string(info, "MeetingId")).flatten()
 }
 
 /// Chat list from the `history` reply to [`ReadRequest::ChatList`](crate::request::ReadRequest::ChatList),

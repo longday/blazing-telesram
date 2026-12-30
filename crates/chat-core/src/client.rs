@@ -6,6 +6,7 @@
 
 use crate::backend::{Backend, BackendError, CreateError, LiveEvent, SentMessage, WriteError};
 use crate::cache::{self, Cache, CacheError, OutboxEntry};
+use crate::meetings::Meetings;
 use crate::model::*;
 use crate::paths::{
     PartialMode, commit_partial, create_partial_with_mode, escape_component, media_dir,
@@ -22,6 +23,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
+/// The list reads for a meeting that has just started, `ClientConfig::settle` apart.
+const MEETING_READS: u8 = 2;
 /// Concurrent media downloads.
 const MEDIA_SLOTS: usize = 4;
 /// Concurrent original downloads; separate from `MEDIA_SLOTS` so a large file never starves previews.
@@ -215,6 +218,8 @@ enum Input {
     /// The answer to the chat-list reload that the `Reconnected` numbered `token` started.
     Chats {
         token: u64,
+        /// `Meetings::read`.
+        read: u64,
         result: Result<Vec<ChatSummary>, BackendError>,
     },
     /// The answer to the thread-list read numbered `seq`.
@@ -335,10 +340,26 @@ enum Input {
     /// The answer to a `ChangeChat`, with the list read after it.
     ChatChanged {
         token: u64,
+        /// `Meetings::read`.
+        read: u64,
         chat: ChatId,
         change: ChatChange,
         result: Result<(), WriteError>,
         chats: Result<Vec<ChatSummary>, BackendError>,
+    },
+    /// `ClientConfig::settle` has passed since a group call started in `chat` or since the last
+    /// list read for it; `reads` are left.
+    MeetingDue {
+        chat: ChatId,
+        reads: u8,
+    },
+    /// The entry of `chat` in the list read for its meeting; `read` is `Meetings::read`.
+    MeetingRead {
+        epoch: u64,
+        chat: ChatId,
+        reads: u8,
+        read: u64,
+        entry: Result<Option<ChatSummary>, BackendError>,
     },
     /// `ClientConfig::settle` has passed since the answer to this `FollowThread` request.
     FollowSettled(u64),
@@ -517,6 +538,7 @@ struct Engine<B> {
     online_generation: u64,
     /// A push can overtake a snapshot. In that case only the snapshot's clock is new.
     current_status: Option<OwnStatus>,
+    meetings: Meetings,
     /// A profile read is running.
     profile_inflight: bool,
     /// A chat creation is running (or its list refresh is); a second one is dropped meanwhile.
@@ -1100,6 +1122,7 @@ impl<B: Backend> Engine<B> {
             status_sending: None,
             saved_editing: false,
             current_status: None,
+            meetings: Meetings::default(),
             profile_inflight: false,
             creation_inflight: false,
             creation_unverified: false,
@@ -1155,7 +1178,13 @@ impl<B: Backend> Engine<B> {
         }
     }
 
-    fn emit(&self, event: ClientEvent) {
+    fn emit(&self, mut event: ClientEvent) {
+        let chats = match &mut event {
+            ClientEvent::ChatUpdated(chat) => std::slice::from_mut(chat),
+            ClientEvent::ChatsReplaced(chats) => chats,
+            _ => &mut [],
+        };
+        self.meetings.mark(chats);
         let _ = self.events.try_send(event);
     }
 
@@ -1190,7 +1219,11 @@ impl<B: Backend> Engine<B> {
             }
             Input::Live { epoch, event } if epoch == self.epoch => self.handle_live(event),
             Input::LiveClosed(epoch) if epoch == self.epoch => self.connection_lost(),
-            Input::Chats { token, result } => self.handle_reload(token, result),
+            Input::Chats {
+                token,
+                read,
+                result,
+            } => self.handle_reload(token, read, result),
             Input::Threads { seq, result } => self.handle_threads(seq, result),
             Input::PinPreview {
                 chat,
@@ -1311,6 +1344,7 @@ impl<B: Backend> Engine<B> {
             }
             Input::ChatChanged {
                 token,
+                read,
                 chat,
                 change,
                 result,
@@ -1319,7 +1353,52 @@ impl<B: Backend> Engine<B> {
                 // An answer to a request made before an account switch is none of this account's.
                 if self.chat_changes.get(&chat) == Some(&token) {
                     self.chat_changes.remove(&chat);
-                    self.handle_chat_changed(chat, change, result, chats);
+                    self.handle_chat_changed(chat, change, result, chats, read);
+                }
+            }
+            Input::MeetingDue { chat, reads } => {
+                if self.is_online() && !self.meetings.runs(&chat) {
+                    let (epoch, read) = (self.epoch, self.meetings.read());
+                    let (backend, inputs) = (self.backend.clone(), self.inputs.clone());
+                    tokio::spawn(async move {
+                        let result = backend.chat_list().await;
+                        let entry =
+                            result.map(|chats| chats.into_iter().find(|entry| entry.id == chat));
+                        post(
+                            &inputs,
+                            Input::MeetingRead {
+                                epoch,
+                                chat,
+                                reads,
+                                read,
+                                entry,
+                            },
+                        );
+                    });
+                }
+            }
+            Input::MeetingRead {
+                epoch,
+                chat,
+                reads,
+                read,
+                entry,
+            } => {
+                match entry {
+                    Ok(Some(entry)) => {
+                        self.meetings.entry(&entry, read);
+                        if let Some(row) = self.db(self.cache.chat(&chat)).flatten() {
+                            self.emit(ClientEvent::ChatUpdated(row));
+                        }
+                    }
+                    Err(BackendError::SessionExpired) if epoch == self.epoch => {
+                        self.expire();
+                        return true;
+                    }
+                    _ => {}
+                }
+                if reads > 1 && !self.meetings.runs(&chat) {
+                    self.await_meeting(chat, reads - 1);
                 }
             }
             Input::FollowSettled(token) => {
@@ -1522,6 +1601,8 @@ impl<B: Backend> Engine<B> {
             self.switch_account(account);
         }
         without_threads(&mut chats);
+        let read = self.meetings.read();
+        self.meetings.list(&chats, read);
         self.carry_pins(&mut chats);
         let stored = self.cache.replace_chats(&chats);
         if self.db(stored).is_some() {
@@ -1578,11 +1659,19 @@ impl<B: Backend> Engine<B> {
 
     fn reload_chats(&mut self) {
         self.reload_token += 1;
+        let read = self.meetings.read();
         let (backend, inputs, token) =
             (self.backend.clone(), self.inputs.clone(), self.reload_token);
         tokio::spawn(async move {
             let result = backend.chat_list().await;
-            post(&inputs, Input::Chats { token, result })
+            post(
+                &inputs,
+                Input::Chats {
+                    token,
+                    read,
+                    result,
+                },
+            )
         });
     }
 
@@ -1653,9 +1742,13 @@ impl<B: Backend> Engine<B> {
         self.cache = open_cache(&self.config.runtime_dir, &account);
         self.account = account;
         self.end_incoming_hold();
+        // A list asked for as the other account.
+        self.reload_floor = self.reload_token;
         self.open_chat = None;
         self.live_log.clear();
         self.touched.clear();
+        let read = self.meetings.read();
+        self.meetings.list(&[], read);
         self.reaction_ledger.clear();
         self.reaction_inflight.clear();
         self.members_inflight.clear();
@@ -1715,6 +1808,9 @@ impl<B: Backend> Engine<B> {
     fn handle_live(&mut self, event: LiveEvent) {
         match event {
             LiveEvent::MessageUpserted(mut message) => {
+                if message.body == MessageBody::Call(CallEntry::Group(GroupCall::Started)) {
+                    self.await_meeting(message.chat.clone(), MEETING_READS);
+                }
                 // The copy of an edit push or a reaction-less history row says nothing about
                 // reactions, so it must not erase the ones already known: what it does say is
                 // merged into the cached state, or, for a message the cache does not hold, into
@@ -1849,6 +1945,8 @@ impl<B: Backend> Engine<B> {
                 }
                 self.db(self.cache.upsert_chat(&summary));
                 let chat = summary.id.clone();
+                let now = self.meetings.read();
+                self.meetings.entry(&summary, now);
                 self.emit(ClientEvent::ChatUpdated(summary));
                 self.resolve_pin_preview(&chat, false);
             }
@@ -1916,6 +2014,16 @@ impl<B: Backend> Engine<B> {
                 });
             }
         }
+    }
+
+    /// The list read right after a call starts does not name the meeting yet (observed live), and
+    /// no push follows when it does.
+    fn await_meeting(&self, chat: ChatId, reads: u8) {
+        let (inputs, delay) = (self.inputs.clone(), self.config.settle);
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            post(&inputs, Input::MeetingDue { chat, reads });
+        });
     }
 
     /// Journals a change a history request that started earlier must replay.
@@ -2298,9 +2406,17 @@ impl<B: Backend> Engine<B> {
     /// The answer to a reload that a reconnect started: applied like any list, and it ends the
     /// hold only when it answers the latest reload (a late answer of an earlier one leaves it on).
     /// A list that may be older than an answered chat change is dropped.
-    fn handle_reload(&mut self, token: u64, result: Result<Vec<ChatSummary>, BackendError>) {
+    fn handle_reload(
+        &mut self,
+        token: u64,
+        read: u64,
+        result: Result<Vec<ChatSummary>, BackendError>,
+    ) {
         if token < self.reload_floor {
             return;
+        }
+        if let Ok(chats) = &result {
+            self.meetings.list(chats, read);
         }
         self.handle_chats(result);
         if token == self.reload_token {
@@ -2349,6 +2465,7 @@ impl<B: Backend> Engine<B> {
         self.chat_change_seq += 1;
         let token = self.chat_change_seq;
         self.chat_changes.insert(chat.clone(), token);
+        let read = self.meetings.read();
         let (backend, inputs) = (self.backend.clone(), self.inputs.clone());
         let settle = self.config.settle;
         tokio::spawn(async move {
@@ -2365,6 +2482,7 @@ impl<B: Backend> Engine<B> {
                 &inputs,
                 Input::ChatChanged {
                     token,
+                    read,
                     chat,
                     change,
                     result,
@@ -2380,6 +2498,7 @@ impl<B: Backend> Engine<B> {
         change: ChatChange,
         result: Result<(), WriteError>,
         chats: Result<Vec<ChatSummary>, BackendError>,
+        read: u64,
     ) {
         match chats {
             // Only this chat is taken from the list: the other rows may have moved on with the pushes
@@ -2395,6 +2514,7 @@ impl<B: Backend> Engine<B> {
                             row.description = entry.description.clone();
                             row.rights = entry.rights;
                             self.db(self.cache.upsert_chat(&row));
+                            self.meetings.entry(entry, read);
                             self.emit(ClientEvent::ChatUpdated(row));
                         }
                     }
@@ -12733,6 +12853,7 @@ mod tests {
     mod in_chat_search;
     mod incoming;
     mod media_lists;
+    mod meetings;
     mod pins;
     mod presence;
     mod reaction_model;
