@@ -52,3 +52,74 @@ fn a_meeting_is_not_written_to_the_cache() {
     cache.replace_chats(&[row("a", Some(link()))]).unwrap();
     assert_eq!(cache.chats().unwrap(), [row("a", None)]);
 }
+
+#[test]
+fn a_list_read_before_the_meeting_ended_does_not_bring_it_back() {
+    let h = start(
+        |s, _| s.chats = vec![row("a", Some(link())), row("b", None)],
+        50,
+    );
+    h.online();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    h.fake.push(LiveEvent::Disconnected);
+    h.fake.state().chat_list_gates = [gate.clone()].into();
+    h.fake.push(LiveEvent::Reconnected);
+    h.wait_for("the reload", |s| s.chat_list_waiting == 1);
+    h.fake.push(LiveEvent::ChatChanged(row("a", None)));
+    h.fake.push(LiveEvent::ChatChanged(row("b", Some(link()))));
+    h.next(
+        "the push of b",
+        |e| matches!(e, ClientEvent::ChatUpdated(c) if c.id.0 == "b"),
+    );
+    gate.notify_one();
+    let ClientEvent::ChatsReplaced(rows) =
+        h.next("the list", |e| matches!(e, ClientEvent::ChatsReplaced(_)))
+    else {
+        unreachable!()
+    };
+    let running: Vec<_> = (rows.iter().filter(|c| c.meeting.is_some()))
+        .map(|c| c.id.0.as_str())
+        .collect();
+    assert_eq!(running, ["b"]);
+}
+
+#[test]
+fn a_change_of_a_chat_takes_its_meeting_from_the_list_and_leaves_the_others() {
+    let h = start(
+        |s, _| s.chats = vec![row("a", Some(link())), row("b", Some(link()))],
+        50,
+    );
+    h.online();
+    let mut server = h.fake.state();
+    server.chats[0].muted = true;
+    server.chats[0].meeting = None;
+    drop(server);
+    let mute = |muted| Command::ChangeChat {
+        chat: id("a"),
+        change: ChatChange::Muted(muted),
+    };
+    h.client.send(mute(true));
+    assert_eq!(updated(&h), None);
+    h.next("the answer", |e| {
+        matches!(e, ClientEvent::ChatChanged { .. })
+    });
+
+    // "a" is gone from the server's list: the rows left are the cache's.
+    h.fake.state().chats.remove(0);
+    h.client.send(mute(false));
+    let left = h.next("the list", |e| matches!(e, ClientEvent::ChatsReplaced(_)));
+    assert_eq!(
+        left,
+        ClientEvent::ChatsReplaced(vec![row("b", Some(link()))])
+    );
+}
+
+#[test]
+fn a_list_asked_for_as_another_account_is_dropped() {
+    let mut bare = Bare::new();
+    bare.engine.reload_token = 1;
+    bare.engine.switch_account(UserId("other".into()));
+    bare.engine
+        .handle_reload(1, Ok(vec![row("a", Some(link()))]));
+    assert!(bare.engine.meetings.is_empty() && bare.engine.cache.chats().unwrap().is_empty());
+}

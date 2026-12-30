@@ -519,6 +519,9 @@ struct Engine<B> {
     current_status: Option<OwnStatus>,
     /// The meetings that run, as the latest entry of each chat says.
     meetings: HashMap<ChatId, MeetingLink>,
+    /// The chats whose own entry came since the latest list reload was asked for: that list may be
+    /// older, so it does not decide about their meetings.
+    meetings_pushed: HashSet<ChatId>,
     /// A profile read is running.
     profile_inflight: bool,
     /// A chat creation is running (or its list refresh is); a second one is dropped meanwhile.
@@ -1103,6 +1106,7 @@ impl<B: Backend> Engine<B> {
             saved_editing: false,
             current_status: None,
             meetings: HashMap::new(),
+            meetings_pushed: HashSet::new(),
             profile_inflight: false,
             creation_inflight: false,
             creation_unverified: false,
@@ -1534,6 +1538,7 @@ impl<B: Backend> Engine<B> {
             self.switch_account(account);
         }
         without_threads(&mut chats);
+        self.meetings_pushed.clear();
         self.note_meetings(&chats);
         self.carry_pins(&mut chats);
         let stored = self.cache.replace_chats(&chats);
@@ -1591,6 +1596,7 @@ impl<B: Backend> Engine<B> {
 
     fn reload_chats(&mut self) {
         self.reload_token += 1;
+        self.meetings_pushed.clear();
         let (backend, inputs, token) =
             (self.backend.clone(), self.inputs.clone(), self.reload_token);
         tokio::spawn(async move {
@@ -1666,9 +1672,13 @@ impl<B: Backend> Engine<B> {
         self.cache = open_cache(&self.config.runtime_dir, &account);
         self.account = account;
         self.end_incoming_hold();
+        // A list asked for as the other account.
+        self.reload_floor = self.reload_token;
         self.open_chat = None;
         self.live_log.clear();
         self.touched.clear();
+        self.meetings.clear();
+        self.meetings_pushed.clear();
         self.reaction_ledger.clear();
         self.reaction_inflight.clear();
         self.members_inflight.clear();
@@ -1862,10 +1872,8 @@ impl<B: Backend> Engine<B> {
                 }
                 self.db(self.cache.upsert_chat(&summary));
                 let chat = summary.id.clone();
-                match summary.meeting.clone() {
-                    Some(meeting) => self.meetings.insert(chat.clone(), meeting),
-                    None => self.meetings.remove(&chat),
-                };
+                self.set_meeting(&chat, summary.meeting.clone());
+                self.meetings_pushed.insert(chat.clone());
                 self.emit(ClientEvent::ChatUpdated(summary));
                 self.resolve_pin_preview(&chat, false);
             }
@@ -2126,11 +2134,22 @@ impl<B: Backend> Engine<B> {
         self.resolve_pin_preview(&chat, false);
     }
 
+    fn set_meeting(&mut self, chat: &ChatId, meeting: Option<MeetingLink>) {
+        match meeting {
+            Some(meeting) => self.meetings.insert(chat.clone(), meeting),
+            None => self.meetings.remove(chat),
+        };
+    }
+
+    /// Takes the running meetings of a list the server sent.
     fn note_meetings(&mut self, chats: &[ChatSummary]) {
-        self.meetings = chats
-            .iter()
-            .filter_map(|chat| Some((chat.id.clone(), chat.meeting.clone()?)))
-            .collect();
+        let pushed = &self.meetings_pushed;
+        self.meetings.retain(|chat, _| pushed.contains(chat));
+        for chat in chats.iter().filter(|chat| !pushed.contains(&chat.id)) {
+            if let Some(meeting) = chat.meeting.clone() {
+                self.meetings.insert(chat.id.clone(), meeting);
+            }
+        }
     }
 
     /// Puts the pins of a fresh chat list under D5.2 (see `carry_pin`).
@@ -2326,6 +2345,10 @@ impl<B: Backend> Engine<B> {
         if token < self.reload_floor {
             return;
         }
+        // An older reload that answers later has nothing to add.
+        if result.is_ok() {
+            self.reload_floor = token;
+        }
         self.handle_chats(result);
         if token == self.reload_token {
             self.incoming_hold = false;
@@ -2420,12 +2443,19 @@ impl<B: Backend> Engine<B> {
                             row.description = entry.description.clone();
                             row.rights = entry.rights;
                             self.db(self.cache.upsert_chat(&row));
+                            if !self.meetings_pushed.contains(&chat) {
+                                self.set_meeting(&chat, entry.meeting.clone());
+                            }
                             self.emit(ClientEvent::ChatUpdated(row));
                         }
                     }
                     None => {
                         if let Some(mut rows) = rows {
                             rows.retain(|row| row.id != chat);
+                            // The rows are the cache's, which does not hold the meetings.
+                            for row in &mut rows {
+                                row.meeting = self.meetings.get(&row.id).cloned();
+                            }
                             self.handle_chats(Ok(rows));
                         }
                     }
