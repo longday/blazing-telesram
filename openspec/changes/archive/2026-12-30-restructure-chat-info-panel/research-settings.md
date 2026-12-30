@@ -167,3 +167,12 @@ that an edit keeps a link that is on.
 
 A group created by the probe carries no `OrganizationIds`; the web client lists it under «Внешние
 чаты», not under the organisation.
+
+The limit above was then removed, with the user's word: the public link of the edited group was
+switched on in the web client, the probe changed the title only, and after a reload the web client
+showed the new title, the old description and the link still on, with the same address. An edit without
+the access flag keeps it. The link was switched off again.
+
+## R-gate (3.6)
+
+The app side of units E and L is one merge unit; its gate is in `research-leave.md` "R-gate".

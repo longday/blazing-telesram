@@ -259,3 +259,18 @@ named the group; «Выйти» sent one `leave` (HTTP 200). The panel and the c
 chat list, and the web client of the same account no longer listed the group. A server search hit found
 before the leave stays in the search results until the next search. The target was a group: leaving a
 channel («Отписаться») is checked by tests only.
+
+## R-write: the live leave through the probe (4.2)
+
+Same date, another throwaway group, the guard set to exactly it: one `leave`, accepted for a chat that
+carries bit 1. The reply has `flags` (null), `rights` (an empty array), `role` (null) and `version`.
+The chat list read right after no longer had the chat. The web client, where the chat was open, still
+showed the row a few seconds later, with the leave as its last event. No refusal and no conflict was
+seen. It ran after 4.5, not before it.
+
+## R-gate (3.6, 4.6)
+
+Units E and L merged together: they share the `ChangeChat` path of unit S. Review in three passes; found
+and fixed: a dialog that survived a change of the open chat, the draft and the open chat after an
+accepted leave, an untouched title with outer spaces, limits counted after trimming, a left chat still
+watched by the core, a lost keyboard focus.

@@ -285,7 +285,10 @@ impl Desktop {
             self.compose.reply = None;
             let input = self.compose.input.clone();
             input.update(cx, |input, cx| input.set_text("", cx));
-            if input.focus_handle(cx).is_focused(window) {
+            if [&input, &self.chat_search]
+                .iter()
+                .any(|field| field.focus_handle(cx).is_focused(window))
+            {
                 self.place_focus(window, cx);
             }
             return;

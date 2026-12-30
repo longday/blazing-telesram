@@ -159,33 +159,38 @@ The order of the write units is **S, then E, then L** everywhere in this change:
   - **Done when:** green; merged alone after the gate list of 2.6.
   - **Done (2026-12-30):** `d21e2cb`, `8f867e9`. By the owner's decision it went ahead of unit S: the dependency was file order only, S waits for the user, and nothing here sends a request without a probe flag and the guard. Deviations: the rights are one shared type `rights::Rights` (`leave`, `change` and the thread rights), so `WireChat.rights` is `Option<Rights>` and there is no `ChatRights` in the wire crate; `edit_chat_info` returns `Ok(None)` when nothing differs; an unreadable title or description that the edit would repeat refuses the edit. The client's own refusals read `chat_check failed: <code>`, 3.3 words them. Review: two passes; its last request, an allowlist of server refusal codes, is rejected: the codes are not known and 3.2 must record them, so the probe prints a code only when it is one machine word.
 
-- [ ] 3.2 [live, approval] One real edit of G1's title and description, and the arbiter of the access flag
+- [x] 3.2 [live, approval] One real edit of G1's title and description, and the arbiter of the access flag
   - **Owns:** `research-settings.md` (section "R-write"), nothing else.
   - **Depends:** 3.1 on `main`; the user's approval naming G1 and the writes; the live slot; `BT_WRITE_ONLY_CHAT` = G1's id; G1 is a group in which the account has the `change` bit (the entry shows it) and whose **access setting the user notes in the web client before the run**.
   - **Do:** change the title only, read the entry, change it back; the same for the description only; record the reply's keys, the entry's `ChatInfo.Version` before and after (does a write bump it: a boolean) and whether `ChatInfo.Name` / `Description` follow after a re-read. **The arbiter (design D9):** after each write the user looks at G1 in the web client and says (a) the access setting is **unchanged**, (b) the other text field is **not blanked**, (c) the new text shows. Also whether the accepted write confirms the name of bit 4 (it is accepted for a chat that carries it; a refusal for a chat without it is not provoked).
   - **Done when:** recorded; a refusal, a changed access setting or a blanked field is recorded and 5.2 splits unit E off.
+  - **Done (2026-12-30):** `research-settings.md` "R-write"; the web view was read by the agent, by the user's word. The access setting is kept, also a public link that is on.
 
-- [ ] 3.3 The app side of «Настройки»: command, backend, engine, store, dialog, tile
+- [x] 3.3 The app side of «Настройки»: command, backend, engine, store, dialog, tile
   - **Owns:** `backend.rs`, `client.rs`, `model.rs` (`ChatRights { edit }`, `ChatSummary.rights`, `ChatSummary.description`), `fixtures.rs`, `store.rs`, `yandex_backend.rs` (the `ChatSummary` mapping from `WireChat`), `info_panel.rs` (the tile; the dialog is a new `chat_settings.rs`), `desktop.rs`, `main.rs` (module line), `tests.rs`.
   - **Depends:** 3.2 passed.
   - **Tests (red first):** the tile is absent without `rights.edit`, for a channel, a private and the own chat; the dialog is prefilled with the title and the description; «Сохранить» is disabled until a valid change; Enter does not save; one command per save, carrying `Some` only for the changed fields; a confirmed save closes the dialog and the title shows after the entry changes; a refusal keeps the dialog and its values, shows the reason, re-reads the list once and sends nothing by itself; **a lost reply (unknown outcome) shows «результат неизвестен», re-reads the list once, sends nothing by itself, keeps the dialog open with the user's typed values and «Сохранить» enabled again, and does not write the refreshed entry's values into the fields; a refused or unknown save whose refreshed list no longer has the chat closes the panel and the dialog by the ordinary `ChatsReplaced` handling and sends nothing**; a second «Сохранить» sends a new command; offline refuses without a request; the guard refuses another chat; a cache written without `rights` and `description` loads with the tile hidden.
   - **Done when:** green; merged with 3.4.
+  - **Done (2026-12-30):** on the shared path of design D7 "Result (2.2-2.4)"; the dialogs are in `chat_dialog.rs`. The code was written before the web view of 3.2 and merged after it.
 
-- [ ] 3.4 Settings: a test per scenario
+- [x] 3.4 Settings: a test per scenario
   - **Owns:** `tests.rs`, nothing else.
   - **Depends:** 3.3.
   - **Do:** a test per scenario of the requirement "Chat settings" that 3.3 did not name; delete nothing.
   - **Done when:** every scenario has a test.
+  - **Done (2026-12-30):** `crates/desktop/src/tests/chat_changes.rs`, `client/tests/chat_changes.rs`.
 
-- [ ] 3.5 [live, approval] App check of «Настройки» against G1
+- [x] 3.5 [live, approval] App check of «Настройки» against G1
   - **Owns:** `research-settings.md` (section "R-app"), nothing else.
   - **Depends:** 3.3 and 3.4 on the integration branch; the live slot; the user's approval of the run (G1 only).
   - **Done when:** booleans recorded.
+  - **Done (2026-12-30):** `research-settings.md` "R-app", on the debug build.
 
-- [ ] 3.6 Unit E gate and merge
+- [x] 3.6 Unit E gate and merge
   - **Owns:** none (a gate record in `research-settings.md`, section "R-gate"; the Integrator merges).
   - **Depends:** 3.3, 3.4, 3.5.
   - **Do and Done when:** as 2.6 (fmt, build 0 warnings, workspace tests, clippy baseline, `openspec validate --all --strict`, reviewer approval; the Integrator merges and records the hash).
+  - **Done (2026-12-30):** one merge unit with L, `research-leave.md` "R-gate".
 
 ## 4. Leave [unit L, gated by 0.5, 0.6, 0.7; after unit E]
 
@@ -196,46 +201,53 @@ The order of the write units is **S, then E, then L** everywhere in this change:
   - **Done when:** green; merged alone after the gate list of 2.6.
   - **Done (2026-12-30):** `74e1b37`, `8f867e9`, with the same decision, rights type, refusals and review as 3.1. Gate of both: `fmt` clean, `clippy` with the 9 warnings of the base, 2528 tests passed.
 
-- [ ] 4.2 [live, approval] One real leave of G2, through the probe
+- [x] 4.2 [live, approval] One real leave of G2, through the probe
   - **Owns:** `research-leave.md` (section "R-write"), nothing else.
   - **Depends:** 4.1 on `main`; the user's approval naming G2; the live slot; `BT_WRITE_ONLY_CHAT` = G2's id; G2 is a group whose entry carries the `leave` bit.
   - **Do:** `bt-probe leave <G2> --confirm-leave`; record the reply's keys, whether the entry is gone from a re-read list (**boolean: the app must not assume it**), whether the account's other sessions saw it (the user watches), whether the write is accepted for a chat carrying bit 1 (the name of the bit), and the error code if a refusal happens by itself (never provoked: a 409 only if it appears by itself).
   - **Done when:** recorded; a refusal is recorded and 5.2 applies.
+  - **Done (2026-12-30):** `research-leave.md` "R-write"; ran after 4.5.
 
-- [ ] 4.3 The app side of «Выйти»: command, backend, engine, store, confirmation, tile
+- [x] 4.3 The app side of «Выйти»: command, backend, engine, store, confirmation, tile
   - **Owns:** `backend.rs`, `client.rs`, `model.rs` (`ChatRights.leave`; the whole struct if E was split off), `fixtures.rs`, `store.rs`, `yandex_backend.rs`, `info_panel.rs`, `desktop.rs` (the confirmation, as sign-out does), `tests.rs`.
   - **Depends:** 4.2 passed; unit E merged or split off.
   - **Tests (red first):** the tile is absent when `rights.leave` is false and for an unknown right (cache without `rights`); a click opens the confirmation naming the chat and sends nothing; «Остаться» and Escape send nothing; the confirmation sends exactly one command; **a confirmed success closes the panel**, then the list is re-read once, and the chat leaves the list **only when the server's list no longer has it** (a list that still holds it keeps it); a refusal shows the reason, re-reads the list once, sends nothing again, keeps the panel open while the refreshed list still has the chat, and does not reopen the confirmation; **an unknown result shows «результат неизвестен», refreshes the list once, sends nothing again, keeps the panel open while the refreshed list still has the chat, and does not reopen the confirmation; «reply lost, refreshed list has no chat»: the ordinary `ChatsReplaced` handling applies (selection cleared, panel closed, chat state cleaned up), nothing is sent again and no refusal is shown**; offline the tile is disabled; the guard refuses another chat; a channel is worded «Отписаться».
   - **Done when:** green; merged with 4.4.
+  - **Done (2026-12-30):** with 3.3; an accepted leave also closes the open chat while the list still has it.
 
-- [ ] 4.4 Leave of the open chat: the composer state and the draft
+- [x] 4.4 Leave of the open chat: the composer state and the draft
   - **Owns:** `tests.rs`, `store.rs` only if 4.3's tests show a leak.
   - **Depends:** 4.3.
   - **Do:** the leave of the open chat while a draft or a quote exists: the chat pane returns to what it shows when no chat is open, the draft of that chat is dropped with the chat (check what the app does for a chat removed by a push today and follow it).
   - **Done when:** the test is green and states the rule it follows.
+  - **Done (2026-12-30):** an accepted leave drops the chat's draft; a chat that only disappears from the list keeps it, as before.
 
-- [ ] 4.5 [live, approval] App check of «Выйти» against G3 (the last write)
+- [x] 4.5 [live, approval] App check of «Выйти» against G3 (the last write)
   - **Owns:** `research-leave.md` (section "R-app"), nothing else.
   - **Depends:** 4.3 and 4.4 on the integration branch; the live slot; the user's approval naming G3 (a group that was not left by 4.2, or the re-added one; **or a disposable channel, if the user chooses it, open question O6**); `BT_WRITE_ONLY_CHAT` = G3's id.
   - **Done when:** booleans recorded (the confirmation names the chat, one request, the chat leaves the list when the server's list no longer has it and the web client agrees); **if G3 is a group, the record says that a channel's leave («Отписаться») was checked by tests only.**
+  - **Done (2026-12-30):** `research-leave.md` "R-app"; the target was a group, a channel is checked by tests only.
 
-- [ ] 4.6 Unit L gate and merge
+- [x] 4.6 Unit L gate and merge
   - **Owns:** none (a gate record in `research-leave.md`, section "R-gate"; the Integrator merges).
   - **Depends:** 4.3, 4.4, 4.5.
   - **Do and Done when:** as 2.6.
+  - **Done (2026-12-30):** `research-leave.md` "R-gate"; merged with `--no-ff`, see `git log`.
 
 ## 5. Close
 
-- [ ] 5.1 Update `DEPENDENCIES.md` and archive
+- [x] 5.1 Update `DEPENDENCIES.md` and archive
   - **Depends:** every surviving unit (P and whichever of S, E, L were not split off) merged and its live checks recorded; a unit split off by 5.2 is not waited for and is not archived here.
   - **Owns:** none by this change; **the Integrator** writes the section, the merge hashes and the live results, then `openspec archive restructure-chat-info-panel` (the delta syncs into `chat-members`; its Purpose line is checked by hand).
   - **Done when:** `openspec validate --all --strict` is green; the archived spec has the requirements of the surviving units (the modified «Chat info panel» and «Viewing changes nothing», «Participants row», and the sound, settings and leave requirements that were not split off); #64 gets a comment that «Покинуть чат» is done (or why not), and #71 the mute result.
+  - **Done (2026-12-30):** archived; no comment on #64 and #71 (the user writes there).
 
-- [ ] 5.2 Split off a refused unit (runs at the moment of the decision, never queued behind later work)
+- [x] 5.2 Split off a refused unit (runs at the moment of the decision, never queued behind later work)
   - **Owns:** `design.md`, `tasks.md`, `proposal.md`, `specs/chat-members/spec.md` **inside the exclusive window of the task that triggered it** (0.7; or a refused live write 2.2, 3.2, 4.2, when no closing task is open: 0.7 is done by then) and the new change's directory.
   - **Depends:** only the decision that triggered it. **Not** any later research, unit merge or live task.
   - **Do:** move the unit's research, design paragraph, tasks and requirement into `add-chat-mute`, `add-chat-settings` or `add-chat-leave`, delete them here, rewrite the "merged or split off" dependencies of the remaining units. **The split ends there: it archives nothing.** The surviving units are unfinished; archival is only task 5.1, after they finish.
   - **Done when:** `openspec validate --all --strict` is green and no remaining task waits for the split-off unit.
+  - **Not needed (2026-12-30):** no unit was refused.
 
 ## Order
 
