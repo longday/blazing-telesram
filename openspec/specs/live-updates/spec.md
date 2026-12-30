@@ -102,7 +102,7 @@ A reply that arrives live in a thread SHALL appear at the end of that thread's v
 #### Scenario: Thread outside the returned list
 - **GIVEN** a list refresh was requested for a reply in a thread and the server's list did not hold that thread
 - **WHEN** more replies arrive in that thread
-- **THEN** no further list refresh is requested for it until the connection is restored again
+- **THEN** no further list refresh is requested for it until the connection is restored again, except one for the account's own first reply, which may have subscribed it
 
 ### Requirement: Threads recover after a reconnect
 After the connection is restored the client SHALL refresh the thread list and the newest replies of the open thread, so that replies sent during the outage appear without reopening anything.
@@ -113,7 +113,12 @@ After the connection is restored the client SHALL refresh the thread list and th
 - **THEN** the reply appears in the open thread and the list row shows the new count
 
 ### Requirement: Thread counts change only for a new reply
-A thread's reply count and unread mark SHALL change only when a reply that is new to the client arrives live. Loading history, reopening a thread, a duplicate delivery, an edit and a late reply older than the thread's last reply SHALL NOT change them; a refreshed thread list SHALL replace them with the server's values.
+A thread's reply count SHALL change only when a reply that is new to the client arrives live or the user's own reply is confirmed. Its unread mark SHALL change only for such a live reply or a read report. Reopening, a repeated or late delivery and an edit SHALL NOT change them. A server answer SHALL replace them, except that it SHALL NOT undo a read report or drop a reply that is newer than its request.
+
+#### Scenario: Answer older than a reply
+- **GIVEN** a thread list or history request in flight
+- **WHEN** a reply arrives or is confirmed before its answer, and the answer does not include it
+- **THEN** the reply stays counted, once
 
 #### Scenario: Duplicate delivery
 - **GIVEN** a reply already shown in a thread
@@ -121,8 +126,8 @@ A thread's reply count and unread mark SHALL change only when a reply that is ne
 - **THEN** the reply count and the unread mark are unchanged
 
 #### Scenario: Reopening a thread
-- **GIVEN** a thread with unread replies in the list
-- **WHEN** the user opens it, closes it and opens it again
+- **GIVEN** a thread with unread replies in the list, and a window that is not focused
+- **WHEN** the thread is opened, closed and opened again
 - **THEN** the reply count and the unread mark are the same as before opening
 
 #### Scenario: Edit of a reply

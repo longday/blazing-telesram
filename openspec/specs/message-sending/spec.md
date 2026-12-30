@@ -80,7 +80,7 @@ Unsent composer text and a pending reply target, including a quoted fragment, SH
 - **THEN** its row shows "Черновик:" and the draft text
 
 ### Requirement: Writes only from user actions
-The client SHALL change server state only as a direct result of the user's actions defined by the sending, editing, read-marker, typing, message-reactions and message-selection capabilities. It SHALL NOT send presence heartbeats or status changes. Selecting text, quoting a fragment and marking messages SHALL send nothing by themselves.
+The client SHALL change server state only as a direct result of the user's actions defined by the sending, editing, read-marker, typing, message-reactions, message-selection and threads capabilities. It SHALL NOT send presence heartbeats or status changes. Selecting text, quoting a fragment and marking messages SHALL send nothing by themselves.
 
 #### Scenario: Idle client
 - **WHEN** the client runs without user input
@@ -96,4 +96,9 @@ The client SHALL change server state only as a direct result of the user's actio
 
 #### Scenario: Selecting sends nothing
 - **WHEN** the user selects text, quotes a fragment and cancels, or marks messages without choosing an action
+- **THEN** no request that changes server state is sent
+
+#### Scenario: Opening a thread to discuss sends nothing
+- **GIVEN** a message without a thread
+- **WHEN** the user chooses «Обсудить» on it and closes the view without sending a reply
 - **THEN** no request that changes server state is sent
