@@ -213,6 +213,17 @@ fn saving_sends_only_what_changed_and_an_accepted_save_closes_the_dialog(cx: &mu
     type_settings(&h, cx, None, Some(""));
     click(cx, "chat-settings-save");
     assert_eq!(h.commands(), [sent(info(None, Some("")))]);
+    h.feed(
+        cx,
+        [
+            described(" С пробелами ", "О чате"),
+            answered(info(None, Some("")), ChangeOutcome::Accepted),
+        ],
+    );
+    h.commands();
+    click(cx, "info-tile-settings");
+    click(cx, "chat-settings-save");
+    assert!(h.commands().is_empty(), "an untouched title is no change");
 }
 
 #[gpui::test]
@@ -220,7 +231,7 @@ fn settings_that_are_not_valid_cannot_be_saved(cx: &mut TestAppContext) {
     let (h, cx) = harness(cx);
     open_admin_info(&h, cx);
     click(cx, "info-tile-settings");
-    let long_title = "я".repeat(251);
+    let long_title = "я".repeat(250) + " ";
     let long_description = "я".repeat(501);
     for (title, description) in [
         ("  ", "О чате"),
@@ -297,27 +308,83 @@ fn cancel_and_escape_close_the_dialogs_and_send_nothing(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
-fn leaving_is_asked_first_and_the_chat_goes_when_the_list_says_so(cx: &mut TestAppContext) {
+fn leaving_is_asked_first_and_closes_the_chat_with_its_draft(cx: &mut TestAppContext) {
     let (h, cx) = harness(cx);
     open_admin_info(&h, cx);
-    cx.simulate_input("черновик");
+    let input = h.desktop.read_with(cx, |d, _| d.composer_input().clone());
+    input.update(cx, |input, cx| input.set_text("черновик", cx));
     writes(&h);
     click(cx, "info-tile-leave");
     assert!(shown(cx, "leave-dialog"));
-    assert!(h.commands().is_empty(), "the tile sends nothing");
+    assert!(writes(&h).is_empty(), "the tile sends nothing");
     click(cx, "leave-confirm");
-    assert_eq!(h.commands(), [sent(ChatChange::Leave)]);
+    let left = |c: &Command| matches!(c, Command::ChangeChat { .. });
+    let sent_now: Vec<_> = writes(&h).into_iter().filter(left).collect();
+    assert_eq!(sent_now, [sent(ChatChange::Leave)]);
 
     h.feed(cx, [answered(ChatChange::Leave, ChangeOutcome::Accepted)]);
     assert!(!info_open(&h, cx));
-    let listed = |h: &Harness, cx: &mut VisualTestContext| {
-        h.store.read_with(cx, |s, _| s.chat(&chat_g()).is_some())
-    };
-    assert!(listed(&h, cx), "the list still has it");
-    h.feed(cx, [ClientEvent::ChatsReplaced(vec![])]);
-    assert!(!listed(&h, cx));
-    assert_eq!(h.store.read_with(cx, |s, _| s.selected().cloned()), None);
-    assert_eq!(composer_text(&h, cx), "", "as for any chat that is gone");
+    assert_eq!(composer_text(&h, cx), "");
+    h.store.read_with(cx, |s, _| {
+        assert_eq!(s.selected(), None);
+        assert!(s.draft(&chat_g()).is_none());
+        assert!(s.chat(&chat_g()).is_some(), "the list still has it");
+    });
+}
+
+#[gpui::test]
+fn a_chat_gone_before_the_answer_to_a_leave_closes_with_its_panel(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_admin_info(&h, cx);
+    click(cx, "info-tile-leave");
+    click(cx, "leave-confirm");
+    h.feed(
+        cx,
+        [
+            ClientEvent::ChatsReplaced(vec![]),
+            answered(ChatChange::Leave, ChangeOutcome::Unknown),
+        ],
+    );
+    assert!(!info_open(&h, cx));
+    assert!(h.store.read_with(cx, |s, _| s.selected().is_none()));
+    let again = writes(&h);
+    assert_eq!(again, [sent(ChatChange::Leave)], "sent once");
+}
+
+/// A click on a notification opens another chat under the dialog.
+#[gpui::test]
+fn the_dialogs_close_when_another_chat_opens(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_admin_info(&h, cx);
+    for tile in ["info-tile-settings", "info-tile-leave"] {
+        let ClientEvent::ChatsReplaced(mut chats) = described("Команда", "О чате")
+        else {
+            unreachable!()
+        };
+        chats.push(chat("other", ChatKind::Group, "Другой", Some(2)));
+        h.feed(cx, [ClientEvent::ChatsReplaced(chats)]);
+        click(cx, tile);
+        assert!(h.desktop.read_with(cx, |d, _| d.chat_dialog().is_some()));
+        let select = |h: &Harness, cx: &mut VisualTestContext, chat: ChatId| {
+            h.store.update(cx, |s, cx| s.select(chat, cx));
+            cx.run_until_parked();
+        };
+        select(&h, cx, ChatId("other".into()));
+        assert!(h.desktop.read_with(cx, |d, _| d.chat_dialog().is_none()));
+        select(&h, cx, chat_g());
+        click(cx, "chat-header");
+    }
+}
+
+#[gpui::test]
+fn offline_the_tiles_open_nothing(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    open_admin_info(&h, cx);
+    h.feed(cx, [ClientEvent::Connection(ConnectionState::Offline)]);
+    for tile in ["info-tile-settings", "info-tile-leave"] {
+        click(cx, tile);
+        assert!(h.desktop.read_with(cx, |d, _| d.chat_dialog().is_none()));
+    }
 }
 
 #[gpui::test]

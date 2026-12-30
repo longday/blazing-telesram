@@ -115,12 +115,13 @@ impl ChatSettings {
 
     /// The save the fields ask for; `None` while nothing changed or a text is not valid.
     pub fn change(&self, cx: &App) -> Option<ChatChange> {
-        let title = self.title.read(cx).content.trim().to_owned();
+        let title = self.title.read(cx).content.as_ref();
         let description = self.description.read(cx).content.to_string();
-        if !title_ok(&title) || description.chars().count() > MAX_CHAT_DESCRIPTION {
+        if !title_ok(title) || description.chars().count() > MAX_CHAT_DESCRIPTION {
             return None;
         }
-        let title = (title != self.before.0).then_some(title);
+        let before = self.before.0.as_str();
+        let title = (title != before && title.trim() != before).then(|| title.trim().to_owned());
         let description = (description != self.before.1).then_some(description);
         (title.is_some() || description.is_some())
             .then_some(ChatChange::Info { title, description })
@@ -135,7 +136,7 @@ fn field(
     limit: usize,
     cx: &App,
 ) -> Div {
-    let long = input.read(cx).content.trim().chars().count() > limit;
+    let long = input.read(cx).content.chars().count() > limit;
     div()
         .flex()
         .flex_col()

@@ -534,20 +534,16 @@ impl Desktop {
         }
         match notice {
             Some(notice) => self.show_toast(notice, cx),
-            None if *change == ChatChange::Leave && self.info.as_ref() == Some(chat) => {
-                self.close_info(cx);
-                cx.notify();
-            }
+            None if *change == ChatChange::Leave => self.forget_draft(chat, cx),
             None => {}
         }
     }
 
-    /// A dialog has nothing to say about a chat that is gone or a session that is over.
+    /// A dialog belongs to the open chat, as the panel that opened it, and to an active session.
     fn sync_chat_dialog(&mut self, cx: &App) {
-        let store = self.store.read(cx);
-        if self.chat_dialog.as_ref().is_some_and(|dialog| {
-            store.session() != SessionState::Active || store.chat(dialog.chat()).is_none()
-        }) {
+        let active = self.store.read(cx).session() == SessionState::Active;
+        let open = self.open.as_ref().map(|o| &o.chat).filter(|_| active);
+        if (self.chat_dialog.as_ref()).is_some_and(|dialog| Some(dialog.chat()) != open) {
             self.chat_dialog = None;
         }
     }

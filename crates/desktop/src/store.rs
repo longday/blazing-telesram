@@ -802,6 +802,12 @@ impl ChatStore {
 
     /// Drops everything held of the account that was shown: the chat list, timelines, files,
     /// transfers and every open read.
+    fn deselect(&mut self) {
+        self.selected = None;
+        self.in_chat_search = None;
+        self.media_lists = None;
+    }
+
     fn forget_account(&mut self) {
         self.chats.clear();
         self.chats_loaded = false;
@@ -847,9 +853,7 @@ impl ChatStore {
                     .as_ref()
                     .is_some_and(|id| !self.chats.contains_key(id))
                 {
-                    self.selected = None;
-                    self.in_chat_search = None;
-                    self.media_lists = None;
+                    self.deselect();
                 }
                 cx.emit(StoreEvent::Chats);
                 self.open_pending(cx);
@@ -1181,6 +1185,12 @@ impl ChatStore {
                 outcome,
             } => {
                 self.changing.remove(&chat);
+                if (&change, &outcome) == (&ChatChange::Leave, &ChangeOutcome::Accepted)
+                    && self.selected.as_ref() == Some(&chat)
+                {
+                    // Left: the chat is closed, also while the server still lists it.
+                    self.deselect();
+                }
                 cx.emit(StoreEvent::ChatChanged {
                     chat,
                     change,

@@ -340,6 +340,20 @@ impl Desktop {
         cx.notify();
     }
 
+    /// What was being written in a chat the account left goes with it.
+    pub(super) fn forget_draft(&mut self, chat: &ChatId, cx: &mut Context<Self>) {
+        if self.compose.chat.as_ref() == Some(chat) {
+            self.discard_composer(cx);
+        }
+        let draft = Draft {
+            chat: chat.clone(),
+            text: String::new(),
+            reply_to: None,
+        };
+        self.store
+            .update(cx, |store, cx| store.save_draft(draft, cx));
+    }
+
     pub(super) fn composer_event(&mut self, event: InputEvent, cx: &mut Context<Self>) {
         if self.blocked(cx) {
             return;
