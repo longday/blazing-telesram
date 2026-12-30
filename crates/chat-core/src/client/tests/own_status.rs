@@ -264,7 +264,7 @@ fn only_the_first_choice_is_sent_until_acknowledged_at_the_server_time() {
 #[test]
 fn rejection_reports_the_reason_without_resending_or_reading() {
     let h = start(
-        |s, _| s.status_error = Some(StatusError::Failed(rejected("refused", false))),
+        |s, _| s.status_error = Some(WriteError::Failed(rejected("refused", false))),
         50,
     );
     h.online();
@@ -286,7 +286,7 @@ fn rejection_reports_the_reason_without_resending_or_reading() {
 #[test]
 fn uncertain_write_reports_failure_then_reads_once_without_resending() {
     let h = start(
-        |s, _| s.status_error = Some(StatusError::Unknown("no reply".into())),
+        |s, _| s.status_error = Some(WriteError::Unknown("no reply".into())),
         50,
     );
     h.online();

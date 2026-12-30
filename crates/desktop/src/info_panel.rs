@@ -13,7 +13,8 @@ use crate::store::{ChatStore, MembersState, SearchStatus, UserCardSeed};
 use crate::theme::*;
 use crate::widgets::{Ellipsis, avatar, button};
 use bt_chat_core::model::{
-    ChatId, ChatKind, ConnectionState, MediaTab, Member, MemberRole, SearchFailure,
+    ChangeOutcome, ChatChange, ChatId, ChatKind, ConnectionState, MediaTab, Member, MemberRole,
+    SearchFailure,
 };
 use gpui::{prelude::*, *};
 use std::ops::Range;
@@ -379,6 +380,71 @@ pub(crate) fn navigation_row(
         .child(div().text_color(rgb(MUTED)).child("›"))
 }
 
+/// What the user is told of the answer to a change; an accepted one shows in the panel itself.
+pub fn change_notice(change: &ChatChange, outcome: &ChangeOutcome) -> Option<String> {
+    let what = match change {
+        ChatChange::Muted(_) => "Звук чата",
+    };
+    match outcome {
+        ChangeOutcome::Accepted => None,
+        ChangeOutcome::Refused(reason) => Some(format!("{what}: изменение не применено. {reason}")),
+        ChangeOutcome::Unknown => Some(format!("{what}: результат неизвестен, ответ не получен")),
+    }
+}
+
+/// A control that changes the chat: its name over its state, dimmed and inert while `enabled` is false.
+fn tile(
+    id: &'static str,
+    label: &'static str,
+    state: &'static str,
+    enabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .debug_selector(move || id.into())
+        .flex_1()
+        .py(px(8.))
+        .rounded(px(10.))
+        .bg(rgb(FIELD))
+        .flex()
+        .flex_col()
+        .items_center()
+        .child(label)
+        .child(div().text_size(px(12.)).text_color(rgb(MUTED)).child(state))
+        .map(|d| {
+            if enabled {
+                d.cursor_pointer()
+                    .hover(|s| s.bg(rgb(ROW_HOVER)))
+                    .on_click(on_click)
+            } else {
+                d.opacity(0.5)
+            }
+        })
+}
+
+/// The controls of `chat` over the navigation rows of the first view.
+fn tiles(store: &ChatStore, chat: &ChatId, cx: &Context<Desktop>) -> Option<Div> {
+    let muted = store.chat(chat)?.muted;
+    let target = chat.clone();
+    let sound = tile(
+        "info-tile-sound",
+        "Звук",
+        if muted {
+            "выключен"
+        } else {
+            "включён"
+        },
+        store.can_change(chat),
+        cx.listener(move |this, _, _, cx| {
+            let (chat, change) = (target.clone(), ChatChange::Muted(!muted));
+            this.store
+                .update(cx, |store, cx| store.change_chat(chat, change, cx))
+        }),
+    );
+    Some(div().flex_none().p(px(12.)).flex().gap(px(8.)).child(sound))
+}
+
 fn search(
     store: &Entity<ChatStore>,
     field: Option<&Entity<TextInput>>,
@@ -493,7 +559,7 @@ fn header_control(id: &'static str, glyph: &'static str) -> Stateful<Div> {
 
 /// The panel of `chat` in `view`. A private chat shows its partner above the navigation rows.
 /// Debug selectors: `info-panel`, `info-avatar` (with `-image` or `-initials`), `info-title`, `info-back`,
-/// `info-close`, `info-row-members`, `info-row-members-count`, `info-loading`, `info-offline`,
+/// `info-close`, `info-tile-sound`, `info-row-members`, `info-row-members-count`, `info-loading`, `info-offline`,
 /// `info-error`, `info-error-reason`, `info-retry`, `info-count`, `info-partial`, `info-empty`, `info-members`.
 pub fn render(
     chat: &ChatId,
@@ -551,6 +617,7 @@ pub fn render(
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
+                .children(tiles(store.read(cx), chat, cx))
                 .children(partner)
                 .children(navigation.into_iter().map(|row| root_row(row, cx)))
                 .into_any_element()

@@ -102,6 +102,30 @@ pub struct ChatSummary {
     pub pin_action_ts: Option<i64>,
 }
 
+/// A change of a chat the user asks for in its info panel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChatChange {
+    Muted(bool),
+}
+
+impl ChatChange {
+    /// Whether the chat's list entry shows the change.
+    pub fn shown_by(&self, entry: &ChatSummary) -> bool {
+        match self {
+            Self::Muted(muted) => entry.muted == *muted,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChangeOutcome {
+    Accepted,
+    /// Nothing was changed; the text is the reason.
+    Refused(String),
+    /// Sent, and no answer came.
+    Unknown,
+}
+
 /// The server's id of a thread, whole: `1PP/<ns>/<parent>_<timestamp>`. Thread messages are
 /// stored and paged under it, in the places where a chat id would be, never under the parent
 /// chat's id.
@@ -1053,6 +1077,12 @@ pub enum ClientEvent {
         follow: bool,
         accepted: bool,
     },
+    /// The answer to a `ChangeChat`, after the `ChatsReplaced` of the list read behind it.
+    ChatChanged {
+        change: ChatChange,
+        chat: ChatId,
+        outcome: ChangeOutcome,
+    },
     /// The newest page of a thread was read from the server, after its `History`, or could not be
     /// (`loaded` false): then `OpenThread` tries again. A page of the cache or an older one says
     /// nothing here, nor does a failed read that began when nobody had answered in the thread.
@@ -1212,6 +1242,12 @@ pub enum Command {
     FollowThread {
         thread: ThreadId,
         follow: bool,
+    },
+    /// Change a chat. The reply is `ChatChanged`; a request for a chat whose change is still running is
+    /// dropped. Never queued or retried.
+    ChangeChat {
+        chat: ChatId,
+        change: ChatChange,
     },
 }
 

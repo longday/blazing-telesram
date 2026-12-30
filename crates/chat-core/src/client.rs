@@ -4,7 +4,7 @@
 //! All state lives in one single-threaded event loop. Network calls run as spawned tasks that
 //! post their results back as inputs, so cache writes and event emission are totally ordered.
 
-use crate::backend::{Backend, BackendError, CreateError, LiveEvent, SentMessage, StatusError};
+use crate::backend::{Backend, BackendError, CreateError, LiveEvent, SentMessage, WriteError};
 use crate::cache::{self, Cache, CacheError, OutboxEntry};
 use crate::model::*;
 use crate::paths::{
@@ -96,8 +96,8 @@ pub struct ClientConfig {
     /// After a transient send failure the queue waits `step * failures`, at most `max`.
     pub send_backoff_step: Duration,
     pub send_backoff_max: Duration,
-    /// How long the server's thread list may lag behind a follow change it took.
-    pub follow_settle: Duration,
+    /// How long the server's lists may lag behind a change it took.
+    pub settle: Duration,
     /// Where saved originals go; `None` when no destination is known (downloads then fail).
     pub downloads_dir: Option<PathBuf>,
 }
@@ -118,7 +118,7 @@ impl ClientConfig {
             media_missing_ttl: Duration::from_secs(3600),
             send_backoff_step: Duration::from_secs(5),
             send_backoff_max: Duration::from_secs(60),
-            follow_settle: Duration::from_secs(5),
+            settle: Duration::from_secs(5),
             downloads_dir: None,
         }
     }
@@ -303,7 +303,7 @@ enum Input {
     },
     StatusSet {
         token: u64,
-        result: Result<OwnStatus, StatusError>,
+        result: Result<OwnStatus, WriteError>,
     },
     /// The answer to a `LoadProfile`.
     Profile(Result<Profile, BackendError>),
@@ -326,9 +326,17 @@ enum Input {
         request: u64,
         result: Result<Vec<CommonChat>, BackendError>,
     },
-    /// The answer to a `FollowThread`.
-    /// `ClientConfig::follow_settle` has passed since the answer to this `FollowThread` request.
+    /// The answer to a `ChangeChat`, with the list read after it.
+    ChatChanged {
+        token: u64,
+        chat: ChatId,
+        change: ChatChange,
+        result: Result<(), WriteError>,
+        chats: Result<Vec<ChatSummary>, BackendError>,
+    },
+    /// `ClientConfig::settle` has passed since the answer to this `FollowThread` request.
     FollowSettled(u64),
+    /// The answer to a `FollowThread`.
     ThreadFollowed {
         token: u64,
         thread: ThreadId,
@@ -414,7 +422,7 @@ struct FollowChange {
     follow: bool,
     /// The number of its request.
     token: u64,
-    /// `Engine::threads_seq` once `ClientConfig::follow_settle` has passed; the answer to that read or
+    /// `Engine::threads_seq` once `ClientConfig::settle` has passed; the answer to that read or
     /// an earlier one may not know of the change. `None` until then.
     settled: Option<u64>,
 }
@@ -535,6 +543,14 @@ struct Engine<B> {
     /// How far threads were read here, while the server's list does not say the same. In memory only:
     /// a report lost with a restart leaves the thread unread, as it is on the server.
     thread_reads: HashMap<ThreadId, ThreadReads>,
+    /// Numbers the `ChangeChat` requests.
+    chat_change_seq: u64,
+    /// Chats whose `ChangeChat` has not answered, with the request's number.
+    chat_changes: HashMap<ChatId, u64>,
+    /// A change was answered while a connection was being made, whose list may be older.
+    changed_offline: bool,
+    /// Answers of reloads before this one may be older than the last answered change.
+    reload_floor: u64,
     /// Threads the account answered in since the connection was made, while the list lacked them: that
     /// may subscribe it, so the first such reply has the list read once more.
     threads_answered: HashSet<ThreadId>,
@@ -1091,6 +1107,10 @@ impl<B: Backend> Engine<B> {
             threads_answered: HashSet::new(),
             follow_seq: 0,
             follow_inflight: HashMap::new(),
+            chat_change_seq: 0,
+            chat_changes: HashMap::new(),
+            changed_offline: false,
+            reload_floor: 0,
             follow_changes: HashMap::new(),
         }
     }
@@ -1269,6 +1289,19 @@ impl<B: Backend> Engine<B> {
                     }
                 }
             }
+            Input::ChatChanged {
+                token,
+                chat,
+                change,
+                result,
+                chats,
+            } => {
+                // An answer to a request made before an account switch is none of this account's.
+                if self.chat_changes.get(&chat) == Some(&token) {
+                    self.chat_changes.remove(&chat);
+                    self.handle_chat_changed(chat, change, result, chats);
+                }
+            }
             Input::FollowSettled(token) => {
                 let seq = self.threads_seq;
                 for change in self.follow_changes.values_mut() {
@@ -1382,6 +1415,7 @@ impl<B: Backend> Engine<B> {
             Command::CreateChannel { title } => self.create(Creation::Channel { title }),
             Command::LoadThreads => self.load_threads(),
             Command::FollowThread { thread, follow } => self.follow_thread(thread, follow),
+            Command::ChangeChat { chat, change } => self.change_chat(chat, change),
         }
         true
     }
@@ -1499,17 +1533,11 @@ impl<B: Backend> Engine<B> {
         if let Some(chat) = self.open_chat.clone() {
             self.resolve_pin_preview(&chat, true);
         }
-        if refresh_chats {
+        if std::mem::take(&mut self.changed_offline) || refresh_chats {
             // The list that is read now settles what the gap held: until it has been applied,
             // no push is an arrival, and an answer of an earlier reload no longer counts.
-            self.reload_token += 1;
             self.incoming_hold = true;
-            let (backend, inputs, token) =
-                (self.backend.clone(), self.inputs.clone(), self.reload_token);
-            tokio::spawn(async move {
-                let result = backend.chat_list().await;
-                post(&inputs, Input::Chats { token, result })
-            });
+            self.reload_chats();
         }
         self.spawn_catch_up();
         if self.threads_requested {
@@ -1525,6 +1553,16 @@ impl<B: Backend> Engine<B> {
         for (chat, (timestamp, seq)) in std::mem::take(&mut self.read_deferred) {
             self.send_read_marker(chat, timestamp, seq);
         }
+    }
+
+    fn reload_chats(&mut self) {
+        self.reload_token += 1;
+        let (backend, inputs, token) =
+            (self.backend.clone(), self.inputs.clone(), self.reload_token);
+        tokio::spawn(async move {
+            let result = backend.chat_list().await;
+            post(&inputs, Input::Chats { token, result })
+        });
     }
 
     fn disconnect_status(&mut self) {
@@ -1606,6 +1644,7 @@ impl<B: Backend> Engine<B> {
         self.thread_facts.clear();
         self.thread_reads.clear();
         self.follow_inflight.clear();
+        self.chat_changes.clear();
         self.follow_changes.clear();
         self.profile_inflight = false;
         self.creation_inflight = false;
@@ -2234,7 +2273,11 @@ impl<B: Backend> Engine<B> {
 
     /// The answer to a reload that a reconnect started: applied like any list, and it ends the
     /// hold only when it answers the latest reload (a late answer of an earlier one leaves it on).
+    /// A list that may be older than an answered chat change is dropped.
     fn handle_reload(&mut self, token: u64, result: Result<Vec<ChatSummary>, BackendError>) {
+        if token < self.reload_floor {
+            return;
+        }
         self.handle_chats(result);
         if token == self.reload_token {
             self.incoming_hold = false;
@@ -2263,6 +2306,109 @@ impl<B: Backend> Engine<B> {
             Err(BackendError::SessionExpired) => self.expire(),
             Err(_) => {}
         }
+    }
+
+    /// `ChangeChat`: one request, sent only online, and the chat list read behind it. The server may
+    /// answer with the old list for a moment after it took a change (seen live for threads), so a list
+    /// that does not show an accepted change is read once more.
+    fn change_chat(&mut self, chat: ChatId, change: ChatChange) {
+        if !self.is_online() {
+            return self.emit(ClientEvent::ChatChanged {
+                chat,
+                change,
+                outcome: ChangeOutcome::Refused(OFFLINE_REASON.into()),
+            });
+        }
+        if self.chat_changes.contains_key(&chat) {
+            return;
+        }
+        self.chat_change_seq += 1;
+        let token = self.chat_change_seq;
+        self.chat_changes.insert(chat.clone(), token);
+        let (backend, inputs) = (self.backend.clone(), self.inputs.clone());
+        let settle = self.config.settle;
+        tokio::spawn(async move {
+            let result = backend.change_chat(&chat, &change).await;
+            let mut chats = backend.chat_list().await;
+            let stale = |chats: &Vec<ChatSummary>| {
+                (chats.iter()).any(|entry| entry.id == chat && !change.shown_by(entry))
+            };
+            if result.is_ok() && chats.as_ref().is_ok_and(stale) {
+                tokio::time::sleep(settle).await;
+                chats = backend.chat_list().await;
+            }
+            post(
+                &inputs,
+                Input::ChatChanged {
+                    token,
+                    chat,
+                    change,
+                    result,
+                    chats,
+                },
+            );
+        });
+    }
+
+    fn handle_chat_changed(
+        &mut self,
+        chat: ChatId,
+        change: ChatChange,
+        result: Result<(), WriteError>,
+        chats: Result<Vec<ChatSummary>, BackendError>,
+    ) {
+        match chats {
+            // Only this chat is taken from the list: the other rows may have moved on with the pushes
+            // since it was read.
+            Ok(list) => {
+                let rows = self.db(self.cache.chats());
+                match list.iter().find(|entry| entry.id == chat) {
+                    Some(entry) => {
+                        let row = rows.into_iter().flatten().find(|row| row.id == chat);
+                        if let Some(mut row) = row {
+                            row.muted = entry.muted;
+                            self.db(self.cache.upsert_chat(&row));
+                            self.emit(ClientEvent::ChatUpdated(row));
+                        }
+                    }
+                    None => {
+                        if let Some(mut rows) = rows {
+                            rows.retain(|row| row.id != chat);
+                            self.handle_chats(Ok(rows));
+                        }
+                    }
+                }
+            }
+            Err(error) => self.handle_chats(Err(error)),
+        }
+        if self.phase == Phase::Expired {
+            return;
+        }
+        if self.incoming_hold {
+            // The reload of a reconnect may have been read before the change.
+            self.reload_chats();
+        } else {
+            self.reload_token += 1;
+        }
+        self.reload_floor = self.reload_token;
+        self.changed_offline |= !self.is_online();
+        let outcome = match result {
+            Ok(()) => ChangeOutcome::Accepted,
+            Err(WriteError::Failed(BackendError::SessionExpired)) => return self.expire(),
+            Err(WriteError::Failed(error)) => {
+                tracing::warn!(kind = error_kind(&error), "a chat change was refused");
+                ChangeOutcome::Refused(read_failure_reason(error))
+            }
+            Err(WriteError::Unknown(_)) => {
+                tracing::warn!("the outcome of a chat change is unknown");
+                ChangeOutcome::Unknown
+            }
+        };
+        self.emit(ClientEvent::ChatChanged {
+            chat,
+            change,
+            outcome,
+        });
     }
 
     // -- threads --------------------------------------------------------------------------
@@ -2483,7 +2629,7 @@ impl<B: Backend> Engine<B> {
         if result == Err(BackendError::SessionExpired) {
             return self.expire();
         }
-        let (inputs, delay) = (self.inputs.clone(), self.config.follow_settle);
+        let (inputs, delay) = (self.inputs.clone(), self.config.settle);
         tokio::spawn(async move {
             tokio::time::sleep(delay).await;
             post(&inputs, Input::FollowSettled(token));
@@ -3618,7 +3764,7 @@ impl<B: Backend> Engine<B> {
         });
     }
 
-    fn handle_status_set(&mut self, token: u64, result: Result<OwnStatus, StatusError>) {
+    fn handle_status_set(&mut self, token: u64, result: Result<OwnStatus, WriteError>) {
         if self.status_sending != Some(token) || !self.is_online() {
             return;
         }
@@ -3634,12 +3780,12 @@ impl<B: Backend> Engine<B> {
                 }
                 self.emit(ClientEvent::StatusSent(status));
             }
-            Err(StatusError::Failed(BackendError::SessionExpired)) => self.expire(),
-            Err(StatusError::Failed(error)) => self.emit(ClientEvent::StatusFailed {
+            Err(WriteError::Failed(BackendError::SessionExpired)) => self.expire(),
+            Err(WriteError::Failed(error)) => self.emit(ClientEvent::StatusFailed {
                 reason: read_failure_reason(error),
                 offline: false,
             }),
-            Err(StatusError::Unknown(reason)) => {
+            Err(WriteError::Unknown(reason)) => {
                 self.emit(ClientEvent::StatusFailed {
                     reason,
                     offline: false,
@@ -4722,7 +4868,7 @@ mod tests {
         saved_gate: Option<Arc<tokio::sync::Notify>>,
         status_result: Option<Result<OwnStatusRead, BackendError>>,
         status_writes: Vec<StatusChange>,
-        status_error: Option<StatusError>,
+        status_error: Option<WriteError>,
         status_gate: Option<Arc<tokio::sync::Notify>>,
         chats: Vec<ChatSummary>,
         history: HashMap<ChatId, Vec<Message>>,
@@ -4811,6 +4957,8 @@ mod tests {
         create_gate: Option<Arc<tokio::sync::Notify>>,
         /// Failures of the next `chat_list` calls, one per call, then the list again.
         chat_list_errors: VecDeque<BackendError>,
+        change_calls: Vec<(ChatId, ChatChange)>,
+        change_results: VecDeque<Result<(), WriteError>>,
         /// One gate per upcoming `chat_list` call, taken in call order: the call takes its answer
         /// (the list as it is then), counts itself in `chat_list_waiting` and waits on its gate.
         chat_list_gates: VecDeque<Arc<tokio::sync::Notify>>,
@@ -4913,6 +5061,11 @@ mod tests {
                 gate.notified().await;
             }
             answer
+        }
+        async fn change_chat(&self, chat: &ChatId, change: &ChatChange) -> Result<(), WriteError> {
+            let mut s = self.state();
+            s.change_calls.push((chat.clone(), change.clone()));
+            s.change_results.pop_front().unwrap_or(Ok(()))
         }
         async fn follow_thread(&self, thread: &ThreadId, follow: bool) -> Result<(), BackendError> {
             let (answer, gate) = {
@@ -5232,7 +5385,7 @@ mod tests {
             result.unwrap_or_else(|| Ok(Vec::new()))
         }
 
-        async fn set_status(&self, change: StatusChange) -> Result<OwnStatus, StatusError> {
+        async fn set_status(&self, change: StatusChange) -> Result<OwnStatus, WriteError> {
             let (error, gate) = {
                 let mut s = self.state();
                 s.status_writes.push(change.clone());
@@ -5399,7 +5552,7 @@ mod tests {
         config.media_missing_ttl = Duration::from_millis(300);
         config.send_backoff_step = Duration::from_millis(10);
         config.send_backoff_max = Duration::from_millis(40);
-        config.follow_settle = Duration::from_millis(10);
+        config.settle = Duration::from_millis(10);
         fs::write(&config.session_file, "{}").unwrap();
         let client = ChatClient::spawn(fake.clone(), config).unwrap();
         Harness {
@@ -12470,6 +12623,7 @@ mod tests {
         }
     }
 
+    mod chat_changes;
     mod common_chats;
     mod in_chat_search;
     mod incoming;
