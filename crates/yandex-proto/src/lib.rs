@@ -26,8 +26,8 @@ pub mod ws;
 pub mod xiva;
 
 pub use bucket::{
-    BucketWrite, ChatMuting, ChatMutings, CustomStatuses, SET_BUCKET_METHODS, SavedStatusError,
-    parse_chat_mutings, saved_status_snapshot,
+    BucketWrite, ChatMuting, ChatMutings, CustomStatuses, SAVED_STATUS_TEXT, SET_BUCKET_METHODS,
+    SavedStatusError, parse_chat_mutings, saved_status_snapshot,
 };
 pub use client::{ChatInfoWritten, ChatLeft, Client, ClientConfig, MuteWritten};
 pub use error::ProtoError;

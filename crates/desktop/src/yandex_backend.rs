@@ -10,6 +10,7 @@ use std::io::Write;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use yandex_proto::bootstrap::bootstrap;
+use yandex_proto::bucket::{CustomStatuses, SavedStatusError, saved_status_snapshot};
 use yandex_proto::client::{Client, ClientConfig};
 use yandex_proto::error::ProtoError;
 use yandex_proto::manage::{MAX_CHAT_TITLE, ManageError};
@@ -22,8 +23,9 @@ use yandex_proto::session::Session;
 use yandex_proto::wire::{
     PushEvent, ReactionAction, Relation, THREAD_LIST_LIMIT, WireBody, WireCall, WireChat,
     WireChatKind, WireFile, WireMember, WireMemberRole, WireMembers, WireMessage, WireOwnStatus,
-    WireProfile, WireReactions, WireReactorEntry, WireReactors, WireSender, WireThread, WireUser,
-    WireUserCard, namespace_of, parse_saved_statuses, refusal_reason, without_refusal_reason,
+    WireProfile, WireReactions, WireReactorEntry, WireReactors, WireSavedStatus, WireSender,
+    WireThread, WireUser, WireUserCard, namespace_of, parse_saved_statuses, refusal_reason,
+    without_refusal_reason,
 };
 use yandex_proto::write::{self, Committed, ReactionChange, ReplyRef, WriteRequest};
 use yandex_proto::xiva::{SUBSCRIBE_REFRESH, XivaEvent, XivaEvents};
@@ -177,9 +179,9 @@ fn creation_guard(allowed: Option<&ChatId>) -> Result<(), BackendError> {
 }
 
 /// A status is visible outside any one chat, so no chat limit permits a change.
-fn status_guard(allowed: Option<&ChatId>) -> Result<(), WriteError> {
+fn status_guard(allowed: Option<&ChatId>, kind: &'static str) -> Result<(), WriteError> {
     if allowed.is_some() {
-        tracing::warn!(kind = "set_status", "write blocked by BT_WRITE_ONLY_CHAT");
+        tracing::warn!(kind, "write blocked by BT_WRITE_ONLY_CHAT");
         return Err(WriteError::Failed(BackendError::Rejected {
             reason: "изменение статуса запрещено BT_WRITE_ONLY_CHAT".into(),
             permanent: true,
@@ -188,24 +190,86 @@ fn status_guard(allowed: Option<&ChatId>) -> Result<(), WriteError> {
     Ok(())
 }
 
+fn write_outcome<T>(result: &Result<T, WriteError>) -> &'static str {
+    match result {
+        Ok(_) => "ok",
+        Err(WriteError::Failed(_)) => "failed",
+        Err(WriteError::Unknown(_)) => "unknown",
+    }
+}
+
 fn status_request(change: &StatusChange) -> WriteRequest {
     WriteRequest::SetStatus(write::StatusChange {
-        availability: match change.availability {
-            Availability::Default => write::Availability::Default,
-            Availability::Away => write::Availability::Away,
-            Availability::Busy => write::Availability::Busy,
-            Availability::DoNotDisturb => write::Availability::DoNotDisturb,
-        },
-        notifications: match change.notifications {
-            Notifications::Enabled => write::Notifications::Enabled,
-            Notifications::Disabled => write::Notifications::Disabled,
-        },
+        availability: wire_availability(change.availability),
+        notifications: wire_notifications(change.notifications),
         duration: change.duration,
-        custom: change.custom.as_ref().map(|custom| write::CustomStatus {
-            text: custom.text.clone(),
-            emoji: custom.emoji.clone(),
-        }),
+        custom: change.custom.as_ref().map(wire_custom_status),
     })
+}
+
+fn wire_availability(availability: Availability) -> write::Availability {
+    match availability {
+        Availability::Default => write::Availability::Default,
+        Availability::Away => write::Availability::Away,
+        Availability::Busy => write::Availability::Busy,
+        Availability::DoNotDisturb => write::Availability::DoNotDisturb,
+    }
+}
+
+fn wire_notifications(notifications: Notifications) -> write::Notifications {
+    match notifications {
+        Notifications::Enabled => write::Notifications::Enabled,
+        Notifications::Disabled => write::Notifications::Disabled,
+    }
+}
+
+fn wire_custom_status(custom: &CustomStatus) -> write::CustomStatus {
+    write::CustomStatus {
+        text: custom.text.clone(),
+        emoji: custom.emoji.clone(),
+    }
+}
+
+fn wire_saved_status(saved: &SavedStatus) -> WireSavedStatus {
+    WireSavedStatus {
+        availability: wire_availability(saved.availability),
+        notifications: wire_notifications(saved.notifications),
+        custom: wire_custom_status(&saved.custom),
+    }
+}
+
+/// One edit of the saved statuses. The list is read again first: the write replaces all of it, so it goes
+/// out only on top of the list the user edited, with that read's version.
+async fn write_saved_statuses(client: &Client, edit: &SavedStatusEdit) -> Result<(), WriteError> {
+    let refused = |reason: &str| {
+        WriteError::Failed(BackendError::Rejected {
+            reason: reason.into(),
+            permanent: true,
+        })
+    };
+    let changed = || refused("Список статусов изменился, повторите");
+    let after =
+        CustomStatuses::try_from(edit.after.iter().map(wire_saved_status).collect::<Vec<_>>())
+            .map_err(|_| refused("Такой список статусов сохранить нельзя"))?;
+    let data = (client.buckets_raw(0).await).map_err(|e| WriteError::Failed(backend_error(e)))?;
+    let (version, current) = saved_status_snapshot(&data)
+        .map_err(|_| refused("Список статусов прочитан не полностью, поэтому он не изменён"))?;
+    if !current
+        .into_iter()
+        .eq(edit.before.iter().map(wire_saved_status))
+    {
+        return Err(changed());
+    }
+    match client.set_saved_statuses(after, version).await {
+        Ok(_) => Ok(()),
+        Err(SavedStatusError::ListChanged) => Err(changed()),
+        Err(SavedStatusError::Write(ManageError::NotSent(e) | ManageError::Rejected(e))) => {
+            Err(WriteError::Failed(backend_error(e)))
+        }
+        Err(SavedStatusError::Write(ManageError::Unknown(e))) => {
+            Err(WriteError::Unknown(e.to_string()))
+        }
+    }
 }
 
 fn availability_of(availability: write::Availability) -> Availability {
@@ -441,8 +505,20 @@ impl Backend for YandexBackend {
             .collect())
     }
 
+    async fn edit_saved_statuses(&self, edit: &SavedStatusEdit) -> Result<(), WriteError> {
+        status_guard(self.write_only.as_ref(), "set_bucket")?;
+        let (client, _) = self.client().map_err(WriteError::Failed)?;
+        let result = write_saved_statuses(&client, edit).await;
+        tracing::info!(
+            kind = "set_bucket",
+            outcome = write_outcome(&result),
+            "write"
+        );
+        result
+    }
+
     async fn set_status(&self, change: StatusChange) -> Result<OwnStatus, WriteError> {
-        status_guard(self.write_only.as_ref())?;
+        status_guard(self.write_only.as_ref(), "set_status")?;
         let (client, _) = self.client().map_err(WriteError::Failed)?;
         let result = client
             .push(status_request(&change))
@@ -457,12 +533,11 @@ impl Backend for YandexBackend {
                     set_at: Some(info.timestamp_mcs),
                 })
             });
-        let outcome = match &result {
-            Ok(_) => "ok",
-            Err(WriteError::Failed(_)) => "failed",
-            Err(WriteError::Unknown(_)) => "unknown",
-        };
-        tracing::info!(kind = "set_status", outcome, "write");
+        tracing::info!(
+            kind = "set_status",
+            outcome = write_outcome(&result),
+            "write"
+        );
         result
     }
 
@@ -5671,6 +5746,110 @@ pub(crate) mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_saved_edit_is_written_only_on_top_of_the_list_it_was_made_on() {
+        let (sink, _guards) = capture_debug_log();
+        let bucket = |availability: u8, version: u32, extra: Option<&str>| {
+            let mut entry = json!({"availability": availability, "notification_mode": 1,
+                "text": "SENTINEL-TEXT", "emoji": "\u{2615}"});
+            if let Some(key) = extra {
+                entry[key] = json!(1);
+            }
+            let reply = json!({"status": "ok", "data": {"buckets": [{
+                "bucket_name": "custom_user_statuses", "version": version,
+                "bucket_value": {"statuses": [entry]}
+            }]}});
+            ("200 OK", reply.to_string())
+        };
+        let entry = |text: &str| SavedStatus {
+            availability: Availability::Away,
+            notifications: Notifications::Disabled,
+            custom: CustomStatus {
+                text: text.into(),
+                emoji: "\u{2615}".into(),
+            },
+        };
+        let before = vec![entry("SENTINEL-TEXT")];
+        let edit = SavedStatusEdit {
+            before: before.clone(),
+            after: vec![entry("SENTINEL-NEW")],
+        };
+        let refused = |reason: &str| {
+            Err(WriteError::Failed(BackendError::Rejected {
+                reason: reason.into(),
+                permanent: true,
+            }))
+        };
+        let changed = || refused("Список статусов изменился, повторите");
+        let conflict = r#"{"status":"error","data":{"code":"object_version_is_mismatch"}}"#;
+        let (config, seen) = registry_stub(vec![
+            bucket(1, 7, None),
+            csrf(),
+            ("200 OK", r#"{"status":"ok","data":{"buckets":[]}}"#.into()),
+            // The same text and emoji with another availability is another list.
+            bucket(2, 8, None),
+            // A field the app does not know would be lost.
+            bucket(1, 8, Some("new_field")),
+            bucket(1, 8, None),
+            csrf(),
+            ("409 Conflict", conflict.into()),
+        ]);
+        let (backend, sent) = backend_with_config(config, None, Vec::new(), HashMap::new()).await;
+        // Refused before any call: a sixth entry, a blank text, a text of 76 characters.
+        for after in [
+            vec![entry("a"); 6],
+            vec![entry(" ")],
+            vec![entry(&"я".repeat(76))],
+        ] {
+            let edit = SavedStatusEdit {
+                before: before.clone(),
+                after,
+            };
+            assert_eq!(
+                backend.edit_saved_statuses(&edit).await,
+                refused("Такой список статусов сохранить нельзя")
+            );
+        }
+        assert!(seen.lock().unwrap().is_empty());
+        assert_eq!(backend.edit_saved_statuses(&edit).await, Ok(()));
+        assert_eq!(backend.edit_saved_statuses(&edit).await, changed());
+        assert_eq!(
+            backend.edit_saved_statuses(&edit).await,
+            refused("Список статусов прочитан не полностью, поэтому он не изменён")
+        );
+        assert_eq!(backend.edit_saved_statuses(&edit).await, changed());
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 8, "no write is repeated");
+        let writes: Vec<_> = seen.iter().filter(|r| r.contains("set_bucket")).collect();
+        assert_eq!(writes.len(), 2);
+        assert!(writes[0].contains("SENTINEL-NEW") && writes[0].contains(r#""version":7"#));
+        assert!(sent.lock().unwrap().is_empty(), "no status change");
+        let log = sink.text();
+        assert!(
+            log.contains("set_bucket") && !log.contains("SENTINEL"),
+            "{log}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_guarded_saved_edit_sends_nothing() {
+        let (config, seen) = registry_stub(Vec::new());
+        let guard = Some(ChatId("0/0/g".into()));
+        let (backend, sent) = backend_with_config(config, guard, Vec::new(), HashMap::new()).await;
+        let edit = SavedStatusEdit {
+            before: Vec::new(),
+            after: Vec::new(),
+        };
+        assert!(matches!(
+            backend.edit_saved_statuses(&edit).await,
+            Err(WriteError::Failed(BackendError::Rejected {
+                permanent: true,
+                ..
+            }))
+        ));
+        assert!(seen.lock().unwrap().is_empty() && sent.lock().unwrap().is_empty());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn guarded_status_sends_nothing_and_logs_no_content() {
         let (sink, _guards) = capture_debug_log();
@@ -7064,6 +7243,9 @@ pub(crate) mod tests {
         }
         async fn saved_statuses(&self) -> Result<Vec<SavedStatus>, BackendError> {
             unscripted()
+        }
+        async fn edit_saved_statuses(&self, _: &SavedStatusEdit) -> Result<(), WriteError> {
+            unscripted().map_err(WriteError::Failed)
         }
         async fn set_status(&self, _: StatusChange) -> Result<OwnStatus, WriteError> {
             unscripted().map_err(WriteError::Failed)

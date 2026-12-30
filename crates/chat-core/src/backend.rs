@@ -6,8 +6,8 @@
 use crate::model::{
     ChatChange, ChatId, ChatMembers, ChatSummary, CommonChat, HistoryChunk, InChatHits, MediaChunk,
     MediaRef, MediaTab, Message, MessagePreview, MessageTs, OwnStatus, OwnStatusRead, PayloadId,
-    Presence, Profile, ReactorsPage, ReplyTarget, SavedStatus, SearchHits, StatusChange, ThreadId,
-    ThreadList, UserCard, UserId,
+    Presence, Profile, ReactorsPage, ReplyTarget, SavedStatus, SavedStatusEdit, SearchHits,
+    StatusChange, ThreadId, ThreadList, UserCard, UserId,
 };
 use crate::reactions::{ReactionCode, ReactionsUpdate};
 use std::io::Write;
@@ -128,6 +128,13 @@ pub trait Backend: Send + Sync + 'static {
     /// The account's saved choices in server order, independent of the current status.
     fn saved_statuses(&self)
     -> impl Future<Output = Result<Vec<SavedStatus>, BackendError>> + Send;
+
+    /// Replaces the saved choices once, and only while they still are `edit.before`; otherwise nothing is
+    /// written and the edit is refused.
+    fn edit_saved_statuses(
+        &self,
+        edit: &SavedStatusEdit,
+    ) -> impl Future<Output = Result<(), WriteError>> + Send;
 
     /// One user choice. Success carries that choice with the acknowledged server timestamp.
     fn set_status(

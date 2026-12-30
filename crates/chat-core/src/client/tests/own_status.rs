@@ -422,3 +422,102 @@ fn custom_status_debug_omits_text_and_emoji() {
     let description = format!("{:?}", Command::SetStatus(change));
     assert!(!description.contains("SENTINEL"));
 }
+
+fn edit() -> SavedStatusEdit {
+    SavedStatusEdit {
+        before: Vec::new(),
+        after: vec![saved_status()],
+    }
+}
+
+/// The events of one edit's answer: the list, when it was read, and then the outcome.
+fn edited(h: &Harness) -> (Option<Vec<SavedStatus>>, ChangeOutcome) {
+    let mut list = None;
+    loop {
+        match h.next("edit answer", |e| {
+            matches!(
+                e,
+                ClientEvent::SavedStatuses(_) | ClientEvent::SavedStatusesEdited(_)
+            )
+        }) {
+            ClientEvent::SavedStatuses(saved) => list = Some(saved),
+            ClientEvent::SavedStatusesEdited(outcome) => return (list, outcome),
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn a_saved_edit_is_sent_once_read_back_once_and_never_touches_the_status() {
+    let down = || Err(BackendError::Network("down".into()));
+    let changed = || Err(WriteError::Failed(rejected("changed", true)));
+    let unknown = || Err(WriteError::Unknown("no reply".into()));
+    let refused = || ChangeOutcome::Refused("changed".into());
+    let fresh = || vec![saved_status(), saved_status()];
+    for (result, read, list, outcome) in [
+        (
+            Ok(()),
+            Ok(vec![saved_status()]),
+            Some(vec![saved_status()]),
+            ChangeOutcome::Accepted,
+        ),
+        (Ok(()), down(), None, ChangeOutcome::Accepted),
+        (changed(), Ok(fresh()), Some(fresh()), refused()),
+        (
+            unknown(),
+            Ok(vec![saved_status()]),
+            Some(vec![saved_status()]),
+            ChangeOutcome::Accepted,
+        ),
+        (
+            unknown(),
+            Ok(Vec::new()),
+            Some(Vec::new()),
+            ChangeOutcome::Unknown,
+        ),
+        (unknown(), down(), None, ChangeOutcome::Unknown),
+    ] {
+        let h = start(|_, _| {}, 50);
+        h.online();
+        next_saved(&h);
+        {
+            let mut s = h.fake.state();
+            s.saved_edit_result = Some(result);
+            s.saved_result = Some(read);
+        }
+        h.client.send(Command::EditSavedStatuses(edit()));
+        assert_eq!(edited(&h), (list, outcome));
+        h.quiet();
+        let s = h.fake.state();
+        assert_eq!(
+            (s.saved_edits.as_slice(), s.saved_reads),
+            ([edit()].as_slice(), 2)
+        );
+        assert!(s.status_writes.is_empty());
+    }
+}
+
+#[test]
+fn a_saved_edit_is_refused_offline_and_a_second_one_waits_for_the_first() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let h = start(|s, _| s.saved_edit_gate = Some(gate.clone()), 50);
+    h.online();
+    next_saved(&h);
+    h.client.send(Command::EditSavedStatuses(edit()));
+    h.wait_for("edit started", |s| !s.saved_edits.is_empty());
+    h.client.send(Command::EditSavedStatuses(edit()));
+    // The running edit is answered once by the lost connection, and its late answer is dropped.
+    h.fake.push(LiveEvent::Disconnected);
+    assert_eq!(edited(&h), (None, ChangeOutcome::Unknown));
+    h.next("disconnected", |e| {
+        *e == ClientEvent::Connection(ConnectionState::Connecting)
+    });
+    gate.notify_one();
+    h.client.send(Command::EditSavedStatuses(edit()));
+    assert_eq!(
+        edited(&h),
+        (None, ChangeOutcome::Refused(OFFLINE_REASON.into()))
+    );
+    h.quiet();
+    assert_eq!(h.fake.state().saved_edits.len(), 1);
+}

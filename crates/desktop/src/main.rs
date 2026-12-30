@@ -39,6 +39,7 @@ mod signin_proc;
 mod signin_proto;
 #[cfg(not(target_os = "macos"))]
 mod signin_wait;
+mod status_form;
 mod store;
 #[cfg(test)]
 mod tests;

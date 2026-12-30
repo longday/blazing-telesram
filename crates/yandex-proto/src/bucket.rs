@@ -31,6 +31,9 @@ pub const SET_BUCKET_METHODS: [&str; 1] = ["set_bucket"];
 const CHAT_MUTINGS: &str = "chat_mutings";
 const CUSTOM_STATUSES: &str = "custom_user_statuses";
 
+/// The longest text of a saved status, in `char`s (the web client's form limit).
+pub const SAVED_STATUS_TEXT: usize = 75;
+
 /// The registry replaces this entire list. Only a complete, valid list can enter a write.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CustomStatuses(Vec<WireSavedStatus>);
@@ -53,7 +56,10 @@ impl CustomStatuses {
     /// Also used before opening a connection for a probe edit.
     pub fn validate_entry(entry: &WireSavedStatus) -> Result<(), ProtoError> {
         let text = &entry.custom.text;
-        if text.trim().is_empty() || text.chars().nth(75).is_some() || text.contains(['\r', '\n']) {
+        if text.trim().is_empty()
+            || text.chars().nth(SAVED_STATUS_TEXT).is_some()
+            || text.contains(['\r', '\n'])
+        {
             return Err(ProtoError::Protocol("invalid saved status text".into()));
         }
         if !usable_emoji(&entry.custom.emoji) {
