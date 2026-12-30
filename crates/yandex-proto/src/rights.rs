@@ -7,9 +7,11 @@ use serde_json::Value as Json;
 pub struct Rights {
     /// The account may subscribe to the thread.
     pub join: bool,
-    /// The account may unsubscribe from the thread.
+    /// The account may leave the chat, or unsubscribe from the thread.
     pub leave: bool,
     pub write: bool,
+    /// The account may change the chat's settings (title, description).
+    pub change: bool,
     /// The account may discuss the messages of the chat in threads.
     pub write_to_thread: bool,
 }
@@ -23,6 +25,7 @@ impl Rights {
             join: has(0),
             leave: has(1),
             write: has(3),
+            change: has(4),
             write_to_thread: has(15),
         }
     }
@@ -40,15 +43,17 @@ impl Rights {
             join: names.contains(&"join"),
             leave: names.contains(&"leave"),
             write: names.contains(&"write"),
+            change: names.contains(&"change"),
             write_to_thread: names.contains(&"write_to_thread"),
         })
     }
 }
 
-/// The rights in the `data` of a successful `join_to_thread` or `leave_thread`: the account's
-/// relation to the thread after the change. `None` when the answer does not say.
+/// The rights in the `data` of a successful `join_to_thread` or `leave_thread` (the relation is
+/// under `chat_member`) or `leave` (`data` is the relation): the account's relation to the thread
+/// or chat after the change. `None` when the answer does not say.
 pub fn parse_member_rights(data: &Json) -> Option<Rights> {
-    Rights::from_names(data.get("chat_member")?)
+    Rights::from_names(data.get("chat_member").unwrap_or(data))
 }
 
 /// The rights in the `data` of the one-chat `get_chats_info` read of `chat`: the relation of the
