@@ -301,6 +301,12 @@ enum Input {
         token: u64,
         result: Result<Vec<SavedStatus>, BackendError>,
     },
+    SavedStatusesEdited {
+        token: u64,
+        after: Vec<SavedStatus>,
+        result: Result<(), WriteError>,
+        saved: Result<Vec<SavedStatus>, BackendError>,
+    },
     StatusSet {
         token: u64,
         result: Result<OwnStatus, WriteError>,
@@ -505,6 +511,8 @@ struct Engine<B> {
     /// `epoch` does not change. Writes remember the read generation in which they began.
     status_read: u64,
     status_sending: Option<u64>,
+    /// An edit of the saved statuses is running; a second one is dropped meanwhile.
+    saved_editing: bool,
     /// Invalidates saved statuses, presence and common chats on live reconnects within one epoch.
     online_generation: u64,
     /// A push can overtake a snapshot. In that case only the snapshot's clock is new.
@@ -1090,6 +1098,7 @@ impl<B: Backend> Engine<B> {
             status_read: 0,
             online_generation: 0,
             status_sending: None,
+            saved_editing: false,
             current_status: None,
             profile_inflight: false,
             creation_inflight: false,
@@ -1248,6 +1257,17 @@ impl<B: Backend> Engine<B> {
                     }
                 }
             }
+            Input::SavedStatusesEdited {
+                token,
+                after,
+                result,
+                saved,
+            } => {
+                // After a lost connection the edit was answered already, and the list is read again.
+                if self.is_online() && token == self.online_generation {
+                    self.handle_saved_statuses_edited(after, result, saved);
+                }
+            }
             Input::StatusSet { token, result } => self.handle_status_set(token, result),
             Input::Profile(result) => self.handle_profile(result),
             Input::UserCard {
@@ -1404,6 +1424,7 @@ impl<B: Backend> Engine<B> {
             } => self.load_reactors(chat, timestamp, before, request),
             Command::LoadOwnStatus => self.load_own_status(),
             Command::SetStatus(change) => self.set_status(change),
+            Command::EditSavedStatuses(edit) => self.edit_saved_statuses(edit),
             Command::LoadProfile => self.load_profile(),
             Command::LoadUserCard { user, request } => self.load_user_card(user, request),
             Command::SubscribePresence { user, request } => self.subscribe_presence(user, request),
@@ -1573,6 +1594,9 @@ impl<B: Backend> Engine<B> {
                 reason: "Соединение прервано, результат изменения статуса неизвестен".into(),
                 offline: false,
             });
+        }
+        if std::mem::take(&mut self.saved_editing) {
+            self.emit(ClientEvent::SavedStatusesEdited(ChangeOutcome::Unknown));
         }
     }
 
@@ -3689,6 +3713,63 @@ impl<B: Backend> Engine<B> {
         });
     }
 
+    fn edit_saved_statuses(&mut self, edit: SavedStatusEdit) {
+        if !self.is_online() {
+            return self.emit(ClientEvent::SavedStatusesEdited(ChangeOutcome::Refused(
+                OFFLINE_REASON.into(),
+            )));
+        }
+        if std::mem::replace(&mut self.saved_editing, true) {
+            return;
+        }
+        let token = self.online_generation;
+        let (backend, inputs) = (self.backend.clone(), self.inputs.clone());
+        tokio::spawn(async move {
+            let result = backend.edit_saved_statuses(&edit).await;
+            // Whatever the answer, what the user sees next is what the server holds.
+            let saved = backend.saved_statuses().await;
+            post(
+                &inputs,
+                Input::SavedStatusesEdited {
+                    token,
+                    after: edit.after,
+                    result,
+                    saved,
+                },
+            );
+        });
+    }
+
+    fn handle_saved_statuses_edited(
+        &mut self,
+        after: Vec<SavedStatus>,
+        result: Result<(), WriteError>,
+        saved: Result<Vec<SavedStatus>, BackendError>,
+    ) {
+        self.saved_editing = false;
+        if matches!(saved, Err(BackendError::SessionExpired)) {
+            return self.expire();
+        }
+        let outcome = match result {
+            Ok(()) => ChangeOutcome::Accepted,
+            Err(WriteError::Failed(BackendError::SessionExpired)) => return self.expire(),
+            Err(WriteError::Failed(error)) => ChangeOutcome::Refused(read_failure_reason(error)),
+            // No answer came, and the list shows that the edit was taken.
+            Err(WriteError::Unknown(_)) if saved.as_ref().is_ok_and(|saved| *saved == after) => {
+                ChangeOutcome::Accepted
+            }
+            Err(WriteError::Unknown(_)) => ChangeOutcome::Unknown,
+        };
+        // An accepted write replaced the whole list, so without the read the list is known too.
+        let list = saved
+            .ok()
+            .or((outcome == ChangeOutcome::Accepted).then_some(after));
+        if let Some(list) = list {
+            self.emit(ClientEvent::SavedStatuses(list));
+        }
+        self.emit(ClientEvent::SavedStatusesEdited(outcome));
+    }
+
     fn load_own_status(&mut self) {
         if !self.is_online() {
             return;
@@ -4875,6 +4956,9 @@ mod tests {
         saved_reads: usize,
         saved_result: Option<Result<Vec<SavedStatus>, BackendError>>,
         saved_gate: Option<Arc<tokio::sync::Notify>>,
+        saved_edits: Vec<SavedStatusEdit>,
+        saved_edit_result: Option<Result<(), WriteError>>,
+        saved_edit_gate: Option<Arc<tokio::sync::Notify>>,
         status_result: Option<Result<OwnStatusRead, BackendError>>,
         status_writes: Vec<StatusChange>,
         status_error: Option<WriteError>,
@@ -5392,6 +5476,18 @@ mod tests {
                 gate.notified().await;
             }
             result.unwrap_or_else(|| Ok(Vec::new()))
+        }
+
+        async fn edit_saved_statuses(&self, edit: &SavedStatusEdit) -> Result<(), WriteError> {
+            let (result, gate) = {
+                let mut s = self.state();
+                s.saved_edits.push(edit.clone());
+                (s.saved_edit_result.take(), s.saved_edit_gate.take())
+            };
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
+            result.unwrap_or(Ok(()))
         }
 
         async fn set_status(&self, change: StatusChange) -> Result<OwnStatus, WriteError> {

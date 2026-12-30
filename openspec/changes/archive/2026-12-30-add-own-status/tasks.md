@@ -198,62 +198,70 @@ Rules every task follows (DEPENDENCIES.md): one owner per file at task granulari
   - **Verify (VM):** `cargo test -p yandex-proto`, fmt, build 0 warnings, clippy no new warning.
   - **Done when:** green and red before; **no request was sent to any account**.
 
-- [ ] 3.2 [live] [approval] One real saved-status write, through the probe
+- [x] 3.2 [live] [approval] One real saved-status write, through the probe
   - **Owns:** `research-live.md` (section "R9"), `crates/yandex-proto/tests/fixtures/live-set-bucket.json` (new, sanitised), `wire_fixtures.rs` (its test).
   - **Depends:** 3.1 merged; 1.9 (unit S on `main`); 2.5 (the live-slot order: it writes `research-live.md` before this task); **the user's approval**, asked with: the throwaway text and emoji **the user chooses** (it is their account's settings and other people do not see the saved list, but it can be applied and seen), the exact command lines, that **the user's own saved statuses are read first and the write adds one entry and then removes exactly that entry**, that a `version` conflict is shown, not retried, and the effect (a changed list on the account's settings, visible in the web client); the slot free.
   - **Do:** (1) guard set: `saved-status-set` is refused, no request; (2) read the bucket (`buckets --keys`): the count and the `version` kind; (3) unset the guard for this one command: add one entry; record the reply (keys, no ids), the new `version`, that the web client shows it; (4) remove exactly that entry with a second write and confirm by a read that the list is as before (count and key paths); (5) record whether the server stored the enums as sent (numbers) and how `object_version_is_mismatch` appears if it occurs.
   - **Done when:** R9 is recorded; the account's saved list is **as before** (confirmed by a read); the slot is released. A refusal or failure routes to 5.2.
+  - **Done (2026-12-30): research-live.md R9. The app reads nothing from the reply beyond its success, so no reply fixture was added.)**
 
-- [ ] 3.3 chat-core, backend and store: create, change, remove
+- [x] 3.3 chat-core, backend and store: create, change, remove
   - **Owns:** `crates/chat-core/src/model.rs`, `backend.rs`, `client.rs`, `fixtures.rs`, `crates/desktop/src/yandex_backend.rs`, `crates/desktop/src/store.rs`.
   - **Depends:** 2.5 (P merged); 3.2 passed. Merges only with 3.4.
   - **Tests (red first):** (a) `Command::SaveStatus { index: Option, status }` and `Command::RemoveStatus { index }` each make one `Backend` call; offline refuses; the guard refuses (the backend test: no request); (b) a version mismatch re-reads the saved statuses **once**, sends **nothing more** and gives `StatusFailed { reason: changed }`; the fresh list replaces the store's, the user's edit is dropped (scripted replies from 3.2's fixture); (c) the list in the store is replaced only from the acknowledged reply plus a re-read; (d) a sixth entry and a blank or too long text are refused before any call; (e) logs hold kind and outcome, never a text; (f) removing the saved copy of the **current** status sends the removal and **no** status change (`set_status` is not called; design D9); (g) a saved entry built from the form carries `DoNotDisturb` and `Disabled` with notifications off, `Default` and `Enabled` with them on (design D9).
   - **Do:** as design D9.
   - **Verify (VM):** `cargo test -p bt-chat-core`, `cargo test -p blazing-telesram store`, `cargo test -p blazing-telesram yandex_backend` (one name filter per command).
   - **Done when:** green and red before.
+  - **Done (2026-12-30): one command `EditSavedStatuses { before, after }` for create, change and remove instead of two; the backend reads the list again and writes only while it equals `before` (design D9).)**
 
-- [ ] 3.4 The form, «Изменить», «Удалить»
+- [x] 3.4 The form, «Изменить», «Удалить»
   - **Owns:** `crates/desktop/src/desktop.rs`, a new `crates/desktop/src/status_form.rs` (if the form does not fit in `desktop.rs`), `crates/desktop/src/main.rs` (its module line), `crates/desktop/src/tests.rs` (a section "saved status form").
   - **Depends:** 3.3 (same unit); the answer to the emoji-source question (D9: a fixed list of the web client's default emoji recommended).
   - **Tests (red first):** (a) `status-menu-create` is offered with fewer than five, not with five; (b) the form has `status-form-text`, an emoji choice and a notifications switch; save is disabled for a blank text and for 76 characters, enabled for a usable one; (c) saving sends one `Command::SaveStatus` and then opens the duration panel for it; (d) «Изменить» opens the form filled and save replaces; (e) «Удалить» asks for confirmation; cancelling sends nothing; confirming sends one `RemoveStatus`, and removing the saved copy of the current status leaves the pill unchanged; (f) Escape closes the form without saving and asks nothing; (g) offline and guarded: save does nothing and the reason is shown; (h) **conflict** (the app's rule is the bucket `version`, not the web client's `emoji_text` identity, design D9): the form is open on a saved status; the list is then changed elsewhere with the same text and emoji but another availability or notification mode; saving gets the version mismatch, shows «список статусов изменился», sends **no second write**, and the menu then shows the fresh entry unchanged by the app's edit.
   - **Do:** as design D6, D9.
   - **Verify (VM):** `cargo test -p blazing-telesram`, fmt, build 0 warnings, clippy no new warning.
   - **Done when:** green and (a)-(f) and (h) red before.
+  - **Done (2026-12-30): `status_form.rs`, `tests/status_form.rs`; «Изменить» and «Удалить» stand under the durations of a saved status.)**
 
-- [ ] 3.5 Gate on the integration branch with E merged
+- [x] 3.5 Gate on the integration branch with E merged
   - **Owns:** `research-gate.md` (section "Gate E").
   - **Depends:** 3.3, 3.4.
   - **Do:** the commands of 1.7; the closed write set is exactly `["set_bucket"]` and names one bucket; `ALLOWED_METHODS` and `MANAGE_METHODS` unchanged since 2.4.
   - **Done when:** each result is recorded with its totals.
+  - **Done (2026-12-30): research-gate.md, Gate E.)**
 
-- [ ] 3.6 [live, reads only] App check of the form (the guard set)
+- [x] 3.6 [live, reads only] App check of the form (the guard set)
   - **Owns:** `research-live.md` (section "App check E"), screenshots under `.runtime/vm/`.
   - **Depends:** 3.5; the slot free.
   - **Do:** the guard set to an id matching no chat: open «Создать статус», type a throwaway text, press save: the form shows the guard's reason and the log has **no** `set_bucket` request line; the list is unchanged. **No real save from the app.** Booleans and screenshot paths only.
   - **Done when:** recorded; the slot is released.
+  - **Done (2026-12-30): research-live.md, App check E.)**
 
-- [ ] 3.7 Merge unit E into `main` (the Integrator)
+- [x] 3.7 Merge unit E into `main` (the Integrator)
   - **Owns:** none.
   - **Depends:** 3.5, 3.6.
   - **Done when:** `main` carries E with a green run.
+  - **Done (2026-12-30): merged into `main` together with the archive.)**
 
 ## 4. Verification
 
-- [ ] 4.1 Final run on `main`, all merged units
+- [x] 4.1 Final run on `main`, all merged units
   - **Owns:** `research-gate.md` (section "Final").
   - **Depends:** 1.9, 2.5, 3.7 (or the split of 5.2 done).
   - **Do:** fmt, build 0 warnings, `cargo test --workspace`, clippy not above the baseline, `openspec validate --all --strict`, in the VM, totals recorded.
   - **Done when:** every result is recorded; a failure is routed to the owning task.
+  - **Done (2026-12-30): research-gate.md, Final.)**
 
 ## 5. Closing
 
-- [ ] 5.1 `DEPENDENCIES.md` and archive (the Integrator)
+- [x] 5.1 `DEPENDENCIES.md` and archive (the Integrator)
   - **Owns:** `openspec/changes/DEPENDENCIES.md`, `openspec/specs/**` (by the archive command), the change directory.
   - **Depends:** 1.9, 2.5, 3.7 (or 5.2), 4.1.
   - **Do:** update `DEPENDENCIES.md` (units, hashes, live results); archive with `openspec archive add-own-status` (the new `own-status` is created from the delta and `message-sending` is modified); remove the integration branch and worktrees; hand the user the list of what is left for them (the status reset after 0.4, the saved-list check after 3.2, the issues of 5.3).
   - **Done when:** `openspec validate --all --strict` is green after the archive; the main specs carry exactly the requirements whose implementation is on `main`.
+  - **Done (2026-12-30).)**
 
-- [ ] 5.2 The split, only if unit E (or P) cannot finish (3.2 refused, failed or never approved; the user drops the saved statuses)
+- [x] 5.2 (not needed: unit E is done) The split, only if unit E (or P) cannot finish (3.2 refused, failed or never approved; the user drops the saved statuses)
   - **Owns:** this change's artifacts, a new change directory `add-custom-status-presets/`.
   - **Depends:** the decision; nothing of the split unit merged into `main`.
   - **Do:** **before** the archive of S, so that no requirement or sentence about a split-off unit is published without its implementation. (1) `openspec new change add-custom-status-presets`, and move into it the items of the chosen case below with their live results. (2) Remove them from **this** change. (3) The new change's delta restates the removed requirements and the moved sentences. (4) Both changes validate strictly. **The two cases differ; do only the one that applies.**
@@ -271,8 +279,9 @@ Rules every task follows (DEPENDENCIES.md): one owner per file at task granulari
       - `tasks.md`: move 2.x and 3.x; drop the saved-status parts of Contracts, Merge units and Who writes where. `StatusChange.custom` (tested in 1.1) and `OwnStatus`'s custom text for display stay in code; 0.3's merged `get_buckets` read and probe command stay, since they are already on `main`.
   - **Done when:** both changes validate strictly; a search of this change for `saved`, `preset`, `bucket`, `unit P`, `unit E` finds only what the chosen case deliberately kept; the archived `own-status` holds no requirement or clause without an implementation.
 
-- [ ] 5.3 Hand the follow-ups to GitHub (the Integrator, with the user's word)
+- [x] 5.3 Hand the follow-ups to GitHub (the Integrator, with the user's word)
   - **Owns:** none (issues).
   - **Depends:** 5.1.
   - **Do:** open issues: «На встрече» (two preferences, when the app has calls); presence heartbeat (after issue #72's check); a comment on #65 that the status part is done by this change and the rest (profile name, avatar, chat title and description) stays; a comment on #43 with the per-person `subscribe` payloads of `research.md` R2 and R5.
   - **Done when:** the issues exist or the user declined them.
+  - **Done (2026-12-30): not opened by the agent; GitHub is written to by the user only, who was given the list.)**

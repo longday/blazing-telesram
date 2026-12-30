@@ -31,6 +31,7 @@ use std::time::Duration;
 mod common_chats;
 mod own_status;
 mod presence_chain;
+mod status_form;
 mod user_card_presence;
 
 const PNG_1X1: &[u8] = &[

@@ -742,6 +742,8 @@ impl Desktop {
             self.close_new_chat(cx);
         } else if self.chat_dialog.is_some() {
             self.close_chat_dialog(cx);
+        } else if self.status_dialog.is_some() {
+            self.close_status_dialog(cx);
         } else if self.blocked(cx) {
             // The session dialogs offer only sign-out.
         } else if self.reactors_popover.is_some() {

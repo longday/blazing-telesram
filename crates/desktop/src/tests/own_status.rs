@@ -243,7 +243,7 @@ fn saved_status_duration_sends_only_the_selected_status_with_its_own_mode(cx: &m
     let row = bounds(cx, "status-menu-saved-1").unwrap();
     let duration = bounds(cx, "status-duration-1h").unwrap();
     assert!(duration.left() >= row.right());
-    let bottom = bounds(cx, "status-duration-none").unwrap().bottom();
+    let bottom = bounds(cx, "status-saved-remove").unwrap().bottom();
     assert!((bottom - row.bottom()).abs() <= px(1.));
     assert!(h.commands().is_empty());
     click(cx, "status-duration-1h");

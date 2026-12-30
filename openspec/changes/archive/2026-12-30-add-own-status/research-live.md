@@ -87,3 +87,22 @@ One duration only: **1800 s was accepted and stored unchanged (seconds)**. **Not
 3. 1.4's `PushEvent::UserStatus` reads `ClientMessage.UserStatus` and `ServerMessageInfo.{From.Guid, Timestamp}`; an empty object means "no status" and must not be dropped (it is the reset).
 4. A status push also reaches the writer's own connection before the reply: the engine must treat the push and the acknowledgement as one change (same `Timestamp`), not two.
 5. A re-subscribe of the own guid is the re-read after a reconnect (design D3's `LoadOwnStatus`); `whoami` gives the same state.
+
+## R9: one saved-status write (task 3.2, 2026-12-30, user approval)
+
+Two writes with the probe's `saved-status-set`, on the account's own list, with a throwaway entry.
+
+- With `BT_WRITE_ONLY_CHAT` set, the command is refused and nothing is sent.
+- Before: 4 saved entries, all parsed, none skipped; `version` is a number of 16 digits.
+- **Add:** `set_bucket` was accepted (`data.buckets`, an array of one). The read right after it held 5 entries, a new `version` and exactly the list that was sent. The web client showed the entry as the fifth.
+- **Remove**, at that `version`: accepted; the read held 4 entries. The key paths and counts of all buckets were as before, and the web client showed the four entries in their old order. The current status did not change.
+- The numeric enums are stored as sent: the read gives the entry back equal to the one written.
+- **Not observed:** `object_version_is_mismatch` (its handling rests on scripted replies), and an account with no `custom_user_statuses` record.
+
+## App check E (task 3.6, 2026-12-30)
+
+The app in the VM, the guard set to an id that matches no chat.
+
+- The menu listed the four saved entries and «Создать статус»; a saved entry's panel had the five durations, «Изменить» and «Удалить».
+- «Создать статус» opened the form with the text field focused. Saving kept the form and its text and showed the guard's reason; the log had the one line of the blocked write and neither a `set_bucket` request nor the text.
+- No real save was made from the app.

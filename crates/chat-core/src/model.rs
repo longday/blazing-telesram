@@ -808,6 +808,14 @@ pub struct SavedStatus {
     pub custom: CustomStatus,
 }
 
+/// One edit of the saved choices. The server keeps them as one list, so the edit carries the whole list
+/// the user saw and the whole list that replaces it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedStatusEdit {
+    pub before: Vec<SavedStatus>,
+    pub after: Vec<SavedStatus>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StatusChange {
     pub availability: Availability,
@@ -855,6 +863,9 @@ pub enum ClientEvent {
     },
     /// In server order, empty when the read failed or nothing was saved.
     SavedStatuses(Vec<SavedStatus>),
+    /// The answer to `EditSavedStatuses`. The list the server holds now comes before it, when it could
+    /// be read.
+    SavedStatusesEdited(ChangeOutcome),
     StatusSent(OwnStatus),
     StatusFailed {
         reason: String,
@@ -1137,6 +1148,8 @@ pub enum Command {
     /// Issued by the engine on connection and to resolve an uncertain write.
     LoadOwnStatus,
     SetStatus(StatusChange),
+    /// Refused when the saved choices are not `before` any more. One runs at a time.
+    EditSavedStatuses(SavedStatusEdit),
     OpenChat(ChatId),
     LoadOlder {
         chat: ChatId,

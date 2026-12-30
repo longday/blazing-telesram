@@ -16,6 +16,7 @@ use crate::popover::Placed;
 use crate::profile;
 use crate::reactors;
 use crate::search_results::{self, SearchView, StatusLine};
+use crate::status_form::{StatusDialog, StatusForm};
 use crate::store::{
     ChatFilter, ChatStore, CreationState, MembersState, ProfileState, SEARCH_DEBOUNCE,
     SEARCH_MIN_CHARS, SearchStatus, SessionState, StoreEvent, TimelineChange, UserCardSeed,
@@ -29,8 +30,8 @@ use crate::viewer::{self, Viewer};
 use crate::widgets::{Ellipsis, avatar, button};
 use bt_chat_core::model::{
     Availability, ChangeOutcome, ChatChange, ChatId, ChatKind, ChatSummary, ConnectionState,
-    Delivery, GalleryItem, Message, MessageBody, MessagePreview, MessageTs, SearchFailure,
-    StatusChange, ThreadFilter, ThreadId, UserId, is_thread_id,
+    Delivery, GalleryItem, Message, MessageBody, MessagePreview, MessageTs, SavedStatusEdit,
+    SearchFailure, StatusChange, ThreadFilter, ThreadId, UserId, is_thread_id,
 };
 use composer::{Compose, MessageMenu, Toast};
 use gpui::{prelude::*, *};
@@ -42,6 +43,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
 use unicode_segmentation::UnicodeSegmentation;
+use yandex_proto::wire::SAVED_STATUS_LIMIT;
 
 actions!(
     bt,
@@ -177,6 +179,8 @@ pub struct Desktop {
     new_chat: Option<NewChat>,
     /// The dialog the info panel opened over a chat.
     chat_dialog: Option<ChatDialog>,
+    /// The form of a saved status or the question before one is removed.
+    status_dialog: Option<StatusDialog>,
     pub(crate) menu: AccountMenu,
     compose: Compose,
     /// The text selection of the open chat (D2) and the drag in progress.
@@ -251,6 +255,9 @@ impl Desktop {
                 this.sync_user_card(cx);
                 this.sync_new_chat(cx);
                 this.sync_chat_dialog(cx);
+                if this.store.read(cx).session() != SessionState::Active {
+                    this.status_dialog = None;
+                }
                 this.sync_reactors(cx);
                 cx.notify();
             }),
@@ -264,6 +271,7 @@ impl Desktop {
                     }
                     StoreEvent::Drafts => this.restore_late_draft(cx),
                     StoreEvent::Account => {
+                        this.status_dialog = None;
                         this.discard_composer(cx);
                         this.clear_selection(cx);
                     }
@@ -286,6 +294,7 @@ impl Desktop {
                         change,
                         outcome,
                     } => this.chat_changed(chat, change, outcome, cx),
+                    StoreEvent::SavedStatusesEdited(outcome) => this.status_edited(outcome, cx),
                     StoreEvent::SendRefused { draft, reason } => {
                         this.send_refused(draft.clone(), reason.clone(), cx)
                     }
@@ -339,6 +348,7 @@ impl Desktop {
             user_card: false,
             new_chat: None,
             chat_dialog: None,
+            status_dialog: None,
             menu: AccountMenu::Closed,
             compose,
             picking,
@@ -376,6 +386,7 @@ impl Desktop {
             || self.user_card
             || self.new_chat.is_some()
             || self.chat_dialog.is_some()
+            || self.status_dialog.is_some()
             || self.store.read(cx).session() != SessionState::Active
     }
 
@@ -389,6 +400,8 @@ impl Desktop {
             window.focus(&dialog.first_field().focus_handle(cx));
         } else if let Some(ChatDialog::Settings(settings)) = &self.chat_dialog {
             window.focus(&settings.title.focus_handle(cx));
+        } else if let Some(StatusDialog::Form(form)) = &self.status_dialog {
+            window.focus(&form.text.focus_handle(cx));
         } else {
             window.focus(&self.focus);
         }
@@ -539,6 +552,131 @@ impl Desktop {
         }
     }
 
+    /// The status menu's "Создать статус" (`None`) and "Изменить".
+    fn open_status_form(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
+        let before = self.store.read(cx).saved_statuses().to_vec();
+        if index.is_none_or(|index| index < before.len()) {
+            let form = StatusForm::new(before, index, cx);
+            self.open_status_dialog(StatusDialog::Form(form), cx);
+        }
+    }
+
+    fn ask_to_remove_status(&mut self, index: usize, cx: &mut Context<Self>) {
+        let before = self.store.read(cx).saved_statuses().to_vec();
+        if index < before.len() {
+            self.open_status_dialog(StatusDialog::Remove { before, index }, cx);
+        }
+    }
+
+    fn open_status_dialog(&mut self, dialog: StatusDialog, cx: &mut Context<Self>) {
+        if !self.blocked(cx) {
+            self.menu = AccountMenu::Closed;
+            self.message_menu = None;
+            self.close_reactors(cx);
+            self.status_dialog = Some(dialog);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn close_status_dialog(&mut self, cx: &mut Context<Self>) {
+        self.status_dialog = None;
+        cx.notify();
+    }
+
+    pub(crate) fn edit_status_form(
+        &mut self,
+        cx: &mut Context<Self>,
+        edit: impl FnOnce(&mut StatusForm),
+    ) {
+        if let Some(StatusDialog::Form(form)) = &mut self.status_dialog {
+            edit(form);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn save_status_form(&mut self, cx: &mut Context<Self>) {
+        let Some(StatusDialog::Form(form)) = &mut self.status_dialog else {
+            return;
+        };
+        if let Some(entry) = form.entry(cx)
+            && let Some(edit) = form.edit(entry.clone())
+        {
+            form.notice = None;
+            let sent = (self.store).update(cx, |store, cx| store.edit_saved_statuses(edit, cx));
+            form.saving = sent.then_some(entry);
+        }
+    }
+
+    /// The confirming button of the removal: the only call that removes a saved status.
+    pub(crate) fn confirm_status_removal(&mut self, cx: &mut Context<Self>) {
+        if let Some(StatusDialog::Remove { before, index }) = self.status_dialog.take() {
+            let mut after = before.clone();
+            after.remove(index);
+            let edit = SavedStatusEdit { before, after };
+            self.store
+                .update(cx, |store, cx| store.edit_saved_statuses(edit, cx));
+            cx.notify();
+        }
+    }
+
+    fn status_edited(&mut self, outcome: &ChangeOutcome, cx: &mut Context<Self>) {
+        let notice = match outcome {
+            ChangeOutcome::Accepted => None,
+            ChangeOutcome::Refused(reason) => Some(format!("Список статусов не изменён. {reason}")),
+            ChangeOutcome::Unknown => {
+                Some("Результат неизвестен: список статусов мог измениться".to_owned())
+            }
+        };
+        let store = self.store.read(cx);
+        if let Some(StatusDialog::Form(form)) = &mut self.status_dialog
+            && let Some(sent) = form.saving.take()
+        {
+            let saved = store.saved_statuses();
+            if notice.is_some() {
+                // Without a connection there is no list to compare with: the form waits for the next save.
+                if !store.can_edit_saved() || saved == form.before {
+                    form.notice = notice;
+                    return cx.notify();
+                }
+                self.status_dialog = None;
+            } else {
+                // The entry is where it was put, unless the list has moved on since the write. Then it is
+                // looked for by what it is, which must not find an equal one that was there before.
+                let own = form.index.unwrap_or(form.before.len());
+                let index = Some(own)
+                    .filter(|own| saved.get(*own) == Some(&sent))
+                    .or_else(|| {
+                        let index = saved.iter().position(|entry| *entry == sent)?;
+                        (!form.before.contains(&sent)).then_some(index)
+                    });
+                if form.entry(cx).as_ref() != Some(&sent) {
+                    // Edited while the save was running: the form goes on with the saved entry, or as a
+                    // new one when that is gone already.
+                    form.before = saved.to_vec();
+                    form.index = index;
+                    form.notice = index.is_none().then(|| {
+                        let next = if form.full() {
+                            "места для нового нет"
+                        } else {
+                            "статус станет новым"
+                        };
+                        format!("Список статусов изменился: {next}")
+                    });
+                    return cx.notify();
+                }
+                // A new status goes on to its duration.
+                if let Some(index) = index.filter(|_| form.index.is_none()) {
+                    self.menu = AccountMenu::Status(Some(StatusChoice::Saved(index)));
+                }
+                self.status_dialog = None;
+            }
+            cx.notify();
+        }
+        if let Some(notice) = notice {
+            self.show_toast(notice, cx);
+        }
+    }
+
     /// A dialog belongs to the open chat, as the panel that opened it, and to an active session.
     fn sync_chat_dialog(&mut self, cx: &App) {
         let active = self.store.read(cx).session() == SessionState::Active;
@@ -546,6 +684,11 @@ impl Desktop {
         if (self.chat_dialog.as_ref()).is_some_and(|dialog| Some(dialog.chat()) != open) {
             self.chat_dialog = None;
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn status_dialog(&self) -> Option<&StatusDialog> {
+        self.status_dialog.as_ref()
     }
 
     #[cfg(test)]
@@ -1925,6 +2068,14 @@ impl Desktop {
                 div().min_w_0().flex_1().ellipsis(label),
             ));
         }
+        let free = store.can_edit_saved();
+        if store.saved_statuses().len() < SAVED_STATUS_LIMIT {
+            panel = panel.child(
+                menu_entry("status-menu-create", "Создать статус", free).when(free, |d| {
+                    d.on_click(cx.listener(|this, _, _, cx| this.open_status_form(None, cx)))
+                }),
+            );
+        }
         Some(panel)
     }
 
@@ -1975,6 +2126,26 @@ impl Desktop {
                     this.choose_status(choice, duration, cx);
                 }))
             }));
+        }
+        if let StatusChoice::Saved(index) = choice {
+            let free = self.store.read(cx).can_edit_saved();
+            panel =
+                panel
+                    .child(div().h(px(1.)).mx(px(8.)).my(px(6.)).bg(rgb(DIVIDER)))
+                    .child(
+                        menu_entry("status-saved-edit", "Изменить", free).when(free, |d| {
+                            d.on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_status_form(Some(index), cx)
+                            }))
+                        }),
+                    )
+                    .child(
+                        menu_entry("status-saved-remove", "Удалить", free).when(free, |d| {
+                            d.on_click(cx.listener(move |this, _, _, cx| {
+                                this.ask_to_remove_status(index, cx)
+                            }))
+                        }),
+                    );
         }
         panel
     }
@@ -2969,6 +3140,10 @@ impl Render for Desktop {
             .chat_dialog
             .as_ref()
             .and_then(|dialog| dialog.render(&self.store, cx));
+        let status_dialog = self
+            .status_dialog
+            .as_ref()
+            .map(|dialog| dialog.render(&self.store, cx));
         let log = self.log.as_ref().map(|view| self.log_panel(view, cx));
         let toast = self.toast_view();
         let menu = self.message_menu_view(cx);
@@ -3009,6 +3184,7 @@ impl Render for Desktop {
             .children(user_card)
             .children(new_chat)
             .children(chat_dialog)
+            .children(status_dialog)
             .children(viewer)
             .children(log)
             .children(toast)

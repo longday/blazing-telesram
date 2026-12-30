@@ -9,8 +9,8 @@ use bt_chat_core::model::{
     GalleryItem, HistoryChunk, MediaFailure, MediaKind, MediaListItem, MediaRef, MediaTab, Message,
     MessageBody, MessageHit, MessagePreview, MessageTs, Notifications, OwnStatus, PayloadId,
     PinnedMessage, Presence, Profile, Reactor, ReactorsPage, ReplyTarget, SavedStatus,
-    SearchFailure, SearchHits, SearchId, StatusChange, ThreadBrief, ThreadFilter, ThreadId,
-    ThreadRef, ThreadSummary, UserCard, UserId, parse_thread_id,
+    SavedStatusEdit, SearchFailure, SearchHits, SearchId, StatusChange, ThreadBrief, ThreadFilter,
+    ThreadId, ThreadRef, ThreadSummary, UserCard, UserId, parse_thread_id,
 };
 use bt_chat_core::reactions::{ReactionCode, Reactions};
 use gpui::{Context, EventEmitter, Task};
@@ -464,6 +464,8 @@ pub enum StoreEvent {
         change: ChatChange,
         outcome: ChangeOutcome,
     },
+    /// The answer to `edit_saved_statuses`; the list is already the server's when it could be read.
+    SavedStatusesEdited(ChangeOutcome),
     /// A send was not queued; the UI puts the text and reply target back.
     SendRefused {
         draft: Draft,
@@ -542,7 +544,10 @@ impl StatusState {
 
 struct StatusControl {
     state: StatusState,
-    saved: Vec<SavedStatus>,
+    /// `None` until this connection's list was read.
+    saved: Option<Vec<SavedStatus>>,
+    /// An edit of `saved` is running.
+    saved_editing: bool,
     error: Option<String>,
     clock: Clock,
     server_offset_ms: i64,
@@ -553,7 +558,8 @@ impl Default for StatusControl {
     fn default() -> Self {
         Self {
             state: StatusState::Unknown,
-            saved: Vec::new(),
+            saved: None,
+            saved_editing: false,
             error: None,
             clock: Clock::system(),
             server_offset_ms: 0,
@@ -920,7 +926,7 @@ impl ChatStore {
                     // connection's status, but leave the reason visible to the user.
                     self.status.state = StatusState::Unknown;
                     self.status.server_offset_ms = 0;
-                    self.status.saved.clear();
+                    self.status.saved = None;
                     self.status.expiry = None;
                     self.card_activity = None;
                 }
@@ -1094,8 +1100,12 @@ impl ChatStore {
                 if self.connection == ConnectionState::Online
                     && self.session == SessionState::Active
                 {
-                    self.status.saved = saved;
+                    self.status.saved = Some(saved);
                 }
+            }
+            ClientEvent::SavedStatusesEdited(outcome) => {
+                self.status.saved_editing = false;
+                cx.emit(StoreEvent::SavedStatusesEdited(outcome));
             }
             ClientEvent::StatusSent(sent) => {
                 let StatusState::Sending { held, .. } = &mut self.status.state else {
@@ -1251,7 +1261,30 @@ impl ChatStore {
     }
 
     pub fn saved_statuses(&self) -> &[SavedStatus] {
-        &self.status.saved
+        self.status.saved.as_deref().unwrap_or_default()
+    }
+
+    /// The list is known and no edit of it is running.
+    pub fn can_edit_saved(&self) -> bool {
+        self.connection == ConnectionState::Online
+            && self.session == SessionState::Active
+            && self.status.saved.is_some()
+            && !self.status.saved_editing
+    }
+
+    /// What the menu shows of the list follows the server, never the request.
+    pub fn edit_saved_statuses(&mut self, edit: SavedStatusEdit, cx: &mut Context<Self>) -> bool {
+        if !self.can_edit_saved()
+            || self
+                .commands
+                .try_send(Command::EditSavedStatuses(edit))
+                .is_err()
+        {
+            return false;
+        }
+        self.status.saved_editing = true;
+        cx.notify();
+        true
     }
 
     pub fn status_error(&self) -> Option<&str> {
