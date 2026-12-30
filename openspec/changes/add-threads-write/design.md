@@ -46,7 +46,7 @@ Units A, B, C, D in order, each merged on its own. Code that needs no live write
 
 ## Decisions for the user
 
-**Open (from L0, 2026-12-30), blocks tasks 4.2 to 4.5.** No read tells the relation of a thread outside the list. Recommended: a listed thread follows its `MyRole` rights; a thread outside a successfully loaded list counts as not followed and offers «Подписаться на тред», with a refusal shown. The risk is an offer to subscribe to a followed thread if the server ever truncates the list; no truncation was seen at 308 rows. Alternative: no control on a thread outside the list, so the client could only unsubscribe and undo that while the view is open. The recommended answer also changes the requirement «Thread subscription», which now shows no control while the relation is unknown.
+**Open (from L0, 2026-12-30), blocks tasks 4.2 to 4.5.** No read tells the relation of a thread outside the list. Recommended: a listed thread follows its `MyRole` rights; a thread outside a successfully loaded list counts as not followed and offers «Подписаться на тред», with a refusal shown. The risk is an offer to subscribe to a followed thread if the server ever truncates the list; no truncation was seen at 308 rows. L4 supports it: leaving removed the thread from the list, joining brought it back. Alternative: no control on a thread outside the list, so the client could only unsubscribe and undo that while the view is open. The recommended answer also changes the requirement «Thread subscription», which now shows no control while the relation is unknown.
 
 Accepted as recommended on 2026-12-30: the user was given the three recommended answers and then asked for autonomous work. Changing one changes the listed unit only.
 
