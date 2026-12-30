@@ -6,7 +6,7 @@ Rules every task follows (DEPENDENCIES.md): one owner per file at task granulari
 
 ## Contracts (fixed here)
 
-- `WireMeeting { id, status }` on the decoded chat (`wire.rs`); in chat-core `ChatSummary.active_meeting: Option<ActiveMeeting { id: MeetingId }>` (not serialised) with `MeetingId` and `MeetingId::parse`; in `desktop/src/meeting_link.rs` only `meeting_link` and the host constant; selectors `active-call-bar`, `active-call-join` (design D1-D4). Final names, the id shape, the host and the «running» status values after 0.3.
+- `WireChat.meeting: Option<String>` (`wire.rs`); in chat-core `ChatSummary.meeting: Option<MeetingLink>` (not serialised), `MeetingLink::parse`, and `meetings.rs` (the engine's memory of running meetings); selectors `active-call-bar`, `active-call-join` (design D1-D5). The tasks below keep the names of the first draft; there is no `meeting_link.rs`.
 
 ## Precondition: files held by other work
 
@@ -31,17 +31,19 @@ At the time of writing (2026-12-01) `add-call-events` (this change's sibling) ex
   - **Do:** from the public bundle (build 3.7.5; record the build and URL of each file read; cookie-less GETs; names and key paths only, no code copied): the handler of the active call bar's join button (`chat_active_call_bar`, `button_join`) and the action it runs; how the target is built from a chat's `MeetingInfo` (is the meeting entered by the Telemost link `https://<host>/j/<id>` with `<id>` the messenger `MeetingId`, or by another id or a call through the registry); which host an account uses (`telemostCommonUrl`, `isB2bUser`, `isTeam`); which `MeetingInfo.Status` values the bar treats as running (the enum in `main.js`); whether a personal 1:1 meeting has a bar and a joinable page; what the web client does when the user is not the meeting's member.
   - **Done when:** each is recorded as "bundle shows X (file, symbol)" or "not determined".
 
-- [ ] 0.2 [live, reads only, needs-user] What the account's chat entry holds while a meeting runs
+- [x] 0.2 [live, reads only, needs-user] What the account's chat entry holds while a meeting runs
   - **Owns:** `research.md` (R3 and "Amendments"), a sanitised fixture, nothing else.
   - **Depends:** 1.1 on `main`; 0.1; the live slot; `BT_WRITE_ONLY_CHAT` set to an id that matches no chat. **The user** starts a throwaway group meeting in the web client in a chat of their choice (nothing from the app account is sent; the app never starts a meeting), keeps it running while the probe reads, then ends it.
   - **Do:** `bt-probe meeting-info`: whether the chat-list entry of that chat carries `MeetingInfo` while the meeting runs and not after it ends; the key paths and value kinds; the `Status` value while running and after the end (an enum value, counts only); the **length and character class** of `MeetingId` (never its value); whether the entry changes by a push (`listen`: the key names of the pushes that arrive when the meeting starts and ends) or only by a reload; the same for a personal 1:1 meeting if the user can make one (the user's choice; none is required). Nothing printed or recorded contains an id, name, link, time or text.
   - **Done when:** recorded, with an "Amendments" section naming what 0.3 must change in design D1-D5; the live slot is released; the sanitised fixture (sentinel id) is added for 2.1.
+  - **Done (2026-12-30):** research R3 and Amendments.
 
-- [ ] 0.3 Close the research: go or no-go, fix the artifacts for unit J
+- [x] 0.3 Close the research: go or no-go, fix the artifacts for unit J
   - **Owns:** `design.md` (D1-D5), `tasks.md` (2.x, the Contracts), `specs/meeting-join/spec.md`, `proposal.md` (decisions, open questions). **A whole-file writer: no other task of this change edits these files while it runs.**
   - **Depends:** 0.1, 0.2.
   - **Do:** **go** only if all of these hold: the link form and host are determined from the bundle **and** the observed id has the shape that fits it (0.1, 0.2); the chat entry carries a running state; the «running» status values are known. Then fix the id pattern, the host constant, the status values and the update path (push or reload) in the artifacts, the personal-meeting scope (O2) and the wording of the bar. **No-go** if the id-to-link mapping is "not determined" after both: the change is closed by 4.2 with a comment on #48 (the reason and what would settle it), and unit J is not built.
   - **Done when:** `openspec validate add-join-meeting-link --strict` is valid and 2.1 can be written from the text alone, or the no-go is recorded.
+  - **Done (2026-12-30):** go; design, spec and proposal rewritten.
 
 ## 1. The probe [unit P]
 
@@ -55,49 +57,56 @@ At the time of writing (2026-12-01) `add-call-events` (this change's sibling) ex
 
 ## 2. The bar and the hand-off [unit J: one merge, only after a go]
 
-- [ ] 2.1 Read the running meeting
+- [x] 2.1 Read the running meeting
   - **Owns:** `crates/yandex-proto/src/wire.rs` (`WireMeeting` on the chat entry), `tests/wire_fixtures.rs`, the fixture of 0.2; `crates/desktop/src/yandex_backend.rs` (the mapping to `ChatSummary.active_meeting`, its `#[cfg(test)]` tests).
   - **Depends:** 0.3 (go); 2.2 on the same branch (`MeetingId::parse`); `add-call-events` unit C merged or split off; the Precondition.
   - **Tests (red first):** the fixture of a running meeting yields the id and the status; no `MeetingInfo` yields none; a non-running or unknown status yields no active meeting; an id that fails `MeetingId::parse` yields none (hostile ids: a slash, `?`, `#`, `@`, `:`, `%`, `.`, whitespace, a non-ASCII letter, empty, over-long); nothing is logged about the entry at `debug`.
   - **Done when:** green with the rest of the unit.
+  - **Done (2026-12-30):** `running_meeting` in `wire.rs`, the mapping in `yandex_backend.rs`, tests in `wire_fixtures.rs`.
 
-- [ ] 2.2 The model field
+- [x] 2.2 The model field
   - **Owns:** `crates/chat-core/src/model.rs` (`ChatSummary.active_meeting`, `ActiveMeeting`, `MeetingId` and `MeetingId::parse`, `#[serde(skip)]`), `fixtures.rs`, and every file that constructs a `ChatSummary` (the compiler lists them; each is named in the claim and must be free).
   - **Depends:** 0.3 (go).
   - **Tests (red first):** `MeetingId::parse` accepts the observed shape and refuses every hostile id (a slash, `?`, `#`, `@`, `:`, `%`, `.`, whitespace, a non-ASCII letter, empty, over-long); a summary round-trips through the cache without the field and loads with `None`; a newer chat entry replaces the field, an entry without a running meeting clears it; the summary's equality ignores nothing else.
   - **Done when:** green with the rest of the unit.
+  - **Done (2026-12-30):** `MeetingLink`, `ChatSummary.meeting`, `meetings.rs`; tests in `model.rs`, `meetings.rs`, `client/tests/meetings.rs`.
 
-- [ ] 2.3 The builder and the bar
+- [x] 2.3 The builder and the bar
   - **Owns:** new `crates/desktop/src/meeting_link.rs` (`meeting_link` and the host constant), `crates/desktop/src/main.rs` (its module line), `crates/desktop/src/desktop.rs` (the bar under the header and the click; if the pin bar is drawn in another file, that file instead: name it in the claim).
   - **Depends:** 2.2 on the same branch.
   - **Tests (red first):** `meeting_link` of a valid id is exactly `https://<host>/j/<id>` and contains nothing else; the bar is drawn for an online chat with an active meeting and not drawn for none or for an offline or connecting client; it names «Активный звонок», «Откроется в браузере» and the button «Присоединиться» (`active-call-bar`, `active-call-join`); a click on the button calls `open_url` once with the built link (observed with `TestAppContext::opened_url()`) and nothing else happens: the fake backend's command log and write log are unchanged and the bar stays; Enter and Space on the focused button do the same; the bar disappears when the summary's meeting clears and stacks with the pin bar without overlapping it.
   - **Done when:** green with the rest of the unit.
+  - **Done (2026-12-30):** the bar in `desktop.rs`; no builder (design D3), no keyboard focus (design D4).
 
-- [ ] 2.4 The tests that need the window
+- [x] 2.4 The tests that need the window
   - **Owns:** `crates/desktop/src/tests.rs` (a section `// ---- join a meeting (JOIN 2.4) ----`).
   - **Depends:** 2.3 on the same branch.
   - **Tests (red first):** a chat list update that adds a running meeting to the open chat shows the bar and one that clears it removes it; the bar is absent in the other chats; an offline client shows no bar and an online one shows it again; a restart from the cache shows none; the whole sequence sends **no request and no write** (the fake backend's logs are empty); a ringing push produces no command; at `debug` the log holds neither the id nor the link (a sentinel id).
   - **Done when:** green; the unit's gate is 3.2.
+  - **Done (2026-12-30):** `desktop/src/tests/meeting_bar.rs`.
 
 ## 3. Live app check and gate
 
-- [ ] 3.1 [live, needs-user, approval] App check
+- [x] 3.1 [live, needs-user, approval] App check
   - **Owns:** `research.md` (section "App check"), nothing else.
   - **Depends:** unit J on the integration branch; the live slot; `BT_WRITE_ONLY_CHAT` set to an id that matches no chat; **the user's approval** of the check: they start a throwaway meeting in the web client (the app account sends nothing), open the link the app hands to the VM's browser, **and do not press the page's join control** (the check is that the page is that meeting's join screen, not a join).
   - **Do:** in the release app in the VM: the bar appears when the meeting starts and disappears when it ends (booleans, and how long it took: seconds, no more); choosing «Присоединиться» opens the VM's browser at a Telemost page; the user says whether it is the join screen of that meeting; no request or write was sent by the app (count of write methods in the log). The link is **not** recorded.
   - **Done when:** recorded; the live slot is released.
+  - **Done (2026-12-30):** research "App check"; the bar at the start of a call while the app runs was fixed afterwards and is covered by a test only.
 
-- [ ] 3.2 Gate
+- [x] 3.2 Gate
   - **Owns:** `research.md` (section "Gate"), nothing else.
   - **Depends:** 3.1.
   - **Done when:** the gate of the unit (see above) is recorded and the Integrator merged unit J and recorded the hash.
+  - **Done (2026-12-30):** research "Gate".
 
 ## 4. Close
 
-- [ ] 4.1 Archive
+- [x] 4.1 Archive
   - **Depends:** units P and J merged and their checks recorded.
   - **Owns:** none by this change; **the Integrator** adds the section to `DEPENDENCIES.md`, records merge hashes and live results, runs `openspec archive add-join-meeting-link` (the delta syncs into the new main spec `meeting-join`) and comments on #48 with the link.
   - **Done when:** `openspec validate --all --strict` is green.
+  - **Done (2026-12-30):** archived by the Integrator; the comment on #48 is the user's.
 
 - [ ] 4.2 Close after a no-go (only if 0.3 says no-go)
   - **Owns:** this change's directory (deleted or archived without a spec sync, the Integrator's choice) and a comment on #48.

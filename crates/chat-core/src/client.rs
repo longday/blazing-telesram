@@ -23,6 +23,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
+/// The list reads for a meeting that has just started, `ClientConfig::settle` apart.
+const MEETING_READS: u8 = 2;
 /// Concurrent media downloads.
 const MEDIA_SLOTS: usize = 4;
 /// Concurrent original downloads; separate from `MEDIA_SLOTS` so a large file never starves previews.
@@ -344,6 +346,19 @@ enum Input {
         change: ChatChange,
         result: Result<(), WriteError>,
         chats: Result<Vec<ChatSummary>, BackendError>,
+    },
+    /// `ClientConfig::settle` has passed since a group call started in `chat` or since the last
+    /// list read for it; `reads` are left.
+    MeetingDue {
+        chat: ChatId,
+        reads: u8,
+    },
+    /// The entry of `chat` in the list read for its meeting; `read` is `Meetings::read`.
+    MeetingRead {
+        chat: ChatId,
+        reads: u8,
+        read: u64,
+        entry: Option<ChatSummary>,
     },
     /// `ClientConfig::settle` has passed since the answer to this `FollowThread` request.
     FollowSettled(u64),
@@ -1340,6 +1355,43 @@ impl<B: Backend> Engine<B> {
                     self.handle_chat_changed(chat, change, result, chats, read);
                 }
             }
+            Input::MeetingDue { chat, reads } => {
+                if self.is_online() && !self.meetings.runs(&chat) {
+                    let read = self.meetings.read();
+                    let (backend, inputs) = (self.backend.clone(), self.inputs.clone());
+                    tokio::spawn(async move {
+                        let result = backend.chat_list().await;
+                        let entry = (result.ok())
+                            .and_then(|chats| chats.into_iter().find(|entry| entry.id == chat));
+                        post(
+                            &inputs,
+                            Input::MeetingRead {
+                                chat,
+                                reads,
+                                read,
+                                entry,
+                            },
+                        );
+                    });
+                }
+            }
+            Input::MeetingRead {
+                chat,
+                reads,
+                read,
+                entry,
+            } => {
+                if let Some(entry) = entry {
+                    self.meetings.entry(&entry, read);
+                }
+                if self.meetings.runs(&chat) {
+                    if let Some(row) = self.db(self.cache.chat(&chat)).flatten() {
+                        self.emit(ClientEvent::ChatUpdated(row));
+                    }
+                } else if reads > 1 {
+                    self.await_meeting(chat, reads - 1);
+                }
+            }
             Input::FollowSettled(token) => {
                 let seq = self.threads_seq;
                 for change in self.follow_changes.values_mut() {
@@ -1747,6 +1799,9 @@ impl<B: Backend> Engine<B> {
     fn handle_live(&mut self, event: LiveEvent) {
         match event {
             LiveEvent::MessageUpserted(mut message) => {
+                if message.body == MessageBody::Call(CallEntry::Group(GroupCall::Started)) {
+                    self.await_meeting(message.chat.clone(), MEETING_READS);
+                }
                 // The copy of an edit push or a reaction-less history row says nothing about
                 // reactions, so it must not erase the ones already known: what it does say is
                 // merged into the cached state, or, for a message the cache does not hold, into
@@ -1950,6 +2005,16 @@ impl<B: Backend> Engine<B> {
                 });
             }
         }
+    }
+
+    /// The list read right after a call starts does not name the meeting yet (observed live), and
+    /// no push follows when it does.
+    fn await_meeting(&self, chat: ChatId, reads: u8) {
+        let (inputs, delay) = (self.inputs.clone(), self.config.settle);
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            post(&inputs, Input::MeetingDue { chat, reads });
+        });
     }
 
     /// Journals a change a history request that started earlier must replay.

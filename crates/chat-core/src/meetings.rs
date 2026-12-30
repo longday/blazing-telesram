@@ -56,6 +56,10 @@ impl Meetings {
         };
     }
 
+    pub fn runs(&self, chat: &ChatId) -> bool {
+        self.running.contains_key(chat)
+    }
+
     /// Puts the meetings on summaries on their way out: most come from the cache, which has none.
     pub fn mark(&self, chats: &mut [ChatSummary]) {
         for chat in chats {
@@ -77,9 +81,7 @@ mod tests {
     }
 
     fn runs(meetings: &Meetings, id: &str) -> bool {
-        let mut rows = [row(id, false)];
-        meetings.mark(&mut rows);
-        rows[0].meeting.is_some()
+        meetings.runs(&ChatId(id.into()))
     }
 
     fn push(meetings: &mut Meetings, id: &str, runs: bool) {

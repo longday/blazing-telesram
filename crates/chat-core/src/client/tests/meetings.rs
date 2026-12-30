@@ -127,3 +127,22 @@ fn a_list_asked_for_as_another_account_is_dropped() {
     bare.engine.meetings.mark(&mut rows);
     assert_eq!(rows[0].meeting, None);
 }
+
+#[test]
+fn a_started_call_is_followed_by_list_reads_until_one_names_the_meeting() {
+    let h = start(|s, _| s.chats = vec![row("a", None)], 50);
+    h.online();
+    let mut server = h.fake.state();
+    server.chats = vec![row("a", Some(link()))];
+    server.chat_list_errors = [BackendError::Network("first read".into())].into();
+    drop(server);
+    h.fake.push(LiveEvent::ChatChanged(row("a", None)));
+    h.fake.push(LiveEvent::MessageUpserted(Message {
+        body: MessageBody::Call(CallEntry::Group(GroupCall::Started)),
+        ..msg("a", 2, "")
+    }));
+    h.next(
+        "the meeting",
+        |e| matches!(e, ClientEvent::ChatUpdated(c) if c.meeting == Some(link())),
+    );
+}

@@ -115,3 +115,17 @@ The agent, with the user's approval, started one meeting from the web client in 
 ## Decision (task 0.3, 2026-12-30): go
 
 The link form and the host are determined and the live value has that shape; the entry carries a running state; the status values are known.
+
+## App check (task 3.1, 2026-12-30)
+
+The second and last throwaway meeting in the same group, started by the agent from the web client with the user's approval, nobody joined; the release app in the VM.
+
+- **Start, app running: the bar did not appear.** The list read made on `ChatChanged` had no `MeetingInfo` yet; a read by `bt-probe` some seconds later (less than 15 s after the start) had it. Fixed by the repeated reads of design D5. **The fix is covered by a test only: it was not seen live**, because no further meeting was allowed.
+- **After a restart of the app during the meeting** the bar was there, with its title, line and button.
+- **«Присоединиться»** opened the VM's browser at a page of `telemost.360.yandex.ru` that offers to continue the call in the browser. Nothing was pressed on it.
+- **End:** the bar was gone 49 s after the hang-up, when the server dropped the meeting.
+- **The log at `debug`** holds neither the address nor a line about the hand-off; the app sent no write for it.
+
+## Gate (task 3.2, 2026-12-30)
+
+VM `bt-vm`: `cargo fmt --check` clean; `cargo test --workspace` 2653 passed, 0 failed; build and clippy at the baseline. The reviewer agent read the unit in several rounds; its findings about the order of answers led to `meetings.rs`. Two remaining remarks (a lost push of the end while online) are accepted, see design, Risks.

@@ -35,7 +35,7 @@ Under the chat header, above the pin bar: «Идёт групповой звон
 
 ### D5. The bar follows the server
 
-The chat list's own update path carries the new entry; the bar appears and disappears with it. How fast the server updates the entry when a meeting starts and ends (a push, or only a reload) is **observed by 0.2** (R3: a push at both; the server ends an abandoned meeting after about two minutes); if only a reload shows it, the spec's wording says «as the client's latest chat entry says» and the bar may lag, which the line «Откроется в браузере» does not hide (the destination is stated, not the liveness).
+The chat list's own update path carries the new entry; the bar appears and disappears with it. How fast the server updates the entry when a meeting starts and ends (a push, or only a reload) is **observed by 0.2** (R3: a push at both; the server ends an abandoned meeting after about two minutes); The live check 3.1 found one gap at the start: the list read right after the `ChatChanged` of a new call does not name the meeting yet, and no push follows when it does. So a pushed "group call started" entry makes the engine read that chat's entry again, apart from the ordinary reloads, after `ClientConfig::settle` (5 s), and once more after another 5 s if the meeting is still missing. Where a reload is late, the spec's wording says «as the client's latest chat entry says» and the bar may lag, which the line «Откроется в браузере» does not hide (the destination is stated, not the liveness).
 
 ### D6. Privacy and logs
 
@@ -53,7 +53,7 @@ Rule 3 forbids a wire field, a model field or a builder with no consumer, and a 
 
 - **The link is the server's own**, so it is the meeting's; the app check 3.1 opens a real one.
 - **`ACTIVE` with participants was not observed live**; its rule is the web client's.
-- **A stale bar** (the meeting ended and the entry did not update): the button opens a page of an ended meeting. The cost is one wasted click; the line states the browser.
+- **A stale bar** (the meeting ended and the entry did not update): the button opens a page of an ended meeting. The cost is one wasted click; the line states the browser. Known case: the push of the end is lost while the connection stays up; a list read that serves a chat change or a chat creation is then not trusted to end the meeting, the next reload is.
 - **The browser's session may be another account's or none.** Not the app's to know (O3).
 - **Hostile server strings.** The address must be one of two constants followed by digits; a test feeds hostile addresses.
 - **Platform differences**: `cx.open_url` is the platform's default-browser hand-off on all three desktops (macOS, Linux, Windows platform implementations exist in GPUI 0.2.2). Verifying it on Linux and Windows is the same open class as issues #1-#18 and is not part of this change.
