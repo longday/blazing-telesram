@@ -2395,6 +2395,12 @@ impl<B: Backend> Engine<B> {
         }
         self.reload_floor = self.reload_token;
         self.changed_offline |= !self.is_online();
+        if change == ChatChange::Leave
+            && result.is_ok()
+            && self.open_chat.take_if(|open| *open == chat).is_some()
+        {
+            self.backend.watch(None);
+        }
         let outcome = match result {
             Ok(()) => ChangeOutcome::Accepted,
             Err(WriteError::Failed(BackendError::SessionExpired)) => return self.expire(),

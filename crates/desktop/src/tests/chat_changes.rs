@@ -309,6 +309,15 @@ fn cancel_and_escape_close_the_dialogs_and_send_nothing(cx: &mut TestAppContext)
 
 #[gpui::test]
 fn leaving_is_asked_first_and_closes_the_chat_with_its_draft(cx: &mut TestAppContext) {
+    leave_with_a_draft(cx, true);
+}
+
+#[gpui::test]
+fn a_chat_that_goes_before_the_leave_is_confirmed_takes_its_draft_too(cx: &mut TestAppContext) {
+    leave_with_a_draft(cx, false);
+}
+
+fn leave_with_a_draft(cx: &mut TestAppContext, still_listed: bool) {
     let (h, cx) = harness(cx);
     open_admin_info(&h, cx);
     let input = h.desktop.read_with(cx, |d, _| d.composer_input().clone());
@@ -322,14 +331,24 @@ fn leaving_is_asked_first_and_closes_the_chat_with_its_draft(cx: &mut TestAppCon
     let sent_now: Vec<_> = writes(&h).into_iter().filter(left).collect();
     assert_eq!(sent_now, [sent(ChatChange::Leave)]);
 
+    if !still_listed {
+        h.feed(cx, [ClientEvent::ChatsReplaced(vec![])]);
+    }
     h.feed(cx, [answered(ChatChange::Leave, ChangeOutcome::Accepted)]);
     assert!(!info_open(&h, cx));
     assert_eq!(composer_text(&h, cx), "");
     h.store.read_with(cx, |s, _| {
         assert_eq!(s.selected(), None);
         assert!(s.draft(&chat_g()).is_none());
-        assert!(s.chat(&chat_g()).is_some(), "the list still has it");
+        assert_eq!(s.chat(&chat_g()).is_some(), still_listed);
     });
+    type_search(cx, "ко");
+    pass(cx, Duration::from_secs(1));
+    let searched = |c: &Command| matches!(c, Command::Search { .. });
+    assert!(
+        h.commands().iter().any(searched),
+        "the keyboard still reaches the window"
+    );
 }
 
 #[gpui::test]

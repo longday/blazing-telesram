@@ -281,6 +281,13 @@ impl Desktop {
 
     fn enter_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(chat) = self.open.as_ref().map(|o| o.chat.clone()) else {
+            // The composer is not drawn any more: its draft is saved, the keyboard goes elsewhere.
+            self.compose.reply = None;
+            let input = self.compose.input.clone();
+            input.update(cx, |input, cx| input.set_text("", cx));
+            if input.focus_handle(cx).is_focused(window) {
+                self.place_focus(window, cx);
+            }
             return;
         };
         let placeholder = if is_thread_id(&chat.0) {

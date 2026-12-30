@@ -192,3 +192,31 @@ fn offline_a_change_is_refused_and_not_sent_later() {
     h.quiet();
     assert!(h.fake.state().change_calls.is_empty());
 }
+
+#[test]
+fn a_left_chat_is_not_watched_any_more() {
+    let (h, _) = changing(0);
+    h.client.send(Command::OpenChat(id("a")));
+    h.wait_for("the chat is watched", |s| {
+        s.watch_calls.last() == Some(&Some(id("a")))
+    });
+    for (result, watched) in [
+        (
+            Err(BackendError::Rejected {
+                reason: "no".into(),
+                permanent: true,
+            }),
+            Some(id("a")),
+        ),
+        (Ok(()), None),
+    ] {
+        let result = result.map_err(WriteError::Failed);
+        h.fake.state().change_results.push_back(result);
+        h.client.send(Command::ChangeChat {
+            chat: id("a"),
+            change: ChatChange::Leave,
+        });
+        answered(&h);
+        assert_eq!(h.fake.state().watch_calls.last(), Some(&watched));
+    }
+}
