@@ -421,7 +421,7 @@ Proposal merged into `main` from branch `propose/chat-info-panels` (2026-11-30, 
 | 2.3 | **done (2026-12-30)**, unit S: command, backend, engine, store for `SetChatMuted` | 2.2 passed; the previous unit merged or split off | chat-core `backend.rs`, `client.rs`, `model.rs`, `fixtures.rs`, `store.rs`, `yandex_backend.rs` |
 | 2.4 | **done (2026-12-30)**, unit S: the tile `info-tile-sound` and its tests (merges with 2.3) | 2.3 | `info_panel.rs`, `desktop.rs`, `tests.rs` |
 | 2.5 | **done (2026-12-30)**, unit S, **[live, approval]**: app check of «Звук» against G1 | 2.3, 2.4 on integ; **0.3**; the user's approval of the run | `research-mute.md` |
-| 2.6 | open, unit S: gate and merge (Integrator) | 2.3-2.5 | `research-mute.md` (gate record) |
+| 2.6 | **done (2026-12-30)**, unit S: gate and merge (Integrator) | 2.3-2.5 | `research-mute.md` (gate record) |
 | 3.1 | open, unit E: edit request (`set_chat_info`), `ChatRights { edit }`, probe `edit-chat`, merges alone | 0.7 (done, go for E); unit S merged or split off | `manage.rs`, `wire.rs`, proto `client.rs`, `bin/bt-probe.rs`, `tests/probe_write_guard.rs`, `tests/wire_fixtures.rs`, `README.md` |
 | 3.2 | open, unit E, **[live, approval]**: one real edit of **G1**'s title and description, changed back | 3.1 on `main`; approval; the live slot | `research-settings.md` |
 | 3.3 | open, unit E: command, backend, engine, store, dialog `chat_settings.rs`, tile | 3.2 passed | chat-core files, `store.rs`, `yandex_backend.rs`, `info_panel.rs`, `desktop.rs`, `main.rs` (module line), `tests.rs` |

@@ -80,3 +80,11 @@ No key was dropped: the server merges by key. The version advanced. The reply ca
 ## R6. App check (task 2.5, 2026-12-30)
 
 The debug build in the VM, the guard set to the same group. «Звук» was clicked twice. After each click the tile, the chat list's «🔇» and the `Muted` that `bt-probe chat-counters` read agreed: muted, then not muted. No message was shown. The log has two `chat_mute` lines without ids. Not compared: the web client's own view and the badge total.
+
+## R7. Gate (task 2.6, 2026-12-30)
+
+In the VM on the unit's last commit: 2609 tests passed, 0 failed; format clean; clippy adds no warning to the baseline; `openspec validate --all --strict` passes. Three review passes; every finding is fixed except these, accepted as residual risk:
+
+- Under a guard that names another chat (developers only) the list is still read after the local refusal; nothing is written.
+- If a reconnect, a sound change and a failed list read fall together, the tile or other rows may show the state from before the reconnect until the next list read.
+- When the changed chat is gone from the list, cached history of chats without a list row is dropped, as on every list reload.

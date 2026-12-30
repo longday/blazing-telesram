@@ -2361,18 +2361,21 @@ impl<B: Backend> Engine<B> {
             // Only this chat is taken from the list: the other rows may have moved on with the pushes
             // since it was read.
             Ok(list) => {
-                let mut rows = self.db(self.cache.chats()).unwrap_or_default();
+                let rows = self.db(self.cache.chats());
                 match list.iter().find(|entry| entry.id == chat) {
                     Some(entry) => {
-                        if let Some(mut row) = rows.into_iter().find(|row| row.id == chat) {
+                        let row = rows.into_iter().flatten().find(|row| row.id == chat);
+                        if let Some(mut row) = row {
                             row.muted = entry.muted;
                             self.db(self.cache.upsert_chat(&row));
                             self.emit(ClientEvent::ChatUpdated(row));
                         }
                     }
                     None => {
-                        rows.retain(|row| row.id != chat);
-                        self.handle_chats(Ok(rows));
+                        if let Some(mut rows) = rows {
+                            rows.retain(|row| row.id != chat);
+                            self.handle_chats(Ok(rows));
+                        }
                     }
                 }
             }

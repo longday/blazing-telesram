@@ -142,11 +142,12 @@ The order of the write units is **S, then E, then L** everywhere in this change:
   - **Done when:** recorded.
   - **Done (2026-12-30):** `research-mute.md` R6, on the debug build. The server's flag was read with the probe instead of the web client; the badge total was not compared.
 
-- [ ] 2.6 Unit S gate and merge
+- [x] 2.6 Unit S gate and merge
   - **Owns:** none (a gate record in `research-mute.md`, section "R7 gate", by the gate's author; the Integrator merges).
   - **Depends:** 2.3, 2.4, 2.5.
   - **Do:** in the VM: `cargo fmt --all --check`; `cargo build --workspace --all-targets` with 0 warnings; `cargo test --workspace` with 0 failures; `cargo clippy --workspace --all-targets` with no warning over the baseline; `openspec validate --all --strict`; a reviewer agent reviews the unit's whole diff against the spec and this file, findings fixed, approval recorded.
   - **Done when:** the totals and the verdict are recorded; the Integrator merged the unit (merge commit) and recorded the hash.
+  - **Done (2026-12-30):** `research-mute.md` R7; merged with `--no-ff`, see `git log`.
 
 ## 3. Settings [unit E, gated by 0.4, 0.5, 0.6, 0.7; after unit S]
 
