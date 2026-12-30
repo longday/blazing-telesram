@@ -547,6 +547,10 @@ struct Engine<B> {
     chat_change_seq: u64,
     /// Chats whose `ChangeChat` has not answered, with the request's number.
     chat_changes: HashMap<ChatId, u64>,
+    /// A change was answered while a connection was being made, whose list may be older.
+    changed_offline: bool,
+    /// Answers of reloads before this one may be older than the last answered change.
+    reload_floor: u64,
     /// Threads the account answered in since the connection was made, while the list lacked them: that
     /// may subscribe it, so the first such reply has the list read once more.
     threads_answered: HashSet<ThreadId>,
@@ -1105,6 +1109,8 @@ impl<B: Backend> Engine<B> {
             follow_inflight: HashMap::new(),
             chat_change_seq: 0,
             chat_changes: HashMap::new(),
+            changed_offline: false,
+            reload_floor: 0,
             follow_changes: HashMap::new(),
         }
     }
@@ -1527,7 +1533,7 @@ impl<B: Backend> Engine<B> {
         if let Some(chat) = self.open_chat.clone() {
             self.resolve_pin_preview(&chat, true);
         }
-        if refresh_chats {
+        if std::mem::take(&mut self.changed_offline) || refresh_chats {
             // The list that is read now settles what the gap held: until it has been applied,
             // no push is an arrival, and an answer of an earlier reload no longer counts.
             self.incoming_hold = true;
@@ -2267,7 +2273,11 @@ impl<B: Backend> Engine<B> {
 
     /// The answer to a reload that a reconnect started: applied like any list, and it ends the
     /// hold only when it answers the latest reload (a late answer of an earlier one leaves it on).
+    /// A list that may be older than an answered chat change is dropped.
     fn handle_reload(&mut self, token: u64, result: Result<Vec<ChatSummary>, BackendError>) {
+        if token < self.reload_floor {
+            return;
+        }
         self.handle_chats(result);
         if token == self.reload_token {
             self.incoming_hold = false;
@@ -2347,17 +2357,26 @@ impl<B: Backend> Engine<B> {
         result: Result<(), WriteError>,
         chats: Result<Vec<ChatSummary>, BackendError>,
     ) {
-        match &chats {
-            // Only what a change can touch is taken from this list: the other rows may have moved on
-            // with the pushes since it was read.
-            Ok(list) if let Some(entry) = list.iter().find(|entry| entry.id == chat) => {
-                if let Some(mut row) = self.db(self.cache.chat(&chat)).flatten() {
-                    row.muted = entry.muted;
-                    self.db(self.cache.upsert_chat(&row));
-                    self.emit(ClientEvent::ChatUpdated(row));
+        match chats {
+            // Only this chat is taken from the list: the other rows may have moved on with the pushes
+            // since it was read.
+            Ok(list) => {
+                let mut rows = self.db(self.cache.chats()).unwrap_or_default();
+                match list.iter().find(|entry| entry.id == chat) {
+                    Some(entry) => {
+                        if let Some(mut row) = rows.into_iter().find(|row| row.id == chat) {
+                            row.muted = entry.muted;
+                            self.db(self.cache.upsert_chat(&row));
+                            self.emit(ClientEvent::ChatUpdated(row));
+                        }
+                    }
+                    None => {
+                        rows.retain(|row| row.id != chat);
+                        self.handle_chats(Ok(rows));
+                    }
                 }
             }
-            _ => self.handle_chats(chats),
+            Err(error) => self.handle_chats(Err(error)),
         }
         if self.phase == Phase::Expired {
             return;
@@ -2365,7 +2384,11 @@ impl<B: Backend> Engine<B> {
         if self.incoming_hold {
             // The reload of a reconnect may have been read before the change.
             self.reload_chats();
+        } else {
+            self.reload_token += 1;
         }
+        self.reload_floor = self.reload_token;
+        self.changed_offline |= !self.is_online();
         let outcome = match result {
             Ok(()) => ChangeOutcome::Accepted,
             Err(WriteError::Failed(BackendError::SessionExpired)) => return self.expire(),

@@ -67,12 +67,44 @@ fn the_list_behind_a_change_touches_only_that_chat() {
 
 #[test]
 fn a_chat_the_list_no_longer_has_goes_with_the_list() {
-    let (h, _) = changing(0);
-    h.fake.state().chats.clear();
+    let h = start(
+        |s, _| s.chats = vec![chat("a", Some(10), None), chat("b", Some(9), None)],
+        50,
+    );
+    h.online();
+    let mut server = h.fake.state();
+    server.chats.remove(0);
+    server.chats[0].unread = 5;
+    drop(server);
     change(&h);
-    let gone = h.next("the list", |e| matches!(e, ClientEvent::ChatsReplaced(_)));
-    assert_eq!(gone, ClientEvent::ChatsReplaced(vec![]));
+    let left = h.next("the list", |e| matches!(e, ClientEvent::ChatsReplaced(_)));
+    assert_eq!(
+        left,
+        ClientEvent::ChatsReplaced(vec![chat("b", Some(9), None)])
+    );
     assert_eq!(answered(&h).0, ChangeOutcome::Accepted);
+}
+
+/// The list of a reconnect may be read before the change and arrive after it.
+#[test]
+fn a_reload_older_than_the_change_does_not_undo_it() {
+    let (h, _) = changing(0);
+    let reload = Arc::new(Notify::new());
+    h.fake.push(LiveEvent::Disconnected);
+    h.fake.state().chat_list_gates = [reload.clone()].into();
+    h.fake.push(LiveEvent::Reconnected);
+    h.wait_for("the reload", |s| s.chat_list_waiting == 1);
+    h.fake.state().chats[0].muted = true;
+    change(&h);
+    h.next("the answer", |e| {
+        matches!(e, ClientEvent::ChatChanged { .. })
+    });
+    h.next("the newer reload", |e| {
+        matches!(e, ClientEvent::ChatsReplaced(_))
+    });
+    reload.notify_one();
+    h.quiet();
+    assert!(h.cache().chat(&id("a")).unwrap().unwrap().muted);
 }
 
 #[test]
