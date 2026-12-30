@@ -1,7 +1,7 @@
 //! `Backend` over the Yandex web protocol: maps wire types to the domain model.
 
 use crate::selection::{body_text, is_fragment};
-use bt_chat_core::backend::StatusError;
+use bt_chat_core::backend::{SentMessage, StatusError};
 use bt_chat_core::model::*;
 use bt_chat_core::reactions::{ReactionCode, ReactionCount, Reactions, ReactionsUpdate};
 use bt_chat_core::{Backend, BackendError, CreateError, LiveEvent};
@@ -703,13 +703,9 @@ impl Backend for YandexBackend {
         payload: &PayloadId,
         text: &str,
         reply_to: Option<&ReplyTarget>,
-    ) -> Result<Option<MessageTs>, BackendError> {
+    ) -> Result<Option<SentMessage>, BackendError> {
         let request = send_request(chat, payload, text, reply_to);
-        Ok(self
-            .push(chat, request)
-            .await?
-            .message
-            .map(|info| info.timestamp_mcs))
+        Ok(sent_message(self.push(chat, request).await?))
     }
 
     async fn edit(
@@ -1515,6 +1511,14 @@ fn seen_request(chat: &ChatId, timestamp: MessageTs, seq: i64) -> WriteRequest {
         timestamp,
         seq_no: seq,
     }
+}
+
+/// Where the server stored the message of an accepted send, when its reply says so.
+fn sent_message(committed: Committed) -> Option<SentMessage> {
+    committed.message.map(|info| SentMessage {
+        timestamp: info.timestamp_mcs,
+        seq: info.seq_no,
+    })
 }
 
 /// A `DUPLICATE` answer to a read report is a success, not a failure (measured: it is the reply to
@@ -2816,6 +2820,25 @@ pub(crate) mod tests {
                 important: true,
             }
         );
+    }
+
+    #[test]
+    fn a_send_reports_the_time_and_the_number_the_server_gave_the_message() {
+        let committed = |message| Committed { status: 1, message };
+        let info = write::MessageInfo {
+            timestamp_mcs: 11,
+            prev_timestamp_mcs: None,
+            seq_no: Some(5),
+            version: None,
+        };
+        assert_eq!(
+            sent_message(committed(Some(info))),
+            Some(SentMessage {
+                timestamp: 11,
+                seq: Some(5)
+            })
+        );
+        assert_eq!(sent_message(committed(None)), None);
     }
 
     #[test]
@@ -6936,7 +6959,7 @@ pub(crate) mod tests {
             _: &PayloadId,
             _: &str,
             _: Option<&ReplyTarget>,
-        ) -> Result<Option<MessageTs>, BackendError> {
+        ) -> Result<Option<SentMessage>, BackendError> {
             unscripted()
         }
         async fn edit(

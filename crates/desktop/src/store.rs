@@ -721,6 +721,8 @@ pub struct ChatStore {
     /// thread stays open and goes on showing it as last known. The core's cache dropped it as well,
     /// so until an edit or a history page brings it back no count or reaction change arrives for it.
     evicted_parent: Option<Message>,
+    /// The newest page of the open thread could not be read.
+    thread_failed: bool,
 }
 
 impl EventEmitter<StoreEvent> for ChatStore {}
@@ -773,6 +775,7 @@ impl ChatStore {
             threads: ThreadsState::default(),
             selected_thread: None,
             evicted_parent: None,
+            thread_failed: false,
         }
     }
 
@@ -1172,6 +1175,11 @@ impl ChatStore {
                 }
             }
             ClientEvent::ThreadsFailed => self.threads.error = true,
+            ClientEvent::ThreadPage { thread, loaded } => {
+                if self.selected_thread.as_ref() == Some(&thread) {
+                    self.thread_failed = !loaded;
+                }
+            }
         }
         cx.notify();
     }
@@ -1530,6 +1538,30 @@ impl ChatStore {
         Some((&self.chat(&chat)?.title, message.thread.as_ref()?.replies))
     }
 
+    /// Whether nobody has answered in the open thread as far as is known here: the list lacks it, and its
+    /// parent message counts no reply.
+    pub fn thread_unstarted(&self) -> bool {
+        let listed = |id| self.threads.rows.iter().any(|row| &row.id == id);
+        !self.selected_thread.as_ref().is_some_and(listed)
+            && self
+                .thread_parent()
+                .is_some_and(|(_, m)| m.thread.is_none_or(|t| t.replies == 0))
+    }
+
+    /// Whether the newest page of the open thread could not be read; reading it clears this.
+    pub fn thread_failed(&self) -> bool {
+        self.thread_failed
+    }
+
+    /// The retry of a failed page of the open thread.
+    pub fn reload_thread(&mut self, cx: &mut Context<Self>) {
+        if let Some(thread) = self.selected_thread.clone() {
+            self.thread_failed = false;
+            self.send(Command::OpenThread(thread));
+            cx.notify();
+        }
+    }
+
     /// Opens a thread: the core answers with its newest page, as for a chat. Never marks
     /// anything as read. Older pages are `load_older` of the thread's id as a chat id.
     pub fn select_thread(&mut self, thread: ThreadId, cx: &mut Context<Self>) {
@@ -1539,6 +1571,7 @@ impl ChatStore {
             return;
         }
         self.selected_thread = Some(thread.clone());
+        self.thread_failed = false;
         self.evicted_parent = None;
         self.send(Command::OpenThread(thread));
         self.want_thread_media();
@@ -2747,6 +2780,7 @@ impl ChatStore {
         };
         let chat = message.chat.clone();
         let ts = message.timestamp;
+        let own_reply = message.outgoing && parse_thread_id(&chat.0).is_some();
         let change = match timeline.messages.binary_search_by_key(&ts, |m| m.timestamp) {
             Ok(i) if timeline.messages[i] == message => return,
             Ok(i) => {
@@ -2770,7 +2804,16 @@ impl ChatStore {
                     }
                 }
             }
-            Err(0) if timeline.reached_start => {
+            // A confirmed reply of a thread whose page is not there yet stays before the pending
+            // ones. In a chat an old message here would hide the history between them.
+            Err(0)
+                if timeline.reached_start
+                    || own_reply
+                        && timeline
+                            .messages
+                            .iter()
+                            .all(|m| m.delivery != Delivery::Sent) =>
+            {
                 timeline.messages.insert(0, message);
                 TimelineChange::Delta {
                     prepended: 1,
@@ -2861,12 +2904,7 @@ impl ChatStore {
         thread: ThreadBrief,
         cx: &mut Context<Self>,
     ) {
-        self.change_evicted_parent(
-            chat,
-            ts,
-            |m| m.thread = ThreadBrief::latest(m.thread, Some(thread)),
-            cx,
-        );
+        self.change_evicted_parent(chat, ts, |m| m.thread = Some(thread), cx);
         let Some(timeline) = self.timelines.get_mut(chat).filter(|t| t.loaded) else {
             return;
         };

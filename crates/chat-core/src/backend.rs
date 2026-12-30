@@ -58,6 +58,14 @@ pub enum StatusError {
     Unknown(String),
 }
 
+/// Where the server stored a message it accepted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SentMessage {
+    pub timestamp: MessageTs,
+    /// Its number in the chat or thread, as `Message::seq`.
+    pub seq: Option<i64>,
+}
+
 /// What a subscription delivers. The backend owns reconnection of its live connection and
 /// reports it with `Disconnected`/`Reconnected`; the engine reloads state on `Reconnected`.
 #[derive(Clone, Debug, PartialEq)]
@@ -169,15 +177,15 @@ pub trait Backend: Send + Sync + 'static {
     /// server throttles per-chat subscriptions. Every new connection starts with none.
     fn watch(&self, chat: Option<&ChatId>);
 
-    /// Sends text, optionally as a reply. Returns the server timestamp when the server reports
-    /// one (a duplicate resend may not). Offline fails fast with `Network`.
+    /// Sends text, optionally as a reply. Returns where the server stored the message when it
+    /// says so (a duplicate resend may not). Offline fails fast with `Network`.
     fn send_text(
         &self,
         chat: &ChatId,
         payload: &PayloadId,
         text: &str,
         reply_to: Option<&ReplyTarget>,
-    ) -> impl Future<Output = Result<Option<MessageTs>, BackendError>> + Send;
+    ) -> impl Future<Output = Result<Option<SentMessage>, BackendError>> + Send;
 
     /// Rewrites the text of an own message. The server replaces the whole message, so a reply
     /// must repeat its target (`reply_to`) or it loses its quote, and an important message must

@@ -178,7 +178,7 @@ pub fn thread_id_of(parent: &ChatId, parent_ts: MessageTs) -> Option<ThreadId> {
     (derived.parent == *parent).then_some(ThreadId(id))
 }
 
-/// What a chat message says about the thread that hangs from it. Both numbers only grow.
+/// What a chat message says about the thread that hangs from it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadBrief {
     pub replies: u32,
@@ -568,6 +568,7 @@ impl Message {
         merged.merge(&self.reactions);
         self.reactions = merged;
         self.thread = ThreadBrief::latest(cached.thread, self.thread);
+        self.seq = self.seq.or(cached.seq);
     }
 }
 
@@ -1041,6 +1042,13 @@ pub enum ClientEvent {
     /// `LoadThreads` found nothing to show: the cache holds no thread and no list was read, the
     /// request failed or the client is offline.
     ThreadsFailed,
+    /// The newest page of a thread was read from the server, after its `History`, or could not be
+    /// (`loaded` false): then `OpenThread` tries again. A page of the cache or an older one says
+    /// nothing here, nor does a failed read that began when nobody had answered in the thread.
+    ThreadPage {
+        thread: ThreadId,
+        loaded: bool,
+    },
 }
 
 impl ClientEvent {

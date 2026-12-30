@@ -242,6 +242,16 @@ impl TextInput {
         }
     }
 
+    /// Changes what an empty field shows; a `set_text` that follows draws it.
+    pub fn set_placeholder(&mut self, placeholder: &'static str) {
+        self.placeholder = placeholder.into();
+    }
+
+    #[cfg(test)]
+    pub fn placeholder(&self) -> &str {
+        &self.placeholder
+    }
+
     /// Replaces the text with the caret at its end. Not reported as an edit.
     pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
         self.content = text.to_owned().into();

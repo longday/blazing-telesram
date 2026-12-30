@@ -369,7 +369,7 @@ impl Desktop {
     fn place_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let covered = self.blocked(cx);
         self.covered = covered;
-        if !covered && self.open.is_some() && !self.thread_open() && !self.in_mode(cx) {
+        if !covered && self.open.is_some() && !self.in_mode(cx) {
             window.focus(&self.compose.input.focus_handle(cx));
         } else if let Some(dialog) = self.new_chat.as_ref() {
             window.focus(&dialog.first_field().focus_handle(cx));
@@ -446,7 +446,7 @@ impl Desktop {
         }
     }
 
-    /// Whether a thread is the open conversation: its view has no composer and nothing in it writes.
+    /// Whether a thread is the open conversation.
     pub(crate) fn thread_open(&self) -> bool {
         self.open.as_ref().is_some_and(|o| is_thread_id(&o.chat.0))
     }
@@ -2353,10 +2353,16 @@ impl Desktop {
                 store.thread_parent().map(|(_, message)| message.clone()),
             )
         });
+        // A message without a thread opened to be discussed: there is no page to wait for.
+        let unstarted =
+            in_thread && timeline.is_none_or(|t| t.messages.is_empty()) && store.thread_unstarted();
         // Whether the empty page is known to be the whole thread, and whether the connection can
         // still deliver one.
         let start_known = timeline.is_some_and(|t| t.reached_start);
         let connection = store.connection();
+        // Offline the notice of an unread thread says it all.
+        let thread_failed =
+            in_thread && store.thread_failed() && connection != ConnectionState::Offline;
 
         #[cfg(test)]
         timeline::painted::CLAMPED.with(|all| all.borrow_mut().clear());
@@ -2410,7 +2416,7 @@ impl Desktop {
             rows,
             texts: self.texts.clone(),
             picking: self.picking.clone(),
-            read_only: in_thread,
+            in_thread,
         };
         let parent = thread_head.as_ref().map(|(_, parent)| {
             threads::parent_block(
@@ -2419,7 +2425,11 @@ impl Desktop {
                     .map(|message| timeline::parent_row(&ctx, message, cx)),
             )
         });
-        let content = if !loaded {
+        let content = if thread_failed && (!loaded || empty) {
+            threads::load_error(cx).size_full().into_any_element()
+        } else if unstarted {
+            centered("thread-start", "Начало обсуждения")
+        } else if !loaded {
             centered("timeline-loading-initial", "Загрузка сообщений…")
         } else if empty {
             let (selector, text) = if in_thread {
@@ -2633,13 +2643,10 @@ impl Desktop {
                     .into_any_element(),
             })
             .children(pinned_bar)
+            .children((thread_failed && loaded && !empty).then(|| threads::load_error(cx)))
             .children(parent)
             .child(div().flex_1().min_h_0().child(content))
-            .child(if in_thread {
-                threads::readonly_notice()
-            } else {
-                self.composer_view(cx).into_any_element()
-            })
+            .child(self.composer_view(cx))
             .into_any_element()
     }
 }

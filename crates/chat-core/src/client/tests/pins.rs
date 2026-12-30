@@ -946,6 +946,7 @@ fn the_freshness_guard_is_released_once_no_history_request_is_out() {
         chat: id("a"),
         before: None,
         known_newest: None,
+        unstarted: false,
         mark,
         result: Ok(HistoryChunk {
             chat: id("a"),

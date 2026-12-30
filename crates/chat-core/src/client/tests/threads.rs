@@ -3,6 +3,8 @@
 //! is merged into the cache and pruned by a complete answer alone. The cache is a real
 //! (temporary) one; the backend is the fake of the parent module.
 
+mod writes;
+
 use super::*;
 use crate::fixtures::{THREAD_PARENT, thread, thread_id};
 use tokio::sync::Notify;
@@ -675,6 +677,7 @@ fn opening_a_thread_pages_it_under_its_id_and_touches_neither_the_parent_chat_no
     );
 
     h.client.send(Command::OpenThread(th(1)));
+    assert_eq!(h.history("the empty cache").messages, vec![]);
     let newest = h.history("the newest page");
     assert_eq!(newest.chat, key(1));
     assert_eq!(newest.messages.len(), 50);
@@ -1176,6 +1179,7 @@ fn a_switch_publishes_the_new_accounts_cached_threads_and_a_failing_refresh_adds
 
     // The read that follows on connecting fails: the rows stay shown, nothing else is said.
     bare.engine.threads_read = Some(ThreadsRead {
+        mark: 0,
         seq: 1,
         covers: HashSet::new(),
     });
