@@ -251,6 +251,113 @@ fn a_reply_deleted_before_the_list_answers_is_not_added_to_it() {
     assert_eq!(numbers(&row(&h, 1)), (3, 2, 100));
 }
 
+/// Loads the list while its answer, which counts three replies up to 100, is held until the returned
+/// gate is notified.
+fn hold_old_list(h: &Harness) -> Arc<Notify> {
+    let gate = Arc::new(Notify::new());
+    answer(h, vec![thread(1, 100, 3, 2)], true);
+    h.fake.state().threads_gates.push_back(gate.clone());
+    load(h);
+    h.wait_for("the list read", |s| s.threads_waiting == 1);
+    list(h);
+    gate
+}
+
+fn echo_of_another_client(message: Message) -> LiveEvent {
+    LiveEvent::Echo {
+        payload: PayloadId("sent elsewhere".into()),
+        message,
+    }
+}
+
+#[test]
+fn a_reply_sent_from_another_client_during_the_reconnect_is_counted_over_an_older_list() {
+    for echoed in [true, false] {
+        let h = started_with_thread();
+        answer(&h, vec![thread(1, 100, 3, 2)], true);
+        load(&h);
+        list(&h);
+        list(&h);
+        let gate = Arc::new(Notify::new());
+        answer(&h, vec![thread(1, 100, 3, 2)], true);
+        h.fake
+            .set_history(THREAD_PARENT, vec![parent(brief(3, 100))]);
+        {
+            let mut s = h.fake.state();
+            s.threads_gates.push_back(gate.clone());
+            s.chat_list_gates.push_back(gate.clone());
+        }
+        h.fake.push(LiveEvent::Reconnected);
+        h.wait_for("both lists", |s| {
+            s.threads_waiting == 1 && s.chat_list_waiting == 1
+        });
+        let copy = own(200, "from the phone");
+        h.fake.push(if echoed {
+            echo_of_another_client(copy.clone())
+        } else {
+            LiveEvent::MessageUpserted(copy.clone())
+        });
+        settle(&h);
+        gate.notify_waiters();
+        list(&h);
+        h.fake.push(echo_of_another_client(copy));
+        h.quiet();
+        assert_eq!(counts(&h), ((4, 2, 200), brief(4, 200)), "echoed: {echoed}");
+    }
+}
+
+#[test]
+fn an_older_list_does_not_lower_a_count_known_from_a_sequence_number() {
+    let h = started_with_thread();
+    let gate = hold_old_list(&h);
+    let mut copy = own(200, "mine");
+    copy.seq = Some(6);
+    h.fake.push(echo_of_another_client(copy));
+    settle(&h);
+    assert_eq!(counts(&h), ((6, 2, 200), brief(6, 200)));
+    gate.notify_one();
+    list(&h);
+    assert_eq!(counts(&h), ((6, 2, 200), brief(6, 200)));
+}
+
+#[test]
+fn an_older_list_does_not_lower_what_live_replies_of_others_raised() {
+    let h = started_with_thread();
+    let gate = hold_old_list(&h);
+    push(&h, own(200, "mine"));
+    push(&h, reply(1, 300, "theirs"));
+    settle(&h);
+    // One reply was read before, so the four after it, the own one too, are past that position.
+    assert_eq!(counts(&h), ((5, 4, 300), brief(5, 300)));
+    gate.notify_one();
+    list(&h);
+    assert_eq!(counts(&h), ((5, 4, 300), brief(5, 300)));
+}
+
+#[test]
+fn the_sequence_number_an_echo_brings_after_the_confirmation_corrects_the_count() {
+    for list_out in [false, true] {
+        let h = started_with_thread();
+        let gate = list_out.then(|| hold_old_list(&h));
+        accept(&h, Some(200));
+        send_reply(&h, "mine");
+        let payload = payload_of(&h.upserted("the pending reply"));
+        h.next("the count", is_row);
+        let mut echo = own(200, "mine");
+        echo.seq = Some(6);
+        h.fake.push(LiveEvent::Echo {
+            payload,
+            message: echo,
+        });
+        settle(&h);
+        if let Some(gate) = gate {
+            gate.notify_one();
+            list(&h);
+        }
+        assert_eq!(counts(&h), ((6, 2, 200), brief(6, 200)), "{list_out}");
+    }
+}
+
 // -- pending, refused, retried (D1, D4) ------------------------------------------------------------
 
 #[test]
@@ -416,6 +523,32 @@ fn a_failed_report_makes_the_thread_unread_again_and_can_be_repeated() {
 }
 
 #[test]
+fn a_failed_report_falls_back_to_the_position_the_server_took_before_it() {
+    let h = started(vec![ten_unread()], vec![]);
+    mark(&h, 7);
+    assert_eq!(shown_unread(&h), 3);
+    h.quiet();
+    h.fake
+        .state()
+        .write_results
+        .push_back(Err(rejected("no", true)));
+    mark(&h, 10);
+    assert_eq!((shown_unread(&h), shown_unread(&h)), (0, 3));
+    mark(&h, 7);
+    mark(&h, 10);
+    assert_eq!(shown_unread(&h), 0);
+    h.quiet();
+    assert_eq!(
+        h.fake.calls(),
+        [
+            Call::Seen(key(1), 70, 7),
+            Call::Seen(key(1), 100, 10),
+            Call::Seen(key(1), 100, 10)
+        ]
+    );
+}
+
+#[test]
 fn a_thread_read_offline_is_reported_once_after_the_connection_returns() {
     let h = started_offline(vec![ten_unread()]);
     mark(&h, 7);
@@ -502,6 +635,41 @@ fn opening_a_thread_that_does_not_exist_writes_nothing() {
     h.quiet();
     assert!(h.fake.calls().is_empty());
     assert_eq!(cached_parent(&h).thread, None);
+}
+
+#[test]
+fn a_page_that_cannot_be_read_is_told_and_opening_again_reads_it_again() {
+    let h = started(vec![thread(1, 100, 1, 0)], vec![(1, vec![100])]);
+    h.fake.state().history_missing.insert(key(1));
+    h.client.send(Command::OpenThread(th(1)));
+    assert_eq!(h.history("the cached page").messages.len(), 1);
+    h.next(
+        "the failure",
+        |e| matches!(e, ClientEvent::ThreadHistoryFailed(thread) if *thread == th(1)),
+    );
+
+    h.fake.state().history_missing.clear();
+    h.fake.set_history(
+        &thread_id(1),
+        vec![reply(1, 100, "one"), reply(1, 110, "two")],
+    );
+    h.client.send(Command::OpenThread(th(1)));
+    h.history("the cached page");
+    assert_eq!(h.history("the server's page").messages.len(), 2);
+}
+
+#[test]
+fn a_thread_has_a_page_to_show_the_first_reply_on_before_the_server_answers() {
+    let h = started(vec![], vec![]);
+    let gate = Arc::new(Notify::new());
+    h.fake.state().history_gate = Some(gate.clone());
+    h.client.send(Command::OpenThread(th(1)));
+    let page = h.history("a page while the read is held");
+    assert_eq!((page.chat, page.messages), (key(1), vec![]));
+    accept(&h, Some(200));
+    send_reply(&h, "first");
+    assert_eq!(h.upserted("the pending reply").chat, key(1));
+    gate.notify_one();
 }
 
 #[test]
@@ -607,6 +775,7 @@ fn a_refused_action_names_the_thread_and_leaves_the_reply_as_it_was() {
         },
     ];
     for command in commands {
+        let is_reaction = matches!(command, Command::ToggleReaction { .. });
         h.fake
             .state()
             .write_results
@@ -615,12 +784,24 @@ fn a_refused_action_names_the_thread_and_leaves_the_reply_as_it_was() {
         let seen = h.until("the refusal", |e| {
             matches!(e, ClientEvent::ActionFailed { chat, reason } if *chat == key(1) && reason == "no")
         });
-        // A chip that was shown at once is taken back.
-        let last_chip = seen.iter().rev().find_map(|e| match e {
-            ClientEvent::ReactionsChanged { reactions, .. } => Some(reactions.mine),
-            _ => None,
-        });
-        assert_eq!(last_chip.flatten(), None);
+        // The chip is shown at once and taken back.
+        let chips: Vec<_> = seen
+            .iter()
+            .filter_map(|e| match e {
+                ClientEvent::ReactionsChanged {
+                    chat,
+                    timestamp,
+                    reactions,
+                } => Some((chat.clone(), *timestamp, reactions.mine)),
+                _ => None,
+            })
+            .collect();
+        if is_reaction {
+            let code = Some(ReactionCode(100109));
+            assert_eq!(chips, [(key(1), 150, code), (key(1), 150, None)]);
+        } else {
+            assert_eq!(chips, []);
+        }
         assert_eq!(h.cache().message(&key(1), 150).unwrap(), before);
     }
 }

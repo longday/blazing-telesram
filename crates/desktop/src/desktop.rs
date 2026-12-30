@@ -2360,6 +2360,9 @@ impl Desktop {
         // still deliver one.
         let start_known = timeline.is_some_and(|t| t.reached_start);
         let connection = store.connection();
+        // Offline the notice of an unread thread says it all.
+        let thread_failed =
+            in_thread && store.thread_failed() && connection != ConnectionState::Offline;
 
         #[cfg(test)]
         timeline::painted::CLAMPED.with(|all| all.borrow_mut().clear());
@@ -2424,6 +2427,8 @@ impl Desktop {
         });
         let content = if unstarted {
             centered("thread-start", "Начало обсуждения")
+        } else if thread_failed && (!loaded || empty) {
+            threads::load_error(cx).size_full().into_any_element()
         } else if !loaded {
             centered("timeline-loading-initial", "Загрузка сообщений…")
         } else if empty {
@@ -2638,6 +2643,7 @@ impl Desktop {
                     .into_any_element(),
             })
             .children(pinned_bar)
+            .children((thread_failed && loaded && !empty).then(|| threads::load_error(cx)))
             .children(parent)
             .child(div().flex_1().min_h_0().child(content))
             .child(self.composer_view(cx))

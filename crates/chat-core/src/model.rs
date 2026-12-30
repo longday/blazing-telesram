@@ -1041,6 +1041,9 @@ pub enum ClientEvent {
     /// `LoadThreads` found nothing to show: the cache holds no thread and no list was read, the
     /// request failed or the client is offline.
     ThreadsFailed,
+    /// The newest page of a thread could not be read; what the cache holds of it was sent when it was
+    /// opened. `OpenThread` tries again.
+    ThreadHistoryFailed(ThreadId),
 }
 
 impl ClientEvent {

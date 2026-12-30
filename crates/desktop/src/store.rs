@@ -721,6 +721,8 @@ pub struct ChatStore {
     /// thread stays open and goes on showing it as last known. The core's cache dropped it as well,
     /// so until an edit or a history page brings it back no count or reaction change arrives for it.
     evicted_parent: Option<Message>,
+    /// The newest page of the open thread could not be read.
+    thread_failed: bool,
 }
 
 impl EventEmitter<StoreEvent> for ChatStore {}
@@ -773,6 +775,7 @@ impl ChatStore {
             threads: ThreadsState::default(),
             selected_thread: None,
             evicted_parent: None,
+            thread_failed: false,
         }
     }
 
@@ -1172,6 +1175,12 @@ impl ChatStore {
                 }
             }
             ClientEvent::ThreadsFailed => self.threads.error = true,
+            ClientEvent::ThreadHistoryFailed(thread) => {
+                // A thread nobody has answered yet may have no page to read: that is no failure.
+                if self.selected_thread.as_ref() == Some(&thread) && !self.thread_unstarted() {
+                    self.thread_failed = true;
+                }
+            }
         }
         cx.notify();
     }
@@ -1540,6 +1549,20 @@ impl ChatStore {
                 .is_some_and(|(_, m)| m.thread.is_none_or(|t| t.replies == 0))
     }
 
+    /// Whether the newest page of the open thread could not be read; the next page of the server clears it.
+    pub fn thread_failed(&self) -> bool {
+        self.thread_failed
+    }
+
+    /// The retry of a failed page of the open thread.
+    pub fn reload_thread(&mut self, cx: &mut Context<Self>) {
+        if let Some(thread) = self.selected_thread.clone() {
+            self.thread_failed = false;
+            self.send(Command::OpenThread(thread));
+            cx.notify();
+        }
+    }
+
     /// Opens a thread: the core answers with its newest page, as for a chat. Never marks
     /// anything as read. Older pages are `load_older` of the thread's id as a chat id.
     pub fn select_thread(&mut self, thread: ThreadId, cx: &mut Context<Self>) {
@@ -1549,6 +1572,7 @@ impl ChatStore {
             return;
         }
         self.selected_thread = Some(thread.clone());
+        self.thread_failed = false;
         self.evicted_parent = None;
         self.send(Command::OpenThread(thread));
         self.want_thread_media();
@@ -2681,6 +2705,15 @@ impl ChatStore {
     }
 
     fn apply_history(&mut self, chunk: HistoryChunk, cx: &mut Context<Self>) {
+        // Only a page of the server replaces a range; one from the cache does not end the failure.
+        if chunk.replaces.is_some()
+            && self
+                .selected_thread
+                .as_ref()
+                .is_some_and(|thread| thread.0 == chunk.chat.0)
+        {
+            self.thread_failed = false;
+        }
         for message in &chunk.messages {
             if message.body == MessageBody::Deleted {
                 self.remove_media_message(&chunk.chat, message.timestamp);

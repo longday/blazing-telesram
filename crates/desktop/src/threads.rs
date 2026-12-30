@@ -110,6 +110,27 @@ pub(crate) fn empty_notice(
     }
 }
 
+/// The failure of an open thread's newest page with its retry, above the replies that are known.
+/// Debug selectors: `thread-load-error`, `thread-load-retry`.
+pub(crate) fn load_error(cx: &mut Context<Desktop>) -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(12.))
+        .py(px(8.))
+        .debug_selector(|| "thread-load-error".into())
+        .child("Не удалось загрузить ответы")
+        .child(
+            button("thread-load-retry", "Повторить")
+                .debug_selector(|| "thread-load-retry".into())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.store.update(cx, |store, cx| store.reload_thread(cx))
+                })),
+        )
+}
+
 /// The sidebar entry «Треды» with the number of unread replies, muted threads not counted;
 /// no number at zero. Debug selectors: `sidebar-threads`, `sidebar-threads-badge`.
 pub(crate) fn entry(unread: u32, cx: &mut Context<Desktop>) -> Stateful<Div> {

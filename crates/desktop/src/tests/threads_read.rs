@@ -1326,7 +1326,7 @@ fn discuss_opens_an_empty_thread_and_sends_nothing(cx: &mut TestAppContext) {
     assert!(shown(cx, "thread-start"), "before any answer of the server");
     assert!(shown(cx, "thread-parent") && shown(cx, "composer"));
 
-    // What the core sends when there is no page to read or the thread is empty, then the first reply.
+    // The empty cache the core sends on opening is a page to show the first reply on.
     let id = thread_of(PARENT_TS).0;
     h.feed(
         cx,
@@ -1336,8 +1336,6 @@ fn discuss_opens_an_empty_thread_and_sends_nothing(cx: &mut TestAppContext) {
         ],
     );
     assert!(!shown(cx, "thread-unavailable"));
-    h.feed(cx, [history(&id, vec![], true)]);
-    assert!(!shown(cx, "timeline-empty"));
     cx.simulate_input("первый");
     cx.simulate_keystrokes("enter");
     assert_eq!(
@@ -1348,13 +1346,122 @@ fn discuss_opens_an_empty_thread_and_sends_nothing(cx: &mut TestAppContext) {
             reply_to: None,
         }]
     );
+    h.feed(
+        cx,
+        [ClientEvent::MessageUpserted(pending(
+            &id,
+            9,
+            "p1",
+            "первый",
+        ))],
+    );
+    assert!(shown(cx, msg!(9)), "before the server's page");
     let first = failed(&id, 9, "p1", "первый", "нет прав");
     h.feed(cx, [ClientEvent::MessageUpserted(first)]);
     assert!(shown(cx, msg!(9)) && shown(cx, msg!(9, "retry")));
 
+    h.commands();
     click(cx, "thread-close");
     assert_eq!(h.commands(), [Command::OpenChat(chat_g())]);
     assert!(!shown(cx, chip(PARENT_TS)), "no reply is counted");
+}
+
+#[gpui::test]
+fn the_menu_of_an_own_chat_message_offers_discuss_after_reply(cx: &mut TestAppContext) {
+    let (_h, cx) = open_chat_with(cx, own("g", PARENT_TS, "моё"));
+    right_click(cx, msg!(1_700_000_000_000_002));
+    let mut shown = shown_menu_entries(cx);
+    shown.sort_by(|a, b| y(cx, a).total_cmp(&y(cx, b)));
+    assert_eq!(
+        shown,
+        [
+            "menu-reactions",
+            "menu-reply",
+            "menu-discuss",
+            "menu-copy",
+            "menu-select",
+            "menu-edit",
+            "menu-delete"
+        ]
+    );
+}
+
+#[gpui::test]
+fn a_thread_whose_replies_cannot_be_read_says_so_and_can_be_retried(cx: &mut TestAppContext) {
+    let (h, cx) = threads_harness(cx, vec![thread_row(1, 20, 3, false)]);
+    open_thread_view(&h, cx, 1, vec![], false);
+    h.commands();
+    let failure = || ClientEvent::ThreadHistoryFailed(tid(1));
+    h.feed(cx, [failure()]);
+    assert!(shown(cx, "thread-load-error"));
+    click(cx, "thread-load-retry");
+    assert_eq!(h.commands(), [Command::OpenThread(tid(1))]);
+
+    // Cached and pending replies stay in view next to the failure.
+    let id = tid(1).0;
+    h.feed(cx, [history(&id, vec![reply_in(1, 1)], false), failure()]);
+    h.feed(
+        cx,
+        [ClientEvent::MessageUpserted(pending(&id, 9, "p1", "жду"))],
+    );
+    assert!(shown(cx, msg!(1)) && shown(cx, msg!(9)));
+    h.commands();
+    click(cx, "thread-load-retry");
+    assert_eq!(h.commands(), [Command::OpenThread(tid(1))]);
+
+    // An empty cached page does not end the failure, the server's page does.
+    h.feed(cx, [failure(), history(&id, vec![], false)]);
+    click(cx, "thread-load-retry");
+    assert_eq!(h.commands(), [Command::OpenThread(tid(1))]);
+    h.feed(cx, [failure()]);
+    h.feed(
+        cx,
+        [ClientEvent::History(HistoryChunk {
+            chat: thread_chat(1),
+            messages: vec![reply_in(1, 1)],
+            reached_start: true,
+            replaces: Some((None, None)),
+            payloads: vec![],
+        })],
+    );
+    click(cx, "thread-load-retry");
+    assert!(h.commands().is_empty());
+}
+
+#[gpui::test]
+fn a_thread_nobody_answered_shows_no_failure_before_or_after_its_first_reply(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = open_chat_with(cx, text("g", PARENT_TS));
+    right_click(cx, msg!(1_700_000_000_000_002));
+    click(cx, "menu-discuss");
+    let thread = thread_of(PARENT_TS);
+    h.feed(
+        cx,
+        [
+            history(&thread.0, vec![], false),
+            ClientEvent::ThreadHistoryFailed(thread.clone()),
+        ],
+    );
+    assert!(shown(cx, "thread-start") && !shown(cx, "thread-load-error"));
+    h.feed(
+        cx,
+        [
+            ClientEvent::ThreadMessage {
+                thread: thread.clone(),
+                message: text(&thread.0, 9),
+            },
+            ClientEvent::ThreadBriefChanged {
+                chat: chat_g(),
+                timestamp: PARENT_TS,
+                thread: ThreadBrief {
+                    replies: 1,
+                    last_ts: ts(9),
+                },
+            },
+        ],
+    );
+    assert!(shown(cx, msg!(9)) && !shown(cx, "thread-load-error"));
 }
 
 #[gpui::test]

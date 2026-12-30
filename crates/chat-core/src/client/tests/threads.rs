@@ -677,6 +677,7 @@ fn opening_a_thread_pages_it_under_its_id_and_touches_neither_the_parent_chat_no
     );
 
     h.client.send(Command::OpenThread(th(1)));
+    assert_eq!(h.history("the empty cache").messages, vec![]);
     let newest = h.history("the newest page");
     assert_eq!(newest.chat, key(1));
     assert_eq!(newest.messages.len(), 50);
