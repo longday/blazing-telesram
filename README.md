@@ -69,13 +69,15 @@ bt-probe members <chat>                          # get_chat_members, first page 
 
 `members` answers for group chats only: private chats, the self chat and (for the account it was recorded on) channels are refused with `no_permissions_for_this_chat_operation`. The client has no `get_group_members` call: it answers `bad_request` for every shape.
 
-Three more read-only commands inspect the account's threads (the web client's «Треды»); they are socket `history` reads, so `BT_WRITE_ONLY_CHAT` does not apply. They print key paths and value kinds only, never a value, a number or an id (a map key that is not a plain field name prints as `<key>`), with or without `--keys`, which is accepted and changes nothing:
+More read-only commands inspect the account's threads (the web client's «Треды»), so `BT_WRITE_ONLY_CHAT` does not apply. Except `thread-counters` (numbers and booleans) and `thread-rights` (booleans), they print key paths and value kinds only, never a value, a number or an id (a map key that is not a plain field name prints as `<key>`), with or without `--keys`, which is accepted and changes nothing:
 
 ```sh
 bt-probe threads [--keys] [--min-ts <micros> | --since-newest | --after-newest] [--drop-parent] [--only-timestamps] [--drop-payload] [--limit <n>]   # every thread chat entry of the account; --since-newest / --after-newest read again from the newest LastTsMcs (or one past it; counts only); --only-timestamps and --drop-payload add the web client's resync filter keys; --limit <n> sends Limit n instead of 0 and compares the answer with the default one (counts only)
 bt-probe thread-parents <id>...                                # the parent messages of the listed threads
 bt-probe thread-history <id> | --thread <n> [--before <micros> | --next-page | --to-end] [--limit <n>] [--keys]   # one history page of a thread (its id is the chat id; --thread takes a list position, --next-page reads the second page, --to-end pages until an empty one; counts and booleans only)
 bt-probe thread-derived refused|no-thread <n>                  # one read of a thread id derived inside the command (never printed)
+bt-probe thread-counters <thread>                              # replies, read position, unread and mute of a thread, the read position and unread of its parent chat, and the 14 newest rows as chat-counters prints them; numbers and booleans only
+bt-probe thread-rights                                         # the account's rights in the first 3 listed threads and one unlisted one it finds itself: the list's mask against get_chats_info, booleans and key paths only
 ```
 
 The output is `entries=<n>` and one `path<TAB>kinds` line per key path of the reply.
@@ -155,6 +157,25 @@ bt-probe mute <chat> off --confirm-write  # mutes the chat: one read, one set_bu
 bt-probe mute <chat> on --confirm-write   # unmutes it again
 ```
 
+`thread-join <thread>` and `thread-leave <thread>` subscribe the account to one thread or unsubscribe it (registry `join_to_thread` / `leave_thread`, CSRF-guarded, once and never retried). Without `--confirm-write` they print what they would do and exit with code 2 without any connection; with it they still need `BT_WRITE_ONLY_CHAT` set to exactly that thread id. They print the account's rights in the thread after the change as booleans, never an id. Exit codes: 0 accepted, 1 nothing was changed, 3 outcome unknown.
+
+```sh
+bt-probe thread-join <thread> --confirm-write
+bt-probe thread-leave <thread> --confirm-write
+```
+
+`edit-chat <chat>` changes the title and/or the description of one group, for everyone in it. It reads the chat list, then sends one registry `set_chat_info` (CSRF-guarded, once and never retried, even after a version conflict) with the text given and with the other text and the version as that read returned them. At least one of `--title` (non-blank, up to 250 characters) and `--description` (up to 500 characters; an empty one clears the description) is needed. Without `--confirm-write` it prints what it would do and exits with code 2 without any connection; with it it still needs `BT_WRITE_ONLY_CHAT` set to exactly that chat id. Nothing is sent to a private chat, a channel or a thread, without the right to change the chat, or when the texts are already the current ones. It reads the list again afterwards and prints the reply's top-level key paths and booleans, never an id or a text; the title and the description you type may stay in the shell history. Exit codes: 0 accepted (or nothing to change), 1 nothing was changed, 3 outcome unknown, 4 accepted but not confirmed by the read afterwards.
+
+```sh
+bt-probe edit-chat <chat> [--title <text>] [--description <text>] --confirm-write
+```
+
+`leave <chat>` takes the account out of one group or channel. It reads the chat list, then sends one registry `leave` (CSRF-guarded, once and never retried) with the version that read returned; the probe cannot undo it. Without `--confirm-leave` it prints what it would do and exits with code 2 without any connection; with it it still needs `BT_WRITE_ONLY_CHAT` set to exactly that chat id. Nothing is sent to a thread, or when the entry is missing or does not give the right to leave (no private chat does). It prints the account's rights after the change as booleans, the reply's top-level key paths and whether the list read again afterwards still holds the chat, never an id. Exit codes as for `edit-chat`.
+
+```sh
+bt-probe leave <chat> --confirm-leave
+```
+
 `saved-status-set` edits the real account's saved statuses, not the current status. Use only with explicit approval for the entry and both writes. `add` appends a new entry (notifications on, one emoji, nonblank text up to 75 characters) to the list just read, refusing duplicates or a sixth entry. `remove` requires the version printed after `add` and the same last entry. Each command reads the complete list, sends one conditional `set_bucket` for `custom_user_statuses`, then checks the result by reading it back. A version conflict drops the edit and refreshes without retrying (exit 1); an uncertain outcome or unconfirmed read-back means check the list before repeating (exit 3). Without `--confirm-bucket` or with `BT_WRITE_ONLY_CHAT` set, it exits 2 before connecting. The probe never prints or logs the text or emoji, but command arguments may appear in shell history and process listings.
 
 ```sh
@@ -162,7 +183,9 @@ bt-probe saved-status-set add <emoji> <text> --confirm-bucket
 bt-probe saved-status-set remove <version> <emoji> <text> --confirm-bucket
 ```
 
-Every `bt-probe` command that writes (`send-self`, `edit-self`, `delete-self`, `react-self`, `typing-self`, `seen`, `delete`, `typing`, `create-private`, `create-chat`, `create-channel`, `status-set`, `saved-status-set`, `mute`) obeys `BT_WRITE_ONLY_CHAT` like the app: set, it limits writes to the chat it names; a write to another chat, a set but empty value, any creation (a new chat is never the named one; so `create-channel --confirm-create` is refused whenever the variable is set, even to an id that matches no chat) and any status change (it names no chat) are refused on stderr with exit code 2 before the probe connects or sends anything. A refusal names neither the chat asked for nor the one the variable limits to (nor does the refusal of `--chat <other chat>` by the `*-self` commands): stderr is logged.
+Every `bt-probe` command that writes (`send-self`, `edit-self`, `delete-self`, `react-self`, `typing-self`, `seen`, `delete`, `typing`, `create-private`, `create-chat`, `create-channel`, `status-set`, `saved-status-set`, `mute`, `send-reply`, `send-to`, `edit-in`, `react-in`, `thread-join`, `thread-leave`, `edit-chat`, `leave`) obeys `BT_WRITE_ONLY_CHAT` like the app: set, it limits writes to the chat it names; a write to another chat, a set but empty value, any creation (a new chat is never the named one; so `create-channel --confirm-create` is refused whenever the variable is set, even to an id that matches no chat) and any status change (it names no chat) are refused on stderr with exit code 2 before the probe connects or sends anything. A refusal names neither the chat asked for nor the one the variable limits to (nor does the refusal of `--chat <other chat>` by the `*-self` commands): stderr is logged. The writes to a named chat or thread (`send-reply`, `send-to`, `edit-in`, `react-in`, `delete`, `seen`, `thread-join`, `thread-leave`, `edit-chat`, `leave`) are stricter: they are also refused when the variable is not set.
+
+`send-to <chat> <text>` sends a text without a reply, `edit-in <chat> <micros> <text>` rewrites the account's own text message (its reply and importance stay; any other content is refused, because the edit would drop it), `react-in <chat> <micros> <code|remove>` sets or removes the account's own reaction. `<chat>` may be a thread id, here and in `delete`, `seen` and `listen --watch <chat>`, which prints the pushes of a watched chat.
 
 `seen <chat> <micros> --seq <n>` reports the message with that timestamp and its own sequence number (both from one `history` row) as read; without `--seq` it prints the usage and exits 2, because a timestamp-only marker moves nothing on the server. `delete <chat> <micros>` removes one message (it cleans up disposable test messages). `chat-counters <chat>` is a read: it prints `unread`, the numeric and boolean keys of the chat's list entry and of its `ChatInfo` / `PrivateChatInfo` object, and the 14 newest history rows as `msg<TAB>timestamp<TAB>seq<TAB>kind`; no title, id or text.
 

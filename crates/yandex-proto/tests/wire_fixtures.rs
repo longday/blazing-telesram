@@ -4,6 +4,7 @@ use yandex_proto::manage::{created_chat_id, parse_created_chat};
 use yandex_proto::media_list::{MediaItem, parse_media_list};
 use yandex_proto::presence::{WirePresence, parse_presence};
 use yandex_proto::request::{MediaKind, SearchEntity};
+use yandex_proto::rights::{Rights, parse_chat_rights, parse_member_rights};
 use yandex_proto::search::{parse_in_chat, parse_search};
 use yandex_proto::wire::{
     DEFAULT_EXCLUDED_NAMESPACES, PushEvent, ReactionAction, Relation, THREAD_LIST_LIMIT, WireBody,
@@ -95,6 +96,7 @@ fn fixtures_hold_no_credentials() {
         "media-files",
         "media-links",
         "buckets-saved-statuses",
+        "chat-rights",
     ]
     .map(|n| format!("synthetic-{n}"));
     for name in research
@@ -1344,6 +1346,126 @@ fn thread_fixtures_hold_no_credentials() {
     }
 }
 
+/// The rights, the version and the description of a chat entry. The version is the chat's own
+/// (`ChatInfo.Version`): the relation's (`MyRole.Version`, another number on the channel) and a
+/// private chat's (`PrivateChatInfo.Version`) are never taken for it.
+#[test]
+fn a_chat_entry_carries_its_rights_version_and_description() {
+    let chats = parse_chat_list(
+        &fixture("synthetic-chat-rights.json"),
+        &DEFAULT_EXCLUDED_NAMESPACES,
+    )
+    .unwrap();
+    let entry = |title: &str| {
+        let chat = chats
+            .iter()
+            .find(|chat| chat.title.as_deref() == Some(title))
+            .unwrap_or_else(|| panic!("no entry {title}"));
+        (
+            chat.rights.map(|rights| (rights.leave, rights.change)),
+            chat.version,
+            chat.description.as_deref(),
+        )
+    };
+    assert_eq!(
+        entry("Synthetic group"),
+        (Some((true, true)), Some(7), Some("Synthetic description"))
+    );
+    assert_eq!(
+        entry("Synthetic member group"),
+        (Some((true, false)), Some(3), None)
+    );
+    assert_eq!(
+        entry("Synthetic group without a role"),
+        (None, Some(4), None)
+    );
+    assert_eq!(
+        entry("Synthetic channel"),
+        (Some((true, true)), Some(12), None)
+    );
+    assert_eq!(entry("Synthetic Anna"), (Some((false, false)), None, None));
+    assert_eq!(entry("Synthetic Self"), (Some((false, false)), None, None));
+    assert_eq!(
+        entry("Synthetic group without the leave right"),
+        (Some((false, false)), Some(6), None)
+    );
+}
+
+/// `leave` is bit 1 and `change` is bit 4, in the mask and by name.
+#[test]
+fn the_leave_and_change_rights_are_bits_one_and_four() {
+    let none = Rights::default();
+    let leave = Rights {
+        leave: true,
+        ..none
+    };
+    let change = Rights {
+        change: true,
+        ..none
+    };
+    assert_eq!(Rights::from_mask(1 << 1), leave);
+    assert_eq!(Rights::from_mask(1 << 4), change);
+    assert_eq!(Rights::from_mask(!(1 << 4)).change, none.change);
+    assert_eq!(Rights::from_mask(!(1 << 1)).leave, none.leave);
+    assert_eq!(
+        parse_member_rights(&serde_json::json!({ "chat_member": { "rights": ["change"] } })),
+        Some(change)
+    );
+}
+
+/// The answer to a thread subscription: `{chat_member}` with the rights as names.
+#[test]
+fn the_rights_after_a_thread_subscription_are_read_from_the_member() {
+    let member = |member: serde_json::Value| {
+        parse_member_rights(&serde_json::json!({ "chat_member": member }))
+    };
+    assert_eq!(
+        member(serde_json::json!({
+            "rights": ["leave", "read", "write", "write_to_thread"], "role": "member", "version": 1,
+        })),
+        Some(Rights {
+            leave: true,
+            write: true,
+            write_to_thread: true,
+            ..Rights::default()
+        })
+    );
+    // An empty list says "no rights"; anything but a list of names says nothing.
+    assert_eq!(
+        member(serde_json::json!({ "rights": [] })),
+        Some(Rights::default())
+    );
+    for odd in [
+        serde_json::json!({}),
+        serde_json::json!({ "rights": null }),
+        serde_json::json!({ "rights": 3 }),
+        serde_json::json!({ "rights": ["join", 7] }),
+        serde_json::json!([]),
+        serde_json::json!("join"),
+        serde_json::json!(null),
+    ] {
+        assert_eq!(member(odd.clone()), None, "{odd}");
+    }
+    assert_eq!(parse_member_rights(&serde_json::json!(null)), None);
+}
+
+/// The answer to `leave` is the relation itself, not wrapped in `chat_member`.
+#[test]
+fn the_rights_after_a_leave_are_read_from_the_relation() {
+    let relation = serde_json::json!({ "rights": ["join", "read"], "role": "none", "version": 8 });
+    assert_eq!(
+        parse_member_rights(&relation),
+        Some(Rights {
+            join: true,
+            ..Rights::default()
+        })
+    );
+    assert_eq!(
+        parse_member_rights(&serde_json::json!({ "role": "none", "version": 8 })),
+        None
+    );
+}
+
 const PRIVATE_THREAD: &str = "110/0/00000000-0000-4000-8000-000000000002_00000000-0000-4000-8000-000000000003_1784000000001101";
 const CHANNEL_THREAD: &str = "101/0/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb_1784000000001201";
 
@@ -1404,6 +1526,103 @@ fn a_thread_entry_without_parent_seen_position_or_mute_flag() {
     assert_eq!((bare.last_seq, bare.last_seen_seq), (2, 0));
     assert_eq!(bare.last_ts, 1_784_000_000_004_002);
     assert!(!bare.muted);
+}
+
+/// `MyRole.Rights` is a mask: `join` is bit 0, `leave` bit 1, `write` bit 3, `change` bit 4 and
+/// `write_to_thread` bit 15. Every other bit is ignored, and an entry that does not say is unknown.
+#[test]
+fn a_thread_entry_carries_the_accounts_rights_when_it_states_them() {
+    let rights = |role: serde_json::Value| {
+        let mut body = fixture("threads-list.json");
+        body["Chats"][0]["MyRole"] = role;
+        parse_threads(&body).0[0].rights
+    };
+    let mask = |mask: i64| rights(serde_json::json!({ "Role": 1, "Rights": mask }));
+    let none = Rights::default();
+    assert_eq!(mask(0), Some(none));
+    assert_eq!(mask(1), Some(Rights { join: true, ..none }));
+    assert_eq!(
+        mask(1 << 1),
+        Some(Rights {
+            leave: true,
+            ..none
+        })
+    );
+    assert_eq!(
+        mask(1 << 3),
+        Some(Rights {
+            write: true,
+            ..none
+        })
+    );
+    assert_eq!(
+        mask(1 << 15),
+        Some(Rights {
+            write_to_thread: true,
+            ..none
+        })
+    );
+    assert_eq!(mask(!(1 | 1 << 1 | 1 << 3 | 1 << 4 | 1 << 15)), Some(none));
+    for odd in [
+        serde_json::json!(null),
+        serde_json::json!({}),
+        serde_json::json!({ "Rights": null }),
+        serde_json::json!({ "Rights": ["leave"] }),
+        serde_json::json!(3),
+    ] {
+        assert_eq!(rights(odd.clone()), None, "{odd}");
+    }
+}
+
+/// The one-chat `get_chats_info` answer names the rights in the relation, or on the record.
+#[test]
+fn the_rights_of_one_chat_are_read_from_its_relation() {
+    let relation = serde_json::json!({ "rights": ["join", "read"], "role": "none", "version": 1 });
+    let joinable = Some(Rights {
+        join: true,
+        ..Rights::default()
+    });
+    let first = |record: serde_json::Value| {
+        parse_chat_rights(&serde_json::json!({ "chats": [record] }), THREAD)
+    };
+    assert_eq!(
+        first(serde_json::json!({ "chat_id": THREAD, "relations": relation })),
+        joinable
+    );
+    assert_eq!(
+        first(serde_json::json!({ "chat_member": relation })),
+        joinable
+    );
+    // `create_chat` and `search` put the names on the record: the same reading, on a live capture.
+    let group = fixture("live-create-chat.json")["data"].clone();
+    assert_eq!(
+        parse_chat_rights(
+            &serde_json::json!({ "chats": [group] }),
+            group["chat_id"].as_str().unwrap()
+        ),
+        Some(Rights {
+            join: false,
+            leave: true,
+            write: true,
+            change: true,
+            write_to_thread: true,
+        })
+    );
+    // Another chat's record, a record that does not say and an empty or odd answer are unknown.
+    assert_eq!(
+        first(serde_json::json!({ "chat_id": "0/0/other", "relations": relation })),
+        None
+    );
+    assert_eq!(first(serde_json::json!({ "relations": [] })), None);
+    assert_eq!(first(serde_json::json!("x")), None);
+    for odd in [
+        serde_json::json!({ "chats": [] }),
+        serde_json::json!({ "chats": {} }),
+        serde_json::json!({}),
+        serde_json::json!(null),
+    ] {
+        assert_eq!(parse_chat_rights(&odd, THREAD), None, "{odd}");
+    }
 }
 
 /// A malformed entry never fails the list and is counted, so the adapter can call the list

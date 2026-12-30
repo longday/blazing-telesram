@@ -75,8 +75,10 @@ pub enum ReadRequest {
     RequestUser,
     /// Registry HTTP; works on the bare cookie.
     GetUsersData { guids: Vec<String> },
-    /// Registry `get_chats_info`, only the web client's `common_with` form, without CSRF.
+    /// Registry `get_chats_info` in the web client's `common_with` form, without CSRF.
     CommonChats { guid: String },
+    /// Registry `get_chats_info` of one chat or thread, without its members and without CSRF.
+    ChatInfo { chat: String },
     /// Socket `history` without a chat id: metadata of every chat plus its newest message.
     ChatList,
     /// Socket `history` of one chat: up to `limit` messages strictly older than `before`
@@ -254,7 +256,7 @@ impl ReadRequest {
         match self {
             Self::RequestUser => "request_user",
             Self::GetUsersData { .. } => "get_users_data",
-            Self::CommonChats { .. } => "get_chats_info",
+            Self::CommonChats { .. } | Self::ChatInfo { .. } => "get_chats_info",
             Self::GetBuckets { .. } => "get_buckets",
             Self::ChatList
             | Self::History { .. }
@@ -276,6 +278,7 @@ impl ReadRequest {
             Self::RequestUser => Route::Registry { csrf: true },
             Self::GetUsersData { .. }
             | Self::CommonChats { .. }
+            | Self::ChatInfo { .. }
             | Self::Search { .. }
             | Self::SearchInChat { .. }
             | Self::ChatMembers { .. }
@@ -299,6 +302,9 @@ impl ReadRequest {
             Self::RequestUser => json!({ "bind_phone_number": false }),
             Self::GetUsersData { guids } => json!({ "guids": guids }),
             Self::CommonChats { guid } => json!({ "common_with": guid }),
+            Self::ChatInfo { chat } => {
+                json!({ "chat_id": chat, "dont_fill_chat_members": true })
+            }
             Self::GetBuckets { version } => json!({ "version": version, "versions": {} }),
             Self::Search {
                 query,
@@ -452,6 +458,7 @@ impl ReadRequest {
             | Self::RequestUser
             | Self::GetUsersData { .. }
             | Self::CommonChats { .. }
+            | Self::ChatInfo { .. }
             | Self::Search { .. }
             | Self::SearchInChat { .. }
             | Self::MediaMessages { .. }
@@ -492,6 +499,9 @@ mod tests {
                 guids: vec!["g1".into(), "g2".into()],
             },
             ReadRequest::CommonChats { guid: "g1".into() },
+            ReadRequest::ChatInfo {
+                chat: "0/0/c".into(),
+            },
             ReadRequest::ChatList,
             ReadRequest::History {
                 chat: "0/0/c".into(),
@@ -609,6 +619,7 @@ mod tests {
                 ReadRequest::RequestUser
                 | ReadRequest::GetUsersData { .. }
                 | ReadRequest::CommonChats { .. }
+                | ReadRequest::ChatInfo { .. }
                 | ReadRequest::ChatList
                 | ReadRequest::History { .. }
                 | ReadRequest::SubscribeChat { .. }
@@ -762,6 +773,21 @@ mod tests {
         assert_eq!(
             encode(&request),
             ("get_chats_info".into(), json!({ "common_with": "g1" }))
+        );
+    }
+
+    #[test]
+    fn one_chat_is_asked_for_by_its_id_without_the_members() {
+        let request = ReadRequest::ChatInfo {
+            chat: "100/0/c_1784000000001001".into(),
+        };
+        assert_eq!(request.route(), Route::Registry { csrf: false });
+        assert_eq!(
+            encode(&request),
+            (
+                "get_chats_info".into(),
+                json!({ "chat_id": "100/0/c_1784000000001001", "dont_fill_chat_members": true })
+            )
         );
     }
 
